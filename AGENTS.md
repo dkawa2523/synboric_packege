@@ -1,84 +1,61 @@
-# Development instructions
+# 関数同定・解析基盤の開発方針
 
-These instructions apply to this subtree. Follow applicable parent instructions and the user's current request. In an existing repository, merge these rules with its AGENTS.md rather than replacing project-specific rules.
+このsubtreeに適用する。上位の指示とユーザーの最新依頼に従う。ここはプロジェクトの作業入口であり、Dotの個人設定ではない。
 
-## Start with the working path
+## 目的と優先順位
 
-- Read the entrypoint, configuration, domain implementation, integration layer and relevant existing checks before editing.
-- Identify the smallest user-visible result and implement one complete path from input to reusable output.
-- Use existing modules and dependencies. Change shared infrastructure only when a concrete second implementation needs it.
-- Keep unknown upstream APIs explicit. Inspect the pinned source or run a small experiment; do not invent compatible signatures.
-- Preserve unrelated edits and supported historical artifacts. Do not push, publish or deploy unless requested.
+- データ・変数・単位・既知式・制約を共通入力し、複数の関数同定手法で探索した式を同じ条件で評価し、個々の式と手法間の比較から考察できる基盤を作る。HTMLやテストの成功を目的にしない。
+- ベンチマークは基盤が検出する失敗・評価用途ごとの代表に絞る。同じ用途のデータは分野・容量・入力数の差だけで残さず、除外した未評価データを残件へ戻さない。現行対象はdata/README.mdとbenchmarks/README.mdに集約する。元観測・出典・分割・Final露出の事実を保持し、旧実行結果に依存しない。
+- 通常運用の中心は **PySR / ParFam / TorchSISSO / E2E / PhySO**。mean/linearは比較基準、他の既存手法は任意。全手法総当たりを標準にしない。ユーザーが不要とした **PISRとその専用機能を復活させない**。
+- 手法固有の強み・公式仕様・固定バージョンを理解して共通境界へ接続する。全手法を別の一手法へ置き換えず、独自拡張と公式動作を区別する。
+- 特定物理・特定ベンチマークだけに合う補正ではなく、入力の意味を保つ汎用的な改善を優先する。表面上の成功のための無言の制約緩和・特徴/行の削除・候補予算削減・手法代替は禁止。
 
-## Responsibilities
+## 作業開始と正本文書
 
-| Layer | Owns |
+変更対象の現物、未コミット差分、関連する次の正本を読む。以前の報告を現在の実装証明にしない。
+
+| 正本 | 責務 |
 | --- | --- |
-| Domain package | Data preparation, algorithm adapters, common evaluation, selection, portable models and inference |
-| Algorithm adapter | Native options, execution, native-to-common conversion, equivalence checks and resource cleanup |
-| Shared core | Small records, existing IO/config utilities and genuinely shared artifact conventions |
-| Integration layer | External SDKs, data/model retrieval, orchestration, upload, presentation and application lifecycle |
-| Entrypoints/scripts | Argument handling and calls into the layers above |
+| [docs/user_manual.md](docs/user_manual.md) | 導入・共通入力・実行・図表の読み方・保存と利用 |
+| [docs/developer_spec.md](docs/developer_spec.md) | 入力と座標の意味、手法の接続、探索・評価・保存の責務、検証と根拠 |
+| [benchmarks/README.md](benchmarks/README.md) | 比較実験の実行入口 |
 
-- Domain and core code must run without the orchestration SDK.
-- Adapters return candidates; they do not rank other algorithms, publish models or read selection/final targets.
-- Keep local and remote execution on the same domain functions.
-- Reporting consumes results. It does not recompute scores, choose models or change coefficients.
+## 変えてはいけない意味
 
-## Keep the design small
+- ユーザーの制約は探索に作用させる。生成制約、探索fitness、係数最適化、事後確認を区別し、要求する段階に未対応なら事前に明示する。事後除外だけを探索対応と呼ばない。
+- 共通の式複雑度は凍結された元入力座標の式ASTに基づく。native token数、working式サイズ、slot局所上限と混同しない。
+- hard / soft、有限点適合 / 全域保証、solver収束 / 可行な結果を区別する。単位・既知外枠・固定/自由/共有係数を保持し、物理的解釈を推測で付加しない。
+- 標準評価は固定holdout・1seed。Trainだけで前処理・探索・fitし、Selectionで代表を固定、Finalで再選択しない。既露出・履歴不明を未使用testと呼ばない。
+- 品質を優先し、短い一律timeoutを手法の精度限界としない。ただし進捗・資源・安全上限を管理し、無収束・OOM・timeout・候補なしを区別する。
+- 出力は保存された証拠を描画する。探索・採点・選択・再fitを表示層に入れない。数式とグラフを読みやすく分離し、代表間比較を省略して比較済みとしない。
 
-- Prefer functions, small dataclasses and one explicit registry over deep inheritance or dynamic plugin discovery.
-- Add a type when it prevents a real mistake at a boundary. Use plain dictionaries for algorithm-specific metadata.
-- Validate user input and external results at boundaries; do not repeat identical checks in every function.
-- Keep one source for parameter names, defaults and artifact keys. Do not introduce aliases or duplicate codecs.
-- Make one complete input-to-output configuration example work before adding more options. Keep all examples consistent with the same API and serialized format.
-- Specify ambiguous array shapes, column ordering, missing values, status values and path resolution at the boundary; do not create a new validation framework to describe them.
-- Do not create placeholder adapters, speculative result types, a general workflow engine, a diagnostic framework or a universal constraint language.
-- A new algorithm should normally require its adapter, registry entry, optional dependency/environment and one meaningful integration example.
-- New output semantics may need an explicit small schema extension. Do not force posterior or multi-output results into a scalar point-model contract.
+## 手法の役割と採用判断
 
-## Scientific and model correctness
+5手法の役割・能力の正本は docs/developer_spec.md とする。同じ入出力は同じ探索アルゴリズムを意味しない。PySRのAPIや機能数へ他手法を合わせることを目的にしない。役割は評価を始める根拠であり、特定データでの優位性を保証する分類ではない。
 
-- Freeze data partitions once. Fit preprocessing and search only on training data; use selection data for choosing candidates; use final data only after the choice and fit policy are fixed.
-- Data preparation may check final-partition integrity, but must not precompute final model metrics or pass final targets into discovery.
-- Keep repeated measurements of the same experiment/design together when the evaluation goal requires it. State any deliberately different split objective.
-- Compare all candidates using the same rows, units, weights and common runtime. Native scores remain diagnostics.
-- Check that exported models reproduce native predictions. Preserve protected operators, normalization, variable order and full-precision parameters.
-- Separate fixed literals/physical constants from trainable parameters. Never silently refit fixed exponents or conversion constants.
-- Keep native models immutable when creating refitted variants. Preserve the link to the original candidate.
-- Do not report sampled constraints as global guarantees, generated probabilities as physical confidence, or empirical fit as causal discovery.
-- Preserve invalid rows and failure reasons. Never improve a score by dropping a candidate's difficult rows.
+変更前に「ユーザーの解析目的」「現在の意味の欠落」「その手法の固定nativeが提供する接続点」を確認する。既存の共通意味で表せる場合は新しいモード・契約・診断層を作らない。未対応表示は虚偽防止であって機能完成ではない。必要な未対応は残件として扱い、何を追加すれば目的を満たすかを具体化する。
 
-## Optional libraries and pretrained assets
+- 既知式は固定外枠、未知関数、固定/自由/共有係数の意味を保持する。同名未知関数の呼出しを別々にfitしない。学習・削減・候補選択を全体の予測と元の観測値で行う。未検証の逆変換した疑似教師や別手法への代替を同等実装と呼ばない。既知加算項を差し引く等、損失・重み・制約・定義域まで数学的等価性を確認できるnative入力変換は許容するが、最終評価は元yと全体式で行う。
+- ベンチマーク名、検証用に隠した真式、Selection/Finalの結果で演算・初期値・例外処理を分岐しない。ユーザーが既知式として明示した外枠・係数は正当な入力であり、検証用の答えの漏洩とは区別する。手法設定の選択理由と探索範囲を明示し、異なる問題へ同じ意味で適用できる処理だけを本体に採用する。
+- 共通標準化は現方針では導入しない。単位変換と手法が内部で必要とする正規化は別であり、機械的に削除しない。再提案には精度だけでなく式の複雑度・制約の意味・実行費用への純利益が必要。
+- 追加能力は、nativeへの実伝播、矛盾した要求の拒否、無効値の保持、保存再読込の一致、異なる問題構造での有用性を確認する。小さい機構試験だけを汎用性能の証拠にしない。
 
-- Import optional libraries only in the selected adapter. Keep inference of portable scalar models independent of search libraries and checkpoints.
-- Record dataset/split identity, resolved config, code/dependency version, seed and checkpoint/index hashes once; reuse that provenance.
-- Resolve external assets outside the numerical domain. Use pinned local assets for normal runs; do not silently fetch a new checkpoint.
-- Do not silently truncate features, change data, reduce candidate budgets or substitute an engine after failure.
-- Release CPU pools, subprocesses and GPU resources. Use the existing runner for timeouts.
-- Preserve Bayesian posterior semantics. A common least-squares refit is a separate point-estimation experiment.
+## 小さく確かに変更する
 
-## Errors and diagnostics
+不要な処理・古い説明・重複を整理し、短く普通の名前と浅い構成を使う。新しい診断・契約・workflowの階層を増やさず、既存関数と責務へ集約する。旧成果物の読込・移行・再保存互換は維持しない。形式変更時は現行形式へ一本化し、新規実行で検証する。旧結果・開発生成物・互換専用試験・説明は削除する。ユーザーの観測データと無関係な未コミット作業は削除しない。
 
-- Use ordinary exceptions for invalid configuration and infrastructure failure.
-- Return structured engine failure only when the caller explicitly supports partial comparison.
-- Save a short status/reason, useful counts and timings. Add detailed logs or large ledgers only for an observed debugging need.
-- Reuse artifact writers; do not add an ID/hash/file for every intermediate object.
-- Write model bundles atomically. Check only the compatibility and integrity needed to load them safely.
+- 公開入力・保存形式・CLIを変更するときは、旧reader/writer、alias、専用fixture、診断script、実行例、説明を同じ変更で整理する。旧仕様を残すことを回帰試験の要件にしない。
+- ベンチマークの準備scriptは元表・split・共通problem/planを生成する。探索、代表選択、fit、Final採点、履歴判定は共通処理を呼び、別の実行workflowへ複製しない。固有の科学的検査だけを残す。
+- 残す処理には現在のcallerと役割が必要。無参照の旧run collectorや一時診断を保険として置かない。固定nativeの現build段階、無効値・単位・制約の検証、原子的保存は現在の正しさとして保持する。
+- 数量の単位とvalue/differenceは同じ式解析を使う。仮引数・出力にも同じ数量宣言を伝え、意味未確定を必須条件の合格へ補わない。式の実行は凍結Predictionの値とmaskに集約し、解析例へ別の予測・domain処理を作らない。
+- 出典・探索台帳・凍結schemaは変更禁止の共有情報、式・係数・候補状態は独立とする。派生する条件だけを明示的に作り、候補ごとの出典全複製をテスト要件にしない。
+- 解析の完了と科学的な支持を分ける。新しい質問は解析だけでなく保存・比較・CSV/TXTへの完全な値と意味の保持まで確認する。一般質問を条件付き区間へ読み替えない。
+- 正本文書は現行仕様だけを説明する。変更理由と実行証拠は結果の記録へ分け、旧結果を現sourceの計算入力や互換仕様にしない。観測・出典・split・Final露出の事実は結果の廃棄前にデータの由来へ保持する。
 
-## Verification proportional to the change
+通常の検証は既存Docker profileを共用し、検証ごとのhost venvや日付/candidate別imageタグを増やさない。更新は固定profileタグを使う。直接行う一時検証は`docker run --rm`とし、通常launcherの停止状態取得と所有cleanupは維持する。旧container/imageは参照と固有証拠を確認して整理し、共有cache/volumeの一括pruneを通常処理へ追加しない。
 
-- Run the repository's existing required gates and checks relevant to changed behavior.
-- Add regression coverage for actual bugs and boundary risks: data leakage, native/export mismatch, fixed constants, invalid domains, and save/load predictions.
-- Keep network downloads, large datasets, checkpoint loading, GPU search and stochastic performance benchmarks outside fast tests.
-- A real adapter needs one small native-to-portable example. Parametrize shared assertions instead of copying a full test suite for each library.
-- Do not test dataclass fields, registry lists or function internals merely to mirror the implementation. Avoid exact-string assertions for equivalent equations.
-- Do not require a new algorithm to recover one exact expression in a short random search. Use numerical behavior and a separately budgeted benchmark.
-- Existing required gates take precedence over these defaults. Do not skip them to meet a preferred duration.
-- State exactly what ran, what passed, what was skipped and why. Never infer runtime/UI acceptance from reading code alone.
+変更に直結する反例、native→保存→再読込の数値一致、関連する既存テストで確認する。テスト件数と科学的有用性は別。実装、実行した証拠、未検証、既知の限界を分けて報告し、根拠なしの完成宣言をしない。
 
-## Delivering a change
+## 会話で決まった方針の更新
 
-- Update the authoritative specification and usage example when public behavior changes; remove conflicting instructions.
-- Summarize the result, main design decision, validation and remaining material limitations.
-- Separate implemented behavior from proposed extensions. Leave unverified adapters unavailable by default.
+ユーザーが目的・優先順位・不要機能・評価条件を変更したら、影響する上記正本と実行例を同じ作業で更新する。新しい決定と旧記述が矛盾したまま履歴追記しない。推測や調査案をユーザーの決定にしない。実装前の要求、現在の動作、試験結果を分け、変更理由・影響・未完了を短く残す。個人設定や全プロジェクト共通ルールへ無断で広げない。

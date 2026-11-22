@@ -1,0 +1,5 @@
+{
+  "purpose": "local_prediction",
+  "question": "Compare held-out hull groups using common prediction errors and expression complexity in original input coordinates. Predictive agreement does not identify hydrodynamic mechanism.",
+  "final_history": "known_exposed"
+}

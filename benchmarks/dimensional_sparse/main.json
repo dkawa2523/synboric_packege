@@ -1,0 +1,151 @@
+{
+  "data": {
+    "local_path": "data/dimensional_sparse/table.csv",
+    "target_column": "response",
+    "feature_columns": [
+      "speed",
+      "duration",
+      "offset",
+      "mass",
+      "temperature",
+      "nuisance_length"
+    ],
+    "id_columns": [
+      "sample_id"
+    ],
+    "units": {
+      "speed": "m/s",
+      "duration": "s",
+      "offset": "m",
+      "mass": "kg",
+      "temperature": "K",
+      "nuisance_length": "m",
+      "response": "m"
+    },
+    "display_units": {},
+    "coordinate_roles": {
+      "speed": null,
+      "duration": null,
+      "offset": null,
+      "mass": null,
+      "temperature": null,
+      "nuisance_length": null,
+      "response": null
+    },
+    "domain": {
+      "speed": [
+        0.2,
+        3.0
+      ],
+      "duration": [
+        0.2,
+        2.0
+      ],
+      "offset": [
+        0.2,
+        2.0
+      ],
+      "mass": [
+        0.2,
+        2.0
+      ],
+      "temperature": [
+        0.2,
+        2.0
+      ],
+      "nuisance_length": [
+        0.2,
+        2.0
+      ],
+      "response": [
+        -5.0,
+        12.0
+      ]
+    }
+  },
+  "split": {
+    "method": "fixed",
+    "file": "data/dimensional_sparse/split.csv",
+    "group_column": null,
+    "seed": 42,
+    "valid_size": 0.2,
+    "selection_size": 0.2
+  },
+  "search": {
+    "engines": [
+      "pysr",
+      "parfam",
+      "torchsisso",
+      "e2e",
+      "physo"
+    ],
+    "seeds": [
+      17
+    ],
+    "max_wall_seconds": 900,
+    "max_export_candidates": 20,
+    "candidate_pool_policy": "all",
+    "allow_partial_engines": true,
+    "response_mode": "search",
+    "engine_options": {
+      "parfam": {
+        "family": "rational",
+        "family_search": "up_to",
+        "degree": 2,
+        "input_degree": 2,
+        "denominator_degree": 1,
+        "functions": [],
+        "maxiter": 60,
+        "repetitions": 1,
+        "max_active_parameters": 12,
+        "seconds": 240,
+        "threads": 2
+      },
+      "physo": {
+        "profile": "config2",
+        "epochs": 100,
+        "batch_size": 128,
+        "max_n_evaluations": 12800
+      },
+      "pysr": {
+        "niterations": 60,
+        "populations": 5,
+        "ncycles_per_iteration": 80,
+        "unit_mode": "hard",
+        "population_size": 46,
+        "seconds": 288
+      },
+      "torchsisso": {
+        "dimensional": true,
+        "n_expansion": 2,
+        "n_term": 2,
+        "k": 8
+      },
+      "e2e": {
+        "beam_size": 12,
+        "n_trees_to_refine": 12,
+        "refinement_seconds": 3,
+        "max_generated_output_len": 80
+      }
+    },
+    "runtimes": {}
+  },
+  "model_assets": {
+    "e2e": {
+      "manifest_file": "pretrained/e2e/manifest.json"
+    }
+  },
+  "evaluation": {
+    "mode": "holdout"
+  },
+  "requirements": {
+    "max_nodes": 40,
+    "require_units": true,
+    "allowed_operators": [
+      "add",
+      "sub",
+      "mul",
+      "div"
+    ]
+  }
+}

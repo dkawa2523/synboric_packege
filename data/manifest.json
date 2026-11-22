@@ -1,0 +1,292 @@
+{
+  "scope": "Explicit retained observations/provenance/exposure; models, calculations, reports and checkpoints are excluded. Original acquisition hashes remain in the individual provenance records.",
+  "files": [
+    {
+      "path": "data/yacht/metadata.json",
+      "bytes": 1793,
+      "sha256": "3093ea2c9c851b9e8f156fa15bd3b893703385ea87b42821c9a4fab59dca2f35",
+      "copied_source_sha256": "5ef17545eaa46ed1ded0d550dea4a02284a00895d4a184a8fb049a1978e0ddad"
+    },
+    {
+      "path": "data/yacht/source.sha256",
+      "bytes": 65,
+      "sha256": "efc429e3b0a9f98efa3496187854e75038cb28621160ab8e1f6e73afe4aff118",
+      "copied_source_sha256": "efc429e3b0a9f98efa3496187854e75038cb28621160ab8e1f6e73afe4aff118"
+    },
+    {
+      "path": "data/yacht/source.zip",
+      "bytes": 11633,
+      "sha256": "aa52b68f88c4bb552187a53ef4c5753fa178f6a36035a3771c5bc04e078487ac",
+      "copied_source_sha256": "aa52b68f88c4bb552187a53ef4c5753fa178f6a36035a3771c5bc04e078487ac"
+    },
+    {
+      "path": "data/yacht/split.csv",
+      "bytes": 5788,
+      "sha256": "fe3a89124ec989e25d2e24e857e72c1a5a08d27f36de99ef5f78086cfc729de2",
+      "copied_source_sha256": "fe3a89124ec989e25d2e24e857e72c1a5a08d27f36de99ef5f78086cfc729de2"
+    },
+    {
+      "path": "data/yacht/table.csv",
+      "bytes": 20023,
+      "sha256": "c9673f671e64621b897e729ed320ab83dbbe527b6d7192776047d7316da65cc6",
+      "copied_source_sha256": "c9673f671e64621b897e729ed320ab83dbbe527b6d7192776047d7316da65cc6"
+    },
+    {
+      "path": "data/refraction/metadata.json",
+      "bytes": 2449,
+      "sha256": "e5e0f914825ad16f589fe039faacd3c3da2bd2db1080595ebe99767b1a7e9be3",
+      "copied_source_sha256": "8fd694568c6c971b1be7d8d19e3ebb74fd6858c2b44bf02057de2bc6cdc760aa"
+    },
+    {
+      "path": "data/refraction/raw/test.txt",
+      "bytes": 75000,
+      "sha256": "9f524609da80a38d7c752ad4dec78ce2be16488ad707133f11388e61bd3404a0",
+      "copied_source_sha256": "9f524609da80a38d7c752ad4dec78ce2be16488ad707133f11388e61bd3404a0"
+    },
+    {
+      "path": "data/refraction/raw/train.txt",
+      "bytes": 600000,
+      "sha256": "7aa62f7850faceecbda4bdffcdc506822dd8159cb42c0bec2de0a3ad54cd9fda",
+      "copied_source_sha256": "7aa62f7850faceecbda4bdffcdc506822dd8159cb42c0bec2de0a3ad54cd9fda"
+    },
+    {
+      "path": "data/refraction/raw/val.txt",
+      "bytes": 75000,
+      "sha256": "fe544ab4364f02bfdd8f07f9de39e2322f52c24d13440193758d1d6255a1513a",
+      "copied_source_sha256": "fe544ab4364f02bfdd8f07f9de39e2322f52c24d13440193758d1d6255a1513a"
+    },
+    {
+      "path": "data/refraction/scorer-truth.json",
+      "bytes": 436,
+      "sha256": "2b39bb10f2266a02187315f898079dcd8d24d8bc551752aeae151de9e93a4a27",
+      "copied_source_sha256": "2b39bb10f2266a02187315f898079dcd8d24d8bc551752aeae151de9e93a4a27"
+    },
+    {
+      "path": "data/refraction/split.csv",
+      "bytes": 291020,
+      "sha256": "92724d3687546541d503cd33167c858256d63b1184446b4857b3cccc00dfa10d",
+      "copied_source_sha256": "92724d3687546541d503cd33167c858256d63b1184446b4857b3cccc00dfa10d"
+    },
+    {
+      "path": "data/refraction/table.csv",
+      "bytes": 977031,
+      "sha256": "6a58aed08e924af3eb5f4af864a7e2d23bce8cd2f91afcac13852984d7713b4f",
+      "copied_source_sha256": "6a58aed08e924af3eb5f4af864a7e2d23bce8cd2f91afcac13852984d7713b4f"
+    },
+    {
+      "path": "data/langmuir/metadata.json",
+      "bytes": 2299,
+      "sha256": "420270c17ec9194edfa3490e4bc6731dccd48a162482ece283438de2bd35f705",
+      "copied_source_sha256": "420270c17ec9194edfa3490e4bc6731dccd48a162482ece283438de2bd35f705"
+    },
+    {
+      "path": "data/langmuir/original/data-README.md",
+      "bytes": 850,
+      "sha256": "e95ef30ed83aec5a9ed79dfea0e6f3d23f50c37fb37cdef0a97c65ab529cec6f",
+      "copied_source_sha256": "e95ef30ed83aec5a9ed79dfea0e6f3d23f50c37fb37cdef0a97c65ab529cec6f"
+    },
+    {
+      "path": "data/langmuir/original/langmuir_sun_et_al.dat",
+      "bytes": 196,
+      "sha256": "f4a3fb2c0bc2d64275d7eec465c751372541d299bf72d74315910e73074dc01c",
+      "copied_source_sha256": "f4a3fb2c0bc2d64275d7eec465c751372541d299bf72d74315910e73074dc01c"
+    },
+    {
+      "path": "data/langmuir/original/LICENSE",
+      "bytes": 1088,
+      "sha256": "6af6746ade94b84f631c30b62d377aa8ea6d8b2cff0fcadb2c17442f71e66003",
+      "copied_source_sha256": "6af6746ade94b84f631c30b62d377aa8ea6d8b2cff0fcadb2c17442f71e66003"
+    },
+    {
+      "path": "data/langmuir/original/README.md",
+      "bytes": 2010,
+      "sha256": "7f6ce1a249ff61242ef34f24a9c72f478b716fc0a4450f25da12442dfcd53592",
+      "copied_source_sha256": "7f6ce1a249ff61242ef34f24a9c72f478b716fc0a4450f25da12442dfcd53592"
+    },
+    {
+      "path": "data/langmuir/prepare.py",
+      "bytes": 3705,
+      "sha256": "dcde061489be8c641ddeda04f56f59e530730cd06df88d04061a6f3d427b7c0c",
+      "copied_source_sha256": "dcde061489be8c641ddeda04f56f59e530730cd06df88d04061a6f3d427b7c0c"
+    },
+    {
+      "path": "data/langmuir/split.csv",
+      "bytes": 253,
+      "sha256": "43eddb9a1a9c46cd879fede9f69122c04e92e3a1f06c7e5fca9dabcac7dc326a",
+      "copied_source_sha256": "43eddb9a1a9c46cd879fede9f69122c04e92e3a1f06c7e5fca9dabcac7dc326a"
+    },
+    {
+      "path": "data/langmuir/table.csv",
+      "bytes": 336,
+      "sha256": "44cb3e8c785e616e12a5c301fd2999e717ec81761e628e9a51b4dcfeaaf4d90d",
+      "copied_source_sha256": "44cb3e8c785e616e12a5c301fd2999e717ec81761e628e9a51b4dcfeaaf4d90d"
+    },
+    {
+      "path": "data/noaa/CRND0103-2022-NC_Asheville_8_SSW.txt",
+      "bytes": 79205,
+      "sha256": "637c85f5a5422f9bfc5472b8f5d6a95a66ca220783156e82a2c5e680cbf5f7fc",
+      "copied_source_sha256": "637c85f5a5422f9bfc5472b8f5d6a95a66ca220783156e82a2c5e680cbf5f7fc"
+    },
+    {
+      "path": "data/noaa/CRND0103-2023-NC_Asheville_8_SSW.txt",
+      "bytes": 79205,
+      "sha256": "23c26c1ab4e0a700e4a2b520ac265df084a7215e49317f99faa68180e6214b1c",
+      "copied_source_sha256": "23c26c1ab4e0a700e4a2b520ac265df084a7215e49317f99faa68180e6214b1c"
+    },
+    {
+      "path": "data/noaa/excluded.csv",
+      "bytes": 154,
+      "sha256": "4814b1c32fe5aeb83661b076bee41a521719041caa4e50bc1dce5b8ea71b2814",
+      "copied_source_sha256": "4814b1c32fe5aeb83661b076bee41a521719041caa4e50bc1dce5b8ea71b2814"
+    },
+    {
+      "path": "data/noaa/metadata.json",
+      "bytes": 2958,
+      "sha256": "cfa5be07615770f1f72b2379bca211ab9226e4400dcf8508f7d2db7ef16f0246",
+      "copied_source_sha256": "d35f84dd1c79847c4e2f30ebfbf19e61f71961bcfb9ccf6d3d71dd0ff91fb8f8"
+    },
+    {
+      "path": "data/noaa/protocol.json",
+      "bytes": 3073,
+      "sha256": "c4794529e068ad01206e0ea7cce26221902445490bf4f963ac6ef5d2e2af7aea",
+      "copied_source_sha256": "36ca9563f481c992c8a3ed5d8519c90834b341756d2fc47ada0946a7651722ca"
+    },
+    {
+      "path": "data/noaa/split.csv",
+      "bytes": 22621,
+      "sha256": "31150564d2747f2b383e12b7690dc189e4c1ecee710b59231f5493b2f6624f67",
+      "copied_source_sha256": "31150564d2747f2b383e12b7690dc189e4c1ecee710b59231f5493b2f6624f67"
+    },
+    {
+      "path": "data/noaa/table.csv",
+      "bytes": 54608,
+      "sha256": "448cc45f3dc2a19abfbd7cd0913a6afb9cbffb81d7581cd52c4b4d0ed16ae8f9",
+      "copied_source_sha256": "448cc45f3dc2a19abfbd7cd0913a6afb9cbffb81d7581cd52c4b4d0ed16ae8f9"
+    },
+    {
+      "path": "data/noaa/external-2025/CRND0103-2025-NC_Asheville_8_SSW.txt",
+      "bytes": 79205,
+      "sha256": "133f4c31a1ac760e6d2c16ceda9dd7d1b8ec80123e4f08c2cac459d3a57b0ae3",
+      "copied_source_sha256": "133f4c31a1ac760e6d2c16ceda9dd7d1b8ec80123e4f08c2cac459d3a57b0ae3"
+    },
+    {
+      "path": "data/noaa/external-2025/excluded.csv",
+      "bytes": 153,
+      "sha256": "143b5dd5e35cf142c5aff06b3690bcce5c8cfa213db722098d7d4b6997b95810",
+      "copied_source_sha256": "143b5dd5e35cf142c5aff06b3690bcce5c8cfa213db722098d7d4b6997b95810"
+    },
+    {
+      "path": "data/noaa/external-2025/metadata.json",
+      "bytes": 1768,
+      "sha256": "77ada6b9679230382ff60ea06b46c9e9a28e900af9e284779a15c983a89f742e",
+      "copied_source_sha256": "6fa925555105b34988136a46380f79172cea6dc6aa7401320bd780d5d9ab9815"
+    },
+    {
+      "path": "data/noaa/external-2025/request.json",
+      "bytes": 292,
+      "sha256": "744de998eeb807807953119bf763d26af8c8c5a8f66a85baafa8be9402096b23",
+      "copied_source_sha256": "b0b7cc2b08622b274ca06444e31d176acb28cfdf64f19cf701b3671da832df43"
+    },
+    {
+      "path": "data/noaa/external-2025/table.csv",
+      "bytes": 27350,
+      "sha256": "0d70d2125ecf71d6c9f7f35daa421328d9d1544ade7e0a6f0f1b07121aae8e2d",
+      "copied_source_sha256": "0d70d2125ecf71d6c9f7f35daa421328d9d1544ade7e0a6f0f1b07121aae8e2d"
+    },
+    {
+      "path": "data/noaa/external-2026/CRND0103-2026-NC_Asheville_8_SSW.txt",
+      "bytes": 69657,
+      "sha256": "1eaed085f34f732a2512e879f7f5a4365a480a303e84987c7bdc316f3e88f13f",
+      "copied_source_sha256": "1eaed085f34f732a2512e879f7f5a4365a480a303e84987c7bdc316f3e88f13f"
+    },
+    {
+      "path": "data/noaa/external-2026/excluded.csv",
+      "bytes": 328,
+      "sha256": "e556cc5af095fc6282a34dc029e11fd8ddfb1e944bf7427892d164e25aa7ab34",
+      "copied_source_sha256": "e556cc5af095fc6282a34dc029e11fd8ddfb1e944bf7427892d164e25aa7ab34"
+    },
+    {
+      "path": "data/noaa/external-2026/metadata.json",
+      "bytes": 914,
+      "sha256": "8abfa6f4364b6d68dd5c1b76bb2a8f63aabec1f4372e40e275ea269b7a81bb78",
+      "copied_source_sha256": "12048c2a6a0ff3ded72813e60f61ef05a795e2f02de2608ad9d8720a20e5bec2"
+    },
+    {
+      "path": "data/noaa/external-2026/request.json",
+      "bytes": 292,
+      "sha256": "121d3173f8c6142ecec128db35d793df1f7f49a4e9ffe143a5de0b1f5aef8c30",
+      "copied_source_sha256": "66d541f6180950bc115696e7a343e5c9c02ef8ae57af87fd3adfe041cbd6e1aa"
+    },
+    {
+      "path": "data/noaa/external-2026/table.csv",
+      "bytes": 22692,
+      "sha256": "420d2b5fbeccbec3ea6066320514038edba881698ef260023d1cc1feffb0cc1c",
+      "copied_source_sha256": "420d2b5fbeccbec3ea6066320514038edba881698ef260023d1cc1feffb0cc1c"
+    },
+    {
+      "path": "data/nonlinear_noisy_ood/table.csv",
+      "bytes": 25986,
+      "sha256": "953d7c8cac2e4ccc8b47abdfb4d1244239f22b4b54c8f18137de91e4960e3edd",
+      "copied_source_sha256": "953d7c8cac2e4ccc8b47abdfb4d1244239f22b4b54c8f18137de91e4960e3edd"
+    },
+    {
+      "path": "data/nonlinear_noisy_ood/split.csv",
+      "bytes": 6692,
+      "sha256": "6f52c7f8ff2ae43d72e2f0a9fdd4d83f768909c530958f0da1256d56e51c3d08",
+      "copied_source_sha256": "6f52c7f8ff2ae43d72e2f0a9fdd4d83f768909c530958f0da1256d56e51c3d08"
+    },
+    {
+      "path": "data/nonlinear_noisy_ood/scorer_only.csv",
+      "bytes": 12307,
+      "sha256": "c8b0fc3bd469c1b31200bf78074b477a5052bb8eea136f6e886c78fc3e544563",
+      "copied_source_sha256": "c8b0fc3bd469c1b31200bf78074b477a5052bb8eea136f6e886c78fc3e544563"
+    },
+    {
+      "path": "data/nonlinear_noisy_ood/metadata.json",
+      "bytes": 922,
+      "sha256": "d28c9367f4e912517dfbfdf4afd206844c06e54b868b7aa56363405420bdfae1",
+      "copied_source_sha256": "3a8ad471f958e57734e492914b58c03360ba70346f936debd44dac72857953f3"
+    },
+    {
+      "path": "data/dimensional_sparse/table.csv",
+      "bytes": 41186,
+      "sha256": "236f65e666d8a2288776276d21d65dadb77c83ea1b42ebbd0604bea44a44b083",
+      "copied_source_sha256": "236f65e666d8a2288776276d21d65dadb77c83ea1b42ebbd0604bea44a44b083"
+    },
+    {
+      "path": "data/dimensional_sparse/split.csv",
+      "bytes": 3370,
+      "sha256": "8923822c309fc9c789bdfc3a3269d306fcfb19407e04c07b20481bc7c27ee25f",
+      "copied_source_sha256": "8923822c309fc9c789bdfc3a3269d306fcfb19407e04c07b20481bc7c27ee25f"
+    },
+    {
+      "path": "data/dimensional_sparse/scorer_only.csv",
+      "bytes": 8075,
+      "sha256": "f0c58c5a94f0591f3a3cfbfeba1fe97a05f4fd432b1b527a403228f29b225e92",
+      "copied_source_sha256": "f0c58c5a94f0591f3a3cfbfeba1fe97a05f4fd432b1b527a403228f29b225e92"
+    },
+    {
+      "path": "data/dimensional_sparse/metadata.json",
+      "bytes": 677,
+      "sha256": "5f98408c88f0a787eee24579bc53c834362d5be1f44b3cf2c510fe7c72e75ea6",
+      "copied_source_sha256": "51bff6b71a4b963510c77d53ea9d6068641c074b45f9e0d0b7483d59d38423ee"
+    },
+    {
+      "path": "data/nist/Chwirut2.dat",
+      "bytes": 3178,
+      "sha256": "c37e5522a34f9a57e18d7d10f8736202eabc0c33b8e7ad0010e618db04b57411",
+      "copied_source_sha256": "c37e5522a34f9a57e18d7d10f8736202eabc0c33b8e7ad0010e618db04b57411"
+    },
+    {
+      "path": "data/nist/LICENSE-NIST-PD.txt",
+      "bytes": 890,
+      "sha256": "df5608400c450115c45a01868b3ac1909c967ca589db779148adcb328d34fa35",
+      "copied_source_sha256": "df5608400c450115c45a01868b3ac1909c967ca589db779148adcb328d34fa35"
+    },
+    {
+      "path": "data/exposure.json",
+      "bytes": 1542,
+      "sha256": "dc0eeb335dde514a8d6523c4c1fb833fa765fd6a1c5d4e8e56701fac3cbd3e06"
+    }
+  ]
+}

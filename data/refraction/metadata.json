@@ -1,0 +1,53 @@
+{
+  "dataset_id": "feynman-i.26.2",
+  "dataset_kind": "published synthetic samples generated from a physics equation",
+  "citation": "Matsubara, Chiba, Igarashi and Ushiku (2024), Rethinking Symbolic Regression Datasets and Benchmarks for Scientific Discovery",
+  "paper": "https://data.mlr.press/assets/pdf/v01-3.pdf",
+  "repository": "https://huggingface.co/datasets/yoshitomo-matsubara/srsd-feynman_easy",
+  "dataset_doi": "10.57967/hf/0763",
+  "revision": "78a2026e61eaa000fb7ed5e30f0639329e912f9d",
+  "license": "CC BY 4.0",
+  "units": {
+    "theta1": "rad",
+    "theta2": "rad",
+    "target": "1"
+  },
+  "columns": {
+    "theta1": "Refraction angle 1",
+    "theta2": "Refraction angle 2",
+    "target": "Relative refractive index"
+  },
+  "split_source": "Official Train, Validation and Test files, mapped to Train, Selection and Final in original row order",
+  "final_history": "known_exposed",
+  "sources": {
+    "train": {
+      "url": "https://huggingface.co/datasets/yoshitomo-matsubara/srsd-feynman_easy/resolve/78a2026e61eaa000fb7ed5e30f0639329e912f9d/train/feynman-i.26.2.txt",
+      "sha256": "7aa62f7850faceecbda4bdffcdc506822dd8159cb42c0bec2de0a3ad54cd9fda",
+      "path": "raw/train.txt",
+      "partition": "train",
+      "rows": 8000
+    },
+    "val": {
+      "url": "https://huggingface.co/datasets/yoshitomo-matsubara/srsd-feynman_easy/resolve/78a2026e61eaa000fb7ed5e30f0639329e912f9d/val/feynman-i.26.2.txt",
+      "sha256": "fe544ab4364f02bfdd8f07f9de39e2322f52c24d13440193758d1d6255a1513a",
+      "path": "raw/val.txt",
+      "partition": "selection",
+      "rows": 1000
+    },
+    "test": {
+      "url": "https://huggingface.co/datasets/yoshitomo-matsubara/srsd-feynman_easy/resolve/78a2026e61eaa000fb7ed5e30f0639329e912f9d/test/feynman-i.26.2.txt",
+      "sha256": "9f524609da80a38d7c752ad4dec78ce2be16488ad707133f11388e61bd3404a0",
+      "path": "raw/test.txt",
+      "partition": "final",
+      "rows": 1000
+    }
+  },
+  "supplement": {
+    "url": "https://huggingface.co/datasets/yoshitomo-matsubara/srsd-feynman_easy/resolve/78a2026e61eaa000fb7ed5e30f0639329e912f9d/supp_info.json",
+    "sha256": "ef28244fecc862ff193d815decc0598e129351dd23b85f4c15dd3b7bf8f6c502"
+  },
+  "derived_sha256": {
+    "table.csv": "6a58aed08e924af3eb5f4af864a7e2d23bce8cd2f91afcac13852984d7713b4f",
+    "split.csv": "92724d3687546541d503cd33167c858256d63b1184446b4857b3cccc00dfa10d"
+  }
+}

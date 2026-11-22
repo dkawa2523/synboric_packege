@@ -1,0 +1,10 @@
+{
+  "table": "table.csv",
+  "source": "https://www.ncei.noaa.gov/pub/data/uscrn/products/daily01/2025/CRND0103-2025-NC_Asheville_8_SSW.txt",
+  "units": {
+    "air_temperature": "degC",
+    "solar_mean": "W/m^2",
+    "surface_temperature": "degC"
+  },
+  "history": "known_exposed"
+}

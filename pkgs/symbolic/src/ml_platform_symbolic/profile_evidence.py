@@ -1,0 +1,123 @@
+"""Run-scoped profile evidence. A completed call is not a scientific readiness verdict."""
+
+from pathlib import Path
+
+from .data import digest, read_json
+from .problem import problem_document, requirement_reference
+from .response_search import requested_response_constraints, response_enforcement
+
+
+def profile_evidence(summary_path):
+    path = Path(summary_path)
+    summary = read_json(path)
+    job = read_json(path.with_name("job.json"))
+    if digest(path.with_name("job.json")) != summary["job_sha256"]:
+        raise ValueError("Resolved native job changed after execution")
+    return {
+        "runtime_image_id": summary.get("runtime_image_id"),
+        "native_effective_work": summary.get("native_work"),
+        "engine": summary["engine"],
+        "seed": summary["seed"],
+        "summary_path": str(path.resolve()),
+        "summary_sha256": digest(path),
+        "profile": {**{key: job[key] for key in ("options", "operators", "limits", "device")},
+                    "max_wall_seconds": job["limits"]["max_wall_seconds"]},
+        "native_execution_status": summary["native_execution_status"],
+        "status": summary["status"],
+        "reason": summary.get("reason"),
+        "wall_seconds": summary.get("wall_seconds"),
+        "hard_wall_budget": job["limits"]["max_wall_seconds"],
+        "exported_candidates": summary.get("exported_candidates"),
+        "retained_candidates": summary.get("selection_candidates"),
+        "candidate_pool": summary.get("candidate_pool"),
+        "constraint_application": summary["constraint_application"],
+        "capability_declaration": summary["capability_declaration"],
+        "response_enforcement": summary["response_enforcement"],
+        "search_response_evidence": summary.get("response_search", summary.get("response_fit")),
+        "constraint_support": summary.get("constraint_support", "native enforcement not established by this artifact"),
+        "native_artifacts": summary.get("native_artifacts", {}),
+        "assets": summary.get("assets"),
+        "runtime": summary.get("python"),
+        "scope": "evidence for this resolved profile and run; not all-library readiness or adequacy on other problems",
+    }
+
+
+def constraint_application(record, checks, context):
+    origin = record.get("origin", {})
+    summary = origin.get("summary", {})
+    native = summary.get("constraint_support") or summary.get("capability_declaration", {}).get("constraints", {})
+    candidate_response = {}
+    if record["native_check"].get("response_fit_applied") is False:
+        candidate_response["response_enforcement"] = {
+            **(summary.get("response_enforcement") or {}),
+            "effective": "not_applied",
+            "stage": "native candidate saved before response-constrained coefficient fitting",
+        }
+    return {
+        "requirements_ref": requirement_reference(problem_document(context["config"])),
+        "search_requirements_ref": origin.get("search_requirements_ref", summary.get("requirements_ref")),
+        "search_response_mode": origin.get("search_response_mode", summary.get("response_mode")),
+        "search_conditions_match": origin.get("search_conditions_match"),
+        "requested": context["config"]["constraints"],
+        "search_application": summary.get("constraint_application"),
+        "additional_evaluation_conditions": context.get("constraint_application", {}).get("additional", {}),
+        "evaluation_scope": "Selection-stage checks; additions do not establish independent final validation if used to choose candidates",
+        "native_declaration": native or "not established; do not infer enforcement from a common pass",
+        **candidate_response,
+        "evaluation": checks,
+        "meaning": "common checks are postchecks on the retained output; sampled passes are not global enforcement",
+    }
+
+
+
+def search_application(job, capabilities):
+    """Describe each requested condition without implying all use search."""
+    limits = job["limits"]
+    declared = capabilities.get("constraints", {})
+    result = {"operators": declared.get("operators", "not declared"),
+              "max_nodes": declared.get("max_nodes", "post-filtered")}
+    if requested_response_constraints(limits):
+        try:
+            result["response_enforcement"] = response_enforcement(limits, capabilities)
+        except (ValueError, NotImplementedError) as error:
+            result["response_enforcement"] = {"requested": limits.get("response_enforcement"), "effective": "blocked", "reason": str(error)}
+    options = job.get("options", {})
+    for key in ("max_free_parameters", "allowed_variables", "equation_template"):
+        if limits.get(key) is not None:
+            result[key] = declared.get(key, "post-filtered only; no declared native variable restriction"
+                                       if key == "allowed_variables" else "post-filtered")
+    if limits.get("require_units") or limits.get("unit_search"):
+        result["units"] = declared.get("units", "post-filtered")
+    if limits.get("unit_search"):
+        support = capabilities.get("unit_search")
+        from .engines.base import effective_input_variables
+        from .units import quantity_role, unit_spec
+        definitions = [*effective_input_variables(job, capabilities), job.get("target", {})]
+        specs = [unit_spec(item.get("unit")) for item in definitions]
+        quantity_definitions = [*definitions, *job.get("fixed_constants", {}).values()]
+        quantities = [unit_spec(item.get("unit")) for item in quantity_definitions]
+        kinds_ignored = (any(spec is not None and (spec.angle or spec.cycle) for spec in quantities)
+                         or any(quantity_role(item) is not None for item in quantity_definitions))
+        dimensionless = all(not any(spec.dimensions) for spec in specs) if all(spec is not None for spec in specs) else None
+        result["unit_search"] = {
+            "requested": True, "supported": support is not None,
+            "all_input_target_basic_dimensions_dimensionless": dimensionless,
+            "warning": ("Angle/cycle quantity kinds and point/value-difference roles are not enforced during native search; post-checks are not a complete physical-kind proof. "
+                        + ("All input/target basic dimensions are zero; native dimensions cannot distinguish these quantities." if dimensionless else "")) if kinds_ignored else None,
+            "native_options": {key: options.get(key) for key in (support or {}).get("defaults", {})},
+            "scope": "native SI7 basic dimensions (m/kg/s/K/mol/A/cd) used during search; angle/cycle quantity kinds and point/value-difference roles remain portable post-checks; not an identical hard guarantee across methods",
+        }
+    if job.get("fixed_constants"):
+        result["fixed_constants"] = str(capabilities.get("fixed_constants", "unsupported"))
+    for key in requested_response_constraints(limits):
+        if limits.get("response_mode", "search") == "filter":
+            result[key] = "post-filtered only (explicit control; not constrained search)"
+        elif key in capabilities.get("search_constraints", []):
+            result[key] = (declared.get(key, "search objective") +
+                           "; declared response points reused unchanged in post-check; automatic domain points check validity only; "
+                           "separate evaluation points required for independent verification; no global guarantee")
+        else:
+            result[key] = "unsupported during search; execution blocked"
+    return result
+
+

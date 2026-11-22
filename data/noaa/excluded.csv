@@ -1,0 +1,2 @@
+sample_id,year,source_row,reason
+USCRN-53877/2022-11-12,2022,316,air_temperature_missing|solar_mean_missing|surface_temperature_missing|surface_IR_type_U

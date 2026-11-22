@@ -1,0 +1,72 @@
+{
+  "data": {
+    "local_path": "data/noaa/table.csv",
+    "feature_columns": [
+      "air_temperature",
+      "solar_mean"
+    ],
+    "target_column": "surface_temperature",
+    "units": {
+      "air_temperature": "degC",
+      "solar_mean": "W/m^2",
+      "surface_temperature": "degC"
+    },
+    "coordinate_roles": {
+      "air_temperature": "value",
+      "surface_temperature": "value"
+    }
+  },
+  "split": {
+    "method": "fixed",
+    "file": "data/noaa/split.csv",
+    "group_column": "year"
+  },
+  "search": {
+    "engines": [
+      "linear",
+      "pysr",
+      "parfam"
+    ],
+    "seeds": [
+      43
+    ],
+    "max_wall_seconds": 900,
+    "candidate_pool_policy": "all",
+    "allow_partial_engines": false,
+    "engine_options": {
+      "linear": {
+        "ridge": 0.0
+      },
+      "pysr": {
+        "niterations": 100,
+        "populations": 6,
+        "population_size": 40,
+        "ncycles_per_iteration": 100,
+        "seconds": 360
+      },
+      "parfam": {
+        "family": "polynomial",
+        "family_search": "fixed",
+        "degree": 2,
+        "input_degree": 2,
+        "repetitions": 2,
+        "maxiter": 125,
+        "max_active_parameters": 12,
+        "seconds": 360
+      }
+    }
+  },
+  "evaluation": {
+    "mode": "exploratory"
+  },
+  "requirements": {
+    "allowed_operators": [
+      "add",
+      "sub",
+      "mul",
+      "div",
+      "pow_int"
+    ],
+    "max_nodes": 48
+  }
+}

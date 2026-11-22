@@ -1,0 +1,10 @@
+{
+  "purpose": "local_prediction",
+  "question": "Compare fixed Selection representatives on noisy nonlinear interpolation and input-range extrapolation.",
+  "engineering_tolerance": {
+    "value": 0.15,
+    "unit": "1"
+  },
+  "strata_column": "region",
+  "final_history": "known_exposed"
+}

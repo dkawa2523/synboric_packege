@@ -1,0 +1,35 @@
+{
+  "scope": "Retained observations are development data. New source/configuration does not reset prior label exposure. No old fitted models or performance claims are retained here.",
+  "cases": {
+    "yacht": {
+      "final_history": "known_exposed",
+      "reason": "Retained Final labels were evaluated before this cleanup; never relabel as unseen."
+    },
+    "refraction": {
+      "final_history": "known_exposed",
+      "reason": "Retained Final labels were evaluated before this cleanup; never relabel as unseen."
+    },
+    "langmuir": {
+      "final_history": "known_exposed",
+      "reason": "Retained Final labels were evaluated before this cleanup; never relabel as unseen."
+    },
+    "nonlinear_noisy_ood": {
+      "final_history": "known_exposed",
+      "reason": "Retained Final labels were evaluated before this cleanup; never relabel as unseen."
+    },
+    "dimensional_sparse": {
+      "final_history": "known_exposed",
+      "reason": "Retained Final labels were evaluated before this cleanup; never relabel as unseen."
+    },
+    "noaa": {
+      "internal_final": false,
+      "external_2025": "known_exposed",
+      "external_2026": "known_exposed",
+      "scope": "Same-station temporal validation at NC Asheville 8 SSW, WBAN 53877. Train 2022; Selection 2023. No distinct-station evidence."
+    },
+    "Chwirut2": {
+      "heldout": false,
+      "scope": "Supplied-form coefficient estimation using all 54 published observations and both official starts; no Final/test."
+    }
+  }
+}

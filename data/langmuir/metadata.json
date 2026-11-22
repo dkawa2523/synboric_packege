@@ -1,0 +1,45 @@
+{
+  "source": "AI-Descartes copy of Sun et al. (1998), Table 1",
+  "source_revision": "88bda466c605aaff235c160b5bcb7fc61efd1cf0",
+  "original_publication": "Sun, M. S., Shah, D. B., Xu, H. H. & Talu, O. Adsorption equilibria of C1 to C4 alkanes, CO2, and SF6 on silicalite. J. Phys. Chem. 102, 1466–1473 (1998).",
+  "benchmark_publication": "https://doi.org/10.1038/s41467-023-37236-y",
+  "measurement": "Isobutane adsorption on silicalite at 277 K, AI-Descartes Fig. 5b",
+  "upstream_repository_license": "MIT; see original/LICENSE",
+  "originals": {
+    "original/langmuir_sun_et_al.dat": {
+      "url": "https://raw.githubusercontent.com/IBM/AI-Descartes/88bda466c605aaff235c160b5bcb7fc61efd1cf0/data/langmuir/langmuir_sun_et_al.dat",
+      "sha256": "f4a3fb2c0bc2d64275d7eec465c751372541d299bf72d74315910e73074dc01c"
+    },
+    "original/README.md": {
+      "url": "https://raw.githubusercontent.com/IBM/AI-Descartes/88bda466c605aaff235c160b5bcb7fc61efd1cf0/README.md",
+      "sha256": "7f6ce1a249ff61242ef34f24a9c72f478b716fc0a4450f25da12442dfcd53592"
+    },
+    "original/data-README.md": {
+      "url": "https://raw.githubusercontent.com/IBM/AI-Descartes/88bda466c605aaff235c160b5bcb7fc61efd1cf0/data/README.md",
+      "sha256": "e95ef30ed83aec5a9ed79dfea0e6f3d23f50c37fb37cdef0a97c65ab529cec6f"
+    },
+    "original/LICENSE": {
+      "url": "https://raw.githubusercontent.com/IBM/AI-Descartes/88bda466c605aaff235c160b5bcb7fc61efd1cf0/LICENSE",
+      "sha256": "6af6746ade94b84f631c30b62d377aa8ea6d8b2cff0fcadb2c17442f71e66003"
+    }
+  },
+  "source_units": {
+    "pressure": "kPa",
+    "loading": "mol/kg"
+  },
+  "partition": {
+    "rule": "Zero-based source row i. Selection if i % 5 == 1 and i < 16; Final if i % 5 == 3; Train otherwise.",
+    "counts": {
+      "train": 11,
+      "selection": 3,
+      "final": 3
+    },
+    "purpose": "Interpolation on the published pressure curve; both pressure endpoints remain in Train."
+  },
+  "final_history": "known_exposed",
+  "derived": {
+    "table.csv": "44cb3e8c785e616e12a5c301fd2999e717ec81761e628e9a51b4dcfeaaf4d90d",
+    "split.csv": "43eddb9a1a9c46cd879fede9f69122c04e92e3a1f06c7e5fca9dabcac7dc326a",
+    "prepare.py": "dcde061489be8c641ddeda04f56f59e530730cd06df88d04061a6f3d427b7c0c"
+  }
+}

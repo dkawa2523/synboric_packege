@@ -1,0 +1,58 @@
+{
+  "station_name": "NC Asheville 8 SSW",
+  "station_id_field": "WBANNO",
+  "station_id": "53877",
+  "source_urls": {
+    "2022": "https://www.ncei.noaa.gov/pub/data/uscrn/products/daily01/2022/CRND0103-2022-NC_Asheville_8_SSW.txt",
+    "2023": "https://www.ncei.noaa.gov/pub/data/uscrn/products/daily01/2023/CRND0103-2023-NC_Asheville_8_SSW.txt",
+    "2025": "https://www.ncei.noaa.gov/pub/data/uscrn/products/daily01/2025/CRND0103-2025-NC_Asheville_8_SSW.txt",
+    "2026": "https://www.ncei.noaa.gov/pub/data/uscrn/products/daily01/2026/CRND0103-2026-NC_Asheville_8_SSW.txt"
+  },
+  "official_documentation": {
+    "daily_fields": "https://www.ncei.noaa.gov/pub/data/uscrn/products/daily01/README.txt",
+    "products": "https://www.ncei.noaa.gov/access/crn/products.html",
+    "measurement_origins": "https://www.ncei.noaa.gov/access/crn/measurements.html"
+  },
+  "roles": {
+    "train": 2022,
+    "selection": 2023,
+    "external": 2025
+  },
+  "model_observation_boundary": "Only 2022 and 2023 are written to the discovery problem table; 2025 is a separate audit source. Nearby stations and 2024 are not used.",
+  "natural_identity": "(WBANNO, LST_DATE); grade each complete local-standard-time day once. Group by calendar year; elapsed days from the same station can be serially correlated.",
+  "strata": {
+    "DJF": [
+      12,
+      1,
+      2
+    ],
+    "MAM": [
+      3,
+      4,
+      5
+    ],
+    "JJA": [
+      6,
+      7,
+      8
+    ],
+    "SON": [
+      9,
+      10,
+      11
+    ]
+  },
+  "fields": {
+    "air_temperature": "T_DAILY_AVG, official daily average of air-temperature observations, in degrees C. Do not substitute T_DAILY_MEAN.",
+    "surface_temperature": "SUR_TEMP_DAILY_AVG, daily average of the infrared ground-surface measurement, type C, degrees C. This is the published sensor-corrected data product.",
+    "solar_mean": "SOLARAD_DAILY (MJ/m², integrated from hourly averages measured by pyranometer), multiplied by 1e6 / 86400 to obtain the 24-hour-equivalent average in W/m². Source values retained in raw files."
+  },
+  "temperature_coordinates": "Degrees Celsius absolute values, physical role value. The common package converts to K, including offset. An RMSE of 3 K is a temperature difference, not an absolute temperature.",
+  "inclusion": "Every local day in the chosen files is accounted for. A day is usable if the three fields are finite and nonmissing under NOAA sentinel -9999 and the daily IR type is C. Keep no imputed values. Copy original NOAA files and an exclusion-only ledger. Do not use external quantities to adjust features, candidate pool, or the criterion.",
+  "scope": "Site-specific conditional prediction from concurrent daily observations, not a next-day forecast. Deployment threshold 3 K is illustrative and independent of the test outcomes. Same station, different observation years, unknown prior public exposure; no assumption of statistically independent daily errors or unchanged physical sensor serials.",
+  "retained_external_years": [
+    2025,
+    2026
+  ],
+  "external_history": "known_exposed"
+}

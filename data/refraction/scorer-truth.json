@@ -1,0 +1,9 @@
+{
+  "dataset_id": "feynman-i.26.2",
+  "equation": "sin(theta1)/sin(theta2)",
+  "source": {
+    "url": "https://huggingface.co/datasets/yoshitomo-matsubara/srsd-feynman_easy/resolve/78a2026e61eaa000fb7ed5e30f0639329e912f9d/supp_info.json",
+    "sha256": "ef28244fecc862ff193d815decc0598e129351dd23b85f4c15dd3b7bf8f6c502"
+  },
+  "scope": "Score after fixing representatives on Selection. Exclude from search, fit and selection inputs."
+}

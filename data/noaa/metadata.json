@@ -1,0 +1,92 @@
+{
+  "source": "NOAA NCEI USCRN Daily01, NC Asheville 8 SSW, WBAN 53877, 2022 and 2023 annual payloads",
+  "sources": {
+    "2022": {
+      "url": "https://www.ncei.noaa.gov/pub/data/uscrn/products/daily01/2022/CRND0103-2022-NC_Asheville_8_SSW.txt",
+      "status": 200,
+      "last_modified": "Thu, 14 May 2026 15:41:39 GMT",
+      "retrieval_date": "Tue, 17 Nov 2026 08:14:30 GMT",
+      "raw_relative_path": "CRND0103-2022-NC_Asheville_8_SSW.txt",
+      "sha256": "637c85f5a5422f9bfc5472b8f5d6a95a66ca220783156e82a2c5e680cbf5f7fc",
+      "archive_days": 365,
+      "included_days": 364,
+      "excluded_days": 1,
+      "station_id": "53877",
+      "logger_programs": [
+        "2.622"
+      ],
+      "locations": [
+        [
+          "-82.61",
+          "35.49"
+        ]
+      ],
+      "surface_IR_types": {
+        "C": 364,
+        "U": 1
+      },
+      "included_season_counts": {
+        "DJF": 90,
+        "MAM": 92,
+        "JJA": 92,
+        "SON": 90
+      }
+    },
+    "2023": {
+      "url": "https://www.ncei.noaa.gov/pub/data/uscrn/products/daily01/2023/CRND0103-2023-NC_Asheville_8_SSW.txt",
+      "status": 200,
+      "last_modified": "Thu, 14 May 2026 15:41:35 GMT",
+      "retrieval_date": "Tue, 17 Nov 2026 08:14:30 GMT",
+      "raw_relative_path": "CRND0103-2023-NC_Asheville_8_SSW.txt",
+      "sha256": "23c26c1ab4e0a700e4a2b520ac265df084a7215e49317f99faa68180e6214b1c",
+      "archive_days": 365,
+      "included_days": 365,
+      "excluded_days": 0,
+      "station_id": "53877",
+      "logger_programs": [
+        "2.622"
+      ],
+      "locations": [
+        [
+          "-82.61",
+          "35.49"
+        ]
+      ],
+      "surface_IR_types": {
+        "C": 365
+      },
+      "included_season_counts": {
+        "DJF": 90,
+        "MAM": 92,
+        "JJA": 92,
+        "SON": 91
+      }
+    }
+  },
+  "official_documentation": {
+    "daily_fields": "https://www.ncei.noaa.gov/pub/data/uscrn/products/daily01/README.txt",
+    "products": "https://www.ncei.noaa.gov/access/crn/products.html",
+    "measurement_origins": "https://www.ncei.noaa.gov/access/crn/measurements.html"
+  },
+  "table_sha256": "448cc45f3dc2a19abfbd7cd0913a6afb9cbffb81d7581cd52c4b4d0ed16ae8f9",
+  "split_sha256": "31150564d2747f2b383e12b7690dc189e4c1ecee710b59231f5493b2f6624f67",
+  "file_sha256": {
+    "table.csv": "448cc45f3dc2a19abfbd7cd0913a6afb9cbffb81d7581cd52c4b4d0ed16ae8f9",
+    "split.csv": "31150564d2747f2b383e12b7690dc189e4c1ecee710b59231f5493b2f6624f67",
+    "excluded.csv": "4814b1c32fe5aeb83661b076bee41a521719041caa4e50bc1dce5b8ea71b2814"
+  },
+  "source_units": {
+    "air_temperature": "degC",
+    "solar_mean": "W/m^2",
+    "surface_temperature": "degC"
+  },
+  "coordinate_roles": {
+    "air_temperature": "value",
+    "surface_temperature": "value"
+  },
+  "roles": {
+    "2022": "train",
+    "2023": "selection"
+  },
+  "no_final_partition": true
+}

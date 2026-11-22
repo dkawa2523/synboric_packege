@@ -1,0 +1,55 @@
+{
+  "source": "https://www.ncei.noaa.gov/pub/data/uscrn/products/daily01/2025/CRND0103-2025-NC_Asheville_8_SSW.txt",
+  "retrieval": {
+    "url": "https://www.ncei.noaa.gov/pub/data/uscrn/products/daily01/2025/CRND0103-2025-NC_Asheville_8_SSW.txt",
+    "status": 200,
+    "last_modified": "Thu, 01 Jan 2026 15:56:53 GMT",
+    "retrieval_date": "Tue, 17 Nov 2026 08:14:30 GMT",
+    "raw_relative_path": "CRND0103-2025-NC_Asheville_8_SSW.txt",
+    "sha256": "133f4c31a1ac760e6d2c16ceda9dd7d1b8ec80123e4f08c2cac459d3a57b0ae3",
+    "archive_days": 365,
+    "included_days": 364,
+    "excluded_days": 1,
+    "station_id": "53877",
+    "logger_programs": [
+      "2.622"
+    ],
+    "locations": [
+      [
+        "-82.61",
+        "35.49"
+      ]
+    ],
+    "surface_IR_types": {
+      "C": 364,
+      "U": 1
+    },
+    "included_season_counts": {
+      "DJF": 90,
+      "MAM": 91,
+      "JJA": 92,
+      "SON": 91
+    }
+  },
+  "table_sha256": "0d70d2125ecf71d6c9f7f35daa421328d9d1544ade7e0a6f0f1b07121aae8e2d",
+  "file_sha256": {
+    "table.csv": "0d70d2125ecf71d6c9f7f35daa421328d9d1544ade7e0a6f0f1b07121aae8e2d",
+    "excluded.csv": "143b5dd5e35cf142c5aff06b3690bcce5c8cfa213db722098d7d4b6997b95810"
+  },
+  "source_units": {
+    "air_temperature": "degC",
+    "solar_mean": "W/m^2",
+    "surface_temperature": "degC"
+  },
+  "coordinate_roles": {
+    "air_temperature": "value",
+    "surface_temperature": "value"
+  },
+  "history": "known_exposed",
+  "distinct_from_training_prepared": {
+    "sample_id_overlap": 0,
+    "year_group_overlap": 0,
+    "comparison_table_sha256": "448cc45f3dc2a19abfbd7cd0913a6afb9cbffb81d7581cd52c4b4d0ed16ae8f9"
+  },
+  "scope": "Input preparation only. No external prediction or error computation, tuning, or claim of prior unseen status."
+}

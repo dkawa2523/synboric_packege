@@ -1,0 +1,34 @@
+{
+  "purpose": "local_prediction",
+  "question": "Predict the corrected daily mean infrared ground-surface temperature observed at NOAA Asheville 8 SSW from the same day's mean measured air temperature and integrated measured solar radiation.",
+  "engineering_tolerance": {
+    "value": 3,
+    "unit": "K"
+  },
+  "strata_column": "season",
+  "final_history": "known_exposed",
+  "data_kind": "NOAA NCEI USCRN daily01 measured-and-aggregated temperature and global solar radiation, WBAN 53877.",
+  "regions": {
+    "train_marginal_ranges": {
+      "air_temperature": [
+        -12.5,
+        25.2
+      ],
+      "solar_mean": [
+        2.199074074074074,
+        290.50925925925924
+      ]
+    }
+  },
+  "prediction_comparison": {
+    "reference": {
+      "engine": "linear",
+      "seed": 43
+    },
+    "region": "train_marginal_ranges",
+    "minimum_rmse_improvement": {
+      "value": 0.1,
+      "unit": "K"
+    }
+  }
+}

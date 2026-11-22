@@ -1,0 +1,28 @@
+{
+  "first_access_utc": "2026-11-18T07:04:09.640371+00:00",
+  "source_url": "https://www.ncei.noaa.gov/pub/data/uscrn/products/daily01/2026/CRND0103-2026-NC_Asheville_8_SSW.txt",
+  "station": {
+    "wban": "53877",
+    "name": "NC Asheville 8 SSW",
+    "lon_lat": [
+      "-82.61",
+      "35.49"
+    ]
+  },
+  "http": {
+    "Date": "Wed, 18 Nov 2026 07:04:11 GMT",
+    "Last-Modified": "Tue, 17 Nov 2026 15:43:34 GMT",
+    "ETag": "\"11019-6607ac1db33e9\""
+  },
+  "raw_sha256": "1eaed085f34f732a2512e879f7f5a4365a480a303e84987c7bdc316f3e88f13f",
+  "expected_days": 304,
+  "published_days": 304,
+  "usable_days": 302,
+  "exclusions": 2,
+  "logger_versions": {
+    "2.622": 304
+  },
+  "table_sha256": "420d2b5fbeccbec3ea6066320514038edba881698ef260023d1cc1feffb0cc1c",
+  "excluded_sha256": "e556cc5af095fc6282a34dc029e11fd8ddfb1e944bf7427892d164e25aa7ab34",
+  "history": "known_exposed"
+}

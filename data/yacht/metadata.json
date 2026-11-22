@@ -55,5 +55,6 @@
     }
   },
   "truth_formula": null,
-  "pretraining_overlap": "unknown; public dataset is not guaranteed unseen"
+  "pretraining_overlap": "unknown; public dataset is not guaranteed unseen",
+  "final_history": "known_exposed"
 }

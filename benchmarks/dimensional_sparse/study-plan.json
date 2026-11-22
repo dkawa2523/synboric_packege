@@ -1,0 +1,19 @@
+{
+  "purpose": "local_prediction",
+  "question": "Preserve all six inputs and compare dimensional expressions at the 40-node original-input AST limit, separately for interpolation and extrapolation.",
+  "final_history": "known_exposed",
+  "regions": {
+    "interpolation": {
+      "speed": [
+        0.2,
+        2.0
+      ]
+    },
+    "extrapolation": {
+      "speed": [
+        2.0,
+        3.0
+      ]
+    }
+  }
+}

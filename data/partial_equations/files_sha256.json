@@ -1,0 +1,14 @@
+{
+  "synthetic/multiplicative/1729/oracle_scoring_only.csv": "ca139dd00f0d5dc2bbc091dfa2078ef905284723aaa331fd18968c15f44d3860",
+  "synthetic/multiplicative/1729/split.csv": "c5cb9e6c6cc5848290d505a5e7e05065806aee595d2de970105aa70f11ba52f9",
+  "synthetic/multiplicative/1729/table.csv": "13b29b1a20a6a7127554876081dc4d0a4e76a828ccec3851d6dda39f6ca2fd25",
+  "synthetic/positive_domain/1729/oracle_scoring_only.csv": "d3b46e3e024658be13990a01aea52430c5090975b6d160d4dd28c21441820193",
+  "synthetic/positive_domain/1729/split.csv": "73e7610ea16d02b28a0d8eec718eb144147291761d6e261ee524e19ae5e62083",
+  "synthetic/positive_domain/1729/table.csv": "20e7cc70a6886b551d8e5ae716efe4c6a073867f0e8d268e90d69476b6a0f362",
+  "synthetic/wrong_prior/1729/oracle_scoring_only.csv": "b2fb5713ccb2f19b8bc6f46944cf77bbb8680edc774186d7b3d0311a9b26cf95",
+  "synthetic/wrong_prior/1729/split.csv": "8a926397ccafbcfd91343e2f0787a412d6eb53be7944f491a3e7abade56d8706",
+  "synthetic/wrong_prior/1729/table.csv": "c55cb5f4b112dc6c535981681041ffc295a1802099b14fc9fe7c2602b00f99e8",
+  "synthetic/zero_factor/1729/oracle_scoring_only.csv": "c27bceac20ece611448e37df38eeced3214c611fb072813f1599b88390ede03b",
+  "synthetic/zero_factor/1729/split.csv": "70a451920d64d027b29203b57d8f5a32393cd4c966da6073b54011efe93ca1b9",
+  "synthetic/zero_factor/1729/table.csv": "3efefc557084b16c28b7a6435b681feb4ca15b1ba3fda6d344599ba6f5a3c3f0"
+}

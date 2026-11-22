@@ -1,0 +1,5 @@
+{
+  "purpose": "local_prediction",
+  "question": "Evaluate trigonometric and denominator expressions with angular quantity meaning and all 8000 Train rows. Synthetic reference truth is scorer-only.",
+  "final_history": "known_exposed"
+}

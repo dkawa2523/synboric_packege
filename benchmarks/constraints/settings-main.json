@@ -1,0 +1,72 @@
+{
+  "arms": [
+    "none",
+    "search"
+  ],
+  "response_enforcement": "hard",
+  "operators": [
+    "add",
+    "sub",
+    "mul",
+    "div",
+    "pow_int",
+    "exp",
+    "log",
+    "sin",
+    "cos"
+  ],
+  "methods": {
+    "pysr": {
+      "objective": "mse",
+      "niterations": 100,
+      "populations": 5,
+      "population_size": 40,
+      "ncycles_per_iteration": 100,
+      "seconds": 480,
+      "parallelism": "serial"
+    },
+    "parfam": {
+      "objective": "mse",
+      "family": "rational",
+      "family_search": "up_to",
+      "functions": [
+        "sin",
+        "cos",
+        "exp",
+        "log"
+      ],
+      "degree": 2,
+      "input_degree": 2,
+      "denominator_degree": 1,
+      "maxiter": 100,
+      "repetitions": 1,
+      "seconds": 480,
+      "candidate_scope": "completed_families"
+    },
+    "torchsisso": {
+      "n_expansion": 2,
+      "n_term": 3,
+      "k": 10,
+      "response_max_iterations": 200
+    },
+    "e2e": {
+      "beam_size": 16,
+      "max_input_points": 200,
+      "max_train_rows": null,
+      "generation_batch_size": 1,
+      "n_trees_to_refine": 16,
+      "refinement_seconds": 5,
+      "max_generated_output_len": 128,
+      "operator_mask": true,
+      "response_max_nfev": 1000
+    },
+    "physo": {
+      "batch_size": 128,
+      "epochs": 50,
+      "max_n_evaluations": 6400,
+      "response_max_nfev": 200
+    }
+  },
+  "max_nodes": 64,
+  "max_wall_seconds": 600
+}

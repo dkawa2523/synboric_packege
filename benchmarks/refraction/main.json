@@ -1,0 +1,74 @@
+{
+  "data": {
+    "local_path": "data/refraction/table.csv",
+    "feature_columns": [
+      "theta1",
+      "theta2"
+    ],
+    "target_column": "target",
+    "units": {
+      "theta1": "rad",
+      "theta2": "rad",
+      "target": "1"
+    }
+  },
+  "split": {
+    "file": "data/refraction/split.csv"
+  },
+  "search": {
+    "engines": [
+      "mean",
+      "linear",
+      "pysr",
+      "parfam",
+      "torchsisso"
+    ],
+    "seeds": [
+      42
+    ],
+    "max_wall_seconds": 360,
+    "allow_partial_engines": true,
+    "candidate_pool_policy": "all",
+    "max_export_candidates": 20,
+    "engine_options": {
+      "pysr": {
+        "niterations": 100,
+        "populations": 6,
+        "population_size": 40,
+        "ncycles_per_iteration": 100,
+        "seconds": 240
+      },
+      "parfam": {
+        "degree": 2,
+        "maxiter": 60,
+        "repetitions": 1,
+        "max_active_parameters": 12
+      },
+      "torchsisso": {
+        "n_expansion": 2,
+        "n_term": 3,
+        "k": 10
+      }
+    }
+  },
+  "evaluation": {
+    "mode": "holdout"
+  },
+  "requirements": {
+    "max_nodes": 80,
+    "allowed_operators": [
+      "add",
+      "sub",
+      "mul",
+      "div",
+      "neg",
+      "abs",
+      "sqrt",
+      "pow_int",
+      "sin",
+      "cos",
+      "exp",
+      "log"
+    ]
+  }
+}
