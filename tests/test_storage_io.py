@@ -1,5 +1,4 @@
 """Storage failures must retain readable scientific evidence and native execution meaning."""
-
 import errno
 import json
 from pathlib import Path
@@ -11,6 +10,7 @@ from ml_platform_symbolic import data
 from ml_platform_symbolic.engines import progress, runner
 from ml_platform_symbolic.engines.base import Candidate, DiscoveryRequest, DiscoveryResult
 from ml_platform_symbolic.expressions import parse_expression
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 
 VARIABLES = [{"id": "x", "column": "x", "unit": "1"}]
 
@@ -22,7 +22,7 @@ def test_real_physo_optional_snapshot_io_error_preserves_native_result(tmp_path)
     from ml_platform_symbolic.engines.base import DiscoveryContext
     from ml_platform_symbolic.engines.physo import discover
     from ml_platform_symbolic.expressions import evaluate
-    from ml_platform_symbolic.model import load_model, save_model
+
 
     X = np.linspace(0.2, 1.5, 24)[:, None]
     variables = [{"id": "x", "column": "x", "unit": "m", "domain": [0.1, 2.0]}]
@@ -43,10 +43,10 @@ def test_real_physo_optional_snapshot_io_error_preserves_native_result(tmp_path)
     for index, candidate in enumerate(result.candidates):
         assert candidate.native_check["passed"]
         expected = evaluate(candidate.equation, X, variables)
-        model = save_model(tmp_path / f"model-{index}.zip", candidate.equation, {
+        model = save_prediction(tmp_path / f"model-{index}.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation}, {
             "variables": variables, "target": target, "feature_ranges": [[0.2, 1.5]],
-        }, {"scope": "native optional snapshot failure transport"})
-        np.testing.assert_array_equal(load_model(model).predict(pd.DataFrame({"x": X[:, 0]})), expected)
+        }, {"scope": "native optional snapshot failure transport"}))
+        np.testing.assert_array_equal(load_prediction(model).predict(pd.DataFrame({"x": X[:, 0]})), expected)
 
 
 @pytest.mark.parametrize("format_name", ["json", "jsonl"])
@@ -56,10 +56,23 @@ def test_atomic_output_failure_retains_old_file_and_removes_temporary(tmp_path, 
     old = b'{"old": "valid scientific evidence"}\n'
     target.write_bytes(old)
     if failure == "write":
-        def fail_dump(value, stream, **kwargs):
-            stream.write('{"incomplete":')
-            raise OSError(errno.ENOSPC, "Injected full volume during serialization")
-        monkeypatch.setattr(data.json, "dump", fail_dump)
+        temporary_file = data.tempfile.NamedTemporaryFile
+        written = []
+
+        def failing_temporary(*args, **kwargs):
+            stream = temporary_file(*args, **kwargs)
+            write = stream.write
+
+            def fail_write(value):
+                partial = value[:max(1, len(value) // 2)]
+                write(partial)
+                written.append(partial)
+                raise OSError(errno.ENOSPC, "Injected full volume during stream write")
+
+            stream.write = fail_write
+            return stream
+
+        monkeypatch.setattr(data.tempfile, "NamedTemporaryFile", failing_temporary)
     elif failure == "fsync":
         def fail_sync(_fd):
             raise OSError(errno.ENOSPC, "Injected full volume on flush")
@@ -74,6 +87,8 @@ def test_atomic_output_failure_retains_old_file_and_removes_temporary(tmp_path, 
             data.write_json(target, {"new": [1.0, 2.0]})
         else:
             data.write_jsonl(target, [{"new": 1.0}, {"new": 2.0}])
+    if failure == "write":
+        assert written and all(written)
     assert target.read_bytes() == old
     assert list(tmp_path.iterdir()) == [target]
 

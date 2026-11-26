@@ -8,6 +8,10 @@ COPY containers/requirements/flash.txt /opt/requirements/flash.txt
 RUN uv pip install --python /opt/venv/bin/python -r /opt/requirements/flash.txt
 COPY pkgs/symbolic/src/ml_platform_symbolic/engines/decoder_runtime.py /tmp/decoder_runtime.py
 RUN /opt/venv/bin/python /tmp/decoder_runtime.py --engine flash --source /opt/venv/lib/python3.12/site-packages/flash_ansr/model/flash_ansr_model.py
+COPY containers/install_node.py /tmp/install_node.py
+RUN python /tmp/install_node.py
+ENV PATH="/opt/node/bin:${PATH}"
+
 COPY pkgs/symbolic /opt/symbolic
 RUN uv pip install --python /opt/venv/bin/python -e /opt/symbolic
 RUN uv pip install --python /opt/venv/bin/python pytest==8.3.5

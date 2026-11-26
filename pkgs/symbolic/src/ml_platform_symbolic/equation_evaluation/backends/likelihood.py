@@ -527,6 +527,9 @@ def affine_intervals(job, native):
 
 def profile_likelihood(job):
     """One fixed route for hard finite-point conditions or the named latent affine likelihood."""
+    from ...execution_views import bind_view
+    from ...parameters import normalization_residuals, validate_coefficient_values
+    from ...question_results import quantity_function
     from .evidence import _nll
 
     equation, names = job["equation"], job["free_names"]
@@ -564,12 +567,25 @@ def profile_likelihood(job):
         count = len(support_points)
         base_lower = np.r_[base_lower, np.full(count, -np.inf if lo is None else lo / data_scale)]
         base_upper = np.r_[base_upper, np.full(count, np.inf if hi is None else hi / data_scale)]
+    normalization = job.get("normalization_groups", {})
+    norm_start = len(base_lower)
+    if normalization:
+        base_lower = np.r_[base_lower, np.zeros(len(normalization))]
+        base_upper = np.r_[base_upper, np.zeros(len(normalization))]
 
     def condition_values(z):
         values = response_values(evaluate(current(z), points, variables), compiled) if compiled else np.empty(0)
-        return np.r_[values, evaluate(current(z), support_points, variables) / data_scale] if support is not None else values
+        if support is not None:
+            values = np.r_[values, evaluate(current(z), support_points, variables) / data_scale]
+        if normalization:
+            values = np.r_[values, normalization_residuals(current(z), groups=normalization) * 1e6]
+        return values
 
     def feasible(z):
+        try:
+            validate_coefficient_values(current(z))
+        except ValueError:
+            return False
         values = prediction(z)
         if not within_bounds(values, target_domain).all():
             return False
@@ -585,6 +601,8 @@ def profile_likelihood(job):
             return start + u * coordinate_scale
 
         try:
+            equality_tolerance = np.zeros(len(lo))
+            equality_tolerance[norm_start:norm_start + len(normalization)] = 1e-4
             u = constrained_minimum(
                 lambda u: objective(restore(u)), np.zeros_like(start),
                 ((lower-start)/coordinate_scale, (upper-start)/coordinate_scale),
@@ -592,6 +610,7 @@ def profile_likelihood(job):
                 max_evaluations=job["maxiters"], diagnostics=diagnostic, require_convergence=True,
                 derivative_step=float(np.cbrt(np.finfo(float).eps)),
                 ftol=1e-8,
+                equality_tolerance=equality_tolerance,
             )
             z = restore(u)
             if not feasible(z):
@@ -656,6 +675,7 @@ def profile_likelihood(job):
         if not low <= center <= high:
             raise ValueError("Profile scan interval excludes its fitted quantity")
         curve = {"name": name, "kind": "constrained likelihood endpoints; common SLSQP extension",
+                 "optimum_value": center,
                  "x": [center], "objective": [baseline], "parameters": [(theta * scales).tolist()],
                  "native_endpoints": {}, "retcodes": {}, "endpoint_kinds": {}, "endpoint_solvers": {},
                  "endpoint_scan_tolerance": span * 1e-10}
@@ -741,16 +761,14 @@ def profile_likelihood(job):
         result["profiles"].append(curve)
 
     for definition in job["quantities"]:
-        point = np.asarray([definition["X"]], dtype=float) if definition["X"] else np.empty((1, 0))
-        quantity_variables = variables if definition["X"] else []
-        conversion = definition["coordinate_conversion"]
+        function = quantity_function(definition)
 
-        def functional(z, definition=definition, point=point, quantity_variables=quantity_variables, conversion=conversion):
-            value = evaluate({**current(z), "ast": definition["ast"]}, point, quantity_variables)[0]
-            return float(value * conversion["scale"] + conversion["offset"])
+        def functional(z, function=function):
+            record = job["prediction"]
+            trial = bind_view({**record, "equation": current(z)}, record.get("execution_view"))
+            return function(trial)
 
-        targets = free_parameter_names({**equation, "ast": definition["ast"]}) if set(definition["ast"]) == {"param"} else []
-        parameter_index = names.index(targets[0]) if targets else None
+        parameter_index = names.index(definition["parameter_name"]) if definition["parameter_name"] in names else None
         result["quantities"].append(endpoints(definition["id"], functional, definition["range"], parameter_index=parameter_index))
     result["outcome"] = "ok"
     return result

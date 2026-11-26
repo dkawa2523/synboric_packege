@@ -8,12 +8,10 @@ from ml_platform_symbolic.data import read_json
 from ml_platform_symbolic.engines.runner import run_discovery
 from ml_platform_symbolic.problem import problem_config
 from ml_platform_symbolic.report_data import build_report_view
-from problem_fixtures import public_study_input
 
 
 def template_config(config, engine):
     config = deepcopy(config)
-    config.pop("constraints", None)
     config["search"].update(engines=[engine], seeds=[7], max_wall_seconds=30)
     config["requirements"] = {
         "allowed_operators": ["add", "mul"],
@@ -43,8 +41,8 @@ def template_config(config, engine):
     return config
 
 
-def test_template_complete_fit_and_saved_readout(synthetic_config, tmp_path, monkeypatch):
-    config = template_config(synthetic_config, "known_form")
+def test_template_complete_fit_and_saved_readout(synthetic_problem, tmp_path, monkeypatch):
+    config = template_config(synthetic_problem, "known_form")
     refs = prepare_problem(config, run_dir=tmp_path / "prepare")
     provenance = read_json(refs["run"])
     frozen = problem_config(provenance)["constraints"]["equation_template"]
@@ -57,13 +55,13 @@ def test_template_complete_fit_and_saved_readout(synthetic_config, tmp_path, mon
     candidate = json.loads((tmp_path / "native/candidates.jsonl").read_text().splitlines()[0])
     assert candidate["equation"]["parameters"]["k"]["value"] == 1
     study = create_study(
-        public_study_input({
+        {
             "prepared_run": str(refs["run"]),
             "sources": [{"discovery": discovery["summary"]}],
             "parameter_evidence_ids": [candidate["candidate_id"] + "@native"],
-            "engineering_tolerance": 0.01,
+            "engineering_tolerance": {"value": 0.01, "unit": "1"},
             "final_history": "known_exposed",
-        }),
+        },
         run_dir=tmp_path / "study",
     )
     saved = read_json(study / "numerical.json")[0]["local_parameter_identifiability"]
@@ -78,15 +76,16 @@ def test_template_complete_fit_and_saved_readout(synthetic_config, tmp_path, mon
         "ml_platform_symbolic.equation_evaluation.numerical.local_parameter_evidence", no_recomputation
     )
     view = build_report_view(comparison)
-    item = view["candidates"][0]
-    assert item["local_parameter_identifiability"] == saved
+    from problem_fixtures import report_subject_evidence
+
+    item = view["subjects"][0]
+    assert report_subject_evidence(view, item["id"])["local_parameter_identifiability"] == saved
     assert item["template"]["dependent_parameters"][0]["value"] == pytest.approx(2.0)
     assert item["template"]["components"][0]["name"] == "response"
     assert item["complexity"]["free"] == 1
     report = render_report(comparison, output=tmp_path / "report.html")
     assert report.is_file()
     import csv
-    import xml.etree.ElementTree as ET
 
     from ml_platform_symbolic.reporting import export_output_data
 
@@ -94,17 +93,18 @@ def test_template_complete_fit_and_saved_readout(synthetic_config, tmp_path, mon
     text = (output / "equations.txt").read_text()
     assert "declared component: response" in text and "dependent parameter: b" in text
     assert "canonical working" in text and "hypothesis" in text
-    with (output / "tables/template_parts.csv").open(newline="") as stream:
+    with (output / "tables/subject_structure.csv").open(newline="") as stream:
         parts = list(csv.DictReader(stream))
     assert {row["section"] for row in parts} >= {"declared_outer", "declared_component", "dependent_parameter"}
-    visible = " ".join(" ".join(ET.parse(path).getroot().itertext())
-                       for path in (output / "figures").glob("*/equation*.svg"))
-    assert "declared component: response" in visible and "dependent parameter: b" in visible
+    detail = (output / "metadata/subject_structure.txt").read_text(encoding="utf-8")
+    assert "response" in detail and "dependent_parameter" in detail
+    assert "subject_structure" in report.read_text(encoding="utf-8")
+    assert not list((output / "figures").rglob("equation*.svg"))
 
 
 
-def test_unsupported_adapter_does_not_run_unconstrained(synthetic_config, tmp_path):
-    config = template_config(synthetic_config, "dictionary")
+def test_unsupported_adapter_does_not_run_unconstrained(synthetic_problem, tmp_path):
+    config = template_config(synthetic_problem, "dictionary")
     refs = prepare_problem(config, run_dir=tmp_path / "prepare")
     with pytest.raises(RuntimeError, match="unsupported"):
         run_discovery(refs, "dictionary", 7, tmp_path / "native")

@@ -43,25 +43,30 @@ def initialize_extensions(path, *, frozen=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     stages = parser.add_subparsers(dest="stage", required=True)
-    commands = {name: stages.add_parser(name) for name in ("prepare", "discover", "recover", "summarize", "compare")}
+    commands = {name: stages.add_parser(name) for name in ("prepare", "prepared", "discover", "recover", "summarize", "compare")}
     for command in commands.values():
         command.add_argument("--run-dir", required=True, type=Path)
         command.add_argument("--runtime-extensions", help="Explicit trusted installed module/version declarations")
     commands["prepare"].add_argument("--config", required=True)
     commands["prepare"].add_argument("--study-plan", help="Study settings bound to this prepared problem and discoveries")
+    commands["prepared"].add_argument("--prepared", required=True, help="Existing frozen preparation; no observation re-reading")
     for name in ("discover", "recover"):
         commands[name].add_argument("--engine", required=True)
         commands[name].add_argument("--seed", type=int, required=True)
     args = parser.parse_args()
     root = args.run_dir.resolve()
-    if args.stage == "prepare":
+    if args.stage in {"prepare", "prepared"}:
         if root.exists() and any(p.name != "container_execution.json" for p in root.iterdir()):
             raise ValueError("Container run directory must be new/empty")
         initialize_extensions(args.runtime_extensions)
-        refs = prepare_problem(
-            load_config(args.config), run_dir=root / "prepare",
-            study_plan=read_json(args.study_plan) if args.study_plan else None,
-        )
+        if args.stage == "prepared":
+            from ml_platform_symbolic.data import load_prepared_run
+            refs, _ = load_prepared_run(args.prepared)
+        else:
+            refs = prepare_problem(
+                load_config(args.config), run_dir=root / "prepare",
+                study_plan=read_json(args.study_plan) if args.study_plan else None,
+            )
         write_json(root / "state.json", discovery_state(refs))
         return
     state = read_json(root / "state.json")

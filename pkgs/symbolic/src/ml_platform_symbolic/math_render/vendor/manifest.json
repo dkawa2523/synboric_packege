@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "node_version": "24.18.0",
+  "bundler": {
+    "name": "esbuild",
+    "version": "0.25.12",
+    "scope": "build only, not runtime"
+  },
+  "packages": [
+    {
+      "name": "@mathjax/src",
+      "version": "4.1.3",
+      "source": "https://registry.npmjs.org/@mathjax/src/-/src-4.1.3.tgz",
+      "integrity": "sha512-rIrWquuBSoJuoMBdC/1qD+AUHTorlccPicoVy6P2xbUgnuDBpCcpbHtOAsB8L3hdCHtNBg92lF8e3Fz+pkcQbw==",
+      "license": "Apache-2.0",
+      "license_file": "MathJax-LICENSE.txt"
+    },
+    {
+      "name": "@mathjax/mathjax-tex-font",
+      "version": "4.1.3",
+      "source": "https://registry.npmjs.org/@mathjax/mathjax-tex-font/-/mathjax-tex-font-4.1.3.tgz",
+      "integrity": "sha512-9B78brBEmmAwyumaREIyM1gF2HgDamDIXA36UyeXWxX7XrpLdmoSB5NLIf/c6tEA4L6xNrIdMxfgY6YX/kcSNw==",
+      "license": "Apache-2.0",
+      "license_file": "MathJax-LICENSE.txt"
+    }
+  ],
+  "files": {
+    "mathjax.mjs": {
+      "sha256": "286709fdd14754452d613877215119fa1146dbeb60bcbeafefb9151ab9c4d6c3",
+      "size_bytes": 1823936
+    },
+    "package-lock.json": {
+      "sha256": "a9c1e03632c6d1ddfd1dfcf05921d22406430f8f4392d9b7994f93f0ec4b4f4d",
+      "size_bytes": 22533
+    },
+    "bundle-inputs.json": {
+      "sha256": "1725a7f0307e74c0edbe4925280b78f2d3187d2ef3d3bc36952771ac7d295ae7",
+      "size_bytes": 158662
+    },
+    "MathJax-LICENSE.txt": {
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "size_bytes": 11358
+    }
+  },
+  "scope": "Pinned MathJax base/AMS/textmacros/textcomp layout and TeX glyph paths; internal original-name text is outlined with verified Noto JP by Python before strict SVG publication."
+}

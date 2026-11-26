@@ -3,7 +3,6 @@
 Public coordinate checks cover models; small parser checks cover registry and
 frozen-meaning boundaries without assuming the dimension-vector layout.
 """
-
 from copy import deepcopy
 from fractions import Fraction
 
@@ -13,7 +12,7 @@ import pytest
 from ml_platform_symbolic.config import _resolve_config as resolve_config
 from ml_platform_symbolic.data import load_partition, prepare, read_json
 from ml_platform_symbolic.expressions import parse_expression
-from ml_platform_symbolic.model import load_model, save_model
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 from ml_platform_symbolic.stage import run_task
 from ml_platform_symbolic.units import (
     UNIT_RESOLVER,
@@ -49,8 +48,8 @@ def _model(tmp_path, schema, expression="x0", parameters=None):
     equation = parse_expression(
         expression, schema["variables"], parameters=parameters, trainable=False
     )
-    path = save_model(tmp_path / "equation.zip", equation, schema, {})
-    return path, load_model(path)
+    path = save_prediction(tmp_path / "equation.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, schema, {}))
+    return path, load_prediction(path)
 
 
 def _external(tmp_path, path, frame, units):
@@ -355,7 +354,7 @@ def test_independent_dimension_name_does_not_impersonate_si_length(
         )
         path, _ = _model(tmp_path, schema)
     # Frozen definitions remain sufficient after the custom registry is gone.
-    model = load_model(path)
+    model = load_prediction(path)
     np.testing.assert_allclose(model.predict(frame.iloc[:8]), frame.x.iloc[:8], rtol=0, atol=0)
     with pytest.raises(ValueError):
         model.predict(frame.iloc[:8], output_unit="m")

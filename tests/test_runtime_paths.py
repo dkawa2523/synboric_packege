@@ -147,7 +147,7 @@ def test_command_records_guest_observations_exit_and_unchanged_cwd(
 def test_command_record_defaults_are_unique_and_do_not_replace_results(
     launcher_project, monkeypatch
 ):
-    sentinel = launcher_project / "results/model.zip"
+    sentinel = launcher_project / "results/prediction.json"
     sentinel.parent.mkdir()
     sentinel.write_bytes(b"saved model")
     monkeypatch.setattr(run_linux, "checked", lambda *a, **k: None)
@@ -269,8 +269,9 @@ def test_memory_cap_cannot_be_disabled_by_zero(launcher_project, monkeypatch):
         ("results/check", "results/check/output"),
     ],
 )
+@pytest.mark.parametrize("source_flag", ["--config", "--prepared"])
 def test_compare_launcher_stops_before_final(
-    launcher_project, monkeypatch, output_root, run_dir
+    launcher_project, monkeypatch, output_root, run_dir, source_flag
 ):
     project = launcher_project
     (project / "containers/profiles.json").write_text(
@@ -286,7 +287,8 @@ def test_compare_launcher_stops_before_final(
         stage = command[index + 1]
         stages.append(stage)
         images_used.append(command[command.index("python") - 1])
-        if stage == "prepare":
+        if stage in {"prepare", "prepared"}:
+            assert ("--prepared" in command) == (source_flag == "--prepared")
             root.mkdir(parents=True, exist_ok=True)
             (root / "state.json").write_text(
                 json.dumps({"search": {"engines": ["linear"], "seeds": [42]}})
@@ -298,7 +300,7 @@ def test_compare_launcher_stops_before_final(
         "argv",
         [
             "run_linux.py",
-            "--config",
+            source_flag,
             "input.json",
             "--output-root",
             output_root,
@@ -308,7 +310,7 @@ def test_compare_launcher_stops_before_final(
         ],
     )
     run_linux.main()
-    assert stages == ["prepare", "discover", "summarize", "compare"]
+    assert stages == ["prepared" if source_flag == "--prepared" else "prepare", "discover", "summarize", "compare"]
     assert len(set(images_used)) == 1 and images_used[0].startswith(
         "symbolic-handoff:run-"
     )
@@ -344,7 +346,7 @@ def test_task_preflights_all_requested_images_and_preserves_engine_local_failure
         stage = command[command.index("scripts/container_stage.py") + 1]
         calls.append(stage)
         if stage == "prepare":
-            assert command[-2:] == ["--study-plan", "/work/plan.json"]
+            assert command[command.index("--study-plan") + 1] == "/work/plan.json"
             (root / "state.json").write_text(
                 json.dumps(
                     {

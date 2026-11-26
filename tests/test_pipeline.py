@@ -1,4 +1,5 @@
 import copy
+from copy import deepcopy
 from pathlib import Path
 
 import pandas as pd
@@ -15,29 +16,28 @@ from ml_platform_symbolic import (
 )
 from ml_platform_symbolic.data import read_json
 from ml_platform_symbolic.equation_evaluation import load_study
-from problem_fixtures import public_input
 
 
-def test_run_reload_infer_and_transport(synthetic_config, tmp_path):
+def test_run_reload_infer_and_transport(synthetic_problem, tmp_path):
     from unittest.mock import Mock
 
     import numpy as np
-    refs, discoveries, study = study_flow(synthetic_config, tmp_path / 'run', purpose='local_prediction', engineering_tolerance=1e-4)
+    refs, discoveries, study = study_flow(synthetic_problem, tmp_path / 'run', purpose='local_prediction', engineering_tolerance={"value": 1e-4, "unit": "1"})
     assert Path(discoveries[0]['summary']).is_file()
     _, decision = explicit_choice(study, tmp_path / 'run')
     result = finalize_hypothesis(study, decision, run_dir=tmp_path / 'run/audit')
     assert result.metrics['final_rmse'] < 1e-5
-    frame = pd.read_csv(synthetic_config['data']['local_path'])
+    frame = pd.read_csv(synthetic_problem['data']['local_path'])
     model = load_prediction(result.artifacts['model_bundle'])
     assert model.metadata['origin']['summary'] == read_json(discoveries[0]['summary'])
     _, records, rows, _ = load_study(study)
     assert all(row['n_nodes'] > 0 for row in rows if row['eligible'])
     prediction = model.predict(frame)
-    inferred = run_task({'task': 'symbolic_infer', 'data': {'local_path': synthetic_config['data']['local_path']},
+    inferred = run_task({'task': 'symbolic_infer', 'data': {'local_path': synthetic_problem['data']['local_path']},
                          'model': {'local_model_path': str(result.artifacts['model_bundle'])}}, run_dir=tmp_path / 'infer')
     np.testing.assert_allclose(pd.read_csv(inferred.tables['predictions']).prediction, prediction)
     with pytest.raises(ValueError, match='new'):
-        prepare_problem(public_input(synthetic_config), run_dir=tmp_path / 'run')
+        prepare_problem(deepcopy(synthetic_problem), run_dir=tmp_path / 'run')
     task = Mock()
     report_symbolic_result(task, result)
     assert {call.kwargs['name'] for call in task.upload_artifact.call_args_list} == set(result.artifacts) | set(result.tables) | set(result.plots)
@@ -45,9 +45,9 @@ def test_run_reload_infer_and_transport(synthetic_config, tmp_path):
     assert task.get_logger.return_value.report_scalar.call_count == len(result.metrics)
 
 
-def test_all_invalid_is_failure_with_inspectable_leaderboard(synthetic_config, tmp_path):
-    cfg = copy.deepcopy(synthetic_config)
-    cfg['constraints'] = {'max_nodes': 1, 'require_units': True}
+def test_all_invalid_is_failure_with_inspectable_leaderboard(synthetic_problem, tmp_path):
+    cfg = copy.deepcopy(synthetic_problem)
+    cfg['requirements'] = {'max_nodes': 1, 'require_units': True}
     cfg['data']['units']['y'] = 's'
     _, _, study = study_flow(cfg, tmp_path / 'invalid')
     _, records, rows, _ = load_study(study)
@@ -57,8 +57,8 @@ def test_all_invalid_is_failure_with_inspectable_leaderboard(synthetic_config, t
     assert not (tmp_path / 'invalid/final_access.json').exists()
 
 
-def test_explicit_partial_engine_failure(synthetic_config, tmp_path):
-    cfg = copy.deepcopy(synthetic_config)
+def test_explicit_partial_engine_failure(synthetic_problem, tmp_path):
+    cfg = copy.deepcopy(synthetic_problem)
     cfg['search'].update(engines=['dictionary', 'physo'], engine_options={'physo': {'not_an_option': True}}, allow_partial_engines=True)
     _, discoveries, study = study_flow(cfg, tmp_path / 'partial')
     blocked = read_json(discoveries[1]['summary'])
@@ -73,12 +73,12 @@ def test_explicit_partial_engine_failure(synthetic_config, tmp_path):
 
 
 
-def test_public_discovery_uses_only_frozen_problem(synthetic_config, tmp_path):
+def test_public_discovery_uses_only_frozen_problem(synthetic_problem, tmp_path):
     import sys
 
     from ml_platform_symbolic.data import digest
 
-    raw = public_input(synthetic_config)
+    raw = deepcopy(synthetic_problem)
     raw["data"]["units"] = {"x": "cm", "y": "m"}
     refs = prepare_problem(raw, run_dir=tmp_path / "prepared")
     before = digest(refs["run"])
@@ -94,10 +94,10 @@ def test_public_discovery_uses_only_frozen_problem(synthetic_config, tmp_path):
     assert summary["python_executable"] == sys.executable
 
 
-def test_discovery_rejects_unprepared_engine_before_worker(synthetic_config, tmp_path, monkeypatch):
+def test_discovery_rejects_unprepared_engine_before_worker(synthetic_problem, tmp_path, monkeypatch):
     from ml_platform_symbolic.engines import runner
 
-    refs = prepare_problem(public_input(synthetic_config), run_dir=tmp_path / "prepared")
+    refs = prepare_problem(deepcopy(synthetic_problem), run_dir=tmp_path / "prepared")
     monkeypatch.setattr(runner, "worker_process", lambda *a, **k: pytest.fail("Unprepared engine reached worker"))
     with pytest.raises(ValueError, match="prepared plan"):
         run_discovery(refs, "linear", 42, tmp_path / "unplanned")

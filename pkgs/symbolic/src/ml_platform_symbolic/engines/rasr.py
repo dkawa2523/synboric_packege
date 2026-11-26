@@ -121,7 +121,7 @@ def export_candidate(candidate, fitted, variables, target):
     scale = fixed("y_scale", fitted.y_std_scale_, target["unit"])
     mean = fixed("y_mean", fitted.y_mean_, target["unit"])
     ast = {"op": "add", "args": [{"op": "mul", "args": [normalized, scale]}, mean]}
-    equation = lower_integer_powers({"schema_version": 2, "ast": ast, "parameters": parameters, "arithmetic": "numpy_ieee"})
+    equation = lower_integer_powers({"schema_version": 3, "ast": ast, "parameters": parameters, "arithmetic": "numpy_ieee"})
     inspect_equation(equation, variables)
     return equation
 

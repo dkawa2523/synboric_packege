@@ -1,5 +1,6 @@
 """Real optional-library coordinate checks; retained with --basetemp in the task output."""
 import importlib.util
+import json
 import os
 from copy import deepcopy
 
@@ -13,7 +14,8 @@ from ml_platform_symbolic.engines.runner import run_discovery
 from ml_platform_symbolic.equation_evaluation import create_study, evaluate_equations, load_study
 from ml_platform_symbolic.hypotheses import load_prediction
 from ml_platform_symbolic.question_results import conditional_request
-from problem_fixtures import gaussian_question, public_study_input
+from ml_platform_symbolic.units import canonical_unit
+from problem_fixtures import gaussian_quantity, gaussian_question, interval_request
 
 pytestmark = pytest.mark.native
 
@@ -32,12 +34,7 @@ def test_real_pressure_interval_conversion_and_precision_choice(tmp_path):
         k: {"value": v, "trainable": True, "bounds": bounds, "unit": "Pa", "origin": "user_declared"}
         for k, v, bounds in [("p", 1e6, [0.5e6, 1.5e6]), ("q", 0.2e6, [-1e6, 1e6])]
     }
-    common = {
-        "split": {"file": str(tmp_path / "split.csv")},
-        "evaluation": {"mode": "exploratory"},
-        "constraints": {"require_units": True},
-        "search": {"engines": ["mean"], "operators": ["add", "mul"]},
-    }
+    common = {'split': {'file': str(tmp_path / 'split.csv')}, 'evaluation': {'mode': 'exploratory'}, 'search': {'engines': ['mean']}, 'requirements': {'require_units': True, 'allowed_operators': ['add', 'mul']}}
     plans = []
     for unit, width in [("Pa", 1), ("MPa", 1e-6), ("Pa", 20000), ("MPa", 0.02)]:
         problem = deepcopy(common)
@@ -48,47 +45,34 @@ def test_real_pressure_interval_conversion_and_precision_choice(tmp_path):
             "units": {"x": "1", "pressure": unit},
             "domain": {"x": [-1, 1]},
         }
+        analysis_1_quantities = {"p": gaussian_quantity({"expression": "p"}, unit="MPa"),
+                               "at_zero": gaussian_quantity({"prediction_at": {"x": 0}, "input_units": {"x": "1"}}, unit=unit)}
+        analysis_1_inference = {"p": gaussian_question("p", sigma=.01, noise_unit="MPa"),
+                              "at_zero": conditional_request("at_zero", confidence_level=.95,
+                                  observation_model={"family": "iid_gaussian_known_sigma", "sigma": .01, "unit": "MPa"})}
+
         plans.append(
-            {
-                "problem": problem,
-                "purpose": "parameter_interpretation",
-                "engineering_tolerance": 1e5,
-        "required_analyses": ["likelihood_profiler"],
-                "questions": {"p": gaussian_question({"expression": "p"}, unit="MPa", sigma=.01, noise_unit="MPa")},
-                "quantity_tolerances": {
+            {"problem": problem, "purpose": "parameter_interpretation", "engineering_tolerance": {"value": 1e5, "unit": canonical_unit(problem["data"]["units"][problem["data"]["target_column"]])}, "required_analyses": ["interval"], "quantity_tolerances": {
                     "at_zero": {
                         "unit": unit,
                         "max_width": width,
-                        "request": conditional_request(
-                            {"prediction_at": {"x": 0}, "input_units": {"x": "1"}},
-                            confidence_level=0.95,
-                            observation_model={"family": "iid_gaussian_known_sigma", "sigma": 0.01, "unit": "MPa"},
-                        ),
+                        "quantity": analysis_1_quantities["at_zero"],
+                        "request": analysis_1_inference["at_zero"],
                     }
-                },
-                "sources": [{"manual": {"id": "pressure", "expression": "p+q*x", "parameters": parameters}}],
-            }
+                }, "sources": [{"manual": {"id": "pressure", "expression": "p+q*x", "parameters": parameters}}]}
         )
+        plans[-1] = (plans[-1], deepcopy(analysis_1_quantities), deepcopy(analysis_1_inference))
     outcomes = []
     intervals = []
-    for index, plan in enumerate(plans):
+    for index, (plan, analysis_1_quantities, analysis_1_inference) in enumerate(plans):
         unit = next(iter(plan["quantity_tolerances"].values()))["unit"]
         factor = 1e6 if unit == "Pa" else 1
-        study = create_study(public_study_input(plan), run_dir=tmp_path / f"study{index}")
+        study = create_study(plan, run_dir=tmp_path / f"study{index}")
         before = load_study(study)[1]
-        result = evaluate_equations(
-            study,
-            "likelihood_profiler",
-            run_dir=tmp_path / f"profile{index}",
-            options={
-                "max_wall_seconds": 180,
-                "maxiters": 500,
-                "quantities": [
+        result = evaluate_equations(study, interval_request(analysis_1_quantities, analysis_1_inference, [
                     {"id": "p", "range": [.8, 1.2], "step": .1},
                     {"id": "at_zero", "range": [0.8 * factor, 1.2 * factor]}
-                ],
-            },
-        )
+                ], max_wall_seconds=180, maxiters=500), run_dir=tmp_path / f"profile{index}")
         data = read_json(result / "result.json")
         assert data["outcome"] == "ok", data
         native = data["results"][0]["native"]
@@ -112,7 +96,11 @@ def test_real_pressure_interval_conversion_and_precision_choice(tmp_path):
         )
         outcomes.append(read_json(decision / "decision.json")["status"])
         report = render_report(comparison, output=tmp_path / f"report{index}.html", decision_dir=decision)
-        assert "CSV/public unit" in report.read_text()
+        published = json.loads(report.read_text(encoding="utf-8").split(
+            '<script id="report-data" type="application/json">', 1)[1].split("</script>", 1)[0])
+        assert published["unit"] == unit and published["working_unit"] == "Pa"
+        coordinate = published["context"]["unit_coordinates"]["columns"]["pressure"]
+        assert coordinate["source_unit"] == unit and coordinate["problem_unit"] == "Pa"
         assert load_study(study)[1] == before
     assert outcomes == ["defer", "defer", "adopt", "adopt"]
     np.testing.assert_allclose(intervals, np.repeat([intervals[0]], 4, axis=0), atol=2e-5)
@@ -142,44 +130,24 @@ def test_real_absolute_temperature_functional_and_difference_sigma(tmp_path):
         }
         for name, value, bounds in [("p", 300, [280, 330]), ("q", 2, [-10, 10])]
     }
+    analysis_2_quantities = {
+                "p": gaussian_quantity({"expression": "p"}, unit="degC"),
+                "q": gaussian_quantity({"expression": "q"}, unit="degC"),
+                "at_zero": gaussian_quantity({"prediction_at": {"x": 0}}, unit="degC"),
+                "difference": gaussian_quantity({"expression": "p-(p-q)"}, unit="degC"),
+            }
+    analysis_2_inference = {key: gaussian_question(key, sigma=.1, noise_unit="degC")
+                          for key in ("p", "q", "at_zero", "difference")}
+
     study = create_study(
-        public_study_input({
-            "problem": {
-                "data": {
-                    "local_path": str(tmp_path / "data.csv"),
-                    "feature_columns": ["x"],
-                    "target_column": "temperature",
-                    "units": {"x": "1", "temperature": "degC"},
-                    "coordinate_roles": {"temperature": "value"},
-                },
-                "split": {"file": str(tmp_path / "split.csv")},
-                "evaluation": {"mode": "exploratory"},
-                "search": {"engines": ["mean"], "operators": ["add", "mul"]},
-                "constraints": {"require_units": True},
-            },
-            "sources": [{"manual": {"id": "temperature", "expression": "p+q*x", "parameters": parameters}}],
-            "questions": {
-                "p": gaussian_question({"expression": "p"}, unit="degC", sigma=.1, noise_unit="degC"),
-                "q": gaussian_question({"expression": "q"}, unit="degC", sigma=.1, noise_unit="degC"),
-                "at_zero": gaussian_question({"prediction_at": {"x": 0}}, unit="degC", sigma=.1, noise_unit="degC"),
-                "difference": gaussian_question({"expression": "p-(p-q)"}, unit="degC", sigma=.1, noise_unit="degC"),
-            },
-        }),
+        {"problem": {'data': {'local_path': str(tmp_path / 'data.csv'), 'feature_columns': ['x'], 'target_column': 'temperature', 'units': {'x': '1', 'temperature': 'degC'}, 'coordinate_roles': {'temperature': 'value'}}, 'split': {'file': str(tmp_path / 'split.csv')}, 'evaluation': {'mode': 'exploratory'}, 'search': {'engines': ['mean']}, 'requirements': {'require_units': True, 'allowed_operators': ['add', 'mul']}}, "sources": [{"manual": {"id": "temperature", "expression": "p+q*x", "parameters": parameters}}]},
         run_dir=tmp_path / "study",
     )
-    result = evaluate_equations(
-        study,
-        "likelihood_profiler",
-        run_dir=tmp_path / "profiles",
-        options={
-            "max_wall_seconds": 180,
-            "quantities": [
+    result = evaluate_equations(study, interval_request(analysis_2_quantities, analysis_2_inference, [
                 {"id": "p", "range": [20, 35], "step": 1.}, {"id": "q", "range": [0, 5], "step": .5},
                 {"id": "at_zero", "range": [20, 35]},
                 {"id": "difference", "range": [0, 5]},
-            ],
-        },
-    )
+            ], max_wall_seconds=180), run_dir=tmp_path / "profiles")
     data = read_json(result / "result.json")
     assert data["outcome"] == "ok", data
     native = data["results"][0]["native"]
@@ -209,25 +177,8 @@ def test_real_torchsisso_composite_target_after_cm_boundary(tmp_path):
         tmp_path / "split.csv", index=False
     )
     _, _, study = study_flow(
-        {
-            "data": {
-                "local_path": str(tmp_path / "data.csv"),
-                "feature_columns": ["length"],
-                "target_column": "area",
-                "units": {"length": "cm", "area": "cm^2"},
-                "domain": {"length": [10, 220], "area": [0, 10e4]},
-            },
-            "split": {"file": str(tmp_path / "split.csv")},
-            "evaluation": {"mode": "exploratory"},
-            "constraints": {"require_units": True},
-            "search": {
-                "engines": ["torchsisso"],
-                "operators": ["add", "mul", "pow_int"],
-                "max_wall_seconds": 60,
-                "engine_options": {"torchsisso": {"dimensional": True, "n_expansion": 2, "n_term": 1, "k": 4}},
-            },
-        },
-        root=tmp_path / "run", purpose="local_prediction", engineering_tolerance=100,
+        {'data': {'local_path': str(tmp_path / 'data.csv'), 'feature_columns': ['length'], 'target_column': 'area', 'units': {'length': 'cm', 'area': 'cm^2'}, 'domain': {'length': [10, 220], 'area': [0, 100000.0]}}, 'split': {'file': str(tmp_path / 'split.csv')}, 'evaluation': {'mode': 'exploratory'}, 'search': {'engines': ['torchsisso'], 'max_wall_seconds': 60, 'engine_options': {'torchsisso': {'dimensional': True, 'n_expansion': 2, 'n_term': 1, 'k': 4}}}, 'requirements': {'require_units': True, 'allowed_operators': ['add', 'mul', 'pow_int']}},
+        root=tmp_path / "run", purpose="local_prediction", engineering_tolerance={"value": 100, "unit": "m^2"},
     )
     _, decision = explicit_choice(study, tmp_path / "run")
     result = finalize_hypothesis(study, decision, run_dir=tmp_path / "run/final-audit")
@@ -244,9 +195,10 @@ def test_real_torchsisso_composite_target_after_cm_boundary(tmp_path):
     )
 
 
-@pytest.mark.skipif(importlib.util.find_spec("physo") is None, reason="gpu image only")
+@pytest.mark.skipif(importlib.util.find_spec("physo") is None, reason="classic image only")
 def test_real_physo_nested_alias_catalog_is_executable(tmp_path):
-    from ml_platform_symbolic import prepare_problem
+    from ml_platform_symbolic import export_outputs, prepare_problem, select_representatives
+    from ml_platform_symbolic.hypotheses import Prediction, save_prediction
 
     rng = np.random.default_rng(223)
     a = rng.uniform(0.2, 2, 32)
@@ -284,3 +236,39 @@ def test_real_physo_nested_alias_catalog_is_executable(tmp_path):
     assert summary["status"] == "ok", summary
     assert summary["native_candidates"] > 0
     assert summary["parameter_units"]
+    assert summary["worker_returncode"] == 0 and summary["input_rows"] == 24
+    assert summary["native_input_columns"] == cfg["data"]["feature_columns"]
+    job = read_json(tmp_path / "discover/job.json")
+    assert job["engine"] == "physo" and job["seed"] == 7 and job["train"] == refs["train"]
+    assert job["options"] == summary["resolved_native_profile"]["options"] == cfg["search"]["engine_options"]["physo"]
+    assert job["limits"]["max_wall_seconds"] == 90
+    assert job["candidate_pool_policy"] == "all"
+    assert summary["candidate_pool"]["limit"] is None
+    assert not summary["candidate_pool"]["discarded_from_comparison_ids"]
+    with np.load(job["train"]) as train:
+        np.testing.assert_array_equal(train["row_ids"], frame.sample_id.iloc[:24])
+        np.testing.assert_array_equal(train["X"], frame[cfg["data"]["feature_columns"]].iloc[:24])
+        np.testing.assert_array_equal(train["y"], frame.height.iloc[:24])
+
+    study = create_study({"prepared_run": refs["run"], "sources": [{"discovery": discovery["summary"]}],
+                          "purpose": "local_prediction"}, run_dir=tmp_path / "study")
+    context, records, rows, arrays = load_study(study)
+    assert len(records) == summary["exported_candidates"] == summary["candidate_pool"]["emitted"] == summary["candidate_pool"]["retained"]
+    np.testing.assert_array_equal(arrays["train_ids"], frame.sample_id.iloc[:24])
+    np.testing.assert_array_equal(arrays["selection_ids"], frame.sample_id.iloc[24:])
+    assert "final" not in context["prepared"] and not any(key.startswith("final_") for key in arrays)
+    representatives = select_representatives(records, rows)
+    assert set(representatives) == {("physo", 7)}
+    selected, _ = representatives[("physo", 7)]
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
+    assert read_json(comparison / "comparison.json")["display_ids"] == [selected["id"]]
+    output = export_outputs(comparison, output_dir=tmp_path / "output", figures=False)
+    assert len(pd.read_csv(output / "tables/subjects.csv")) == len(records)
+    index = next(index for index, record in enumerate(records) if record["id"] == selected["id"])
+    saved = save_prediction(tmp_path / "prediction.json", Prediction(selected, selected["origin"]))
+    predictor = load_prediction(saved)
+    for partition in ("train", "selection"):
+        values, valid = predictor.evaluate_working(arrays[partition + "_X"])
+        np.testing.assert_array_equal(values, arrays[f"c{index}_{partition}_prediction"])
+        np.testing.assert_array_equal(valid, arrays[f"c{index}_{partition}_valid"])
+    assert not list(tmp_path.rglob("final_access.json"))

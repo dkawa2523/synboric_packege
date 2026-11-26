@@ -6,52 +6,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-import pandas as pd
 from ml_platform_core.result import RunResult
 
 from .config import load_config, resolve_config
-from .data import digest, prepare, public_unit, read_json, write_json
+from .data import digest, prepare, read_json, write_json
 from .hypotheses import load_prediction
-from .model import load_model
-
-
-def infer(cfg, directory):
-    path = Path(cfg["model"]["local_model_path"])
-    model = load_model(path) if path.suffix == ".zip" else load_prediction(path)
-    from .data import read_observations
-
-    frame = read_observations(cfg["data"]["local_path"], identifiers=(), optional_identifiers=cfg["data"]["id_columns"])
-    units = cfg["data"]["units"]
-    target_column = model.schema["target"].get("column")
-    output_unit = units.get(target_column)
-    input_units = {k: v for k, v in units.items() if k != target_column}
-    prediction = model.predict(frame, units=input_units, output_unit=output_unit)
-    output = pd.DataFrame({"row_index": np.arange(len(frame)), "prediction": prediction})
-    for column in cfg["data"]["id_columns"]:
-        if column in frame:
-            output[column] = frame[column]
-    path = directory / "predictions.csv"
-    output.to_csv(path, index=False)
-    X = model.input_matrix(frame, input_units)
-    ranges = model.schema.get("feature_ranges")
-    outside = None if ranges is None else ((np.asarray(ranges)[:, 0] > X) | (np.asarray(ranges)[:, 1] < X)).any(axis=1)
-    summary = {
-        "status": "ok",
-        "n_rows": len(frame),
-        "input_units": input_units,
-        "prediction_unit": output_unit
-        if output_unit is not None
-        else public_unit(model.schema, model.schema["target"]),
-        "out_of_range_rows": None if outside is None else int(outside.sum()),
-        "model_sha256": digest(cfg["model"]["local_model_path"]),
-    }
-    return RunResult(
-        directory,
-        artifacts={"result_summary": write_json(directory / "result_summary.json", summary)},
-        tables={"predictions": path},
-        extra=summary,
-    )
+from .model import predict_csv
 
 
 def prepare_problem(config, *, run_dir, study_plan=None):
@@ -106,9 +66,15 @@ def run_task(config: Mapping[str, Any], *, run_dir: Path) -> RunResult:
     if (not isinstance(identifiers, list) or any(not isinstance(value, str) or not value for value in identifiers)
             or len(set(identifiers)) != len(identifiers)):
         raise ValueError("Inference id_columns must contain distinct nonempty names")
-    cfg = {"data": {"local_path": data["local_path"], "units": units, "id_columns": identifiers}, "model": model}
-    directory = Path(run_dir).resolve()
-    if directory.exists() and any(directory.iterdir()):
-        raise ValueError(f"run_dir must be new or empty: {directory}")
-    directory.mkdir(parents=True, exist_ok=True)
-    return infer(cfg, directory)
+    # This transport's column-keyed units include the target output unit. Read
+    # only the saved schema to translate them to the shared CSV owner's API.
+    path = Path(model["local_model_path"])
+    prediction = load_prediction(path)
+    target_column = prediction.schema["target"].get("column")
+    directory = predict_csv(path, data["local_path"], run_dir=run_dir, id_columns=identifiers,
+        units={key: value for key, value in units.items() if key != target_column},
+        output_unit=units.get(target_column))
+    return RunResult(directory,
+        artifacts={"prediction_info": directory / "prediction_info.json", "readme": directory / "README.txt"},
+        tables={"inputs": directory / "inputs.csv", "predictions": directory / "predictions.csv"},
+        extra=read_json(directory / "prediction_info.json"))

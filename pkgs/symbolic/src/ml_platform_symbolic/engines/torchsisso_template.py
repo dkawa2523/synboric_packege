@@ -152,7 +152,7 @@ class LinearSlot:
         return "slot" in node or any(LinearSlot.has_slot(a) for a in node.get("args", []))
 
     def values(self, ast, X):
-        return evaluate({"schema_version": 2, "ast": ast, "parameters": {n: p for n, p in self.template["parameters"].items() if "derived_from" not in p}},
+        return evaluate({"schema_version": 3, "ast": ast, "parameters": {n: p for n, p in self.template["parameters"].items() if "derived_from" not in p}},
                         X, self.request.variables)
 
     def transform(self, X):
@@ -192,7 +192,7 @@ class LinearSlot:
                 return {"var": next(bindings)}
             return {"op": node["op"], "args": [bind(a) for a in node["args"]]} if "op" in node else node
         parameters = {n: p for n, p in self.template["parameters"].items() if "derived_from" not in p}
-        return evaluate({"schema_version": 2, "ast": bind(self.ast), "parameters": parameters},
+        return evaluate({"schema_version": 3, "ast": bind(self.ast), "parameters": parameters},
                         np.column_stack([X, *values]), [*self.request.variables, *({"id": k, "column": k} for k in keys)])
 
     def export(self, equation):

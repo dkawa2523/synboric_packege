@@ -54,7 +54,7 @@ def atomic_open(path, *, mode="w", encoding="utf-8"):
     failure = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode=mode, encoding=None if mode == "wb" else encoding,
+            mode=mode, encoding=None if mode == "wb" else encoding, newline=None if mode == "wb" else "",
             dir=path.parent, prefix=f".{path.name[:32]}.", suffix=".pending", delete=False,
         ) as stream:
             temporary = Path(stream.name)
@@ -80,12 +80,23 @@ def atomic_open(path, *, mode="w", encoding="utf-8"):
                 )
 
 
-def write_json(path, value, *, indent=2):
+def write_json(path, value, *, indent=2, max_bytes=None):
+    """Publish JSON atomically, enforcing an optional UTF-8 budget while writing.
+
+    The limit covers the actual file, not an estimate of Python object size.
+    Oversize output leaves the old destination untouched and removes staging.
+    """
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
+        raise ValueError("JSON byte budget must be a positive integer")
     with atomic_open(path) as stream:
-        json.dump(
-            value, stream, indent=indent, allow_nan=False,
-            separators=(",", ":") if indent is None else None,
-        )
+        encoder = json.JSONEncoder(indent=indent, allow_nan=False,
+            separators=(",", ":") if indent is None else None)
+        size = 0
+        for chunk in encoder.iterencode(value):
+            size += len(chunk.encode("utf-8"))
+            if max_bytes is not None and size > max_bytes:
+                raise ValueError(f"JSON artifact {Path(path).name} exceeds {max_bytes} bytes while writing (at least {size} bytes)")
+            stream.write(chunk)
     return Path(path)
 
 
@@ -121,6 +132,27 @@ def read_json(path):
         Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=unique_object,
         parse_constant=invalid_constant, parse_float=finite_float,
     )
+
+
+def verify_inventory(directory, kind, *, required=()):
+    """Verify a saved result's current manifest before consuming its evidence."""
+    directory = Path(directory).resolve()
+    manifest_path = directory / "manifest.json"
+    manifest = read_json(manifest_path)
+    if manifest.get("schema_version") != 1 or manifest.get("kind") != kind:
+        raise ValueError(f"Expected a current saved {kind} result")
+    files = manifest.get("files")
+    if not isinstance(files, dict):
+        raise ValueError("Saved result lacks its file inventory")
+    actual = {p.relative_to(directory).as_posix() for p in directory.rglob("*")
+              if p.is_file() and p != manifest_path}
+    if actual != set(files) or not set(required).issubset(actual):
+        raise ValueError("Saved result inventory changed")
+    for name, expected in files.items():
+        path = (directory / name).resolve()
+        if not path.is_relative_to(directory) or digest(path) != expected:
+            raise ValueError("Saved result checksum changed")
+    return manifest
 
 
 def read_observations(path, *, identifiers=("sample_id",), optional_identifiers=(), columns=None):
@@ -178,7 +210,7 @@ def frozen_labels(provenance, column):
     return {"sample_id": ids, "label": values.loc[ids].to_numpy(dtype=str)}
 
 
-def external_observation_identity(plan_path, provenance, strata_column):
+def external_observation_identity(plan_path, provenance, strata_column, *, comparison_group_column=None):
     """Resolve a separate table and verify its identity without parsing target values."""
     from .units import validate_unit_mapping
 
@@ -206,7 +238,7 @@ def external_observation_identity(plan_path, provenance, strata_column):
     if checksum == provenance["data_sha256"]:
         raise ValueError("External observations must differ from the prepared source table")
     group = provenance["config"]["split"].get("group_column")
-    identity_columns = list(dict.fromkeys(name for name in ("sample_id", group, strata_column) if name))
+    identity_columns = list(dict.fromkeys(name for name in ("sample_id", group, strata_column, comparison_group_column) if name))
     if provenance["target"]["column"] in identity_columns:
         raise ValueError("External target cannot act as an identity, group or stratum label")
     identity = read_observations(source, identifiers=identity_columns, columns=identity_columns)
@@ -219,12 +251,12 @@ def external_observation_identity(plan_path, provenance, strata_column):
         raise ValueError("External group IDs overlap the prepared observations")
     return {
         "table": str(source), "table_sha256": checksum, "source": plan["source"], "units": units, "history": history,
-        "group_column": group, "strata_column": strata_column,
+        "group_column": group, "strata_column": strata_column, "comparison_group_column": comparison_group_column,
         "n_rows": len(identity), "n_groups": int(identity[group].nunique()) if group else len(identity),
     }, identity
 
 
-def load_external_observations(external, identity, provenance, *, include_source=False):
+def load_external_observations(external, identity, provenance, *, include_source=False, include_observation_valid=False):
     """After subject freeze, read external measurements in the saved working coordinates."""
     source = external["table"]
     frame = read_observations(source, identifiers=tuple(identity.columns))
@@ -233,13 +265,23 @@ def load_external_observations(external, identity, provenance, *, include_source
     units = external["units"]
     target = provenance["target"]
     column = target["column"]
+    gaussian_eiv = ((provenance["config"].get("observation_model") or {}).get("errors") or {}).get("kind") == "gaussian_eiv"
     matrix = model_matrix(frame, provenance, {name: unit for name, unit in units.items() if name != column},
-                          allow_invalid=True, include_source=include_source)
+                          allow_invalid=True, include_source=include_source or gaussian_eiv)
+    observation_valid = None
+    if gaussian_eiv:
+        from .coordinates import measurement_projection
+
+        _, source_X = matrix
+        X, observation_valid = measurement_projection(source_X, provenance.get("input_geometry"))
+        matrix = (X, source_X) if include_source else X
+    elif include_observation_valid:
+        raise ValueError("Source-observation validity is requested only for declared Gaussian EIV measurements")
     y = column_to_working(numeric_matrix(frame, [column])[:, 0], provenance, target, units[column])
     ids = frame.sample_id.to_numpy(dtype=str)
     bounds = target.get("domain")
     outside = ~within_bounds(y, bounds)
-    if outside.any():
+    if outside.any() and not gaussian_eiv:
         raise ValueError(
             f"External observed target {column!r} outside declared domain {bounds} "
             f"[{target.get('unit') or 'unit unknown'}] in working coordinates. "
@@ -248,20 +290,28 @@ def load_external_observations(external, identity, provenance, *, include_source
     strata = frame[external["strata_column"]].to_numpy(dtype=str) if external["strata_column"] else None
     if include_source:
         X, source_X = matrix
-        return X, y, ids, strata, source_X
-    return matrix, y, ids, strata
+        result = X, y, ids, strata, source_X
+    else:
+        result = matrix, y, ids, strata
+    return (*result, observation_valid) if include_observation_valid else result
 
 
-def numeric_matrix(frame, columns):
+def numeric_matrix(frame, columns, *, allow_invalid=False):
     missing = [c for c in columns if c not in frame.columns]
     if missing or len(set(frame.columns)) != len(frame.columns):
         raise ValueError(f"Missing or duplicate columns: {missing}")
     try:
-        values = frame.loc[:, columns].to_numpy(dtype=np.float64, copy=True)
+        values = frame.loc[:, columns].to_numpy(copy=True)
+        if allow_invalid and values.dtype.kind in "OUS":
+            values = values.astype(object)
+            for index in np.ndindex(values.shape):
+                if isinstance(values[index], str) and not values[index].strip():
+                    values[index] = np.nan
+        values = np.asarray(values, dtype=np.float64)
     except (ValueError, TypeError) as exc:
         raise ValueError(f"Expected numeric columns {columns}: {exc}") from exc
     invalid = np.argwhere(~np.isfinite(values))
-    if len(invalid):
+    if len(invalid) and not allow_invalid:
         row, col = invalid[0]
         raise ValueError(f"Nonfinite input at row {row}, column {columns[col]}")
     return values
@@ -278,6 +328,10 @@ def column_to_working(values, schema, definition, source):
 
 def model_output(values, schema, output_unit=None, *, difference=False):
     """Map working values or nonnegative widths to the saved/requested coordinate."""
+    if difference:
+        from .units import output_width
+
+        return output_width(values, schema, output_unit)
     target = schema.get("target", {})
     public = public_unit(schema, target)
     wanted = output_unit if output_unit is not None else public
@@ -332,8 +386,11 @@ def validate_model_coordinates(schema):
                 raise ValueError(f"Frozen unit coordinate scale/offset conflicts for {column!r}")
 
 
-def model_matrix(frame, schema, units=None, *, allow_invalid=False, include_source=False):
-    """One saved-coordinate boundary shared by point, ensemble and implicit inference."""
+def model_matrix(frame, schema, units=None, *, allow_invalid=False, allow_invalid_numeric=False, include_source=False):
+    """Shared coordinates; only row evaluation opts into missing/nonfinite numerics.
+
+    Geometry membership and numeric observation validation remain independent.
+    """
     from .units import validate_unit_mapping
 
     variables = input_variables(schema)
@@ -342,10 +399,22 @@ def model_matrix(frame, schema, units=None, *, allow_invalid=False, include_sour
     if units is not None:
         validate_unit_mapping(units, columns)
         supplied.update(units)
-    X = numeric_matrix(frame, columns)
+    X = numeric_matrix(frame, columns, allow_invalid=allow_invalid_numeric)
     for i, v in enumerate(variables):
-        X[:, i] = column_to_working(X[:, i], schema, v, supplied[v["column"]])
-    if not np.isfinite(X).all():
+        source = supplied[v["column"]]
+        # Incompatible declared units remain errors even if every row is invalid.
+        column_to_working(np.empty(0), schema, v, source)
+        try:
+            X[:, i] = column_to_working(X[:, i], schema, v, source)
+        except ValueError:
+            if not allow_invalid_numeric:
+                raise
+            for row in range(len(X)):
+                try:
+                    X[row, i] = column_to_working(X[row, i], schema, v, source)
+                except ValueError:
+                    X[row, i] = np.nan
+    if not allow_invalid_numeric and not np.isfinite(X).all():
         raise ValueError("Unit conversion produced nonfinite input")
     geometry = schema.get("input_geometry")
     working = map_input_values(X, geometry, allow_invalid=allow_invalid) if geometry else X
@@ -432,9 +501,15 @@ def prepare(cfg, directory):
         }
         for i, c in enumerate(features)
     ]
-    validate_input_domain(X, variables)
-    if not within_bounds(y, data["domain"].get(data["target_column"])).all():
-        raise ValueError("Observed target outside declared domain")
+    measurement_errors = (cfg.get("observation_model") or {}).get("errors", {})
+    if measurement_errors.get("kind") == "gaussian_eiv":
+        from .eiv import validate_eiv_observations
+        validate_eiv_observations(X, y, variables,
+            {"column": data["target_column"], "domain": data["domain"].get(data["target_column"])}, cfg)
+    else:
+        validate_input_domain(X, variables)
+        if not within_bounds(y, data["domain"].get(data["target_column"])).all():
+            raise ValueError("Observed target outside declared domain")
     if cfg["constraints"]["probes"]:
         validate_input_domain(np.asarray([[p[c] for c in features] for p in cfg["constraints"]["probes"]]), variables)
     source_X = X.copy()
@@ -451,7 +526,12 @@ def prepare(cfg, directory):
             cfg["search"]["operators"], data["fixed_constants"],
         )
     unit_labels = declared_unit_labels({"config": cfg, "geometry": geometry, "variables": variables})
-    X = map_input_values(X, geometry)
+    observation_valid = None
+    if measurement_errors.get("kind") == "gaussian_eiv":
+        from .coordinates import measurement_projection
+        X, observation_valid = measurement_projection(X, geometry)
+    else:
+        X = map_input_values(X, geometry)
     labels, groups = _partitions(frame, cfg)
     identity_file = directory / "observation_index.npz"
     np.savez_compressed(
@@ -464,9 +544,10 @@ def prepare(cfg, directory):
     for partition in sorted(set(labels)):
         mask = labels == partition
         path = directory / f"{partition}.npz"
-        np.savez_compressed(
-            path, X=X[mask], source_X=source_X[mask], y=y[mask], row_ids=frame.sample_id.to_numpy(dtype=str)[mask]
-        )
+        payload = {"X": X[mask], "source_X": source_X[mask], "y": y[mask], "row_ids": frame.sample_id.to_numpy(dtype=str)[mask]}
+        if observation_valid is not None:
+            payload["input_observation_valid"] = observation_valid[mask]
+        np.savez_compressed(path, **payload)
         paths[partition] = str(path.resolve())
         counts[partition] = {"n_rows": int(mask.sum()), "n_groups": int(groups[mask].nunique())}
     versions = {"python": platform.python_version()}
@@ -520,18 +601,25 @@ def prepare(cfg, directory):
     return {"run": str(run.resolve()), **paths}
 
 
-def load_partition(path, *, include_source=False):
+def load_partition(path, *, include_source=False, include_observation_valid=False):
     with np.load(path, allow_pickle=False) as data:
         result = data["X"], data["y"], data["row_ids"]
         if include_source:
-            return *result, data["source_X"]
+            result = *result, data["source_X"]
+        if include_observation_valid:
+            if "input_observation_valid" not in data:
+                raise ValueError("EIV preparation requires saved source-observation validity")
+            valid = data["input_observation_valid"]
+            if valid.dtype.kind != "b" or valid.shape != (len(result[1]),):
+                raise ValueError("EIV preparation requires aligned source-observation validity")
+            result = *result, valid
         return result
 
 
-def load_prepared(refs, provenance, partition, *, include_source=False):
+def load_prepared(refs, provenance, partition, *, include_source=False, include_observation_valid=False):
     if digest(refs[partition]) != provenance["partition_hashes"][partition]:
         raise ValueError(f"Prepared {partition} partition checksum mismatch")
-    return load_partition(refs[partition], include_source=include_source)
+    return load_partition(refs[partition], include_source=include_source, include_observation_valid=include_observation_valid)
 
 
 def load_prepared_run(prepared):
@@ -540,8 +628,8 @@ def load_prepared_run(prepared):
     if path.is_dir():
         path = path / "run.json"
     provenance = read_json(path)
-    from .problem import problem_config
     from .model import _frozen_units
+    from .problem import problem_config
 
     config = problem_config(provenance)
     _frozen_units({key: provenance[key] for key in (

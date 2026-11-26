@@ -1,6 +1,4 @@
 """A few public-workflow counterexamples across the repaired authorities."""
-from problem_fixtures import public_study_input
-
 from copy import deepcopy
 from pathlib import Path
 
@@ -8,14 +6,14 @@ import numpy as np
 import pandas as pd
 import pytest
 from ml_platform_symbolic import calibrate_prediction, choose_hypothesis, compare_equations, create_study
-from ml_platform_symbolic.config import _resolve_config as resolve_config
+from ml_platform_symbolic.config import resolve_config as resolve_public_config
 from ml_platform_symbolic.data import digest, model_output, read_json, write_json
 from ml_platform_symbolic.domains import region_mask, region_points
 from ml_platform_symbolic.equation_evaluation.api import load_study
 from ml_platform_symbolic.metrics import prediction_metrics
-from ml_platform_symbolic.model import save_model
 from ml_platform_symbolic.problem import load_problem, problem_config
 from ml_platform_symbolic.selection import audit_hypotheses
+from ml_platform_symbolic.units import canonical_unit
 
 
 def problem(tmp_path, *, grouped=False, tiny=False):
@@ -34,17 +32,7 @@ def problem(tmp_path, *, grouped=False, tiny=False):
     frame[["sample_id"]].assign(partition=["train"] * 36 + ["selection"] * 12 + ["final"] * 12).to_csv(
         split, index=False
     )
-    cfg = {
-        "data": {
-            "local_path": str(source),
-            "feature_columns": ["x"],
-            "target_column": "y",
-            "units": {"x": "1", "y": "1"},
-        },
-        "domain": {"kind": "box", "columns": ["x"], "bounds": [[0, 1]]},
-        "split": {"file": str(split), "group_column": "group" if grouped else None},
-        "search": {"engines": ["dictionary"], "operators": ["add", "sub", "mul", "div", "sqrt", "log"]},
-    }
+    cfg = {'data': {'local_path': str(source), 'feature_columns': ['x'], 'target_column': 'y', 'units': {'x': '1', 'y': '1'}}, 'domain': {'kind': 'box', 'columns': ['x'], 'bounds': [[0, 1]]}, 'split': {'file': str(split), 'group_column': 'group' if grouped else None}, 'search': {'engines': ['dictionary']}, 'requirements': {'allowed_operators': ['add', 'sub', 'mul', 'div', 'sqrt', 'log']}}
     return cfg, frame
 
 
@@ -53,12 +41,12 @@ def choice(tmp_path, *, grouped=False, tiny=False, strata=False, sources=None):
     plan = {
         "problem": cfg,
         "sources": sources or [{"manual": {"id": "point", "expression": "0" if tiny else "x"}}],
-        "engineering_tolerance": 1e-201 if tiny else 1e-8,
+        "engineering_tolerance": {"value": 1e-201 if tiny else 1e-8, "unit": "1"},
         "final_history": "known_exposed",
     }
     if strata:
         plan["strata_column"] = "stratum"
-    study = create_study(public_study_input(plan), run_dir=tmp_path / "study")
+    study = create_study(plan, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=[])
     decision = (
         choose_hypothesis(
@@ -74,22 +62,10 @@ def test_box_only_problem_and_direction_request_use_the_declared_coordinates(tmp
     from ml_platform_symbolic.config import resolve_config as public_resolve_config
 
     cfg, frame = problem(tmp_path)
-    cfg["constraints"] = {
-        "response_checks": [
-            {
-                "direction": {"x": 1},
-                "path_unit": "1",
-                "step": 0.01,
-                "points": [{"x": 0.4}],
-                "order": 1,
-                "sign": 1,
-                "tolerance": 0,
-            }
-        ]
-    }
-    resolved = resolve_config(cfg)
+    cfg['requirements']['required_responses'] = {'checks': [{'direction': {'x': 1}, 'path_unit': '1', 'step': 0.01, 'points': [{'x': 0.4}], 'order': 1, 'sign': 1, 'tolerance': 0}]}
+    resolved = resolve_public_config(cfg)
     study = create_study(
-        public_study_input({"problem": cfg, "sources": [{"manual": {"id": "sqrt", "expression": "sqrt(x)"}}]}),
+        {"problem": cfg, "sources": [{"manual": {"id": "sqrt", "expression": "sqrt(x)"}}]},
         run_dir=tmp_path / "study",
     )
     context, records, rows, arrays = load_study(study)
@@ -166,7 +142,7 @@ def test_source_metadata_exposure_survives_fresh_preparation_and_plan_declaratio
     plan = {"problem": cfg, "sources": [{"manual": {"id": "given", "expression": "x"}}]}
     if declared is not None:
         plan["final_history"] = declared
-    study = create_study(public_study_input(plan), run_dir=tmp_path / "study")
+    study = create_study(plan, run_dir=tmp_path / "study")
     context, _, _, _ = load_study(study)
     assert context["source_metadata"]["final_history"] == "known_exposed"
     assert context["final_exposure"]["same_data_exposed"]
@@ -186,7 +162,7 @@ def test_same_data_discovery_import_preserves_only_known_source_exposure(tmp_pat
     cfg, _ = problem(tmp_path)
     cfg["search"]["engines"] = ["mean"]
     write_json(tmp_path / "metadata.json", {"final_history": source_history, "unrelated": "not copied"})
-    native = prepare(resolve_config(cfg), tmp_path / "native/prepare")
+    native = prepare(resolve_public_config(cfg), tmp_path / "native/prepare")
     discovery = run_discovery(native, "mean", 42, tmp_path / "native/discover")
     fresh_raw = tmp_path / "fresh-raw"
     fresh_raw.mkdir()
@@ -196,12 +172,12 @@ def test_same_data_discovery_import_preserves_only_known_source_exposure(tmp_pat
         destination = fresh_raw / original.name
         shutil.copyfile(original, destination)
         copied[section][key] = str(destination)
-    fresh = prepare(resolve_config(copied), tmp_path / "fresh/prepare")
+    fresh = prepare(resolve_public_config(copied), tmp_path / "fresh/prepare")
     assert "source_metadata" not in read_json(fresh["run"])
-    study = create_study(public_study_input({
+    study = create_study({
         "prepared_run": fresh["run"], "final_history": "declared_unseen",
         "sources": [{"discovery": discovery["summary"], "prepared_run": native["run"]}],
-    }), run_dir=tmp_path / "study")
+    }, run_dir=tmp_path / "study")
     context, records, _, _ = load_study(study)
     known = source_history == "known_exposed"
     assert context["final_exposure"]["same_data_exposed"] is known
@@ -221,9 +197,9 @@ def test_same_data_discovery_import_preserves_only_known_source_exposure(tmp_pat
 
 def test_new_observations_without_history_remain_unknown(tmp_path):
     cfg, _ = problem(tmp_path)
-    study = create_study(public_study_input({"problem": cfg, "sources": [
+    study = create_study({"problem": cfg, "sources": [
         {"manual": {"id": "given", "expression": "x"}},
-    ]}), run_dir=tmp_path / "study")
+    ]}, run_dir=tmp_path / "study")
     context, _, _, _ = load_study(study)
     assert context["final_history"] == "unknown"
     assert context["final_exposure"]["same_data_exposed"] is False
@@ -233,9 +209,9 @@ def test_new_observations_without_history_remain_unknown(tmp_path):
 @pytest.mark.parametrize("field", ["unit_resolver", "unit_definitions"])
 def test_saved_study_requires_its_frozen_unit_meaning(tmp_path, field):
     cfg, _ = problem(tmp_path)
-    study = create_study(public_study_input({"problem": cfg, "sources": [
+    study = create_study({"problem": cfg, "sources": [
         {"manual": {"id": "given", "expression": "x"}},
-    ]}), run_dir=tmp_path / "study")
+    ]}, run_dir=tmp_path / "study")
     resolved = read_json(study / "resolved.json")
     resolved["unit_coordinates"].pop(field)
     write_json(study / "resolved.json", resolved)
@@ -254,8 +230,8 @@ def test_frozen_final_audit_keeps_a_stratum_failure_visible(tmp_path):
     frame.loc[59, ["stratum", "y"]] = ["changed_condition", frame.loc[59, "y"] + 0.2]
     frame.to_csv(cfg["data"]["local_path"], index=False)
     plan = {"problem": cfg, "sources": [{"manual": {"id": "given", "expression": "x"}}],
-            "engineering_tolerance": 0.1, "strata_column": "stratum", "final_history": "declared_unseen"}
-    study = create_study(public_study_input(plan), run_dir=tmp_path / "study")
+            "engineering_tolerance": {"value": 0.1, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])}, "strata_column": "stratum", "final_history": "declared_unseen"}
+    study = create_study(plan, run_dir=tmp_path / "study")
     audit_dir = score_representatives(study, run_dir=tmp_path / "audit")
     audit = read_json(audit_dir / "audit.json")
     [row] = audit["results"]
@@ -271,8 +247,8 @@ def test_pending_final_claim_cannot_be_reported_as_first_exposure(tmp_path):
     from ml_platform_symbolic.reporting import load_report_view
 
     cfg, _ = problem(tmp_path)
-    study = create_study(public_study_input({"problem": cfg, "sources": [{"manual": {"id": "given", "expression": "x"}}],
-                          "final_history": "declared_unseen"}), run_dir=tmp_path / "study")
+    study = create_study({"problem": cfg, "sources": [{"manual": {"id": "given", "expression": "x"}}],
+                          "final_history": "declared_unseen"}, run_dir=tmp_path / "study")
     context, _, _, _ = load_study(study)
     marker = Path(context["prepared"]["run"]).parent.parent / "final_access.json"
     with marker.open("x", encoding="utf-8"):
@@ -293,7 +269,7 @@ def test_response_original_keeps_numerical_evidence_but_cannot_satisfy_required_
 
     cfg, _ = problem(tmp_path)
     cfg["search"]["response_mode"] = mode
-    cfg["constraints"] = {"probes": [{"x": 0.4}], "response_bounds": [0.35, 0.45]}
+    cfg['requirements']['required_responses'] = {'points': [{'x': 0.4}], 'bounds': [0.35, 0.45]}
     collect = api._collect
 
     def annotated_sources(*args):
@@ -303,10 +279,10 @@ def test_response_original_keeps_numerical_evidence_but_cannot_satisfy_required_
         return records, bindings
 
     monkeypatch.setattr(api, "_collect", annotated_sources)
-    study = create_study(public_study_input({"problem": cfg, "sources": [
+    study = create_study({"problem": cfg, "sources": [
         {"manual": {"id": "a-original", "expression": "x"}},
         {"manual": {"id": "b-fitted", "expression": "x"}},
-    ]}), run_dir=tmp_path / "study")
+    ]}, run_dir=tmp_path / "study")
     _, _, [original, fitted], saved = load_study(study)
     np.testing.assert_array_equal(saved["c0_selection_prediction"], saved["c1_selection_prediction"])
     assert original["metrics"] == fitted["metrics"]
@@ -318,30 +294,62 @@ def test_response_original_keeps_numerical_evidence_but_cannot_satisfy_required_
     from ml_platform_symbolic.reporting import load_report_view
 
     view = load_report_view(comparison)
-    assert view["candidates"][0]["source"]["response_enforcement"]["effective"] == "not_applied"
+    assert view["subjects"][0]["source"]["response_enforcement"]["effective"] == "not_applied"
 
 
 def test_bundle_sources_keep_method_seed_and_do_not_become_one_imported_run(tmp_path):
-    from ml_platform_symbolic.expressions import parse_expression
+    from ml_platform_symbolic import export_result, load_result, prepare_problem, run_discovery
+
 
     cfg, _ = problem(tmp_path)
-    variables = [{"id": "x0", "column": "x", "unit": "1", "domain": None}]
-    equation = parse_expression("x0", variables, trainable=False)
+    cfg["search"]["engines"] = ["mean", "linear"]
+    write_json(tmp_path / "metadata.json", {"final_history": "known_exposed"})
+    prepared = prepare_problem(deepcopy(cfg), run_dir=tmp_path / "prepare")
     sources = []
-    for seed in range(3):
-        bundle = tmp_path / f"point{seed}.zip"
-        save_model(
-            bundle,
-            equation,
-            {"variables": variables, "target": {"column": "y", "unit": "1"}, "feature_ranges": [[0.1, 0.9]]},
-            {"engine": "declared-source", "seed": seed},
-        )
-        sources.append({"bundle": str(bundle)})
-    study = create_study(public_study_input({"problem": cfg, "sources": sources}), run_dir=tmp_path / "study")
-    _, records, _, _ = load_study(study)
-    assert {r["origin"]["seed"] for r in records} == {0, 1, 2}
-    compared = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=[])
-    assert read_json(compared / "comparison.json")["families"][0]["distinct_source_runs"] == 3
+    for engine in ("mean", "linear"):
+        discovery = run_discovery(prepared, engine, 42, tmp_path / "discover" / engine)
+        assert read_json(discovery["summary"])["status"] == "ok"
+        sources.append({"discovery": discovery["summary"], "prepared_run": prepared["run"]})
+    study = create_study({"prepared_run": prepared["run"], "sources": sources, "final_history": "known_exposed"},
+                         run_dir=tmp_path / "study")
+    _, original_records, original_rows, original_arrays = load_study(study)
+    compared = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
+    before = read_json(compared / "comparison.json")
+    subjects = {item["engine"]: item["representative_id"] for item in before["method_summaries"]}
+    assert set(subjects) == {"mean", "linear"}
+    package = export_result(compared, run_dir=tmp_path / "package", subjects=subjects, figures=False)
+    received = load_result(package)
+    original_indices = {record["id"]: index for index, record in enumerate(original_records)}
+    # Exercise the current writer: origin is on the record, not hand-written into metadata.
+    for engine, record in received["records"].items():
+        assert (record["origin"]["engine"], record["origin"]["seed"]) == (engine, 42)
+        assert "engine" not in received["predictions"][engine].metadata
+        assert "seed" not in received["predictions"][engine].metadata
+    reused = create_study({"prepared_run": prepared["run"], "sources": received["sources"],
+                           "final_history": "known_exposed"}, run_dir=tmp_path / "reused-study")
+    _, records, rows, arrays = load_study(reused)
+    by_id = {record["id"]: index for index, record in enumerate(records)}
+    for engine, identifier in received["subject_ids"].items():
+        index = by_id[identifier]
+        record = records[index]
+        frozen_origin = received["records"][engine]["origin"]
+        assert frozen_origin["metadata"]["provenance"]["source_metadata"] == {"final_history": "known_exposed"}
+        assert record["origin"] == {
+            **frozen_origin,
+            "bundle": str(package / received["manifest"]["subjects"][engine]["file"]),
+            "metadata": {**frozen_origin["metadata"], **received["predictions"][engine].metadata},
+        }
+        original_index = original_indices[subjects[engine]]
+        assert rows[index]["metrics"]["selection"] == original_rows[original_index]["metrics"]["selection"]
+        for field in ("prediction", "valid"):
+            np.testing.assert_array_equal(arrays[f"c{index}_selection_{field}"],
+                                          original_arrays[f"c{original_index}_selection_{field}"])
+    repeated = compare_equations(reused, run_dir=tmp_path / "reused-comparison", by_method=True)
+    after = read_json(repeated / "comparison.json")
+    assert set(after["display_ids"]) == set(received["subject_ids"].values())
+    assert len(after["pairs"]) == len(before["pairs"]) == 1
+    assert {(item["engine"], item["seed"]) for item in after["method_summaries"]} == {("mean", 42), ("linear", 42)}
+    assert not list(tmp_path.rglob("final_access.json"))
 
 
 def test_output_coordinate_overflow_is_rejected_without_an_absolute_floor():
@@ -354,14 +362,16 @@ def test_output_coordinate_overflow_is_rejected_without_an_absolute_floor():
 def test_requested_derivatives_and_pair_scope_preserve_every_candidate(tmp_path):
     cfg, _ = problem(tmp_path)
     sources = [{"manual": {"id": f"point{i}", "expression": f"x+{i}"}} for i in range(24)]
-    study = create_study(public_study_input({"problem": cfg, "sources": sources}), run_dir=tmp_path / "study")
+    study = create_study({"problem": cfg, "sources": sources}, run_dir=tmp_path / "study")
     _, _, _, arrays = load_study(study)
     assert not any("jacobian" in name for name in arrays)
-    comparison = compare_equations(study, run_dir=tmp_path / "bounded")
+    with pytest.raises(ValueError, match="point0@manual.*point23@manual"):
+        compare_equations(study, run_dir=tmp_path / "unspecified")
+    comparison = compare_equations(study, run_dir=tmp_path / "individual", pair_ids=[])
     saved = read_json(comparison / "comparison.json")
     assert len(saved["candidates"]) == 24
-    assert len(saved["pair_scope"]["ids"]) <= 4
-    assert "uncomputed" in saved["pair_scope"]["mode"]
+    assert saved["display_ids"] == saved["pair_scope"]["ids"] == saved["pairs"] == []
+    assert "individual reading" in saved["pair_scope"]["mode"]
     explicit = compare_equations(study, run_dir=tmp_path / "explicit", pair_ids=["point0@manual", "point23@manual"])
     explicit_result = read_json(explicit / "comparison.json")
     assert len(explicit_result["candidates"]) == 24 and len(explicit_result["pairs"]) == 1
@@ -372,7 +382,7 @@ def test_requested_derivatives_and_pair_scope_preserve_every_candidate(tmp_path)
     with pytest.raises(ValueError, match="unique IDs"):
         compare_equations(study, run_dir=tmp_path / "bad_pair", pair_ids=["missing"])
     requested = create_study(
-        public_study_input({"problem": cfg, "sources": sources[:2], "derivatives": True}), run_dir=tmp_path / "derivatives"
+        {"problem": cfg, "sources": sources[:2], "derivatives": True}, run_dir=tmp_path / "derivatives"
     )
     assert "c0_selection_jacobian" in load_study(requested)[3]
 
@@ -436,16 +446,16 @@ def test_engineering_tolerance_has_an_explicit_quantity_coordinate(tmp_path):
         for name, value in {"gain": 1.0, "offset": 0.0005}.items()
     }
     study = create_study(
-        public_study_input({
+        {
             "problem": cfg,
             "sources": [{"manual": {"id": "point", "expression": "gain*x+offset", "parameters": parameters}}],
             "engineering_tolerance": {"value": 1.0, "unit": "mm"},
-        }),
+        },
         run_dir=tmp_path / "study",
     )
     context, _, _, _ = load_study(study)
     assert context["engineering_tolerance"] == pytest.approx(0.001)
-    compared = compare_equations(study, run_dir=tmp_path / "comparison")
+    compared = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=[r["id"] for r in load_study(study)[1]])
     chosen = choose_hypothesis(
         compared,
         run_dir=tmp_path / "choice",

@@ -3,6 +3,78 @@
 import numpy as np
 
 
+def comparison_weights(risk, labels, n_rows):
+    """Weights for a pre-fixed subset, before any candidate validity is known."""
+    if risk.get("aggregation", "rows") == "rows":
+        return np.ones(n_rows)
+    labels = np.asarray(labels)
+    if labels.shape != (n_rows,):
+        raise ValueError("Equal-group risk requires aligned frozen group labels")
+    if not n_rows:
+        return np.empty(0)
+    _, inverse, counts = np.unique(labels, return_inverse=True, return_counts=True)
+    return 1.0 / counts[inverse]
+
+
+def comparison_risk_summary(risk, labels, n_rows, *, group_universe=None):
+    result = {**risk, "n_rows": int(n_rows), "subset_policy": "IDs fixed before candidate validity; groups rebalanced within each subset"}
+    if risk.get("aggregation", "rows") == "equal_groups":
+        values, counts = np.unique(np.asarray(labels), return_counts=True)
+        result.update(n_groups=len(values), groups=[{"group": str(v), "n_rows": int(n)}
+                                                   for v, n in zip(values, counts, strict=True)])
+        parent = set(str(v) for v in np.unique(labels if group_universe is None else group_universe))
+        result.update(parent_group_count=len(parent), missing_groups=sorted(parent - set(str(v) for v in values)))
+    return result
+
+
+def residual_summary(y, prediction, *, valid, weights=None, tolerance=None):
+    """Bias, absolute-error tails and declared exceedance on every target row."""
+    y, prediction, valid = np.asarray(y), np.asarray(prediction), np.asarray(valid, dtype=bool)
+    result = {"n_rows": int(len(y)), "n_valid": int(valid.sum()), "residual_definition": "observed minus predicted",
+              "bias": None, "absolute_error_quantiles": [], "quantile_method": "weighted inverse empirical CDF",
+              "tolerance": tolerance, "exceedance_fraction": None, "reason": None}
+    if tolerance is not None and (not np.isfinite(tolerance) or tolerance < 0):
+        raise ValueError("Residual tolerance must be finite nonnegative in the target working unit")
+    if (not len(y) or y.shape != prediction.shape or valid.shape != y.shape or not valid.all()
+            or not np.isfinite(y).all() or not np.isfinite(prediction).all()):
+        return {**result, "reason": "Incomplete/nonfinite coverage; no target rows removed"}
+    roots, mass = _weight_roots(weights, y.shape)
+    active = roots > 0
+    with np.errstate(over="ignore", invalid="ignore"):
+        residual = y[active] - prediction[active]
+    direct = np.isfinite(residual).all()
+    scale = (float(np.max(abs(residual))) if direct else
+             max(float(np.max(abs(y[active]))), float(np.max(abs(prediction[active]))))) or 1.0
+    error = residual / scale if direct else y[active] / scale - prediction[active] / scale
+    bias = _mean(error, roots[active], mass) * scale
+    result["bias"] = float(bias) if np.isfinite(bias) else None
+    absolute = abs(residual) if direct else abs(error)
+    order = np.argsort(absolute, kind="stable")
+    # Extended precision avoids underflow of small positive masses when possible;
+    # quantiles retain their explicit empirical, numerical meaning.
+    raw_weights = np.ones(len(y)) if weights is None else np.asarray(weights)
+    masses = raw_weights[active][order].astype(np.longdouble)
+    cdf = np.cumsum(masses / masses.max())
+    total = cdf[-1]
+    for probability in (.5, .9, .95, .99):
+        index = min(int(np.searchsorted(cdf, probability * total, side="left")), len(order) - 1)
+        with np.errstate(over="ignore", under="ignore"):
+            value = absolute[order[index]] if direct else absolute[order[index]] * scale
+        result["absolute_error_quantiles"].append({"probability": probability, "value": float(value) if np.isfinite(value) else None})
+    if tolerance is not None:
+        result["exceedance_fraction"] = _mean((absolute > (tolerance if direct else tolerance / scale)).astype(float), roots[active], mass)
+    if result["bias"] is None or any(q["value"] is None for q in result["absolute_error_quantiles"]):
+        result["reason"] = "Some summaries are outside float64; unavailable values are retained"
+    return result
+
+
+def score_prediction(y, prediction, *, valid, risk, labels=None, tolerance=None, group_universe=None):
+    weights = comparison_weights(risk, labels, len(y))
+    return {**prediction_metrics(y, prediction, valid=valid, weights=weights),
+            "risk": comparison_risk_summary(risk, labels, len(y), group_universe=group_universe),
+            "residual_summary": residual_summary(y, prediction, valid=valid, weights=weights, tolerance=tolerance)}
+
+
 def _weight_roots(weights, shape):
     weights = np.ones(shape) if weights is None else np.asarray(weights, dtype=float)
     if weights.shape != shape or not np.isfinite(weights).all() or (weights < 0).any() or not (weights > 0).any():
@@ -152,7 +224,9 @@ def _mark_pareto(rows):
 
     for row in rows:
         row["pareto"] = False
-    ranked = sorted((r for r in rows if r["eligible"]), key=lambda r: (r["rmse"], r["n_nodes"]))
+    ranked = sorted((r for r in rows if r["eligible"] and all(
+        r[key] is not None and np.isfinite(r[key]) for key in ("rmse", "n_nodes")
+    )), key=lambda r: (r["rmse"], r["n_nodes"]))
     previous_nodes = float("inf")
     for _, group in groupby(ranked, key=lambda r: r["rmse"]):
         group = list(group)

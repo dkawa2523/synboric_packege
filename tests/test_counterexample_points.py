@@ -1,5 +1,4 @@
 """Saved counterexample points keep working evidence and explicit source coordinates."""
-from problem_fixtures import public_study_input
 import csv
 import json
 from copy import deepcopy
@@ -92,13 +91,15 @@ def test_malformed_witness_shape_is_preserved_without_public_guess(synthetic_con
 
 
 def test_saved_pair_csv_and_replay_keep_units_without_predicting(synthetic_config, tmp_path, monkeypatch):
+    from ml_platform_symbolic.equation_evaluation.backends import interpretation
+
     voltage_schema(synthetic_config, tmp_path)
-    study = create_study(public_study_input({"prepared_run": str(tmp_path / "prepare/run.json"), "sources": [
+    study = create_study({"prepared_run": str(tmp_path / "prepare/run.json"), "sources": [
         {"manual": {"id": "log", "expression": "log(x/reference)", "parameters": {
             "reference": {"value": .001, "trainable": False, "unit": "V"}}}},
         {"manual": {"id": "abs_log", "expression": "log(abs(x)/reference)", "parameters": {
             "reference": {"value": .001, "trainable": False, "unit": "V"}}}},
-    ]}), run_dir=tmp_path / "study")
+    ]}, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=["log@manual", "abs_log@manual"])
     saved = read_json(comparison / "comparison.json")
     assert saved["pairs"][0]["counterexample_X"][0] < 0
@@ -108,10 +109,11 @@ def test_saved_pair_csv_and_replay_keep_units_without_predicting(synthetic_confi
         raise AssertionError("Witness presentation cannot evaluate or select again")
 
     monkeypatch.setattr("ml_platform_symbolic.hypotheses.evaluate_prediction", forbidden)
+    monkeypatch.setattr(interpretation, "evaluate_prediction", forbidden)
     monkeypatch.setattr("ml_platform_symbolic.expressions.evaluate", forbidden)
     monkeypatch.setattr("ml_platform_symbolic.selection.select_representatives", forbidden)
     output = export_outputs(comparison, output_dir=tmp_path / "output", figures=False, include_html=True)
-    with (output / "tables/pair_comparisons.csv").open(encoding="utf-8", newline="") as stream:
+    with (output / "tables/pair_metrics.csv").open(encoding="utf-8", newline="") as stream:
         row, = csv.DictReader(stream)
     assert json.loads(row["counterexample_X"]) == saved["pairs"][0]["counterexample_X"]
     point = json.loads(row["counterexample_inputs"])
@@ -119,6 +121,7 @@ def test_saved_pair_csv_and_replay_keep_units_without_predicting(synthetic_confi
     assert json.loads(row["counterexample_input_units"]) == {"x": "mV"}
     assert row["counterexample_coordinates"] == "working inputs"
     replay = export_outputs(output, output_dir=tmp_path / "replay", figures=False)
-    assert (replay / "tables/pair_comparisons.csv").read_bytes() == (output / "tables/pair_comparisons.csv").read_bytes()
-    assert "保存された反例点と座標・単位" in (output / "report.html").read_text(encoding="utf-8")
+    assert (replay / "tables/pair_metrics.csv").read_bytes() == (output / "tables/pair_metrics.csv").read_bytes()
+    html = (output / "report.html").read_text(encoding="utf-8")
+    assert "counterexample_inputs" in html and "counterexample_input_units" in html
     assert {name: digest(name) for name in protected} == protected

@@ -9,8 +9,23 @@ context; equations, fitted coefficients and candidate state remain independent.
 
 import hashlib
 import json
+from pathlib import Path
 
-from .data import read_json, write_json
+from .data import digest, read_json, write_json
+
+MAX_HYPOTHESIS_BYTES = 100_000_000
+
+
+def bundle_subject_id(path):
+    """Name the receiving Study subject without losing its saved source identity."""
+    path = Path(path)
+    return path.stem + "/" + digest(path)[:12] + "@bundle"
+
+
+def relation_subject_id(path, candidate_id):
+    """Name the selected frozen relation consistently at its receiving location."""
+    path = Path(path)
+    return path.stem + "/" + (candidate_id or digest(path)[:12])
 
 _CONTEXT_FIELDS = frozenset(
     {
@@ -30,6 +45,54 @@ _CONTEXT_FIELDS = frozenset(
 
 def _encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _checksum(value):
+    return hashlib.sha256(_encoded(value).encode("utf-8")).hexdigest()
+
+
+def record_state_digest(record, *, context_sha256=None):
+    """Bind independent state to context content, never to a local pool index.
+
+    This is byte identity, not mathematical equivalence or scientific identity.
+    In a pool the context digest is computed once and passed by its owner.
+    """
+    context = {key: value for key, value in record.items() if key in _CONTEXT_FIELDS}
+    private = {key: value for key, value in record.items() if key not in _CONTEXT_FIELDS}
+    return _checksum({"context_sha256": context_sha256 or _checksum(context), "record": private})
+
+
+def execution_record(record, *, evidence_digests=None):
+    """Keep the executable closure; reference unrelated search/run history.
+
+    This only removes named historical origin fields. All equation/member state,
+    guards, coefficient conditions, frozen coordinates and inherited bindings
+    remain in the record. The full origin stays in the report hypothesis pool.
+    """
+    from copy import deepcopy
+
+    result = deepcopy(record)
+    if record.get("kind") == "native_result" and record.get("native_output_id"):
+        from .profile_evidence import native_output_evidence
+
+        result["native_evidence"] = native_output_evidence(record)
+    origin = record.get("origin")
+    if not isinstance(origin, dict):
+        return result
+    historical = {"summary", "profile_evidence", "native_artifacts", "native_assets"}
+    retained = {key: value for key, value in origin.items() if key not in historical}
+    omitted = {}
+    evidence_digests = {} if evidence_digests is None else evidence_digests
+    for key in historical & origin.keys():
+        value = origin[key]
+        if id(value) not in evidence_digests:
+            evidence_digests[id(value)] = _checksum(value)
+        omitted[key] = evidence_digests[id(value)]
+    if omitted:
+        retained["omitted_run_evidence"] = {"sha256s": omitted,
+            "scope": "Historical search/run evidence remains in the source report; not required to execute this frozen subject"}
+    result["origin"] = retained
+    return result
 
 
 def _immutable(*args, **kwargs):
@@ -75,90 +138,124 @@ def share_contexts(records):
     return records
 
 
-def _check_records(records):
+def _check_records(records, *, unique):
     if not isinstance(records, list):
         raise ValueError("Hypothesis records must be a list")
     ids = set()
     for record in records:
         if not isinstance(record, dict) or not isinstance(record.get("id"), str) or not record["id"]:
             raise ValueError("Each hypothesis needs a nonempty string id")
-        if record["id"] in ids:
+        if unique and record["id"] in ids:
             raise ValueError("Duplicate hypothesis id")
         ids.add(record["id"])
 
 
-def write_hypotheses(path, records):
-    """Atomically write every record, factoring identical source context once.
+def pack_hypotheses(records):
+    """Represent every record, factoring identical source context once.
 
     Index by canonical JSON bytes, not Python equality (which conflates True,
     1 and 1.0). Check the bytes too, so a digest collision cannot merge context.
     No candidate is dropped or changed, including rejected/native-only output.
     """
-    _check_records(records)
-    contexts, entries, index = [], [], {}
+    _check_records(records, unique=False)
+    contexts, context_digests, entries, index, identities = [], [], [], {}, {}
     for record in records:
         context = {key: value for key, value in record.items() if key in _CONTEXT_FIELDS}
-        encoded = _encoded(context)
-        checksum = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-        matches = index.setdefault(checksum, [])
-        reference = next((i for i, prior in matches if prior == encoded), None)
+        # Contexts read from a pool share immutable objects. Reuse that exact
+        # context within this call; distinct objects still compare typed bytes.
+        identity = tuple((key, id(value)) for key, value in sorted(context.items()))
+        reference = identities.get(identity)
         if reference is None:
-            reference = len(contexts)
-            contexts.append(context)
-            matches.append((reference, encoded))
+            encoded = _encoded(context)
+            checksum = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+            matches = index.setdefault(checksum, [])
+            reference = next((i for i, prior in matches if prior == encoded), None)
+            if reference is None:
+                reference = len(contexts)
+                contexts.append(context)
+                context_digests.append(checksum)
+                matches.append((reference, encoded))
+            identities[identity] = reference
         entries.append(
             {
                 "context": reference,
                 "record": {key: value for key, value in record.items() if key not in _CONTEXT_FIELDS},
+                "sha256": record_state_digest(record, context_sha256=context_digests[reference]),
             }
         )
-    return write_json(
-        path,
-        {
-            "schema_version": 1,
-            "kind": "hypothesis_pool",
-            "contexts": contexts,
-            "records": entries,
-        },
-        indent=None,
-    )
+    return {"schema_version": 2, "kind": "hypothesis_pool", "contexts": contexts,
+            "context_sha256s": context_digests, "records": entries}
 
 
-def read_hypotheses(path):
+def unpack_hypotheses(payload, *, with_digests=False):
     """Read each immutable context once and keep candidate state separate.
 
     Copying a candidate copies its own equation and coefficients, while source
     ledgers and frozen schemas retain their identity. Storage remains data-only;
     no context registry, cache or separate lifecycle is needed.
     """
-    payload = read_json(path)
     if (
         not isinstance(payload, dict)
-        or set(payload) != {"schema_version", "kind", "contexts", "records"}
+        or set(payload) != {"schema_version", "kind", "contexts", "context_sha256s", "records"}
         or type(payload["schema_version"]) is not int
-        or payload["schema_version"] != 1
+        or payload["schema_version"] != 2
         or payload["kind"] != "hypothesis_pool"
         or not isinstance(payload["contexts"], list)
+        or not isinstance(payload["context_sha256s"], list)
         or not isinstance(payload["records"], list)
     ):
         raise ValueError("Unsupported hypothesis storage format")
     contexts = payload["contexts"]
     if any(not isinstance(context, dict) or set(context) - _CONTEXT_FIELDS for context in contexts):
         raise ValueError("Invalid shared hypothesis context")
+    context_digests = [_checksum(context) for context in contexts]
+    if context_digests != payload["context_sha256s"]:
+        raise ValueError("Shared hypothesis context checksum differs")
     memo = {}
     contexts = [_shared(context, memo) for context in contexts]
-    records, used = [], set()
+    records, digests, used = [], [], set()
     for entry in payload["records"]:
-        if not isinstance(entry, dict) or set(entry) != {"context", "record"}:
+        if not isinstance(entry, dict) or set(entry) != {"context", "record", "sha256"}:
             raise ValueError("Invalid hypothesis entry")
         reference, candidate = entry["context"], entry["record"]
         if type(reference) is not int or not 0 <= reference < len(contexts):
             raise ValueError("Invalid hypothesis context reference")
         if not isinstance(candidate, dict) or set(candidate) & _CONTEXT_FIELDS:
             raise ValueError("Candidate cannot override shared context")
-        records.append({**contexts[reference], **candidate})
+        record = {**contexts[reference], **candidate}
+        checksum = record_state_digest(record, context_sha256=context_digests[reference])
+        if entry["sha256"] != checksum:
+            raise ValueError("Independent hypothesis state checksum differs")
+        records.append(record)
+        digests.append(checksum)
         used.add(reference)
     if used != set(range(len(contexts))):
         raise ValueError("Unreferenced hypothesis context")
-    _check_records(records)
+    _check_records(records, unique=False)
+    return (records, digests) if with_digests else records
+
+
+def write_hypotheses(path, records, *, max_bytes=MAX_HYPOTHESIS_BYTES):
+    """Use the same data-only context representation at the atomic file boundary."""
+    _check_records(records, unique=True)
+    if type(max_bytes) is not int or not 0 < max_bytes <= MAX_HYPOTHESIS_BYTES:
+        raise ValueError(f"Hypothesis write budget must be within its {MAX_HYPOTHESIS_BYTES} byte reader limit")
+    return write_json(path, pack_hypotheses(records), indent=None, max_bytes=max_bytes)
+
+
+def read_hypotheses(path):
+    size = Path(path).stat().st_size
+    if size > MAX_HYPOTHESIS_BYTES:
+        raise ValueError(f"Hypothesis artifact {Path(path).name} has {size} bytes; reader limit is {MAX_HYPOTHESIS_BYTES} bytes")
+    records = unpack_hypotheses(read_json(path))
+    _check_records(records, unique=True)
+    for record in records:
+        if record.get("kind") == "native_result" and record.get("native_output_id"):
+            from .profile_evidence import native_output_evidence
+
+            native_output_evidence(record)
+        if record.get("kind") == "native_result" and record.get("formal_declaration") is not None:
+            from .formula import _validate_declaration
+
+            _validate_declaration(record["formal_declaration"])
     return records

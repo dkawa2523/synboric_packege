@@ -43,7 +43,7 @@ def prepare_admission(request, context, compiled):
         )
     coordinates = {**context.provenance, "variables": request.variables, "target": request.target}
     # Reuse the real source composition boundary before loading native weights.
-    _, variables = source_equation({"schema_version": 2, "ast": {"const": 0}, "parameters": {}}, coordinates)
+    _, variables = source_equation({"schema_version": 3, "ast": {"const": 0}, "parameters": {}}, coordinates)
     if len(variables) != 1 or variables[0]["column"] != value["column"]:
         raise NotImplementedError("Rational admission requires exactly one matching public source input column")
     return Admission(value, coordinates, context.deadline, variables[0].get("unit"))

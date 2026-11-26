@@ -53,8 +53,8 @@ def test_deep_structural_comparison_key_does_not_recursively_quote_strings():
         constant = {"const": float(index)}
         left = {"op": "add", "args": [left, constant]}
         right = {"op": "add", "args": [constant, right]}
-    a = canonical({"schema_version": 1, "ast": left, "parameters": {}})
-    b = canonical({"schema_version": 1, "ast": right, "parameters": {}})
+    a = canonical({"schema_version": 3, "ast": left, "parameters": {}})
+    b = canonical({"schema_version": 3, "ast": right, "parameters": {}})
     assert a == b
     assert len(json.dumps(a)) < 5000
 
@@ -118,7 +118,7 @@ def test_shared_execution_retains_parameters_holes_and_expanded_complexity():
 def test_explicit_ieee_parity_does_not_turn_invalid_real_rows_into_scientific_predictions():
     variables = [{**V[0], "domain": [-1.0, 1.0]}]
     eq = parse_expression("tanh(1/x0)", variables, trainable=False)
-    eq.update(schema_version=2, arithmetic="numpy_ieee")
+    eq.update(schema_version=3, arithmetic="numpy_ieee")
     X = np.array([[0.0], [-0.0], [0.5]])
     raw = evaluate_native(eq, X, variables)
     np.testing.assert_array_equal(raw, [1.0, -1.0, np.tanh(2.0)])
@@ -158,8 +158,8 @@ def test_numeric_angular_sum_is_order_independent_without_inventing_quantity_kin
 
 def test_atomic_completed_progress_is_bound_to_job_and_preserves_native_values(tmp_path, monkeypatch):
     from ml_platform_symbolic.data import read_json, write_json
-    from ml_platform_symbolic.engines.base import Candidate, DiscoveryResult
     from ml_platform_symbolic.engines import progress
+    from ml_platform_symbolic.engines.base import Candidate, DiscoveryResult
 
     job = write_json(tmp_path / "job.json", {"seed": 4})
     eq = parse_expression("x0+1", V, trainable=False)
@@ -218,7 +218,7 @@ def test_sparse_polynomial_keeps_zero_terms_and_shared_basis_without_faking_comp
         {"coefficient": {"const": 2.0}, "powers": [[0, 2]]},
         {"coefficient": {"const": 1.0}, "powers": []},
     ]
-    eq = {"schema_version": 2, "arithmetic": "numpy_ieee", "parameters": {}, "ast": polynomial_node(features, terms)}
+    eq = {"schema_version": 3, "arithmetic": "numpy_ieee", "parameters": {}, "ast": polynomial_node(features, terms)}
     stats = inspect_equation(eq, V)
     assert stats["n_stored_nodes"] < stats["n_nodes"]
     tree = expanded_equation(eq)
@@ -227,7 +227,10 @@ def test_sparse_polynomial_keeps_zero_terms_and_shared_basis_without_faking_comp
     np.testing.assert_array_equal(evaluate(eq, X, V), evaluate(tree, X, V))
     assert len(eq["ast"]["poly"]) == 3 and eq["ast"]["poly"][0]["coefficient"]["const"] == 0
     strict = deepcopy(eq)
-    strict["schema_version"] = 1
     strict.pop("arithmetic")
-    with pytest.raises(ValueError, match="schema2"):
-        inspect_equation(strict, V)
+    strict_stats = inspect_equation(strict, V)
+    assert strict_stats["arithmetic"] == "strict_real"
+    assert strict_stats["n_nodes"] == stats["n_nodes"]
+    assert strict_stats["n_stored_nodes"] == stats["n_stored_nodes"]
+    np.testing.assert_array_equal(evaluate(strict, X, V), evaluate(tree, X, V))
+    assert strict["ast"]["poly"][0]["coefficient"]["const"] == 0

@@ -9,7 +9,7 @@ from ..expression_graph import polynomial_node
 from ..expressions import evaluate
 from ..metrics import prediction_metrics, weighted_rms
 from ..units import coherent_unit_label, unit_spec
-from .base import DiscoveryResult, checked_candidate, validate_options
+from .base import DiscoveryResult, checked_candidate, native_input_context, native_output, rejected_export, validate_options
 
 SUPPORTED_OPTIONS = {
     "max_degree",
@@ -75,7 +75,7 @@ def _equation(terms, coefficients, request):
     target_unit = unit_spec(request.target.get("unit"))
     for i, (term, value) in enumerate(zip(terms, coefficients, strict=True)):
         key = f"c{i}"
-        basis_unit, unit_errors = equation_unit({"schema_version": 1, "ast": term, "parameters": {}}, request.variables)
+        basis_unit, unit_errors = equation_unit({"schema_version": 3, "ast": term, "parameters": {}}, request.variables)
         coefficient_unit = None
         if target_unit is not None and basis_unit is not None and not unit_errors:
             coefficient_unit = coherent_unit_label(target_unit.product(basis_unit, -1))
@@ -94,7 +94,7 @@ def _equation(terms, coefficients, request):
             features.append(term)
             powers = [[len(features) - 1, 1]]
         pieces.append({"coefficient": {"param": key}, "powers": powers})
-    return {"schema_version": 2, "ast": polynomial_node(features, pieces), "parameters": params}
+    return {"schema_version": 3, "ast": polynomial_node(features, pieces), "parameters": params}
 
 
 def validate_request(request, context):
@@ -119,7 +119,7 @@ def discover(request, context):
     count, ridge = validate_request(request, context)
     terms, columns = [], []
     for term in _terms(request, name):
-        values = evaluate({"schema_version": 1, "ast": term, "parameters": {}}, request.X, request.variables)
+        values = evaluate({"schema_version": 3, "ast": term, "parameters": {}}, request.X, request.variables)
         if np.isfinite(values).all():
             terms.append(term)
             columns.append(values)
@@ -133,7 +133,7 @@ def discover(request, context):
     scale = np.where(np.isfinite(scale), scale, maximum)
     scale = np.where(scale == 0, 1.0, scale)
     normalized = design / scale
-    selected, candidates, rejected = [], [], []
+    selected, candidates, rejected, native_outputs = [], [], [], []
     for step in range(min(count, len(terms))):
         best = None
         for index in range(len(terms)):
@@ -168,24 +168,40 @@ def discover(request, context):
 
         def native(X, terms=chosen_terms, weights=weights):
             basis = np.column_stack(
-                [evaluate({"schema_version": 1, "ast": t, "parameters": {}}, X, request.variables) for t in terms]
+                [evaluate({"schema_version": 3, "ast": t, "parameters": {}}, X, request.variables) for t in terms]
             )
             return basis @ weights
 
         try:
-            candidates.append(checked_candidate(name, step, equation, request, native, native_ieee=False))
+            candidate = checked_candidate(name, step, equation, request, native, native_ieee=False)
+            candidates.append(candidate)
+            output = native_output(name, step, request, {"index": step, "basis": chosen_terms, "coefficients": weights.tolist()},
+                candidate=candidate, semantics={"basis": "Saved raw-basis baseline expression and fitted coefficients"})
         except (ValueError, TypeError, OverflowError) as exc:
             # One unresolvable export does not invalidate earlier native fits.
             # Preserve the actual fitted coordinates; never loosen fidelity.
-            rejected.append({"index": step, "reason": str(exc), "equation": equation})
+            output = native_output(name, step, request, {"index": step, "basis": chosen_terms, "coefficients": weights.tolist()},
+                error=exc, equation=equation, semantics={"basis": "Saved raw-basis baseline expression and fitted coefficients"})
+            rejected.append(rejected_export(output, index=step))
+        native_outputs.append(output)
         if name == "mean":
             break
     return DiscoveryResult(
         candidates,
         "ok" if candidates else "failed",
         {
+            "role": {
+                "mean": "Trainでfitした定数を、入力による予測改善を測る基準にする",
+                "linear": "Trainでfitした一次式を、非線形な式の追加価値を測る基準にする",
+                "dictionary": "有限の記述子族からTrain誤差で項を追加する。指定した族の外は探索しない",
+            }[name],
+            "train_rows": len(request.X),
+            "input_rows": len(request.X),
             "native_candidates": len(candidates) + len(rejected),
             "rejected_exports": rejected,
+            "native_outputs": native_outputs,
+            "native_output_context": native_input_context(request, request.variables, request.target),
+            "native_probe_tables": getattr(request, "_native_probe_tables", {}),
             "dictionary_terms": len(terms),
             "train_selection_loss": "stable RMSE; equivalent ordering to squared error",
             "normalization": "L2 with no physical-unit floor; max magnitude if L2 is unrepresentable",

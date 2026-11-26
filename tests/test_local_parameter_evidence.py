@@ -17,7 +17,7 @@ def op(name, *args):
 def record(ast, **parameters):
     return {
         "kind": "explicit",
-        "equation": {"schema_version": 2, "ast": ast, "parameters": {
+        "equation": {"schema_version": 3, "ast": ast, "parameters": {
             name: {"value": value, "trainable": True, "unit": "1", "origin": "user-declared"}
             for name, value in parameters.items()
         }},
@@ -55,6 +55,26 @@ def test_insensitive_and_underdetermined_designs():
     assert evidence["rank"] == 1
     evidence = evaluate_declaration(source, np.ones((1, 1)))
     assert evidence["nullity"] == 1 and not evidence["full_column_rank"]
+
+
+def test_saved_jacobian_and_weak_directions_match_independent_scaled_design():
+    X = np.arange(1., 8.)[:, None]
+    source = record(op("add", op("mul", {"param": "a"}, {"var": "x"}), {"param": "b"}), a=2., b=3.)
+    evidence = evaluate_declaration(source, X)
+    expected = np.column_stack([2 * X[:, 0], np.full(len(X), 3.)]) / (17 * np.sqrt(len(X)))
+    np.testing.assert_allclose(evidence["jacobian"], expected, rtol=1e-7)
+    vectors = np.asarray(evidence["right_singular_vectors"])
+    np.testing.assert_allclose(vectors @ vectors.T, np.eye(2), atol=1e-14)
+    np.testing.assert_allclose(np.linalg.norm(expected @ vectors.T, axis=0),
+                               evidence["direction_singular_values"], rtol=1e-7)
+    # One observation, two coefficient coordinates: preserve the unobserved
+    # direction as well as the single nonzero singular direction.
+    evidence = evaluate_declaration(source, np.ones((1, 1)))
+    vectors = np.asarray(evidence["right_singular_vectors"])
+    assert vectors.shape == (2, 2)
+    np.testing.assert_allclose(vectors @ vectors.T, np.eye(2), atol=1e-14)
+    assert abs(np.dot(vectors[-1], [2., 3.])) < 1e-7
+    assert evidence["direction_singular_values"][-1] == 0
 
 
 def test_bound_probes_ties_and_fixed_parameters():

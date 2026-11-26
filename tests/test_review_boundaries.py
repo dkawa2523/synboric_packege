@@ -1,21 +1,20 @@
 """Regressions for observed export, status and failed-execution provenance defects."""
-from problem_fixtures import public_input, public_study_input
-
 import json
 import shutil
 import signal
 import subprocess
 import sys
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 from ml_platform_symbolic.config import _resolve_config as resolve_config
+from ml_platform_symbolic.config import resolve_config as resolve_public_config
 from ml_platform_symbolic.data import digest, prepare, read_json, write_json
 from ml_platform_symbolic.engines.base import DiscoveryRequest, checked_candidate
-
 from ml_platform_symbolic.engines.runner import _finalize_discovery, discovery_job, summarize_discoveries
 from ml_platform_symbolic.equation_comparison import compare_discoveries
 
@@ -41,7 +40,7 @@ def test_transport_facts_do_not_invent_native_execution(facts, expected):
 def test_nested_reciprocal_boundary_is_not_accepted_from_train_only_check():
     variables = [{"id": "x0", "column": "x", "unit": "1"}]
     equation = {
-        "schema_version": 1,
+        "schema_version": 3,
         "ast": {"op": "tanh", "args": [{"op": "div", "args": [{"const": 1}, {"var": "x0"}]}]},
         "parameters": {},
     }
@@ -53,8 +52,8 @@ def test_nested_reciprocal_boundary_is_not_accepted_from_train_only_check():
 
 
 @pytest.mark.parametrize("status", ["timeout", "ok"])
-def test_all_failed_and_successful_ineligible_have_distinct_saved_status(synthetic_config, tmp_path, status):
-    cfg = resolve_config(synthetic_config)
+def test_all_failed_and_successful_ineligible_have_distinct_saved_status(synthetic_problem, tmp_path, status):
+    cfg = resolve_public_config(synthetic_problem)
     cfg["search"]["allow_partial_engines"] = True
     cfg["constraints"]["allowed_variables"] = []
     root = tmp_path / "case"
@@ -69,7 +68,7 @@ def test_all_failed_and_successful_ineligible_have_distinct_saved_status(synthet
                 "candidate_id": "dictionary/42/0",
                 "engine": "dictionary",
                 "seed": 42,
-                "equation": {"schema_version": 1, "ast": {"var": "x0"}, "parameters": {}},
+                "equation": {"schema_version": 3, "ast": {"var": "x0"}, "parameters": {}},
                 "native_check": {"passed": True, "max_abs_error": 0},
             }
         )
@@ -100,19 +99,28 @@ def test_all_failed_and_successful_ineligible_have_distinct_saved_status(synthet
     from ml_platform_symbolic import compare_equations, create_study, export_outputs
 
     study = create_study(
-        public_study_input({"prepared_run": refs["run"], "sources": [{"discovery": str(directory / "engine_summary.json")}]}),
+        {"prepared_run": refs["run"], "sources": [{"discovery": str(directory / "engine_summary.json")}]},
         run_dir=root / "study",
     )
     comparison = compare_equations(study, run_dir=root / "comparison")
     output = export_outputs(comparison, output_dir=root / "output", figures=False)
-    reported = pd.read_csv(output / "tables/candidates.csv")
+    reported = pd.read_csv(output / "tables/subjects.csv")
     assert len(reported) == 1
     assert reported.loc[0, "run_status"] == status
     assert reported.loc[0, "run_wall_seconds"] == 7
     assert not reported.loc[0, "eligible"]
     if status == "timeout":
-        assert pd.isna(reported.loc[0, "rmse"])
+        scores = pd.read_csv(output / "tables/observation_summary.csv")
+        assert scores["rmse"].isna().all()
         assert reported.loc[0, "kind"] == "native_result"
+        [equation] = read_json(output / "metadata/equations.json")
+        retained = equation["native_result"]["retained_native_record"]
+        assert retained == read_json(directory / "engine_summary.json")
+        assert retained["status"] == "timeout" and retained["wall_seconds"] == 7
+        assert retained["reason"] == "Hard wall limit"
+        assert equation["native_result"]["native_output_id"] is None
+        assert equation["native_result"]["prediction_status"] == "unavailable"
+        assert equation["equation"] is None
 
 
 @pytest.mark.parametrize(
@@ -167,7 +175,7 @@ def test_discovery_stop_uses_exit_and_local_oom_evidence(
     ("valid", "archive_exists", "wrong_job", "missing_job", "wrong_candidate", "wrong_image", "pending", "tampered", "empty", "unconfirmed", "cleanup_error")
 ] + [("valid", "storage_capacity"), ("unconfirmed", "storage_capacity"), ("stop_unconfirmed", "storage_capacity")])
 def test_container_recovery_verifies_frozen_attempt_before_publication(
-    synthetic_config, tmp_path, monkeypatch, snapshot, termination,
+    synthetic_problem, tmp_path, monkeypatch, snapshot, termination,
 ):
     from ml_platform_symbolic import compare_equations, create_study
     from ml_platform_symbolic.engines import runner
@@ -175,7 +183,7 @@ def test_container_recovery_verifies_frozen_attempt_before_publication(
     from ml_platform_symbolic.engines.progress import save_progress
     from ml_platform_symbolic.equation_evaluation import load_study
 
-    cfg = resolve_config(synthetic_config)
+    cfg = resolve_public_config(synthetic_problem)
     refs = prepare(cfg, tmp_path / "prepare")
     provenance = read_json(refs["run"])
     directory = tmp_path / "discover/dictionary/42"
@@ -188,7 +196,7 @@ def test_container_recovery_verifies_frozen_attempt_before_publication(
     expected = {key: job[key] for key in ("prepared_sha256", "split_seed", "public_units", "unit_coordinates", "input_geometry")}
     expected["runtime_image_id"] = "other" if snapshot == "wrong_image" else image
     candidate = Candidate("dictionary/42/completed", "dictionary", 11 if snapshot == "wrong_candidate" else 42,
-                          {"schema_version": 1, "ast": {"var": "x0"}, "parameters": {}}, {"passed": True})
+                          {"schema_version": 3, "ast": {"var": "x0"}, "parameters": {}}, {"passed": True})
     save_progress(path, DiscoveryResult([] if snapshot == "empty" else [candidate], "partial", {}), expected)
     published = directory / "completed_progress.json"
     if snapshot == "pending":
@@ -262,7 +270,7 @@ def test_container_recovery_verifies_frozen_attempt_before_publication(
     before = Path(result["summary"]).read_bytes()
     assert runner.recover_container_discovery(refs, "dictionary", 42, directory, failure) is None
     assert Path(result["summary"]).read_bytes() == before
-    study = create_study(public_study_input({"prepared_run": refs["run"], "sources": [{"discovery": result["summary"]}]}), run_dir=tmp_path / "study")
+    study = create_study({"prepared_run": refs["run"], "sources": [{"discovery": result["summary"]}]}, run_dir=tmp_path / "study")
     _, [record], rows, _ = load_study(study)
     assert record["candidate_id"] == candidate.candidate_id and rows[0]["metrics"]["selection"]["rmse"] is not None
     assert not (tmp_path / "final_access.json").exists()
@@ -379,7 +387,7 @@ def test_launcher_distinguishes_absent_container_from_unknown_cleanup(tmp_path, 
          "existing Selection IDs"),
     ],
 )
-def test_container_prepares_and_checks_study_before_discovery(synthetic_config, tmp_path, monkeypatch, plan, message):
+def test_container_prepares_and_checks_study_before_discovery(synthetic_problem, tmp_path, monkeypatch, plan, message):
     import sys
 
     from ml_platform_symbolic.equation_evaluation import api
@@ -387,7 +395,7 @@ def test_container_prepares_and_checks_study_before_discovery(synthetic_config, 
     from scripts import container_stage
 
     root = tmp_path / "calculation"
-    config = write_json(tmp_path / "config.json", public_input(synthetic_config))
+    config = write_json(tmp_path / "config.json", deepcopy(synthetic_problem))
     request = write_json(tmp_path / "plan.json", plan)
     monkeypatch.setattr(sys, "argv", ["container_stage", "prepare", "--run-dir", str(root),
                                      "--config", str(config), "--study-plan", str(request)])
@@ -405,12 +413,14 @@ def test_container_prepares_and_checks_study_before_discovery(synthetic_config, 
 
 
 def test_prepared_selection_comparison_exports_without_final(synthetic_config, tmp_path, monkeypatch):
+    import csv
+    import xml.etree.ElementTree as ET
+
     from ml_platform_symbolic.engines.runner import run_discovery
 
     cfg = resolve_config(synthetic_config)
     root = tmp_path / 'analysis'
     refs = prepare(cfg, root / 'prepare')
-    provenance = read_json(refs['run'])
     for engine in cfg['search']['engines']:
         for seed in cfg['search']['seeds']:
             run_discovery(refs, engine, seed, root / 'discover' / engine / str(seed))
@@ -433,21 +443,61 @@ def test_prepared_selection_comparison_exports_without_final(synthetic_config, t
     summary = read_json(root / 'comparison_summary.json')
     assert summary['final_accessed'] is False
     assert summary['adoption_performed'] is False
-    assert summary['representative_ids']
+    assert summary['display_ids']
     assert output == root / 'outputs'
     from ml_platform_symbolic.equation_evaluation import load_study
-    from ml_platform_symbolic.figure_output import build_plot_data
-    context, records, rows, _ = load_study(root / 'study')
+    context, records, rows, arrays = load_study(root / 'study')
     assert context['purpose'] == 'response_comparison'
     assert context['response_validation']['pairs'] == [['r36', 'r37']]
     assert [row['response_validation']['n_pairs'] for row in rows if row['eligible']]
-    table = pd.read_csv(output / 'tables' / 'candidates.csv')
-    assert len(table) == len(records) > len(summary['representative_ids'])
-    plot = build_plot_data(read_json(output / 'metadata' / 'report.json'))
-    accuracy = next(f for f in plot['figures'] if f['kind'] == 'selection_tradeoff')
-    assert len(accuracy['rows']) == len(records)
-    predictions = next(f for f in plot['figures'] if f['kind'] == 'observed_prediction')
-    assert {r['candidate_id'] for r in predictions['rows']} == set(summary['representative_ids'])
+    table = pd.read_csv(output / 'tables' / 'subjects.csv')
+    assert len(table) == len(records) > len(summary['display_ids'])
+    from ml_platform_symbolic.report_data import resolve_report_view
+    view = resolve_report_view(read_json(output / 'metadata' / 'report.json'))
+    assert view['display_ids'] == summary['display_ids']
+    groups = view['plots']['method_groups']
+    assert {key for group in groups for key in group['candidate_ids']} == {record['id'] for record in records}
+    predictions = {f['candidate_id']: f for f in view['plots']['figures']
+                   if f['kind'] == 'observed_prediction' and f.get('evaluation_quantity') == 'absolute_target_level'}
+    assert set(predictions) == {record['id'] for record in records}
+    observed = data.model_output(arrays['selection_y'], context)
+    for index, record in enumerate(records):
+        saved = predictions[record['id']]['rows']
+        assert [row['point_index'] for row in saved] == list(range(len(arrays['selection_ids'])))
+        assert [row['sample_id'] for row in saved] == arrays['selection_ids'].tolist()
+        predicted = data.model_output(arrays[f'c{index}_selection_prediction'], context)
+        valid = arrays[f'c{index}_selection_valid']
+        np.testing.assert_allclose(np.asarray([row['x'] for row in saved], dtype=float), observed, rtol=0, atol=0, equal_nan=True)
+        np.testing.assert_allclose(np.asarray([row['y'] for row in saved], dtype=float), predicted, rtol=0, atol=0, equal_nan=True)
+        assert [row['valid'] for row in saved] == valid.tolist()
+        assert [row['plotted'] for row in saved] == (valid & np.isfinite(observed) & np.isfinite(predicted)).tolist()
+    # Static figures choose representatives from that complete source. Their
+    # data-row references resolve against the actual companion CSV, for any glyph.
+    svg_files = [path for figure in predictions.values() for path in
+                 (output / 'figures' / 'methods').rglob(figure['id'] + '.svg')]
+    assert len(svg_files) == len(summary['display_ids'])
+    displayed = set()
+    for path in svg_files:
+        svg = ET.fromstring(path.read_text(encoding='utf-8'))
+        assert svg.attrib['data-kind'] == 'observed_prediction'
+        source_csv = (path.parent / svg.attrib['data-source-csv']).resolve()
+        assert source_csv.is_relative_to(output.resolve())
+        assert digest(source_csv) == svg.attrib['data-source-sha256']
+        with source_csv.open(encoding='utf-8', newline='') as stream:
+            source_rows = list(csv.DictReader(stream))
+        points = [element for element in svg.iter() if 'data-row' in element.attrib]
+        expected = {index for index, row in enumerate(source_rows)
+                    if row['candidate_id'] in summary['display_ids'] and row['plotted'].lower() == 'true'}
+        assert {int(point.attrib['data-row']) for point in points} == expected
+        assert len(points) == len(expected)
+        for point in points:
+            saved = source_rows[int(point.attrib['data-row'])]
+            assert saved['candidate_id'] in summary['display_ids']
+            assert float(point.attrib['data-x']) == float(saved['x'])
+            assert float(point.attrib['data-y']) == float(saved['y'])
+            displayed.add(saved['candidate_id'])
+    assert displayed == set(summary['display_ids'])
+    assert not any(name.startswith('final_') for name in arrays)
     assert list(output.rglob('*.png'))
     assert not list(root.rglob('final_metrics.json'))
     with pytest.raises(ValueError):
@@ -510,8 +560,16 @@ def test_container_comparison_keeps_failed_method(synthetic_config, tmp_path, mo
         assert not (root / 'outputs' / 'tables').exists()
         return
     output = compare_discoveries(refs, root)
-    rows = pd.read_csv(output / 'tables/candidates.csv')
+    rows = pd.read_csv(output / 'tables/subjects.csv')
     assert set(rows['run_status']) == {'failed'}
+    for equation in read_json(output / "metadata/equations.json"):
+        retained = equation["native_result"]["retained_native_record"]
+        assert retained["status"] == "failed" and retained["container_returncode"] == 125
+        assert retained["native_execution_status"] == "unknown"
+        assert retained["runtime_image_id"] == "sha256:native-fixture"
+        assert equation["native_result"]["native_output_id"] is None
+        assert equation["native_result"]["prediction_status"] == "unavailable"
+        assert equation["equation"] is None
     summary = read_json(root / 'comparison_summary.json')
     assert summary['discovery_complete'] is False
-    assert summary['representative_ids'] == []
+    assert summary['display_ids'] == []

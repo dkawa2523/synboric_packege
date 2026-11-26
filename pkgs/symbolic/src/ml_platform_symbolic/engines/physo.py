@@ -8,7 +8,7 @@ import numpy as np
 
 from ..data import write_json
 from ..units import require_canonical, unit_dimensions, unit_spec
-from .base import DiscoveryResult, checked_candidate, validate_options, native_input_indices
+from .base import ExportError, native_input_context, native_output, rejected_export, DiscoveryResult, checked_candidate, validate_options, native_input_indices
 from .torch_runtime import torch_dtype_scope, torch_thread_scope
 
 NATIVE_NAMES = {
@@ -114,6 +114,7 @@ def configure_horizon(options, source_max_nodes, config):
 
 def capabilities():
     return {
+        "role": '単位priorを使う式生成と係数fit・学習。単位整合は機構の正解とは別である。',
         "input_projection": True,
         "unit_search": {'defaults': {}, 'choices': {}, 'templates': True},
         "equation_template": True,
@@ -224,7 +225,7 @@ def _export(program, variables, parameter_units, fixed_constants=None):
     root = visit()
     if next(tokens, None) is not None:
         raise ValueError("Unexpected trailing PhySO tokens")
-    return {"schema_version": 1, "ast": root, "parameters": parameters}
+    return {"schema_version": 3, "ast": root, "parameters": parameters}
 
 
 def _has_reviewed_nested_arithmetic(program):
@@ -237,6 +238,34 @@ def _has_reviewed_nested_arithmetic(program):
                   if token.name in {"add", "sub", "mul", "div", *POWERS}}
     return all(token.var_type != 0 or (token.name in operations and token.function is operations[token.name])
                for token in program.tokens)
+
+
+def _formal_semantics(program):
+    from physo.physym.functions import OPS_UNPROTECTED
+    from physo.physym.program import DEFAULT_WRAPPER
+
+    operations = {token.name: token.function for token in OPS_UNPROTECTED}
+    if program.candidate_wrapper is not DEFAULT_WRAPPER or any(
+        token.var_type == 0 and operations.get(token.name) is not token.function for token in program.tokens
+    ):
+        return None
+    return {"basis": "pinned PhySO unprotected token identities and default Program wrapper",
+            "native_arithmetic": "Torch ordinary arithmetic; formal real interpretation is separate"}
+
+
+def _native_program(program, index, coefficients):
+    tokens = []
+    for token in program.tokens:
+        item = {"name": token.name, "var_type": int(token.var_type), "arity": int(token.arity)}
+        if token.var_type in {1, 20, 21}:
+            item["var_id"] = int(token.var_id)
+        if token.var_type == 3:
+            value = float(token.fixed_const)
+            item["fixed_const"] = value if np.isfinite(value) else str(value)
+        tokens.append(item)
+    return {"rank": index, "prefix": [token.name for token in program.tokens], "tokens": tokens,
+            "free_parameters": [[v if np.isfinite(v) else str(v) for v in row] for row in coefficients.tolist()],
+            "wrapper": "default" if _formal_semantics(program) is not None else "unreviewed"}
 
 
 def _array_key(values):
@@ -481,7 +510,8 @@ def _discover(request, context, validated):
             from ..response_search import response_feasible
 
             if not response_feasible(evaluate(equation, np.asarray(response["points"]), request.variables), response):
-                raise ValueError("PhySO saved reward candidate violates requested finite-point bounds")
+                raise ExportError("PhySO saved reward candidate violates requested finite-point bounds",
+                                  stage="portable_response_postcheck", equation=equation)
         def predict(X):
             return program(torch.tensor(X[:, feature_indices].T, dtype=torch.float64)).detach().cpu().numpy()
 
@@ -507,7 +537,15 @@ def _discover(request, context, validated):
         ladder = positive_programs(logger)
         _, front, _, _ = logger.get_pareto_front() if ladder else ([], [], [], [])
         programs = list(front) if scope == "pareto_front" else ladder
-        candidates, rejected, native_programs = [], [], []
+        candidates, rejected, native_programs, native_outputs = [], [], [], []
+        originals = [_native_program(program, index, program.free_consts.class_values.detach().cpu().numpy())
+                     for index, program in enumerate(programs)]
+        write_json(context.work_dir / "physo_native.json", {
+            "stage": "native_return_before_export", "programs": originals,
+            "input_context": native_input_context(request, template.formal if template else native_variables,
+                {**request.target, "unit": template.slot["unit"]} if template else request.target),
+            "fixed_constants": request.fixed_constants, "parameter_units": parameter_units,
+        })
         exports = {}
         for index, program in enumerate(programs):
             coefficients = program.free_consts.class_values.detach().cpu().numpy()
@@ -517,21 +555,23 @@ def _discover(request, context, validated):
                 try:
                     checked = check_export(program, index)
                 except (ValueError, TypeError) as exc:
-                    checked = str(exc)
+                    checked = exc
             if key is not None:
                 exports[key] = checked
-            if isinstance(checked, str):
-                rejected.append({"index": index, "reason": checked})
+            original = originals[index]
+            if isinstance(checked, Exception):
+                output = native_output("physo", index, request, original, error=checked,
+                                       semantics=_formal_semantics(program))
+                rejected.append(rejected_export(output, index=index))
             else:
                 # Keep cached evidence private and assign the current ladder/front rank.
                 candidate = deepcopy(checked) if key is not None else checked
                 candidate.candidate_id = f"physo/{request.seed}/{index}"
                 candidates.append(candidate)
-            native_programs.append({
-                "rank": index,
-                "prefix": [token.name for token in program.tokens],
-                "free_parameters": [[v if np.isfinite(v) else str(v) for v in row] for row in coefficients.tolist()],
-            })
+                output = native_output("physo", index, request, original, candidate=candidate,
+                                       semantics=_formal_semantics(program))
+            native_outputs.append(output)
+            native_programs.append(original)
         previous_exports = exports
         raw = write_json(
             context.work_dir / "physo_native.json",
@@ -598,6 +638,9 @@ def _discover(request, context, validated):
                     "scope": "actual logger rows/optimizer steps; reward counts can repeat expressions and do not prove convergence",
                 },
                 "rejected_exports": rejected,
+                "native_outputs": native_outputs,
+            "native_output_context": native_input_context(request, template.formal if template else native_variables, {**request.target, "unit": template.slot["unit"]} if template else request.target),
+                "native_probe_tables": getattr(request, "_native_probe_tables", {}),
                 "constraint_support": capabilities()["constraints"],
             },
             {"native_programs": str(raw)},

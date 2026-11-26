@@ -17,6 +17,7 @@ from .units import (
     public_unit,
     quantity_conversion,
     quantity_role,
+    unit_policy,
 )
 
 
@@ -121,8 +122,8 @@ def _affine_array(mapping, inputs, outputs):
     return matrix, offset
 
 
-def _check_chart(forward, shift, inverse, back, domain):
-    """Verify a chart on the exact affine set, retaining tolerance bands as dimensions."""
+def _exact_region_rows(domain):
+    """Only stated zero-tolerance equalities remove affine dimensions."""
     equations, targets = [], []
 
     def exact_rows(region):
@@ -137,6 +138,12 @@ def _check_chart(forward, shift, inverse, back, domain):
             targets.extend(rhs[exact])
 
     exact_rows(domain)
+    return equations, targets
+
+
+def _check_chart(forward, shift, inverse, back, domain):
+    """Verify a chart on the exact affine set, retaining tolerance bands as dimensions."""
+    equations, targets = _exact_region_rows(domain)
     n = forward.shape[1]
     if equations:
         E, rhs = np.asarray(equations), np.asarray(targets)
@@ -366,20 +373,149 @@ def freeze_input_geometry(config, source_variables):
     return geometry, variables
 
 
-def map_input_values(X, geometry, *, allow_invalid=False):
-    """Input is already in the source working unit; original membership comes first."""
+def measurement_projection(X, geometry):
+    """Project raw noisy source observations, preserving their applicability mask.
+
+    Projection does not turn an out-of-domain observation into a valid normal
+    prediction. Callers retain the original source values for the likelihood.
+    """
+    from .domains import region_mask, within_bounds
+
+    X = np.asarray(X, dtype=float)
+    if X.ndim != 2 or not np.isfinite(X).all():
+        raise ValueError("Measurement source coordinates must be a finite row matrix")
+    if geometry is None:
+        return X.copy(), np.ones(len(X), dtype=bool)
+    source = geometry["source_variables"]
+    if X.shape[1] != len(source):
+        raise ValueError("Measurement source coordinate shape differs")
+    valid = region_mask(X, geometry["domain"])
+    for i, variable in enumerate(source):
+        valid &= within_bounds(X[:, i], variable.get("domain"))
+    mapping = geometry.get("map")
+    result = X.copy()
+    if mapping is not None:
+        targets = mapping["target_columns"]
+        forward, shift = _affine_array(mapping["forward"], X.shape[1], len(targets))
+        inverse, back = _affine_array(mapping["inverse"], len(targets), X.shape[1])
+        with np.errstate(all="ignore"):
+            result = X @ forward.T + shift
+            recovered = result @ inverse.T + back
+        if len(targets) < X.shape[1]:
+            valid &= (recovered == X).all(axis=1)
+    if not np.isfinite(result).all():
+        raise ValueError("Measurement coordinate projection is not representable")
+    return result, valid
+
+
+def latent_affine_support(schema, measured_inputs, centers, *, bounds=None):
+    """Eliminate stated exact source equalities and non-stochastic site inputs.
+
+    The initial point is an affine projection only. Bounds, nonzero-tolerance
+    bands, inequalities, and all remaining physical conditions stay with the
+    likelihood solver and the ordinary Prediction/domain boundary.
+    """
+    source = input_variables(schema)
+    columns = [v["column"] for v in source]
+    centers = np.asarray(centers, dtype=float)
+    if centers.ndim != 2 or centers.shape[1] != len(source) or not np.isfinite(centers).all():
+        raise ValueError("Latent centers must be finite source-coordinate rows")
+    measured = [columns.index(c) if isinstance(c, str) and c in columns else c for c in measured_inputs]
+    if len(set(measured)) != len(measured) or any(type(i) is not int or not 0 <= i < len(source) for i in measured):
+        raise ValueError("Measured inputs must be distinct declared source columns/indices")
+    geometry = schema.get("input_geometry")
+    mapping = (geometry or {}).get("map")
+    if mapping is not None:
+        validate_input_geometry(geometry, schema["variables"])
+        basis, anchor = _affine_array(mapping["inverse"], len(schema["variables"]), len(source))
+    else:
+        basis, anchor = np.eye(len(source)), np.zeros(len(source))
+    equations, rhs = _exact_region_rows(geometry["domain"]) if geometry else ([], [])
+    targets = [np.full(len(centers), value) for value in rhs]
+    for i in set(range(len(source))) - set(measured):
+        row = np.zeros(len(source))
+        row[i] = 1.
+        equations.append(row)
+        targets.append(centers[:, i].copy())
+
+    def fixed_bounds(region):
+        if region.get("kind") == "intersection":
+            for child in region["regions"]:
+                fixed_bounds(child)
+        for i, bounds in enumerate(region.get("bounds", [])):
+            if bounds is not None and bounds[0] is not None and bounds[0] == bounds[1]:
+                row = np.zeros(len(source))
+                row[i] = 1.
+                equations.append(row)
+                targets.append(np.full(len(centers), bounds[0]))
+
+    if geometry:
+        fixed_bounds(geometry["domain"])
+    fixed_bounds({"bounds": [v.get("domain") for v in source]})
+    if bounds is not None:
+        from .domains import validate_bounds
+
+        if len(bounds) != len(source):
+            raise ValueError("Latent source bounds differ from the source columns")
+        for bound in bounds:
+            if bound is not None:
+                validate_bounds(bound)
+        fixed_bounds({"bounds": bounds})
+    origin = np.broadcast_to(anchor, centers.shape).copy()
+    rank = 0
+    if equations:
+        matrix = np.asarray(equations, dtype=float)
+        right = np.asarray(targets, dtype=float).T
+        with np.errstate(all="ignore"):
+            residual = right - origin @ matrix.T
+            reduced = matrix @ basis
+        scale = np.maximum(abs(reduced).max(axis=1, initial=0.), abs(matrix).max(axis=1, initial=0.))
+        zero = scale == 0
+        if np.any(residual[:, zero] != 0):
+            raise ValueError("Exact latent source equalities are inconsistent")
+        reduced, residual = reduced[~zero] / scale[~zero, None], residual[:, ~zero] / scale[~zero]
+        if not np.isfinite(reduced).all() or not np.isfinite(residual).all():
+            raise ValueError("Latent affine parameterization is not representable")
+        _, singular, vh = np.linalg.svd(reduced, full_matrices=True)
+        cutoff = np.finfo(float).eps * max(reduced.shape, default=0) * (singular[0] if len(singular) else 0.)
+        rank = int(np.count_nonzero(singular > cutoff))
+        particular = np.linalg.lstsq(reduced, residual.T, rcond=None)[0].T
+        error = particular @ reduced.T - residual
+        magnitude = abs(particular) @ abs(reduced).T + abs(residual)
+        if not np.all(abs(error) <= 128 * np.finfo(float).eps * magnitude):
+            raise ValueError("Exact latent source equalities cannot be satisfied for these site inputs")
+        origin += particular @ basis.T
+        basis = basis @ vh[rank:].T
+    initial = np.linalg.lstsq(basis, (centers - origin).T, rcond=None)[0].T if basis.shape[1] else np.empty((len(centers), 0))
+    if not np.isfinite(origin).all() or not np.isfinite(basis).all() or not np.isfinite(initial).all():
+        raise ValueError("Latent affine support is not representable")
+    return {"origin": origin, "basis": basis, "initial": initial, "source_columns": columns,
+            "eliminated_rank": rank, "coordinates": "source working quantities; chart inverse then exact equality/nullspace coordinates",
+            "initial_scope": "Least-squares projection onto exact affine support only; remaining physical feasibility is solver-checked"}
+
+
+def map_input_values(X, geometry, *, allow_invalid=False, check_domain=True):
+    """Map source working values, retaining finiteness and chart reversibility.
+
+    Noisy observed EIV coordinates may explicitly skip physical membership;
+    latent inputs and normal Prediction calls retain the default domain check.
+    """
     from .domains import region_mask, validate_input_domain, within_bounds
 
     X = np.asarray(X, dtype=float)
     if allow_invalid:
         valid = np.isfinite(X).all(axis=1)
-        if valid.any():
+        if check_domain and valid.any():
             valid[valid] = region_mask(X[valid], geometry["domain"])
-        for index, variable in enumerate(geometry["source_variables"]):
-            valid &= within_bounds(X[:, index], variable.get("domain"))
+        if check_domain:
+            for index, variable in enumerate(geometry["source_variables"]):
+                valid &= within_bounds(X[:, index], variable.get("domain"))
     else:
-        validate_input_domain(X, geometry["source_variables"])
-        if not region_mask(X, geometry["domain"]).all():
+        if not np.isfinite(X).all():
+            raise ValueError("Input coordinates must be finite")
+        if check_domain:
+            validate_input_domain(X, geometry["source_variables"])
+        if check_domain and not region_mask(X, geometry["domain"]).all():
             raise ValueError("Input is outside the declared original-coordinate domain")
     mapping = geometry.get("map")
     result = X
@@ -500,10 +636,53 @@ def intersect_input_geometry(source, requested):
     return result
 
 
+def check_source_coordinates(source, requested):
+    """A saved working expression cannot acquire a different numeric calibration.
+
+    Ordinary declared unit conversions may differ between observation tables.
+    Compare the residual affine calibration after removing that conversion,
+    not directory names, provenance fields or domain bounds. Source
+    applicability is intersected separately.
+    """
+    from fractions import Fraction
+
+    def coordinates(schema):
+        result = []
+        with unit_policy(schema):
+            for definition in [*input_variables(schema), schema["target"]]:
+                role = quantity_role(definition)
+                public = public_unit(schema, definition)
+                frozen = frozen_coordinate(schema, definition)
+                nominal_scale, nominal_offset = quantity_conversion(public, definition.get("unit"), role)
+                scale, offset = (frozen["scale"], frozen["offset"]) if frozen is not None else \
+                    (nominal_scale, nominal_offset)
+                calibration_scale = Fraction(float(scale)) / Fraction(float(nominal_scale))
+                calibration_offset = Fraction(float(offset)) - calibration_scale * Fraction(float(nominal_offset))
+                result.append((definition["column"], definition.get("unit"), role,
+                               calibration_scale, calibration_offset))
+        return result
+
+    if coordinates(source) != coordinates(requested):
+        raise ValueError(
+            "Frozen source numeric coordinate map differs from the requested Study; "
+            "explicit coordinate conversion is required before import"
+        )
+    original = (source.get("input_geometry") or {}).get("map")
+    current = (requested.get("input_geometry") or {}).get("map")
+    if original != current:
+        raise ValueError(
+            "Frozen source input chart differs from the requested Study; "
+            "explicit coordinate conversion is required before import"
+        )
+
+
 def resolve_prediction_schema(record, context):
     """Compose source restrictions once, before binding an executable subject."""
     from .domains import intersect_bounds, validate_bounds
 
+    frozen = record.get("applicable_schema", record.get("source_schema"))
+    if frozen is not None:
+        check_source_coordinates(frozen, context)
     source = record.get("applicable_schema", record)
     schema = {key: deepcopy(context[key]) for key in (
         "variables", "target", "unit_coordinates", "public_units", "feature_ranges",
@@ -616,13 +795,24 @@ def _source_expression_map(context, residual=False):
 
 
 def source_equation(equation, context, *, residual=False):
+    return _source_equation(equation, context, residual=residual, symbolic=False)
+
+
+def source_formula(equation, context, *, residual=False):
+    """The same frozen coordinate substitution for an unvalued declaration."""
+    return _source_equation(equation, context, residual=residual, symbolic=True)
+
+
+def _source_equation(equation, context, *, residual, symbolic):
     """Compose a saved working equation with frozen public coordinates.
 
     Coefficient identity/value/unit and arithmetic are retained. Returned source
     variables have no inferred domain. Unit-role validation remains separate.
     Template binding metadata applies to the working equation, not this derived AST.
     """
-    from .expressions import inspect_equation
+    from .expressions import inspect_equation, inspect_formula
+
+    inspect = inspect_formula if symbolic else inspect_equation
 
     substitutions, variables, scale, offset = _source_expression_map(context, residual)
     def replace(node):
@@ -635,18 +825,21 @@ def source_equation(equation, context, *, residual=False):
     working_variables = list(context["variables"])
     if residual:
         working_variables.append({**context["target"], "id": "target"})
-    inspect_equation(equation, working_variables)
+    inspect(equation, working_variables)
     ast = replace(equation["ast"])
     if not residual:
         if offset != 0:
             ast = {"op": "sub", "args": [ast, {"const": offset}]}
         if scale != 1:
             ast = {"op": "div", "args": [ast, {"const": scale}]}
-    result = {"schema_version": 2, "ast": ast, "parameters": deepcopy(equation["parameters"]),
+    result = {"schema_version": 3, "ast": ast, "parameters": deepcopy(equation["parameters"]),
               "arithmetic": equation.get("arithmetic", "strict_real")}
+    if equation.get("guards"):
+        result["guards"] = [{**deepcopy(guard), "expression": replace(guard["expression"])}
+                            for guard in equation["guards"]]
     if equation.get("definitions"):
         result["definitions"] = {name: replace(node) for name, node in equation["definitions"].items()}
-    inspect_equation(result, variables)
+    inspect(result, variables)
     return result, variables
 
 

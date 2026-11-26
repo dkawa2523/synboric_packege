@@ -18,15 +18,27 @@ def sha(path):
 
 def validate_wheel_payload(archive, source):
     """Require the complete runtime payload, not only the members a wheel happens to contain."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("symbolic_payload", source / "_version.py")
+    payload = importlib.util.module_from_spec(spec)
+    write_bytecode = sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        spec.loader.exec_module(payload)
+    finally:
+        sys.dont_write_bytecode = write_bytecode
+    runtime = payload.runtime_identity(source)
     expected = {
         "ml_platform_symbolic/" + path.relative_to(source).as_posix(): path
-        for path in source.rglob("*")
-        if path.is_file() and path.suffix in {".py", ".jl", ".html"}
+        for path in payload.runtime_files(source)
     }
     members = [
         name
         for name in archive.namelist()
-        if name.startswith("ml_platform_symbolic/") and name.endswith((".py", ".jl", ".html"))
+        if name.startswith("ml_platform_symbolic/") and (
+            name.endswith((".py", ".jl", ".html", ".js", ".mjs")) or name.startswith("ml_platform_symbolic/math_render/")
+        ) and not name.endswith("/")
     ]
     if len(members) != len(set(members)):
         raise ValueError("Candidate wheel contains duplicate runtime members")
@@ -36,6 +48,26 @@ def validate_wheel_payload(archive, source):
     for name, path in expected.items():
         if archive.read(name) != path.read_bytes():
             raise ValueError(f"Candidate wheel/source mismatch: {name}")
+    if payload.runtime_identity(source) != runtime:
+        raise ValueError("Source runtime changed during wheel validation")
+    return runtime
+
+
+def release_readme(manual):
+    """Copy the lean-runtime prerequisite and fixed wheelhouse instructions."""
+    heading = "\n## オフライン配布と権利\n"
+    offline = manual[manual.index(heading) + len(heading):].split("\n## ", 1)[0]
+    prerequisite = offline.lstrip("\n").split("\n\n", 1)[0]
+    heading = "\n### 固定wheelhouseでの導入\n"
+    wheelhouse = offline[offline.index(heading) + len(heading):].split("\n### ", 1)[0].strip()
+    return (
+        "# オフライン利用\n\n"
+        "通常のsource導入と権利の扱いは[ユーザーマニュアル]"
+        "(native-source/docs/user_manual.md#オフライン配布と権利)を参照してください。\n\n"
+        + prerequisite + "\n\n"
+        "## 固定wheelhouseでの導入\n\n"
+        + wheelhouse + "\n"
+    )
 
 
 def main():
@@ -52,7 +84,8 @@ def main():
         )
         if metadata["Name"] != "ml-platform-symbolic" or metadata["Version"] != release_version:
             raise ValueError("Candidate wheel does not match the source release version")
-        validate_wheel_payload(archive, project / "pkgs/symbolic/src/ml_platform_symbolic")
+        runtime = validate_wheel_payload(archive, project / "pkgs/symbolic/src/ml_platform_symbolic")
+        renderer_manifest = json.loads(archive.read("ml_platform_symbolic/math_render/vendor/manifest.json"))
     output = args.output.resolve()
     if not any(output.is_relative_to((project / name).resolve()) for name in ("build",)):
         raise ValueError("Build output must remain inside this project's build directory")
@@ -113,11 +146,22 @@ def main():
         json.dumps(
             {
                 "bundled": packages,
+                "renderer": {
+                    "assets": "ml_platform_symbolic/math_render/vendor/manifest.json in the symbolic wheel",
+                    "packages": [
+                        {**package, "license_file": "NOTICES/ml-platform-symbolic/ml_platform_symbolic/math_render/vendor/" + package["license_file"]}
+                        for package in renderer_manifest["packages"]
+                    ],
+                    "asset_files": renderer_manifest["files"],
+                    "runtime": "Node 24.18.0, external prerequisite for new HTML/SVG/PNG generation; not bundled",
+                    "viewing": "Completed self-contained reports need neither Node nor network",
+                },
                 "not_bundled": [
                     "native search libraries",
                     "Julia",
                     "GPU runtimes",
                     "checkpoints/indexes",
+                    "Node runtime (provided by the standard Docker profiles)",
                     "empirical datasets",
                 ],
             },
@@ -126,12 +170,8 @@ def main():
         encoding="utf-8",
     )
     setup = (project / "docs/user_manual.md").read_text(encoding="utf-8")
-    offline = setup[setup.index("## オフライン配布と権利"):]
     (output / "README.md").write_text(
-        "# オフライン利用\n\n"
-        "通常のsource導入は native-source/docs/user_manual.md を参照してください。\n"
-        "このdirectoryでは次の固定wheelhouse手順を使います。\n\n"
-        + offline[offline.index("固定wheelhouse"):],
+        release_readme(setup),
         encoding="utf-8",
     )
     shutil.copy2(project / "scripts/verify_internal_manifest.py", output / "verify_manifest.py")
@@ -152,6 +192,9 @@ CMD ["symbolic", "--help"]
     )
     native = output / "native-source"
     subprocess.run([sys.executable, str(project / "scripts/export_source.py"), "--output", str(native)], check=True)
+    source_manifest = json.loads((native / "SOURCE_MANIFEST.json").read_text(encoding="utf-8"))
+    if source_manifest["runtime"] != runtime:
+        raise ValueError("Exported source runtime differs from the validated wheel; source changed during assembly")
     (notices / "INTERNAL_RIGHTS_PENDING.md").write_text(
         "# Rights confirmation pending\n\nNo new license is granted by this file.\n"
         "Confirm permission for internal use, copying and handoff of this project and the paired core.\n"
@@ -173,8 +216,13 @@ CMD ["symbolic", "--help"]
         ),
         encoding="utf-8",
     )
+    with zipfile.ZipFile(wheels / args.wheel.name) as archive:
+        delivered_runtime = validate_wheel_payload(archive, native / "pkgs/symbolic/src/ml_platform_symbolic")
+    if delivered_runtime != runtime:
+        raise ValueError("Delivered wheel/source runtime differs from the validated input")
     manifest = {
         "version": release_version,
+        "runtime": delivered_runtime,
         "files": {p.relative_to(output).as_posix(): sha(p) for p in sorted(output.rglob("*")) if p.is_file()},
     }
     (output / "MANIFEST.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")

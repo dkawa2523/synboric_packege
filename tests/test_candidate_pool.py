@@ -1,14 +1,14 @@
 """Candidate allocation keeps full archives and never hides constraint-valid choices."""
 
 from copy import deepcopy
+from pathlib import Path
 
 import pytest
-from current_flow import prepare_discover, make_study
-from ml_platform_symbolic.equation_evaluation import load_study
-from pathlib import Path
+from current_flow import make_study, prepare_discover
 from ml_platform_symbolic.candidate_pool import allocate_candidates, structure_key
 from ml_platform_symbolic.config import _resolve_config as resolve_config
 from ml_platform_symbolic.data import read_json
+from ml_platform_symbolic.equation_evaluation import load_study
 from ml_platform_symbolic.expressions import parse_expression
 
 
@@ -34,8 +34,8 @@ def test_emitted_archive_allocation_is_explicit_and_diverse():
     assert records == original
 
 
-def test_pipeline_default_does_not_hide_candidates_behind_old_train_cap(synthetic_config, tmp_path):
-    cfg = deepcopy(synthetic_config)
+def test_pipeline_default_does_not_hide_candidates_behind_old_train_cap(synthetic_problem, tmp_path):
+    cfg = deepcopy(synthetic_problem)
     cfg["search"].update(engines=["dictionary"], max_export_candidates=1)
     refs, discoveries = prepare_discover(cfg, tmp_path / "all_candidates")
     discovery = discoveries[0]
@@ -63,12 +63,12 @@ def test_scaffold_does_not_erase_fixed_literals_or_parameter_ties():
     assert structure_key(candidate("a", "x0+1")["equation"]) != structure_key(candidate("b", "x0+2")["equation"])
 
 
-def test_candidate_cap_does_not_discard_every_constraint_valid_formula(synthetic_config, tmp_path):
-    cfg = deepcopy(synthetic_config)
+def test_candidate_cap_does_not_discard_every_constraint_valid_formula(synthetic_problem, tmp_path):
+    cfg = deepcopy(synthetic_problem)
     cfg["search"].update(
         max_export_candidates=1, candidate_pool_policy="pareto_diverse", engine_options={"dictionary": {"max_terms": 3}}
     )
-    cfg["constraints"]["max_nodes"] = 5
+    cfg['requirements']['max_nodes'] = 5
     # Better training fits use more terms and violate the already declared node
     # limit. A one-term candidate remains usable; allocation must not hide it.
     refs, discoveries = prepare_discover(cfg, tmp_path / "capped")

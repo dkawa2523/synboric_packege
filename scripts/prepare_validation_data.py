@@ -126,18 +126,12 @@ def prepare(name: str, root: Path, seed: int, offline: bool) -> dict:
         by_split[split].append(row)
     write_csv(folder / "table.csv", ["sample_id", "group_id", *spec["columns"]], table)
     write_csv(folder / "split.csv", ["sample_id", "partition"], split_rows)
-    train_mean = sum(row[-1] for row in by_split["train"]) / len(by_split["train"])
     baseline = {}
     for split, values in by_split.items():
         baseline[split] = {
             "n_rows": len(values),
             "n_groups": sum(v == split for v in membership.values()),
         }
-        # Final model metrics belong to finalization after model selection.
-        if split != "final":
-            baseline[split]["mean_predictor_rmse"] = math.sqrt(
-                sum((r[-1] - train_mean) ** 2 for r in values) / len(values)
-            )
     meta = {
         "dataset": name,
         "uci_id": spec["id"],

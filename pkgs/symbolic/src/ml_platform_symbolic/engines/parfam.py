@@ -14,7 +14,7 @@ from ..data import write_json
 from ..expression_graph import compact_equation, polynomial_node
 from ..expressions import inspect_equation
 from ..numerical_fidelity import compare_predictions, signal_scale
-from .base import DiscoveryResult, checked_candidate, native_input_indices, validate_options
+from .base import ExportError, native_input_context, native_output, rejected_export, _number_evidence, DiscoveryResult, checked_candidate, native_input_indices, validate_options
 from .parfam_budget import family_parameters as _model_parameters
 from .parfam_budget import started_family
 from .torch_runtime import thread_count, torch_dtype_scope, torch_thread_scope
@@ -23,9 +23,26 @@ from .torch_runtime import thread_count, torch_dtype_scope, torch_thread_scope
 def _check_native_batch(predict, X, scale):
     mixed = predict(X)
     isolated = np.concatenate([predict(X[i:i + 1]) for i in range(len(X))])
-    if not compare_predictions(mixed, isolated, scale=scale)["passed"]:
-        raise ValueError("Native ParFam predictions change when the same row is evaluated alone")
+    check = compare_predictions(mixed, isolated, scale=scale)
+    if not check["passed"]:
+        raise ExportError("Native ParFam predictions change when the same row is evaluated alone",
+                          stage="native_batch_consistency", details={"check": check,
+                          "mixed_batch": _number_evidence(mixed), "isolated_rows": _number_evidence(isolated),
+                          "meaning": "Observed same-row numerical disagreement; cause and real pointwise interpretation not established"})
     return mixed
+
+
+def _native_family(model, raw, name, parameters):
+    values = raw.detach().cpu().numpy() if hasattr(raw, "detach") else np.asarray(raw)
+    return {"variant": name,
+            "coefficients": [float(v) if np.isfinite(v) else str(float(v)) for v in values.reshape(-1)],
+            "model_parameters": _model_parameters(parameters),
+            "function_order": [getattr(f, "__name__", str(f)) for f in model.function_names],
+            "denominator_normalization": bool(model.normalize_denom),
+            "stabilize_denominator": bool(model.stabilize),
+            "monomials": {key: getattr(model, key) for key in (
+                "monomial_list_input_numerator", "monomial_list_input_denominator",
+                "monomial_list_output_numerator", "monomial_list_output_denominator")}}
 
 
 SUPPORTED_OPTIONS = {
@@ -49,6 +66,7 @@ SUPPORTED_OPTIONS = {
 
 def capabilities():
     return {
+        "role": '指定した多項式・有理式・関数族の連続最適化。指定族と訪問範囲が探索を限定する。',
         "input_projection": True,
         "supported_options": sorted(SUPPORTED_OPTIONS),
         "response_enforcement": {"default": "hard", "supported": ['hard'], "stage": "native family coefficient optimization and selection"},
@@ -107,6 +125,7 @@ def _export(model, values, variables, function_names, *, reduced=False):
                     native_value=float(coefficients[offset + index]),
                     normalization_group=f"denominator_{offset}",
                     normalization_norm=float(norm),
+                    normalization_target=1.0,
                 )
             powers = []
             for feature_index, exponent in enumerate(indices):
@@ -147,9 +166,12 @@ def _export(model, values, variables, function_names, *, reduced=False):
     else:
         root = numerator
     equation = compact_equation(
-        {"schema_version": 2, "ast": root, "parameters": parameters, "arithmetic": "numpy_ieee"}
+        {"schema_version": 3, "ast": root, "parameters": parameters, "arithmetic": "numpy_ieee"}
     )
     inspect_equation(equation, variables)
+    from ..parameters import validate_coefficient_values
+
+    validate_coefficient_values(equation)
     return equation
 
 
@@ -331,10 +353,10 @@ def _discover(request, context, validated):
                      "family_search": family_search(request.options, family),
                      "family_enumeration": "native families plus missing lower-degree topologies in Complete/Max; fixed No unchanged; original order and repetitions retained; not exhaustive formula enumeration",
                      "fit_status_scope": "Actual family-fit calls recorded at this saved point only. A finite result is not solver convergence or common admissibility; not_started means no fit start was recorded in this snapshot."}
-    family_exports = {}
+    family_exports, family_native_outputs = {}, {}
     snapshot_candidates = []
     snapshot_count = 0
-    saved_candidates = 0
+    saved_candidates = saved_native_outputs = 0
     snapshot_error = None
     snapshot_capped = False
     last_snapshot = -np.inf
@@ -351,7 +373,14 @@ def _discover(request, context, validated):
             try:
                 family_exports[index] = export_variant(index + 2, f"completed_family_{index}", item["model"], item["coefficients"])
             except (ValueError, TypeError) as exc:
-                family_exports[index] = str(exc)
+                family_exports[index] = exc
+            exported = family_exports[index]
+            original = _native_family(item["model"], item["coefficients"], f"completed_family_{index}", item["parameters"])
+            semantics = {"basis": "pinned ParFam ordinary Torch functions, original monomial order and coefficient normalization",
+                         "native_arithmetic": "Torch Float; formal rational/function composition is not pointwise native parity"}
+            family_native_outputs[index] = native_output("parfam", index + 2, request, original,
+                error=exported if isinstance(exported, Exception) else None,
+                candidate=None if isinstance(exported, Exception) else exported, semantics=semantics)
         return family_exports[index]
 
     def snapshot_candidate(candidate, name):
@@ -363,8 +392,8 @@ def _discover(request, context, validated):
         snapshot_candidates.append((candidate, name))
 
     def save_completed(*, flush=False):
-        nonlocal snapshot_count, saved_candidates, last_snapshot, snapshot_error, snapshot_capped, checkpoint_seconds
-        if (snapshot_capped or len(snapshot_candidates) == saved_candidates
+        nonlocal snapshot_count, saved_candidates, saved_native_outputs, last_snapshot, snapshot_error, snapshot_capped, checkpoint_seconds
+        if (snapshot_capped or (len(snapshot_candidates) == saved_candidates and len(family_native_outputs) == saved_native_outputs)
                 or (not flush and time.monotonic() - last_snapshot < 5.0)):
             return
         started = time.monotonic()
@@ -372,6 +401,9 @@ def _discover(request, context, validated):
             saved = context.checkpoint(DiscoveryResult(
                 [candidate for candidate, _ in snapshot_candidates], "partial",
                 {"native_fit_completed": False, "returned_scope": scope,
+                  "native_outputs": list(family_native_outputs.values()),
+                  "native_output_context": native_input_context(request, native_variables, request.target),
+                  "native_probe_tables": getattr(request, "_native_probe_tables", {}),
                  "source_complexity_budget": source_budget,
                  "native_completed_family_fits": len(family_fits),
                  "native_family_evaluations": sum(item["native_evaluations"] for item in family_fits),
@@ -390,6 +422,7 @@ def _discover(request, context, validated):
                 snapshot_error = "Completed progress exceeds data resource limit; prior snapshot retained"
             else:
                 snapshot_count += 1
+                saved_native_outputs = len(family_native_outputs)
                 saved_candidates = len(snapshot_candidates)
                 snapshot_error = None
         finally:
@@ -471,7 +504,7 @@ def _discover(request, context, validated):
             started = time.monotonic()
             index = len(family_fits) - 1
             candidate = export_family(index)
-            if not isinstance(candidate, str):
+            if not isinstance(candidate, Exception):
                 snapshot_candidate(candidate, f"completed_family_{index}")
             family_parity_seconds += time.monotonic() - started
             save_completed()
@@ -596,6 +629,10 @@ def _discover(request, context, validated):
         context.work_dir / "parfam_native.json",
         {
             "model_parameters": _model_parameters(winner_parameters),
+            "returned_states": [_native_family(native_model, raw, name,
+                family_fits[int(name.rsplit("_", 1)[1])]["parameters"]
+                if name.startswith("completed_family_") else winner_parameters)
+                for name, native_model, raw in variants],
             "coefficients": {
                 name: [
                     float(v) if np.isfinite(v) else str(float(v))
@@ -634,19 +671,27 @@ def _discover(request, context, validated):
             },
         },
     )
+    native_outputs = []
     for index, (name, native_model, raw) in enumerate(variants):
+        original = _native_family(native_model, raw, name,
+            family_fits[int(name.rsplit("_", 1)[1])]["parameters"] if name.startswith("completed_family_") else winner_parameters)
+        semantics = {"basis": "pinned ParFam ordinary Torch functions, original monomial order and coefficient normalization",
+                     "native_arithmetic": "Torch Float; formal rational/function composition is not pointwise native parity"}
         if name.startswith("completed_family_"):
             exported = export_family(index if fit_failure else index - 2)
-            if isinstance(exported, str):
-                rejected.append({"variant": name, "reason": exported})
-            else:
-                # The prior graceful failure route numbers only family variants.
-                candidates.append(replace(exported, candidate_id=f"parfam/{request.seed}/{index}") if fit_failure else exported)
-            continue
-        try:
-            candidates.append(export_variant(index, name, native_model, raw))
-        except (ValueError, TypeError) as exc:
-            rejected.append({"variant": name, "reason": str(exc)})
+        else:
+            try:
+                exported = export_variant(index, name, native_model, raw)
+            except (ValueError, TypeError) as exc:
+                exported = exc
+        if isinstance(exported, Exception):
+            output = native_output("parfam", index, request, original, error=exported, semantics=semantics)
+            rejected.append(rejected_export(output, variant=name))
+        else:
+            candidate = replace(exported, candidate_id=f"parfam/{request.seed}/{index}")
+            candidates.append(candidate)
+            output = native_output("parfam", index, request, original, candidate=candidate, semantics=semantics)
+        native_outputs.append(output)
     return DiscoveryResult(
         candidates,
         ("partial" if fit_failure else "ok") if candidates else "failed",
@@ -702,6 +747,9 @@ def _discover(request, context, validated):
             "native_input_variables": [v["id"] for v in native_variables],
             "native_input_columns": [v["column"] for v in native_variables],
             "rejected_exports": rejected,
+            "native_outputs": native_outputs,
+            "native_output_context": native_input_context(request, native_variables, request.target),
+            "native_probe_tables": getattr(request, "_native_probe_tables", {}),
             "constraint_support": capabilities()["constraints"],
             "response_search": {
                 "mode": ("native family search with explicitly constrained SLSQP coefficients" if response_active else "scaled_MSE_without_response_penalty") if objective else "not_requested",

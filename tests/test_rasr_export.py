@@ -26,7 +26,7 @@ def test_rasr_normalization_is_fixed_and_native_coefficients_are_free():
 @pytest.mark.parametrize("op", ["sin", "cos", "tanh", "sinh", "cosh"])
 def test_transcendental_numeric_semantics_and_dimension_requirement(op):
     variables = [{"id": "x0", "column": "x", "unit": "1"}]
-    equation = {"schema_version": 1, "ast": {"op": op, "args": [{"var": "x0"}]}, "parameters": {}}
+    equation = {"schema_version": 3, "ast": {"op": op, "args": [{"var": "x0"}]}, "parameters": {}}
     X = np.array([[-1.0], [0.0], [np.pi / 2]])
     np.testing.assert_array_equal(evaluate(equation, X, variables), getattr(np, op)(X[:, 0]))
     variables[0]["unit"] = "m"

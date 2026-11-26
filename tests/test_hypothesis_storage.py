@@ -1,4 +1,3 @@
-from problem_fixtures import public_study_input
 import json
 from copy import deepcopy
 
@@ -7,7 +6,12 @@ import pytest
 from ml_platform_symbolic.data import read_json, write_json
 from ml_platform_symbolic.equation_evaluation import create_study, load_study
 from ml_platform_symbolic.hypotheses import predict_working
-from ml_platform_symbolic.hypothesis_storage import read_hypotheses, write_hypotheses
+from ml_platform_symbolic.hypothesis_storage import (
+    pack_hypotheses,
+    read_hypotheses,
+    unpack_hypotheses,
+    write_hypotheses,
+)
 
 
 def test_shared_evidence_is_immutable_and_candidate_coefficients_are_independent(tmp_path):
@@ -72,6 +76,93 @@ def test_context_numeric_types_and_empty_pool(tmp_path):
     assert read_hypotheses(write_hypotheses(tmp_path / "empty.json", [])) == []
 
 
+def test_report_storage_keeps_all_rows_types_and_shared_owners():
+    from ml_platform_symbolic.report_data import REPORT_SCHEMA, pack_report_view, resolve_report_view
+
+    rows = [{"sample_id": str(i), "value": [True, 1, 1.0, -0.0, 0.0, None][i % 6],
+             "valid": i % 4 != 0, "condition": {"stage": "saved", "text": "condition" * 120}}
+            for i in range(1027)]
+    rows[0].pop("value")  # Missing field is not a recorded null.
+    source = {"profile_evidence": {"ledger": ["retained" * 200] * 10}}
+    records = [{"id": str(i), "equation": {"ast": {"const": float(i)}, "parameters": {}}} for i in range(2)]
+    cards = [{"id": str(i), "kind": "explicit", "record_index": i, "label": "S" + str(i), "source": deepcopy(source),
+              "parameters": [{"name": "a", "value": float(i)}],
+              "equation_output": {"equation": deepcopy(records[i]["equation"]),
+                                  "parameters": [{"name": "a", "value": float(i)}]}}
+             for i in range(2)]
+    model = {"candidate_id": "0", "parameters": cards[0]["equation_output"]["parameters"]}
+    view = {"schema_version": REPORT_SCHEMA, "subjects": cards, "requests": [], "hypotheses": pack_hypotheses(records),
+            "sections": [{"id": "saved", "tables": [{"id": "observations", "rows": rows}]}],
+            "plots": {"models": [model], "figures": [{"id": "all", "kind": "residual",
+                "source_table": "observations", "rows": rows, "models": [model]}]}}
+    before = deepcopy(view)
+    packed = pack_report_view(view)
+    assert view == before
+    assert len(packed["sources"]) == 1
+    assert packed["subjects"][0]["output_fields"]["parameters"] == "parameters"
+    assert packed["subjects"][0]["equation_output"]["equation_record_path"] == [0, "equation"]
+    assert "rows" not in packed["plots"]["figures"][0]
+    assert len(packed["sections"][0]["tables"][0]["row_storage"]["chunks"]) == 3
+    assert len(json.dumps(packed).encode()) < len(json.dumps(view).encode()) / 2
+    restored = resolve_report_view(json.loads(json.dumps(packed)))
+    assert restored == view
+    restored_rows = restored["sections"][0]["tables"][0]["rows"]
+    assert "value" not in restored_rows[0]
+    assert [type(restored_rows[i]["value"]) for i in (1, 2, 3, 4, 5, 6)] == [int, float, float, float, type(None), bool]
+    assert np.signbit(restored_rows[3]["value"]) and not np.signbit(restored_rows[4]["value"])
+    with pytest.raises(TypeError, match="immutable"):
+        restored_rows[1]["condition"]["stage"] = "another fit"
+    wrong_state = deepcopy(packed)
+    wrong_state["subjects"][0]["equation_output"]["equation_record_path"] = [1, "equation"]
+    with pytest.raises(ValueError, match="record reference"):
+        resolve_report_view(wrong_state)
+    packed["sections"][0]["tables"][0]["row_storage"]["chunks"][1]["offset"] = 0
+    with pytest.raises(ValueError, match="chunk"):
+        resolve_report_view(packed)
+
+
+def test_json_write_budget_is_atomic_and_counts_utf8(tmp_path):
+    path = write_json(tmp_path / "bounded.json", {"old": True})
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="exceeds 20 bytes while writing"):
+        write_json(path, {"text": "large" * 10}, max_bytes=20)
+    assert path.read_bytes() == before
+    assert not list(tmp_path.glob("*.pending"))
+
+
+def test_execution_artifact_writers_preserve_previous_files_on_reader_budget_failure(tmp_path, monkeypatch):
+    from ml_platform_symbolic import hypotheses
+    from ml_platform_symbolic.expressions import parse_expression
+
+    variables = [{"id": "x", "column": "x", "unit": "1"}]
+    equation = parse_expression("x", variables, trainable=False)
+    prediction = hypotheses.Prediction.bind({"id": "point", "kind": "explicit", "equation": equation},
+        {"variables": variables, "target": {"column": "y", "unit": "1"}})
+    point = hypotheses.save_prediction(tmp_path / "point.json", prediction)
+    before = point.read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(hypotheses, "MAX_PREDICTION_BYTES", 1024)
+        oversized = hypotheses.Prediction(prediction.record, {"description": "retained" * 1000})
+        with pytest.raises(ValueError, match="1024 bytes"):
+            hypotheses.save_prediction(point, oversized)
+    assert point.read_bytes() == before
+    assert hypotheses.load_prediction(point).equation == prediction.equation
+    assert not list(tmp_path.glob("*.pending"))
+
+
+def test_indexed_report_states_keep_original_ids_but_study_ids_stay_unique(tmp_path):
+    records = [{"id": "same/native/id", "origin": {"engine": "example"},
+                "equation": {"parameters": {"a": {"value": value}}}} for value in (1., 2.)]
+    payload = pack_hypotheses(records)
+    restored = unpack_hypotheses(payload)
+    assert restored == records and restored[0]["origin"] is restored[1]["origin"]
+    assert [item["equation"]["parameters"]["a"]["value"] for item in restored] == [1., 2.]
+    with pytest.raises(ValueError, match="Duplicate hypothesis id"):
+        write_hypotheses(tmp_path / "invalid-study.json", records)
+    with pytest.raises(ValueError, match="Duplicate hypothesis id"):
+        read_hypotheses(write_json(tmp_path / "report-is-not-study.json", payload))
+
+
 @pytest.mark.parametrize("corruption", ["missing", "negative", "boolean", "override", "extra", "unused", "duplicate"])
 def test_bad_references_fail_closed(tmp_path, corruption):
     path = write_hypotheses(tmp_path / "pool.json", [{"id": "one", "origin": {"engine": "test"}}])
@@ -116,9 +207,9 @@ def test_interrupted_write_preserves_previous_file_and_allows_retry(tmp_path, mo
     assert read_hypotheses(path) == new
 
 
-def test_checksum_binds_shared_hypothesis_context(tmp_path, synthetic_config):
+def test_checksum_binds_shared_hypothesis_context(tmp_path, synthetic_problem):
     study = create_study(
-        public_study_input({"problem": synthetic_config, "sources": [{"manual": {"id": "one", "expression": "x"}}]}),
+        {"problem": synthetic_problem, "sources": [{"manual": {"id": "one", "expression": "x"}}]},
         run_dir=tmp_path / "study",
     )
     payload = read_json(study / "hypotheses.json")
@@ -143,7 +234,7 @@ def test_saved_ast_origin_is_data_only_without_importing_discovery(tmp_path, mon
         "kind": "explicit",
         "origin": {"engine": engine, "seed": 7, "summary": {"method_kind": "external symbolic equation"}},
         "equation": {
-            "schema_version": 2,
+            "schema_version": 3,
             "ast": {"op": "mul", "args": [{"param": "a"}, {"var": "x0"}]},
             "parameters": {"a": {"value": 2.3, "trainable": True, "unit": "1"}},
         },

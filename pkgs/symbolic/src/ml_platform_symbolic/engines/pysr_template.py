@@ -142,7 +142,7 @@ def export_slot_tree(tree, arguments, operator_names, *, output_unit=None):
         canonical = inverse.get(name, name)
         return {"op": canonical, "args": children}
 
-    equation = {"schema_version": 1, "ast": visit(tree), "parameters": parameters}
+    equation = {"schema_version": 3, "ast": visit(tree), "parameters": parameters}
     inspect_equation(equation, [{"id": arg["name"]} for arg in arguments])
     return equation
 

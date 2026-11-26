@@ -34,6 +34,8 @@ def main():
         "export",
         "validate",
         "engines",
+        "formula", "bind-formula", "stability-prepare", "stability-fit", "stability-compare",
+        "measurement-plan", "interval-audit",
     }
     parser = argparse.ArgumentParser(description="Scientific equation hypotheses: evaluate, compare, choose explicitly")
     parser.add_argument("--version", action="version", version=f"%(prog)s {package_identity()['version']}")
@@ -55,18 +57,26 @@ def main():
                 item.add_argument("--decision")
                 item.add_argument("--audit", help="Finalized result or stored audit_support directory")
                 item.add_argument("--supplement", help="Additional comparison bound to the unchanged frozen pool")
-                item.add_argument("--show", action="append", help="Explicit display IDs; omit to use the saved representatives")
+                item.add_argument("--show", action="append", help="Initial equation detail IDs; method candidate sets and saved comparison stay fixed")
                 if name == "outputs":
-                    item.add_argument("--html", action="store_true", help="Also write the optional interactive HTML report")
-                    item.add_argument("--no-figures", action="store_true", help="Export equations/tables without plot files")
+                    item.add_argument("--no-html", action="store_true", help="Export without the default self-contained HTML")
+                    item.add_argument("--no-figures", action="store_true", help="Omit separate PNG/SVG files; keep the enabled HTML report and tables")
                     item.add_argument("--interval", help="Stored observation interval, never computed by output")
                     item.add_argument("--coverage", help="Stored matching interval coverage evidence")
             elif name not in {"validate", "engines"}:
                 item.add_argument("--run-dir", required=True)
             if name == "predict":
                 item.add_argument("--data", required=True)
-                item.add_argument("--units", help="JSON mapping of feature input units")
+                item.add_argument("--units", help="JSON file mapping feature names to their actual input units")
+                item.add_argument("--id-column", action="append", default=[],
+                                  help="Additional required literal-string identifier column; repeat for multiple IDs")
                 item.add_argument("--output-unit")
+                item.add_argument("--pairs", help="JSON list of explicit sample-ID pairs; calculate second-minus-first point predictions")
+                item.add_argument("--residual", action="store_true", help="Evaluate the declared relation residual, requiring observed target values")
+                item.add_argument("--target-unit", help="Actual observed target unit for relation residuals")
+                target = item.add_mutually_exclusive_group()
+                target.add_argument("--subject", help="Named result subject to evaluate; including it is not adoption")
+                target.add_argument("--interval", action="store_true", help="Use the result's explicitly packaged calibrated interval")
             if name == "discover":
                 item.add_argument("--engine", required=True)
                 item.add_argument("--seed", type=int, required=True)
@@ -75,12 +85,13 @@ def main():
             if name == "export":
                 item.add_argument("--decision")
                 item.add_argument("--audit")
-                item.add_argument("--prediction", help="Explicit saved SAME-subject zip/json; never a native binary")
+                item.add_argument("--subjects", help="JSON receiving aliases mapped to frozen subject IDs or stable labels")
+                item.add_argument("--no-figures", action="store_true", help="Keep HTML and full tables without separate figure files")
                 item.add_argument("--interval", help="Saved SAME-subject observation interval directory")
                 item.add_argument("--coverage", help="Stored matching interval coverage evidence")
             if name == "fit":
                 item.add_argument("--id", action="append", required=True)
-                item.add_argument("--estimator", choices=("least_squares", "linear_deming"), default="least_squares")
+                item.add_argument("--estimator", choices=("least_squares", "linear_deming", "eiv"), default="least_squares")
                 item.add_argument(
                     "--options", help="JSON estimator-specific mapping; observations/errors belong to the problem"
                 )
@@ -95,15 +106,25 @@ def main():
             if name == "assess-use":
                 item.add_argument("--interval", required=True)
             if name == "evaluate":
-                item.add_argument(
-                    "--method",
-                    required=True,
-                    help="Registered evaluator name; checked after explicit runtime initialization",
-                )
-                item.add_argument("--options", help="JSON method options; no executable code")
+                item.add_argument("--request", required=True, help="JSON question, quantities and conditions; no executable code")
+            if name == "bind-formula":
+                item.add_argument("--values", required=True, help="Explicit finite coefficient bindings JSON")
+            if name == "stability-prepare":
+                item.add_argument("--options", required=True, help="Explicit resampling/search plan JSON")
+            if name == "stability-fit":
+                item.add_argument("--id", required=True, help="Scheduled experiment run ID")
+            if name == "measurement-plan":
+                item.add_argument("--id", action="append", required=True, help="Selected measured candidate IDs")
+                item.add_argument("--reason", required=True)
+            if name == "interval-audit":
+                item.add_argument("--data", required=True)
+                item.add_argument("--options", help="JSON units and predeclared conditions; no recalibration")
             if name == "compare":
                 item.add_argument("--evaluation", action="append", default=[])
-                item.add_argument(
+                subjects = item.add_mutually_exclusive_group()
+                subjects.add_argument("--by-method", action="store_true", help="Compare every fixed method/seed representative")
+                subjects.add_argument("--individual-only", action="store_true", help="Read all individual subjects without computing pairs")
+                subjects.add_argument(
                     "--pair-id",
                     action="append",
                     help="Explicit pair-comparison subjects; all candidate evaluations remain",
@@ -149,49 +170,27 @@ def main():
                 raise SystemExit(2)
             return
         if args.command == "predict":
-            import pandas as pd
+            from .model import predict_csv
 
-            from .data import read_observations
-            from .equation_evaluation.api import new_directory
-            from .hypotheses import load_prediction
-            from .model import load_model
-            from .prediction_intervals import load_prediction_interval
-
-            frame = read_observations(args.data, identifiers=(), optional_identifiers=("sample_id",))
-            directory = new_directory(args.run_dir)
-            units = read_json(args.units) if args.units else None
-            if Path(args.input).is_dir():
-                if (Path(args.input) / "result_manifest.json").is_file():
-                    from .portable_results import load_result
-
-                    result = load_result(args.input)
-                    model = result["interval"] or result["prediction"]
-                    if model is None:
-                        raise ValueError(
-                            "Result package is readout/native-only; it contains no reusable target predictor"
-                        )
-                    has_interval = result["interval"] is not None
-                else:
-                    model = load_prediction_interval(args.input)
-                    has_interval = True
-                if has_interval:
-                    point, low, high = model.predict(frame, units=units, output_unit=args.output_unit)
-                    result_frame = pd.DataFrame({"prediction": point, "lower": low, "upper": high})
-                else:
-                    result_frame = pd.DataFrame(
-                        {"prediction": model.predict(frame, units=units, output_unit=args.output_unit)}
-                    )
-            else:
-                model = load_model(args.input) if Path(args.input).suffix == ".zip" else load_prediction(args.input)
-                result_frame = pd.DataFrame(
-                    {"prediction": model.predict(frame, units=units, output_unit=args.output_unit)}
-                )
-            if "sample_id" in frame:
-                result_frame.insert(0, "sample_id", frame.sample_id.to_numpy())
-            result_frame.to_csv(directory / "predictions.csv", index=False)
-            result = directory
+            result = predict_csv(args.input, args.data, run_dir=args.run_dir, subject=args.subject,
+                                 interval=args.interval, units=read_json(args.units) if args.units else None,
+                                 output_unit=args.output_unit, pairs=read_json(args.pairs) if args.pairs else None,
+                                 residual=args.residual, target_unit=args.target_unit, id_columns=args.id_column)
         elif args.command == "study":
             result = create_study(args.input, run_dir=args.run_dir)
+            from .equation_evaluation import load_study
+
+            context, records, rows, _ = load_study(result)
+            print(json.dumps({
+                "output": str(result),
+                "subjects": [{"id": record["id"], "kind": record["kind"], "formula": row.get("formula"),
+                              "eligible": row.get("eligible"), "reason": row.get("reason")}
+                             for record, row in zip(records, rows, strict=True)],
+                "coordinates": {"variables": context["variables"], "target": context["target"],
+                                "unit_coordinates": context.get("unit_coordinates")},
+                "next": f"symbolic compare {result} --individual-only --run-dir NEW_COMPARISON",
+            }, ensure_ascii=False, indent=2))
+            return
         elif args.command == "export":
             from .portable_results import export_result
 
@@ -200,10 +199,33 @@ def main():
                 run_dir=args.run_dir,
                 decision_dir=args.decision,
                 audit_dir=args.audit,
-                prediction=args.prediction,
+                subjects=read_json(args.subjects) if args.subjects else None,
                 prediction_interval=args.interval,
                 coverage=args.coverage,
+                figures=not args.no_figures,
             )
+        elif args.command == "formula":
+            from .formula import analyze_formula
+            result = analyze_formula(read_json(args.input), run_dir=args.run_dir)
+        elif args.command == "bind-formula":
+            from .formula import bind_formula
+            result = bind_formula(args.input, read_json(args.values), run_dir=args.run_dir)
+        elif args.command == "stability-prepare":
+            from .stability import prepare_stability
+            result = prepare_stability(args.input, read_json(args.options), run_dir=args.run_dir)
+        elif args.command == "stability-fit":
+            from .stability import run_stability_fit
+            result = run_stability_fit(args.input, args.id, run_dir=args.run_dir)
+        elif args.command == "stability-compare":
+            from .stability import compare_stability
+            result = compare_stability(args.input, run_dir=args.run_dir)
+        elif args.command == "measurement-plan":
+            from .measurement_design import save_measurement_plan
+            result = save_measurement_plan(args.input, args.id, reason=args.reason, run_dir=args.run_dir)
+        elif args.command == "interval-audit":
+            from .prediction_intervals import audit_prediction_interval
+            result = audit_prediction_interval(args.input, args.data, output=args.run_dir,
+                                              **(read_json(args.options) if args.options else {}))
         elif args.command == "fit":
             result = fit_hypotheses(
                 args.input,
@@ -214,11 +236,12 @@ def main():
             )
         elif args.command == "evaluate":
             result = evaluate_equations(
-                args.input, args.method, run_dir=args.run_dir, options=read_json(args.options) if args.options else None
+                args.input, read_json(args.request), run_dir=args.run_dir
             )
         elif args.command == "compare":
             result = compare_equations(
-                args.input, run_dir=args.run_dir, evaluations=args.evaluation, pair_ids=args.pair_id
+                args.input, run_dir=args.run_dir, evaluations=args.evaluation,
+                pair_ids=[] if args.individual_only else args.pair_id, by_method=args.by_method,
             )
         elif args.command == "choose":
             result = choose_hypothesis(
@@ -252,11 +275,11 @@ def main():
                 args.input,
                 output_dir=args.output,
                 figures=not args.no_figures,
-                include_html=args.html,
+                include_html=not args.no_html,
                 decision_dir=args.decision,
                 audit_dir=args.audit,
                 supplemental_comparison=args.supplement,
-                representative_ids=args.show,
+                show_ids=args.show,
                 prediction_interval=args.interval,
                 coverage=args.coverage,
             )
@@ -267,7 +290,7 @@ def main():
                 decision_dir=args.decision,
                 audit_dir=args.audit,
                 supplemental_comparison=args.supplement,
-                representative_ids=args.show,
+                show_ids=args.show,
             )
         elif args.command == "discover":
             result = run_discovery(args.input, args.engine, args.seed, Path(args.run_dir))

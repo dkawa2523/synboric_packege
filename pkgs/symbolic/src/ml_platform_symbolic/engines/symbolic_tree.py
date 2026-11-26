@@ -43,7 +43,7 @@ def export_symbolic(expression, values, variables):
             return {"op": unary[node.func], "args": [visit(node.args[0])]}
         raise ValueError(f"Unsupported native symbolic operator: {node.func}")
 
-    equation = {"schema_version": 1, "ast": visit(expression), "parameters": parameters}
+    equation = {"schema_version": 3, "ast": visit(expression), "parameters": parameters}
     equation = canonical_integer_powers(equation)
     inspect_equation(equation, variables)
     return lower_integer_powers(equation)

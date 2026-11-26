@@ -1,5 +1,5 @@
 """Native objective integration, not only string generation or post-selection."""
-
+from copy import deepcopy
 from types import SimpleNamespace
 
 import numpy as np
@@ -122,6 +122,15 @@ def test_pysr_native_fit_uses_response_objective_and_exports_same_prediction(tmp
     assert result.summary["response_search"]["search_response_constraints"]
     assert result.candidates
     assert all(candidate.native_check["passed"] for candidate in result.candidates)
+    returned = result.summary["native_outputs"]
+    assert len(returned) == result.summary["native_candidates"]
+    assert {output["candidate_id"] for output in returned if output["admission"]["status"] == "accepted"} == {
+        candidate.candidate_id for candidate in result.candidates}
+    assert all("capture_unavailable_reason" not in output["native"] for output in returned), [
+        (output["native"]["index"], output["native"].get("capture_unavailable_reason")) for output in returned]
+    assert all(("slots" if with_template else "tree") in output["native"] for output in returned)
+    assert result.summary["native_output_context"]["inputs"] == req.variables
+    assert [output["native"]["index"] for output in returned] == list(range(len(returned)))
     if with_template:
         assert not result.summary["rejected_exports"]
         assert result.summary["response_search"]["slot_max_nodes"] == {"f": 1}
@@ -494,7 +503,11 @@ def test_julia_hard_gate_vs_soft_and_explicit_interval_tolerance():
         req.limits.update(probes=[{"x": 0.0}], response_bounds=bounds)
         source, _ = native_response_objective(req)
         jl.seval(source["loss_function"])
-        value = jl.seval("constrained_loss(Node{Float64}(val=1.00000001),data,opts)")
+        value = jl.seval("""let
+            opts = Options(binary_operators=[+, *], unary_operators=[-])
+            data = Dataset(reshape([-1., 0., 1.], 1, :), [1., 0., -1.])
+            constrained_loss(Node{Float64}(val=1.00000001), data, opts)
+        end""")
         assert bool(np.isfinite(value)) == allowed
 
 
@@ -512,6 +525,10 @@ def test_nonfinite_native_hall_rows_are_recorded_without_losing_valid_candidate(
     class FakeNative:
         def __init__(self, **kwargs):
             pass
+
+        @property
+        def julia_state_(self):
+            raise RuntimeError("controlled read-only state capture failure")
 
         def fit(self, X, y, **kwargs):
             losses = [float("inf"), float("-inf"), float("nan")] + ([0.0] if include_valid else [])
@@ -546,10 +563,11 @@ def test_nonfinite_native_hall_rows_are_recorded_without_losing_valid_candidate(
     assert [r["loss_status"] for r in rows[:3]] == ["inf", "-inf", "nan"]
     assert all(r["loss"] is None for r in rows[:3])
     assert bool(seen) == include_valid
+    assert all("controlled read-only state capture failure" in output["native"]["capture_unavailable_reason"]
+               for output in result.summary["native_outputs"])
 
 
 def test_enforcement_has_one_complete_stored_authority():
-    from copy import deepcopy
 
     from ml_platform_symbolic.config import resolve_config
     from ml_platform_symbolic.problem import problem_config, problem_document, requirement_identity
@@ -687,7 +705,6 @@ def test_native_unit_loss_dispatch_rejects_or_penalizes_same_numeric_bad_dimensi
 
 
 def test_new_common_responses_freeze_one_enforcement_for_all_main_engines():
-    from copy import deepcopy
 
     from ml_platform_symbolic.config import resolve_config
     from ml_platform_symbolic.engines.registry import get_engine
@@ -719,13 +736,12 @@ def test_new_common_responses_freeze_one_enforcement_for_all_main_engines():
     assert resolve_config(cfg)["constraints"]["response_enforcement"] is None
 
 
-def test_public_response_default_reaches_prepared_pysr_objective(tmp_path, synthetic_config):
+def test_public_response_default_reaches_prepared_pysr_objective(tmp_path, synthetic_problem):
     from ml_platform_symbolic import prepare_problem
     from ml_platform_symbolic.data import read_json
     from ml_platform_symbolic.engines.runner import discovery_job, discovery_request
 
-    cfg = dict(synthetic_config)
-    cfg.pop("constraints")
+    cfg = dict(synthetic_problem)
     cfg["search"] = {"engines": ["pysr"], "seeds": [17]}
     cfg["requirements"] = {"required_responses": {"points": [{"x": 1.0}], "bounds": [0, None]}}
     refs = prepare_problem(cfg, run_dir=tmp_path / "prepared")

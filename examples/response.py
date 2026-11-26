@@ -2,7 +2,8 @@
 
 The supplied formulas are hypotheses, not blind discovery. Two have the same
 slope but wrong absolute levels; a constant has the wrong response. No Final is
-opened, and the detached result contains no deployment predictor.
+opened. The detached result includes explicitly named frozen candidates for
+inspection and reuse; none is adopted for absolute-level prediction.
 """
 
 import argparse
@@ -14,9 +15,9 @@ from ml_platform_symbolic import (
     choose_hypothesis,
     compare_equations,
     create_study,
-    export_outputs,
     export_result,
     finalize_hypothesis,
+    predict_csv,
 )
 
 
@@ -66,7 +67,8 @@ def run(directory):
         },
         run_dir=directory / "study",
     )
-    comparison = compare_equations(study, run_dir=directory / "comparison")
+    compared_ids = ["level_high@manual", "level_low@manual", "flat@manual"]
+    comparison = compare_equations(study, run_dir=directory / "comparison", pair_ids=compared_ids)
     choice = choose_hypothesis(
         comparison,
         run_dir=directory / "choice",
@@ -77,12 +79,20 @@ def run(directory):
     result = finalize_hypothesis(study, choice, run_dir=directory / "response-result")
     package = export_result(
         comparison,
-        run_dir=directory / "handoff",
+        run_dir=output / "result",
         decision_dir=choice,
-        representative_ids=["level_high@manual", "level_low@manual", "flat@manual"],
+        show_ids=compared_ids,
+        subjects={"high_level": "level_high@manual", "low_level": "level_low@manual", "flat": "flat@manual"},
     )
+    # A new-input calculation of the requested change, with no observed y and
+    # no transfer of the original response audit or absolute-level adoption.
+    new_input = output / "new-input.csv"
+    pd.DataFrame({"sample_id": ["before", "after"], "input": [1.5, 2.5]}).to_csv(new_input, index=False)
+    reused = predict_csv(package, new_input, subject="high_level", units={"input": "1"},
+                         pairs=[["before", "after"]], run_dir=output / "new-response")
     print(result.artifacts["response_result"])
-    print(export_outputs(package, output_dir=output))
+    print(package / "report.html")
+    print(reused / "predictions.csv")
 
 
 if __name__ == "__main__":

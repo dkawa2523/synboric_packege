@@ -1,4 +1,5 @@
 import csv
+import json
 from copy import deepcopy
 
 import numpy as np
@@ -21,26 +22,28 @@ from ml_platform_symbolic.execution_views import bind_view
 from ml_platform_symbolic.expressions import parse_expression
 from ml_platform_symbolic.hypotheses import Prediction, predict_working, save_prediction
 from ml_platform_symbolic.question_results import conditional_request, missing_precision, same_question
-from problem_fixtures import public_study_input
+from problem_fixtures import report_subject_evidence
 
 
 def test_quantity_identity_does_not_substitute_definition_confidence_or_noise():
     request = conditional_request(
-        {"expression": "plateau"},
+        "plateau",
         confidence_level=0.95,
         observation_model={"family": "iid_gaussian_known_sigma", "sigma": 0.01, "unit": "MPa"},
     )
     same_units = conditional_request(
-        {"expression": "plateau"},
+        "plateau",
         confidence_level=0.95,
         observation_model={"family": "iid_gaussian_known_sigma", "sigma": 10000.0, "unit": "Pa"},
     )
     assert request == same_units
+    request = {**request, "definition": {"expression": "plateau"}}
     question = dict(
         candidate_id="law",
         kind="conditional_interval",
         estimand="conditional_model",
         quantity="plateau",
+        question_id="plateau",
         unit="MPa",
         coordinate_role=None,
         status="established",
@@ -57,10 +60,10 @@ def test_quantity_identity_does_not_substitute_definition_confidence_or_noise():
     ]:
         other = deepcopy(question)
         other["request"] = conditional_request(
-            definition,
+            "plateau",
             confidence_level=confidence,
             observation_model={"family": "iid_gaussian_known_sigma", "sigma": sigma, "unit": "MPa"},
-        )
+        ) | {"definition": definition}
         assert not same_question(question, other)
         assert missing_precision([{"result": {"results": [{"id": "law", "questions": [other]}]}}], "law", required)
 
@@ -96,13 +99,13 @@ def test_quantile_roundoff_and_zero_mass_share_saved_execution(tmp_path):
     )
 
 
-def test_report_binds_actual_selected_id_and_stored_final_without_predicting(synthetic_config, tmp_path, monkeypatch):
-    synthetic_config = deepcopy(synthetic_config)
-    synthetic_config["data"]["units"]["y"] = "mm"
+def test_report_binds_actual_selected_id_and_stored_final_without_predicting(synthetic_problem, tmp_path, monkeypatch):
+    synthetic_problem = deepcopy(synthetic_problem)
+    synthetic_problem["data"]["units"]["y"] = "mm"
     study = create_study(
-        public_study_input(dict(
-            problem=synthetic_config,
-            engineering_tolerance=0.01,
+        dict(
+            problem=synthetic_problem,
+            engineering_tolerance={"value": 0.01, "unit": "m"},
             sources=[
                 {
                     "manual": dict(
@@ -116,16 +119,21 @@ def test_report_binds_actual_selected_id_and_stored_final_without_predicting(syn
                 },
                 {"manual": dict(id="bad", expression="0")},
             ],
-        )),
+        ),
         run_dir=tmp_path / "study",
     )
-    comparison = compare_equations(study, run_dir=tmp_path / "comparison")
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=[r["id"] for r in load_study(study)[1]])
     choice = choose_hypothesis(
         comparison, run_dir=tmp_path / "choice", candidate_id="good@manual", reason="Technical fixture only"
     )
     audit = audit_hypotheses(study, choice, run_dir=tmp_path / "audit")
     support = assess_audit_support(audit, choice, run_dir=tmp_path / "support")
     from ml_platform_symbolic import hypotheses
+    from ml_platform_symbolic.equation_evaluation.backends import interpretation
+
+    # Load the analysis owner before patching rendering boundaries; do not
+    # cache the temporary sentinel in another module through a lazy import.
+    assert interpretation.evaluate_prediction is hypotheses.evaluate_prediction
 
     monkeypatch.setattr(
         hypotheses, "evaluate_prediction", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("renderer must not predict"))
@@ -135,45 +143,38 @@ def test_report_binds_actual_selected_id_and_stored_final_without_predicting(syn
         output=tmp_path / "report.html",
         decision_dir=choice,
         audit_dir=support,
-        representative_ids=["bad@manual"],
+        show_ids=["bad@manual"],
     )
     from ml_platform_symbolic.report_data import build_report_view
 
-    view = build_report_view(comparison, decision_dir=choice, audit_dir=support, representative_ids=["bad@manual"])
+    view = build_report_view(comparison, decision_dir=choice, audit_dir=support, show_ids=["bad@manual"])
     assert "good@manual" in view["display_ids"]
     assert view["audit"]["rows"]["good@manual"]["prediction_support"]["established"] is True
-    chosen = next(c for c in view["candidates"] if c["id"] == "good@manual")
+    chosen = next(c for c in view["subjects"] if c["id"] == "good@manual")
+    chosen_evidence = report_subject_evidence(view, chosen["id"])
     np.testing.assert_allclose(view["audit"]["rows"][chosen["id"]]["target_metrics"]["rmse"], 0.2)
-    np.testing.assert_allclose(chosen["final"]["target_metrics"]["rmse"], 0.2)
-    np.testing.assert_allclose(chosen["selection"]["rmse"], 0.2)
-    np.testing.assert_allclose(chosen["final"]["prediction_support"]["observed_rmse"], 0.2)
-    np.testing.assert_allclose(chosen["final"]["prediction_support"]["criteria"]["rmse_max"], 10)
+    np.testing.assert_allclose(chosen_evidence["final"]["target_metrics"]["rmse"], 0.2)
+    np.testing.assert_allclose(chosen_evidence["selection"]["rmse"], 0.2)
+    np.testing.assert_allclose(chosen_evidence["final"]["prediction_support"]["observed_rmse"], 0.2)
+    np.testing.assert_allclose(chosen_evidence["final"]["prediction_support"]["criteria"]["rmse_max"], 10)
     assert view["audit"]["unit"] == "mm"
-    assert len(view["candidates"]) == 2 and report.exists()
+    assert len(view["subjects"]) == 2 and report.exists()
 
 
-def test_interpretation_keeps_representation_dependent_parts_separate_from_total(synthetic_config, tmp_path):
+def test_interpretation_keeps_representation_dependent_parts_separate_from_total(synthetic_problem, tmp_path):
     parameters = {name: dict(value=v, unit="1", trainable=True) for name, v in [("a", 2.0), ("b", 3.0)]}
     study = create_study(
-        public_study_input(dict(
-            problem=synthetic_config,
+        dict(
+            problem=synthetic_problem,
             sources=[
                 {"manual": dict(id="expanded", expression="a*x+b*x", parameters=parameters)},
                 {"manual": dict(id="factored", expression="(a+b)*x", parameters=parameters)},
                 {"manual": dict(id="poor", expression="0")},
             ],
-        )),
+        ),
         run_dir=tmp_path / "study",
     )
-    result = evaluate_equations(
-        study,
-        "interpretation",
-        run_dir=tmp_path / "analysis",
-        options={
-            "paths": [dict(id="x", at={"x": 1.0}, direction={"x": 1.0}, steps=[-0.1, 0, 0.1], path_unit="1")],
-            "max_wall_seconds": 30,
-        },
-    )
+    result = evaluate_equations(study, {'kind': 'interpretation', 'paths': [dict(id="x", at={"x": 1.0}, direction={"x": 1.0}, steps=[-0.1, 0, 0.1], path_unit="1")], 'max_wall_seconds': 30}, run_dir=tmp_path / "analysis")
     from ml_platform_symbolic.data import read_json
 
     data = read_json(result / "result.json")
@@ -198,38 +199,36 @@ def test_interpretation_keeps_representation_dependent_parts_separate_from_total
 
     from ml_platform_symbolic.report_data import build_report_view
 
-    supplement = compare_equations(study, run_dir=tmp_path / "supplement")
+    supplement = compare_equations(study, run_dir=tmp_path / "supplement", pair_ids=[r["id"] for r in load_study(study)[1]])
     view = build_report_view(comparison, supplemental_comparison=supplement)
-    assert all(c["interpretation"] is not None for c in view["candidates"])
-    assert all(c["interpretation"]["paths"][0]["reference_geometry"] == geometry for c in view["candidates"])
+    assert all(report_subject_evidence(view, c["id"])["interpretations"] for c in view["subjects"])
+    assert all(report_subject_evidence(view, c["id"])["interpretations"][0]["paths"][0]["reference_geometry"] == geometry for c in view["subjects"])
     assert len(view["analysis_comparisons"]) == 1
     assert len(view["pairs"]) == 3  # Supplemental stored pairs remain visible too.
 
 
-def test_nested_formula_conditions_survive_saved_comparison_and_text_export(synthetic_config, tmp_path):
-    frame = pd.read_csv(synthetic_config["data"]["local_path"])
+def test_nested_formula_conditions_survive_saved_comparison_and_text_export(synthetic_problem, tmp_path):
+    frame = pd.read_csv(synthetic_problem["data"]["local_path"])
     frame["x"] = np.arange(len(frame))
-    frame.to_csv(synthetic_config["data"]["local_path"], index=False)
-    synthetic_config["search"]["operators"] = ["add", "sub", "mul", "div", "log"]
+    frame.to_csv(synthetic_problem["data"]["local_path"], index=False)
+    synthetic_problem['requirements']['allowed_operators'] = ["add", "sub", "mul", "div", "log"]
     study = create_study(
-        public_study_input(dict(problem=synthetic_config, sources=[
+        dict(problem=synthetic_problem, sources=[
             {"manual": dict(
                 id="nested", expression="(1/(1/(x-40)) + log(x+100)) + 2/a",
                 parameters={"a": {"value": 2.0, "trainable": True, "bounds": [-5, 5], "unit": "1"}},
             )},
             {"manual": {"id": "other", "expression": "2*x"}},
-        ])),
+        ]),
         run_dir=tmp_path / "study",
     )
     selected = "nested@manual"
-    result = evaluate_equations(
-        study, "interpretation", run_dir=tmp_path / "analysis",
-        options={"ids": [selected], "conditions_only": True},
-    )
+    result = evaluate_equations(study, {'kind': 'interpretation', 'ids': [selected]}, run_dir=tmp_path / "analysis")
     data = read_json(result / "result.json")
     assert data["outcome"] == "ok", data["results"][0].get("reason")
     readout, = data["results"]
-    assert readout["id"] == selected and not readout["terms"] and not readout["paths"]
+    assert readout["id"] == selected and not readout["paths"] and "reference" not in readout
+    assert readout["structure"]
     conditions = {tuple(item["operator_path"]): item for item in readout["conditions"]}
     assert len(conditions) == 4
     inner, outer = conditions[(0, 0, 1)], conditions[(0, 0)]
@@ -241,16 +240,21 @@ def test_nested_formula_conditions_survive_saved_comparison_and_text_export(synt
     assert conditions[(0, 1)]["operator"] == "log" and conditions[(0, 1)]["relation"] == "open"
     assert conditions[(1,)]["dependency"] == "free coefficients"
     assert conditions[(1,)]["free_parameters"] == ["a"]
-    comparison = compare_equations(study, run_dir=tmp_path / "comparison", evaluations=[result])
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", evaluations=[result], pair_ids=[r["id"] for r in load_study(study)[1]])
     output = export_outputs(
-        comparison, output_dir=tmp_path / "output", figures=False, representative_ids=[selected],
+        comparison, output_dir=tmp_path / "output", figures=False, show_ids=[selected],
     )
     saved = read_json(output / "metadata/report.json")
-    assert saved["candidates"][0]["interpretations"][0]["conditions"] == readout["conditions"]
-    with (output / "tables/interpretation_conditions.csv").open(encoding="utf-8", newline="") as stream:
+    assert report_subject_evidence(saved, saved["subjects"][0]["id"])["interpretations"][0]["conditions"] == readout["conditions"]
+    with (output / "tables/domain_conditions.csv").open(encoding="utf-8", newline="") as stream:
         rows = list(csv.DictReader(stream))
-    assert len(rows) == 8 and {row["candidate_id"] for row in rows} == {selected}
-    assert "nearest boundary distance 0 at r40" in (output / "equations.txt").read_text(encoding="utf-8")
+    assert len(rows) == len(readout["conditions"]) and {row["subject_id"] for row in rows} == {selected}
+    stored_conditions = {tuple(json.loads(row["operator_path"])): row for row in rows}
+    for path, source in conditions.items():
+        assert json.loads(stored_conditions[path]["sample"]) == source["sample"]
+    assert json.loads(stored_conditions[(0, 0, 1)]["sample"])["selection"]["nearest_boundary"] == hole["nearest_boundary"]
+    text = (output / "metadata/domain_conditions.txt").read_text(encoding="utf-8")
+    assert "nearest_boundary" in text and "r40" in text
 
 
 def test_conditions_keep_open_closed_bounds_and_frozen_input_operand_without_target_offset():
@@ -300,27 +304,27 @@ def test_affine_temperature_guard_renders_its_input_origin_once():
     assert item["formula"] == "temperature_work" and item["unit"] == "K"
 
 
-def test_frozen_rational_interval_keeps_public_units_and_fixed_input_scope(synthetic_config, tmp_path):
-    frame = pd.read_csv(synthetic_config["data"]["local_path"])
+def test_frozen_rational_interval_keeps_public_units_and_fixed_input_scope(synthetic_problem, tmp_path):
+    frame = pd.read_csv(synthetic_problem["data"]["local_path"])
     frame["z"] = 1.5
-    frame.to_csv(synthetic_config["data"]["local_path"], index=False)
-    synthetic_config["data"].update(
+    frame.to_csv(synthetic_problem["data"]["local_path"], index=False)
+    synthetic_problem["data"].update(
         feature_columns=["x", "z"], units={"x": "cm", "z": "1", "y": "m"},
     )
-    synthetic_config["domain"] = {"kind": "box", "bounds": [[0, 4], [1, 2]]}
-    synthetic_config["search"]["operators"] = ["add", "sub", "mul", "div"]
-    study = create_study(public_study_input({
-        "problem": synthetic_config,
+    synthetic_problem["domain"] = {"kind": "box", "bounds": [[0, 4], [1, 2]]}
+    synthetic_problem['requirements']['allowed_operators'] = ["add", "sub", "mul", "div"]
+    study = create_study({
+        "problem": synthetic_problem,
         "sources": [
             {"manual": {"id": "safe", "expression": "x/(z+1)"}},
             {"manual": {"id": "hole", "expression": "x*(x-a*z)/(x-a*z)",
                         "parameters": {"a": {"value": 0.02, "unit": "m", "trainable": False}}}},
         ],
-    }), run_dir=tmp_path / "study")
-    options = {"conditions_only": True, "rational_interval": {
+    }, run_dir=tmp_path / "study")
+    options = {"rational_interval": {
         "column": "x", "unit": "cm", "interval": [1, 4], "at": {"z": 2}, "monotonicity": "nondecreasing",
     }}
-    evidence = evaluate_equations(study, "interpretation", run_dir=tmp_path / "evidence", options=options)
+    evidence = evaluate_equations(study, {'kind': 'interpretation', **options}, run_dir=tmp_path / "evidence")
     readout = read_json(evidence / "result.json")
     assert readout["outcome"] == "ok", [row.get("reason", row) for row in readout["results"]]
     safe, hole = [result["rational_interval"][0] for result in readout["results"]]
@@ -329,22 +333,22 @@ def test_frozen_rational_interval_keeps_public_units_and_fixed_input_scope(synth
     assert hole["status"] == "unsafe" and hole["witness"]["zero_set"]["kind"] == "endpoint"
     assert hole["witness"]["zero_set"]["endpoint"] == "upper"
     assert hole["monotonicity"]["status"] == "unavailable"
-    comparison = compare_equations(study, run_dir=tmp_path / "comparison", evaluations=[evidence])
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", evaluations=[evidence], pair_ids=[r["id"] for r in load_study(study)[1]])
     output = export_outputs(
-        comparison, output_dir=tmp_path / "output", figures=False, representative_ids=["safe@manual", "hole@manual"],
+        comparison, output_dir=tmp_path / "output", figures=False, show_ids=["safe@manual", "hole@manual"],
     )
     saved = read_json(output / "metadata/report.json")
-    assert saved["candidates"][1]["interpretations"][0]["rational_interval"] == [hole]
-    assert "divisor check unsafe" in (output / "equations.txt").read_text(encoding="utf-8")
-    with (output / "tables/rational_intervals.csv").open(encoding="utf-8", newline="") as stream:
+    assert report_subject_evidence(saved, saved["subjects"][1]["id"])["interpretations"][0]["rational_interval"] == [hole]
+    assert "unsafe" in (output / "metadata/domain_intervals.txt").read_text(encoding="utf-8")
+    with (output / "tables/domain_intervals.csv").open(encoding="utf-8", newline="") as stream:
         rows = list(csv.DictReader(stream))
     assert {row["status"] for row in rows} == {"safe", "unsafe"}
-    methods = {card["id"]: card["method"] for card in saved["candidates"]}
-    assert all(row["method"] == methods[row["candidate_id"]] for row in rows)
+    methods = {card["id"]: card["method"] for card in saved["subjects"]}
+    assert all(row["method"] == methods[row["subject_id"]] for row in rows)
     assert {row["proof_method"] for row in rows} == {safe["method"], hole["method"]}
 
     options["rational_interval"]["at"]["z"] = 3
-    out = evaluate_equations(study, "interpretation", run_dir=tmp_path / "outside", options=options)
+    out = evaluate_equations(study, {'kind': 'interpretation', **options}, run_dir=tmp_path / "outside")
     assert {item["rational_interval"][0]["status"] for item in read_json(out / "result.json")["results"]} == {"out_of_scope"}
 
 
@@ -373,11 +377,11 @@ def test_input_distance_separates_joint_design_marginal_range_and_constant_colum
     assert unresolved["status"] == "unavailable"
 
 
-def test_observation_distances_align_selection_and_both_audits(synthetic_config, tmp_path):
-    from ml_platform_symbolic import score_representatives
+def test_observation_distances_align_selection_and_both_audits(synthetic_problem, tmp_path):
+    from ml_platform_symbolic import audit_hypotheses, choose_hypothesis
     from ml_platform_symbolic.data import write_json
 
-    data = synthetic_config["data"]
+    data = synthetic_problem["data"]
     frame = pd.read_csv(data["local_path"])
     frame["x"] = frame["z"] = np.tile([0, 25, 50, 75, 100], 12)
     frame["w"] = 5
@@ -388,16 +392,16 @@ def test_observation_distances_align_selection_and_both_audits(synthetic_config,
         feature_columns=["x", "z", "w"], units={"x": "cm", "z": "cm", "w": "1", "y": "m"},
         domain={"x": [0, 100], "z": [0, 100]},
     )
-    synthetic_config["input_map"] = {
+    synthetic_problem["input_map"] = {
         "kind": "affine_chart", "source_units": {"x": "m", "z": "m", "w": "1"},
         "target_columns": ["u", "v", "w"], "target_units": {"u": "m", "v": "m", "w": "1"},
         "forward": {"matrix": [[1, 1, 0], [1, -1, 0], [0, 0, 1]], "offset": [0, 0, 0]},
         "inverse": {"matrix": [[.5, .5, 0], [.5, -.5, 0], [0, 0, 1]], "offset": [0, 0, 0]},
     }
-    study = create_study(public_study_input({
-        "problem": synthetic_config, "input_distance": True,
+    study = create_study({
+        "problem": synthetic_problem, "input_distance": True,
         "sources": [{"manual": {"id": column, "expression": column}} for column in ("u", "v")],
-    }), run_dir=tmp_path / "study")
+    }, run_dir=tmp_path / "study")
     context, _, _, arrays = load_study(study)
     evidence = context["selection_input_distance"]
     assert evidence["n_distinct_designs"] == 5 and evidence["n_reference_rows"] == 36
@@ -409,7 +413,9 @@ def test_observation_distances_align_selection_and_both_audits(synthetic_config,
     assert arrays["selection_input_distance_constant_feature_changed"][2] == 1
 
     ids = ["u@manual", "v@manual"]
-    comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True, pair_ids=ids)
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=ids)
+    decision = choose_hypothesis(comparison, run_dir=tmp_path / "choice", candidate_id=None,
+                                 audit_ids=ids, reason="Freeze both supplied hypotheses for input-distance audit")
     external_csv = tmp_path / "external.csv"
     pd.DataFrame({
         "sample_id": ["ex-enabled", "ex-disabled"], "group": ["new", "new"],
@@ -419,12 +425,12 @@ def test_observation_distances_align_selection_and_both_audits(synthetic_config,
         "table": external_csv.name, "source": "New test design", "units": {"x": "m", "z": "m", "w": "1", "y": "m"},
     })
     for partition, request, row_id in (("Final", None, "r48"), ("External", external_request, "ex-enabled")):
-        audit = score_representatives(
-            study, run_dir=tmp_path / partition, comparison_dir=comparison, external=request,
+        audit = audit_hypotheses(
+            study, decision, run_dir=tmp_path / partition, external=request,
         )
         output = export_outputs(comparison, output_dir=tmp_path / f"output-{partition}", figures=False,
-                                audit_dir=audit, representative_ids=ids)
-        with (output / "tables/input_distances.csv").open(encoding="utf-8", newline="") as stream:
+                                decision_dir=decision, audit_dir=audit, show_ids=ids)
+        with (output / "tables/input_reference_distance.csv").open(encoding="utf-8", newline="") as stream:
             rows = {(row["partition"], row["sample_id"]): row for row in csv.DictReader(stream)}
         assert float(rows[partition, row_id]["input_distance"]) == np.sqrt(.125)
         assert rows[partition, row_id]["group"]
@@ -432,7 +438,7 @@ def test_observation_distances_align_selection_and_both_audits(synthetic_config,
             excluded = rows[partition, "ex-disabled"]
             assert excluded["input_distance"] == "" and excluded["input_distance_status"] == "invalid_inputs"
             assert excluded["outside_train_marginal_range"] == ""
-        with (output / "tables/selection_pair_rows.csv").open(encoding="utf-8", newline="") as stream:
+        with (output / "tables/observation_pair_points.csv").open(encoding="utf-8", newline="") as stream:
             pair_rows = {row["sample_id"]: row for row in csv.DictReader(stream)}
         assert float(pair_rows["r37"]["input_distance"]) == float(rows["Selection", "r37"]["input_distance"])
         assert pair_rows["r37"]["outside_train_marginal_range"] == "False"
@@ -478,9 +484,9 @@ def test_whole_output_and_additive_parts_use_generic_coordinate_roles(synthetic_
     cfg["data"]["coordinate_roles"] = {"y": "value"}
     refs = prepare(resolve_config(cfg), tmp_path / "prepare")
     context = read_json(refs["run"])
-    X, _, _ = load_prepared(refs, context, "selection")
+    X, _, ids = load_prepared(refs, context, "selection")
     schema = {k: context[k] for k in ("variables", "target", "unit_coordinates")}
-    arrays = {"selection_X": X}
+    arrays = {"selection_X": X, "selection_ids": ids}
     terms = []
     for expression in ("15*x0-7", "(15*x0-7)*1"):
         equation = parse_expression(expression, context["variables"], trainable=False)
@@ -488,24 +494,29 @@ def test_whole_output_and_additive_parts_use_generic_coordinate_roles(synthetic_
         values, _, _ = _term_values(equation, record, context, arrays, schema, np.array([[1.0]]))
         terms.append(values)
     assert len(terms[0]) == 2 and len(terms[1]) == 1
-    assert terms[1][0]["reference_value"] == 5.0
-    assert sum(v["reference_value"] for v in terms[0]) != 5.0
-    assert "whole output coordinate" in terms[1][0]["unit"]
-    assert all("additive difference-scale" in v["unit"] for v in terms[0])
+    # Both syntactic decompositions retain working values; public offset is not
+    # assigned to every summand. The whole public prediction would be (8+7)/3=5.
+    assert terms[1][0]["reference_value"] == 8.0
+    assert sum(v["reference_value"] for v in terms[0]) == 8.0
+    assert all(v["coordinates"] == "working" for group in terms for v in group)
 
     restricted = Prediction.bind(
         dict(id="restricted", kind="explicit", equation=equation, target={**context["target"], "domain": [100, 200]}), schema,
     ).record
     values, _, _ = _term_values(equation, restricted, context, arrays, schema, np.array([[1.0]]))
-    assert values[0]["reference_value"] is None
-    assert values[0]["n_valid"] == 0  # Finite algebra alone cannot override the saved relation domain.
+    assert values[0]["reference_value"] == 8.0  # Operand diagnostics remain available.
+    assert values[0]["reference_valid"] is True
+    assert values[0]["n_valid"] == len(X)
+    assert values[0]["reference_whole_prediction_valid"] is False
+    assert values[0]["reference_comparison_valid"] is False
+    assert not any(values[0]["comparison_valid"])  # Finite operands do not override the saved relation domain.
 
 
-def test_interpretation_withholds_confirmed_failures_not_pending_parameter_audits(synthetic_config, tmp_path):
+def test_interpretation_withholds_confirmed_failures_not_pending_parameter_audits(synthetic_problem, tmp_path):
     from ml_platform_symbolic.equation_evaluation.backends.interpretation import run
 
     study = create_study(
-        public_study_input(dict(problem=synthetic_config, sources=[{"manual": {"id": "law", "expression": "2*x*x+1"}}])),
+        dict(problem=synthetic_problem, sources=[{"manual": {"id": "law", "expression": "2*x*x+1"}}]),
         run_dir=tmp_path / "study",
     )
     context, records, rows, arrays = load_study(study)
@@ -521,7 +532,8 @@ def test_interpretation_withholds_confirmed_failures_not_pending_parameter_audit
             candidate[0]["native_check"]["passed"] = False
         result = run(context, candidate, evidence, arrays, tmp_path, options)["results"][0]
         assert result["outcome"] == "unavailable"
-        assert not result["terms"] and not result["paths"] and not result["mathematics"]
+        assert not result["terms"] and not result["paths"]
+        assert result["structure"]  # Raw AST structure is descriptive, not valid response evidence.
         assert "prerequisite failure" in result["reason"]
     # Neither low predictive accuracy nor an unfinished coefficient audit alone
     # invalidates already-supported mathematical/response evidence.
@@ -529,5 +541,5 @@ def test_interpretation_withholds_confirmed_failures_not_pending_parameter_audit
     pending[0].update(eligible=False, reason="parameter provenance audit pending")
     result = run(context, records, pending, arrays, tmp_path, options)["results"][0]
     assert result["outcome"] == "ok" and result["paths"] == baseline["paths"]
-    assert "identifiability not established" in result["identifiability"]
+    assert "does not establish" in result["identifiability"]
     assert records == original

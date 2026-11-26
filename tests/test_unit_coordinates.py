@@ -1,6 +1,4 @@
 """Scientific coordinate regressions: values, domains, immutable coefficients and signal."""
-from problem_fixtures import public_study_input
-
 from copy import deepcopy
 from fractions import Fraction
 
@@ -8,11 +6,13 @@ import numpy as np
 import pandas as pd
 import pytest
 from ml_platform_symbolic.config import _resolve_config as resolve_config
+from ml_platform_symbolic.config import resolve_config as resolve_public_config
 from ml_platform_symbolic.constraints import check_constraints, dimensions, equation_unit
-from ml_platform_symbolic.data import load_partition, prepare, read_json
+from ml_platform_symbolic.data import digest, load_partition, prepare, read_json, write_json
 from ml_platform_symbolic.engines.base import DiscoveryRequest, checked_candidate
 from ml_platform_symbolic.expressions import evaluate, inspect_equation, parse_expression
-from ml_platform_symbolic.model import load_model, save_model
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
+from ml_platform_symbolic.implicit import ImplicitRelation
 from ml_platform_symbolic.parameters import with_parameters
 from ml_platform_symbolic.stage import run_task
 from ml_platform_symbolic.units import (
@@ -103,11 +103,12 @@ def test_unresolved_quantity_kind_stays_unknown_through_required_checks_and_relo
     unit_check = next(row for row in checks if row["name"] == "units")
     assert unit_check["required"] and unit_check["status"] == "unknown"
     schema = {"variables": variables, "target": target, "feature_ranges": [[-5, 5], [-5, 5]]}
-    restored = load_model(save_model(tmp_path / "mixed.zip", equation, schema, {}))
+    restored = load_prediction(save_prediction(tmp_path / "mixed.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, schema, {})))
     assert equation == before == restored.equation
     frame = pd.DataFrame(X, columns=[v["column"] for v in variables])
     np.testing.assert_array_equal(restored.predict(frame), expected)
     assert dimensions(restored.equation, restored.schema["variables"], restored.schema["target"])[0] == "unknown"
+    assert all(definition.get("coordinate_role") is None for definition in [*restored.schema["variables"], restored.schema["target"]])
 
 
 @pytest.mark.parametrize("text", ["sin(x0+x1)", "exp(x0+x1)", "(x0+x1)**0"])
@@ -130,13 +131,10 @@ def test_mixed_quantity_kind_is_ineligible_in_a_new_study(tmp_path):
     table, split = tmp_path / "observations.csv", tmp_path / "split.csv"
     frame.to_csv(table, index=False)
     frame[["sample_id"]].assign(partition=["train"] * 3 + ["selection"] * 3 + ["final"] * 3).to_csv(split, index=False)
-    config = resolve_config({"data": {"local_path": str(table), "feature_columns": ["angular_rate", "rate"],
-                                    "target_column": "y", "units": {"angular_rate": "rad/s", "rate": "1/s", "y": "1/s"}},
-                             "split": {"file": str(split)}, "search": {"engines": ["linear"]},
-                             "constraints": {"max_nodes": 20, "require_units": True}})
+    config = resolve_public_config({'data': {'local_path': str(table), 'feature_columns': ['angular_rate', 'rate'], 'target_column': 'y', 'units': {'angular_rate': 'rad/s', 'rate': '1/s', 'y': '1/s'}}, 'split': {'file': str(split)}, 'search': {'engines': ['linear']}, 'requirements': {'max_nodes': 20, 'require_units': True}})
     refs = prepare(config, tmp_path / "prepare")
-    study = create_study(public_study_input({"prepared_run": refs["run"],
-                          "sources": [{"manual": {"id": "mixed", "expression": "angular_rate+rate"}}]}),
+    study = create_study({"prepared_run": refs["run"],
+                          "sources": [{"manual": {"id": "mixed", "expression": "angular_rate+rate"}}]},
                          run_dir=tmp_path / "study")
     with open_study_evidence(study) as (_, _, rows, arrays):
         assert not rows[0]["requirements_eligible"]
@@ -149,7 +147,7 @@ def test_ties_require_identical_unit_coordinates_and_immutable_sources():
         "a": {"value": 2.0, "trainable": True, "bounds": [1, 3], "unit": "m"},
         "b": {"value": 2.0, "trainable": False, "bounds": [1, 2.5], "unit": "s", "tied_to": "a"},
     }
-    bad = {"schema_version": 1, "ast": {"param": "b"}, "parameters": p}
+    bad = {"schema_version": 3, "ast": {"param": "b"}, "parameters": p}
     with pytest.raises(ValueError, match="identical"):
         inspect_equation(bad, [])
     p["b"]["unit"] = "m"
@@ -237,8 +235,13 @@ def test_csv_units_freeze_before_split_and_roundtrip_prediction(synthetic_config
         trainable=False,
         parameters={"v": {"value": 2 / 86400, "trainable": False, "bounds": [2 / 86400, 2 / 86400], "unit": "m/s"}},
     )
-    path = save_model(tmp_path / "model.zip", equation, schema, {})
-    model = load_model(path)
+    path = save_prediction(tmp_path / "model.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, schema, {}))
+    saved_bytes = path.read_bytes()
+    assert "unit_coordinates" not in schema  # The writer owns the new frozen declaration.
+    model = load_prediction(path)
+    assert model.schema["unit_coordinates"]["columns"]["x"] == {
+        "source_unit": "day", "problem_unit": "s", "scale": 86400., "offset": 0., "coordinate_role": None,
+    }
     assert model.predict(pd.DataFrame({"x": [0.5]}))[0] == pytest.approx(1)
     assert model.predict(pd.DataFrame({"x": [43200]}), units={"x": "s"}, output_unit="cm")[0] == pytest.approx(100)
     with pytest.raises(ValueError, match="domain"):
@@ -246,7 +249,7 @@ def test_csv_units_freeze_before_split_and_roundtrip_prediction(synthetic_config
     with pytest.raises(ValueError, match="keys"):
         model.predict(pd.DataFrame({"x": [0.5]}), units={"xx": "day"})
     # CLI/stage honors explicitly supplied units, rather than ignoring day/s.
-    pd.DataFrame({"x": [43200]}).to_csv(tmp_path / "infer.csv", index=False)
+    pd.DataFrame({"x": [43200, 172800]}).to_csv(tmp_path / "infer.csv", index=False)
     result = run_task(
         {
             "task": "symbolic_infer",
@@ -255,7 +258,18 @@ def test_csv_units_freeze_before_split_and_roundtrip_prediction(synthetic_config
         },
         run_dir=tmp_path / "infer",
     )
-    assert pd.read_csv(result.tables["predictions"]).prediction.iloc[0] == pytest.approx(100)
+    predicted = pd.read_csv(result.tables["predictions"])
+    np.testing.assert_allclose(predicted.prediction, [100., np.nan], equal_nan=True)
+    assert predicted.valid.tolist() == [True, False]
+    assert predicted.invalid_reason.iloc[1] == "input_outside_frozen_domain_or_coordinate_mapping_unavailable"
+    inference = read_json(result.artifacts["prediction_info"])
+    assert inference["consumed_inputs"]["input_units"] == {"x": "s"}
+    assert inference["consumed_inputs"]["target_column"] is None
+    assert inference["output_unit"] == "cm" and inference["working_prediction_unit"] == "m"
+    assert pd.read_csv(result.tables["inputs"]).x.tolist() == [43200, 172800]
+    assert inference["schema"]["unit_coordinates"]["columns"]["x"] == model.schema["unit_coordinates"]["columns"]["x"]
+    assert path.read_bytes() == saved_bytes  # Reading/CSV output never repairs a stored artifact.
+    assert inference["input_artifact"]["sha256"] == digest(path)
 
 
 def test_affine_inputs_and_unit_key_typos(synthetic_config, tmp_path):
@@ -285,7 +299,7 @@ def test_physical_speed_uses_day_input_once_and_radians_are_converted(tmp_path):
         "public_units": {"time": "day", "distance": "m"},
         "feature_ranges": [[0, 1e6]],
     }
-    model = load_model(save_model(tmp_path / "speed.zip", equation, schema, {}))
+    model = load_prediction(save_prediction(tmp_path / "speed.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, schema, {})))
     assert model.predict(pd.DataFrame({"time": [1.0]}))[0] == 172800
     variables = [{"id": "x0", "column": "angle", "unit": "rad", "domain": [0, np.pi]}]
     equation = parse_expression("sin(x0)", variables, trainable=False)
@@ -295,12 +309,76 @@ def test_physical_speed_uses_day_input_once_and_radians_are_converted(tmp_path):
         "public_units": {"angle": "deg", "response": "1"},
         "feature_ranges": [[0, np.pi]],
     }
-    model = load_model(save_model(tmp_path / "sine.zip", equation, schema, {}))
+    model = load_prediction(save_prediction(tmp_path / "sine.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, schema, {})))
     assert model.predict(pd.DataFrame({"angle": [90.0]}))[0] == pytest.approx(1.0)
     assert model.predict(pd.DataFrame({"angle": [np.pi / 2]}), units={"angle": "rad"})[0] == pytest.approx(1.0)
     bad = parse_expression("x0", variables, trainable=False)
     with pytest.raises(ValueError, match="mismatch"):
-        save_model(tmp_path / "mislabeled.zip", bad, {**schema, "target": {"unit": "deg"}}, {})
+        save_prediction(tmp_path / "mislabeled.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": bad}, {**schema, "target": {"unit": "deg"}}, {}))
+
+
+@pytest.mark.parametrize("role,working,input_unit,output_unit,expected", [
+    ("value", "K", "degC", "degF", 94.1),
+    ("difference", "K", "degC", "degF", 62.1),
+    (None, "delta_K", "delta_degC", "degF", 62.1),
+])
+def test_raw_model_freezes_affine_input_and_output_units_before_csv_use(
+    tmp_path, role, working, input_unit, output_unit, expected,
+):
+    from copy import deepcopy
+
+    from ml_platform_symbolic import Prediction
+    from ml_platform_symbolic.execution_views import bind_view
+    from ml_platform_symbolic.hypotheses import load_prediction, save_prediction
+    from ml_platform_symbolic.model import predict_csv
+
+    quantity = {"unit": working, **({"coordinate_role": role} if role is not None else {})}
+    resolved_role = role if role is not None else "difference"
+    variables = [{"id": "x0", "column": "temperature", **quantity}]
+    schema = {"variables": variables, "target": {"column": "response", **quantity},
+              "public_units": {"temperature": input_unit, "response": output_unit}}
+    equation = parse_expression("x0+d", variables, trainable=False,
+        parameters={"d": {"value": 2., "trainable": False, "bounds": [2., 2.], "unit": "delta_K"}})
+    path = save_prediction(tmp_path / "temperature.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, schema, {}))
+    stored = path.read_bytes()
+    model = load_prediction(path)
+    frame = pd.DataFrame({"temperature": [32.5]})
+    # 32.5 C + 2 K = 94.1 F; a 32.5 C difference + 2 K = 62.1 F difference.
+    assert model.predict(frame)[0] == pytest.approx(expected)
+    assert "unit_coordinates" not in schema
+    assert model.schema["public_units"] == schema["public_units"]
+    assert model.schema["variables"][0]["coordinate_role"] == model.schema["target"]["coordinate_role"] == resolved_role
+    if role is None:
+        assert "coordinate_role" not in schema["variables"][0] and "coordinate_role" not in schema["target"]
+    columns = model.schema["unit_coordinates"]["columns"]
+    assert columns["temperature"]["coordinate_role"] == columns["response"]["coordinate_role"] == resolved_role
+    assert columns["temperature"]["offset"] == (273.15 if role == "value" else 0.)
+    assert columns["response"]["scale"] == pytest.approx(5 / 9)
+    assert (columns["response"]["offset"] != 0) is (role == "value")
+    frame.to_csv(tmp_path / "new.csv", index=False)
+    output = predict_csv(path, tmp_path / "new.csv", run_dir=tmp_path / "received")
+    values = pd.read_csv(output / "predictions.csv")
+    assert values.valid.tolist() == [True]
+    assert values.prediction.iloc[0] == pytest.approx(expected)
+    evidence = read_json(output / "prediction_info.json")
+    assert evidence["consumed_inputs"]["input_units"] == {"temperature": input_unit}
+    assert evidence["output_unit"] == output_unit and evidence["output_quantity_role"] == resolved_role
+    assert evidence["schema"]["unit_coordinates"]["columns"] == columns
+    assert path.read_bytes() == stored
+    bound = Prediction.bind({"id": "declared-temperature", "kind": "explicit", "equation": equation}, schema)
+    restored_bound = load_prediction(save_prediction(tmp_path / "bound-temperature.json", bound))
+    assert restored_bound.schema["unit_coordinates"]["columns"] == columns
+    assert restored_bound.predict(frame)[0] == pytest.approx(expected)
+    assert "unit_coordinates" not in schema
+    # Rebinding the subject cannot legitimize a missing frozen conversion.
+    original = read_json(path)
+    for column in ("temperature", "response"):
+        payload = deepcopy(original)
+        del payload["record"]["applicable_schema"]["unit_coordinates"]["columns"][column]
+        payload["record"] = bind_view(payload["record"])
+        damaged = write_json(tmp_path / ("missing-" + column + ".json"), payload)
+        with pytest.raises(ValueError, match="Saved source coordinate conversion is not frozen: " + column):
+            load_prediction(damaged)
 
 
 def test_ensemble_and_implicit_use_the_same_saved_coordinate_boundary(tmp_path):
@@ -346,17 +424,7 @@ def test_ensemble_and_implicit_use_the_same_saved_coordinate_boundary(tmp_path):
         0
     ] == pytest.approx(274.15)
     residual = parse_expression("target-x0", [*variables, {"id": "target", "unit": "K"}], trainable=False)
-    path = write_json(
-        tmp_path / "relation.json",
-        {
-            "schema_version": 2,
-            "complexity_coordinate": "source",
-            "kind": "implicit_relations",
-            "schema": schema,
-            "members": [{"candidate_id": "identity", "residual": residual, "predictor": first}],
-            "metadata": {"origin": "manual boundary example; not native search evidence"},
-        },
-    )
+    path = ImplicitRelation.bind({"id": "identity", "kind": "implicit", 'residual': residual, 'predictor': first}, schema, {"origin": "manual boundary example; not native search evidence"}).save(tmp_path / "relation.json")
     relation = load_relation(path)
     assert relation.residual(frame, [0.0])[0] == 0
     assert (
@@ -468,17 +536,12 @@ def test_nonthermal_affine_data_roles_freeze_for_portable_inference(synthetic_co
             "unit_coordinates": info["unit_coordinates"],
             "feature_ranges": info["feature_ranges"],
         }
-        path = save_model(
-            tmp_path / f"model_{role}.zip",
-            eq,
-            schema,
-            {"origin": "synthetic calibration boundary; no SR discovery claim"},
-        )
+        path = save_prediction(tmp_path / f"model_{role}.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": eq}, schema, {"origin": "synthetic calibration boundary; no SR discovery claim"}))
         models.append(path)
     monkeypatch.delitem(ATOMS, "sensor_x")
     monkeypatch.delitem(ATOMS, "sensor_y")
     for path in models:
-        model = load_model(path)
+        model = load_prediction(path)
         np.testing.assert_allclose(model.predict(pd.DataFrame({"x": [1.0, 2.0, 3.0]})), [2.0, 4.0, 6.0])
 
 
@@ -497,7 +560,7 @@ def test_unknown_or_invalid_units_are_not_inferred(label):
 
 def test_rational_root_dimensions_do_not_round_to_a_different_unit():
     variables = [{"id": "x0", "unit": "m"}]
-    cube_root = {"schema_version": 1, "ast": {"op": "rootn", "args": [{"var": "x0"}, {"const": 3}]}, "parameters": {}}
+    cube_root = {"schema_version": 3, "ast": {"op": "rootn", "args": [{"var": "x0"}, {"const": 3}]}, "parameters": {}}
     assert dimensions(cube_root, variables, {"unit": "m^(1/3)"})[0] == "pass"
     nested_root = {**cube_root, "ast": {"op": "sqrt", "args": [cube_root["ast"]]}}
     assert dimensions(nested_root, variables, {"unit": "m^(1/6)"})[0] == "pass"

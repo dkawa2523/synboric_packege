@@ -10,6 +10,7 @@ from ml_platform_symbolic.engines.torchsisso import _equation, validate_request
 from ml_platform_symbolic.engines.torchsisso_template import LinearSlot
 from ml_platform_symbolic.equation_templates import validate_template
 from ml_platform_symbolic.expressions import evaluate
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 
 
 def request(tmp_path, shared=True):
@@ -145,7 +146,7 @@ def test_multicomposed_arguments_rejected_before_singleton_pruning(tmp_path):
 def test_fixed_derived_gain_units_and_bundle_reload(tmp_path):
     import pandas as pd
     from ml_platform_symbolic.engines.torchsisso import discover
-    from ml_platform_symbolic.model import load_model, save_model
+
     r, c = request(tmp_path, shared=False)
     raw = deepcopy(r.equation_template)
     raw["parameters"] = {"base": {"value": 1., "trainable": False, "unit": "m"},
@@ -164,9 +165,9 @@ def test_fixed_derived_gain_units_and_bundle_reload(tmp_path):
     assert eq["parameters"]["base"]["trainable"] is False
     points = np.array([.41, 1.4, 2.71])
     expected = 3.+2.*(.4+1.2*points)
-    path = tmp_path / "model.zip"
-    save_model(path, eq, {"variables": r.variables, "target": r.target, "feature_ranges": [[.2, 3.5]]}, {})
-    prediction = load_model(path).predict(pd.DataFrame({"x": points}))
+    path = tmp_path / "model.json"
+    save_prediction(path, Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": eq}, {"variables": r.variables, "target": r.target, "feature_ranges": [[.2, 3.5]]}, {}))
+    prediction = load_prediction(path).predict(pd.DataFrame({"x": points}))
     np.testing.assert_allclose(prediction, expected, rtol=1e-12, atol=1e-12)
     np.testing.assert_array_equal(prediction, evaluate(eq, points[:, None], r.variables))
 
@@ -305,7 +306,6 @@ def test_distinct_call_design_does_not_average_arguments_or_hide_invalidity(tmp_
 def test_distinct_call_native_joint_fit_and_reload(tmp_path, hard_constraint):
     import pandas as pd
     from ml_platform_symbolic.engines.torchsisso import discover, prepare_response_search
-    from ml_platform_symbolic.model import load_model, save_model
     from ml_platform_symbolic.response_search import response_feasible
 
     r, c = distinct_request(tmp_path)
@@ -327,8 +327,8 @@ def test_distinct_call_native_joint_fit_and_reload(tmp_path, hard_constraint):
     else:
         np.testing.assert_allclose(evaluate(eq, r.X, r.variables), r.y, atol=1e-12)
     assert source_complexity(eq, LinearSlot(r, c).coordinate_context) <= r.limits["max_nodes"]
-    saved = tmp_path / "joint.zip"
-    save_model(saved, eq, {"variables": r.variables, "target": r.target, "feature_ranges": [[0, 3], [0, 3]]}, {})
+    saved = tmp_path / "joint.json"
+    save_prediction(saved, Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": eq}, {"variables": r.variables, "target": r.target, "feature_ranges": [[0, 3], [0, 3]]}, {}))
     points = np.array([[0.5, 2.], [2.8, 0.1]])
-    np.testing.assert_array_equal(load_model(saved).predict(pd.DataFrame(points, columns=["right", "left"])),
+    np.testing.assert_array_equal(load_prediction(saved).predict(pd.DataFrame(points, columns=["right", "left"])),
                                   evaluate(eq, points, r.variables))

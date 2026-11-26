@@ -41,13 +41,11 @@
   "partitions": {
     "train": {
       "n_rows": 182,
-      "n_groups": 13,
-      "mean_predictor_rmse": 15.230497074400338
+      "n_groups": 13
     },
     "selection": {
       "n_rows": 56,
-      "n_groups": 4,
-      "mean_predictor_rmse": 15.94315122533313
+      "n_groups": 4
     },
     "final": {
       "n_rows": 70,

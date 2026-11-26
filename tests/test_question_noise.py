@@ -14,7 +14,7 @@ def request(sigma, unit, axis):
                  "sigma_x": .1, "input_unit": "m", "sigma_y": .2, "unit": "K"}
         noise["sigma_x" if axis == "deming_x" else "sigma_y"] = sigma
         noise["input_unit" if axis == "deming_x" else "unit"] = unit
-    return conditional_request({"expression": "a"}, confidence_level=.95, observation_model=noise)
+    return conditional_request("a", confidence_level=.95, observation_model=noise)
 
 
 @pytest.mark.parametrize("axis", ["gaussian", "deming_x", "deming_y"])

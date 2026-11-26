@@ -17,7 +17,13 @@ ENV PATH="/opt/venv/bin:${PATH}" \
 WORKDIR /work
 CMD ["python", "-m", "ml_platform_symbolic", "--help"]
 
+FROM dependencies AS render-runtime
+COPY containers/install_node.py /tmp/install_node.py
+RUN python /tmp/install_node.py
+
 FROM dependencies AS core
+COPY --from=render-runtime /opt/node /opt/node
+ENV PATH="/opt/node/bin:${PATH}"
 COPY pkgs/symbolic /opt/symbolic
 RUN uv pip install --python /opt/venv/bin/python -e /opt/symbolic
 ENV PYTHONPATH="/work/pkgs/spdml_layer/src"
@@ -49,6 +55,8 @@ COPY containers/patch_physo_runtime.py /tmp/patch_physo_runtime.py
 RUN python /tmp/patch_physo_runtime.py --package-dir /opt/venv/lib/python3.11/site-packages/physo
 
 FROM classic-dependencies AS classic
+COPY --from=render-runtime /opt/node /opt/node
+ENV PATH="/opt/node/bin:${PATH}"
 ENV PYTHONPATH="/work/pkgs/spdml_layer/src"
 COPY pkgs/symbolic /opt/symbolic
 RUN uv pip install --python /opt/venv/bin/python -e /opt/symbolic
@@ -63,6 +71,8 @@ RUN CMAKE_BUILD_PARALLEL_LEVEL=2 uv pip install --python /opt/venv/bin/python \
     bingo-nasa==0.5.7 'git+https://github.com/nasa/pysips.git@e155455d1dcd569495655d49f8438ab4e2636c3f'
 
 FROM posterior-dependencies AS posterior
+COPY --from=render-runtime /opt/node /opt/node
+ENV PATH="/opt/node/bin:${PATH}"
 COPY pkgs/symbolic /opt/symbolic
 RUN uv pip install --python /opt/venv/bin/python -e /opt/symbolic
 
@@ -72,6 +82,8 @@ RUN uv pip install --python /opt/venv/bin/python -c /opt/requirements/core.txt \
     'git+https://github.com/x66ccff/PSRN.git@a4f6f951c95af6a1f5c9c0f057be432e319c73f8'
 
 FROM gpu-dependencies AS gpu
+COPY --from=render-runtime /opt/node /opt/node
+ENV PATH="/opt/node/bin:${PATH}"
 COPY pkgs/symbolic/src/ml_platform_symbolic/engines/pse_runtime.py /tmp/pse_runtime.py
 RUN python /tmp/pse_runtime.py --package-dir /opt/venv/lib/python3.11/site-packages/psrn
 COPY pkgs/symbolic /opt/symbolic
@@ -91,6 +103,8 @@ ENV PYTHONPATH="/work/pkgs/symbolic/src:/work/pkgs/spdml_layer/src:/opt/e2e"
 RUN python -c "from symbolicregression.model import SymbolicTransformerRegressor; import numexpr, sympytorch"
 
 FROM e2e-dependencies AS e2e
+COPY --from=render-runtime /opt/node /opt/node
+ENV PATH="/opt/node/bin:${PATH}"
 COPY pkgs/symbolic /opt/symbolic
 RUN uv pip install --python /opt/venv/bin/python -e /opt/symbolic
 ENV PYTHONPATH="/opt/e2e"

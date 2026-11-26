@@ -1,13 +1,13 @@
-import json
-import zipfile
+from copy import deepcopy
 
 import numpy as np
 import pandas as pd
 import pytest
 from ml_platform_symbolic.constraints import check_constraints
+from ml_platform_symbolic.data import read_json, write_json
 from ml_platform_symbolic.expressions import evaluate, lower_integer_powers, parse_expression
 from ml_platform_symbolic.fitting import fit_coefficients
-from ml_platform_symbolic.model import load_model, save_model
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 
 VARIABLES = [{"id": "x0", "column": "temperature", "unit": "1"}]
 
@@ -19,20 +19,24 @@ def test_fixed_exponent_shared_coefficient_and_bundle(tmp_path):
     assert eq["parameters"]["c0"]["value"] == 1
     assert fitted["ast"]["args"][0]["args"][1]["args"][1] == {"const": 2}
     schema = {"variables": VARIABLES, "target": {"unit": None}, "feature_ranges": [[1, 2]]}
-    path = save_model(tmp_path / "model.zip", fitted, schema, {})
-    prediction = load_model(path).predict(pd.DataFrame({"ignored": 99, "temperature": X[:, 0]}))
+    path = save_prediction(tmp_path / "model.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": fitted}, schema, {}))
+    prediction = load_prediction(path).predict(pd.DataFrame({"ignored": 99, "temperature": X[:, 0]}))
     np.testing.assert_allclose(prediction, 2 * X[:, 0] ** 2 + 5)
     with pytest.raises(ValueError, match="Missing"):
-        load_model(path).predict(pd.DataFrame({"wrong": [1]}))
-    # Hash verification is independent of ZIP CRC verification.
-    with zipfile.ZipFile(path) as source:
-        payloads = {n: source.read(n) for n in source.namelist()}
-    payloads["equation.json"] = json.dumps(eq).encode()
-    with zipfile.ZipFile(tmp_path / "tampered.zip", "w") as bundle:
-        for name, value in payloads.items():
-            bundle.writestr(name, value)
-    with pytest.raises(ValueError, match="checksum"):
-        load_model(tmp_path / "tampered.zip")
+        load_prediction(path).predict(pd.DataFrame({"wrong": [1]}))
+    # A changed equation cannot retain the recorded frozen execution subject.
+    payload = read_json(path)
+    payload["record"]["equation"] = eq
+    tampered = write_json(tmp_path / "tampered.json", payload)
+    with pytest.raises(ValueError, match="Frozen relation/view/settings"):
+        load_prediction(tampered)
+    # A directly declared formula need not have any observed Train ranges.
+    declared = {key: value for key, value in schema.items() if key != "feature_ranges"}
+    standalone = load_prediction(save_prediction(tmp_path / "without-observations.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": fitted}, declared, {})))
+    assert "feature_ranges" not in standalone.schema
+    rows = standalone.evaluate_rows(pd.DataFrame({"temperature": [1., 2.]}))
+    assert rows.training_range_status.tolist() == ["not_recorded", "not_recorded"]
+    np.testing.assert_allclose(rows.prediction, [7., 13.])
 
 
 @pytest.mark.parametrize("text", ["x0/x0", "log(x0)", "1/x0"])
@@ -78,13 +82,12 @@ def test_unsafe_or_unportable_expressions_rejected(text):
 
 
 def test_fixed_power_canonicalization_preserves_holes_and_parameter_identity():
-    from copy import deepcopy
 
     from ml_platform_symbolic.expressions import canonical_integer_powers, evaluate, evaluate_native, inspect_equation
 
     variables = [{"id": "x0", "column": "x", "unit": "1"}]
     fixed = {
-        "schema_version": 2,
+        "schema_version": 3,
         "arithmetic": "numpy_ieee",
         "parameters": {},
         "ast": {"op": "pow", "args": [{"var": "x0"}, {"const": -1}]},

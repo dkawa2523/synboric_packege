@@ -8,10 +8,10 @@ from ml_platform_symbolic.units import EVIDENCE_COORDINATE_POLICY
 
 
 def question():
-    return {"kind": "conditional_interval", "estimand": "conditional_model", "quantity": "prediction",
+    return {"kind": "conditional_interval", "estimand": "conditional_model", "quantity": "prediction", "question_id": "prediction95",
             "unit": "m", "coordinate_role": None, "status": "established", "endpoints": [1., 2.],
-            "request": conditional_request({"prediction_at": {"x": 1.}, "input_units": {"x": "1"}},
-                confidence_level=.95, observation_model={"family": "iid_gaussian_known_sigma", "sigma": .2, "unit": "m"}),
+            "request": conditional_request("prediction",
+                confidence_level=.95, observation_model={"family": "iid_gaussian_known_sigma", "sigma": .2, "unit": "m"}) | {"definition": {"prediction_at": {"x": 1.}, "input_units": {"x": "1"}}},
             "quantity_binding": {"kind": "common_target_prediction", "sha256": "shared-target"},
             "fit_artifact": "frozen-fit.json", "fit_sha256": "frozen-fit"}
 
@@ -77,7 +77,10 @@ def test_different_meanings_do_not_become_comparable_across_files(difference):
         right["quantity_binding"]["sha256"] = "different-structure"
     else:
         right.pop("quantity_binding")
-    assert _analysis_comparisons([analysis("one", [("a", left)]), analysis("two", [("b", right)])], {"a", "b"}) == []
+    [pair] = _analysis_comparisons([analysis("one", [("a", left)]), analysis("two", [("b", right)])], {"a", "b"})
+    assert pair["comparable"] is False and pair["reason"]
+    assert "difference" not in pair and "rms_difference" not in pair
+    assert pair["left_request"] == left["request"] and pair["right_request"] == right["request"]
 
 
 def test_finite_path_points_bind_their_public_input_units():
@@ -92,3 +95,24 @@ def test_finite_path_points_bind_their_public_input_units():
     for units in ({"x": "cm"}, None):
         other = {**left, "input_units": units}
         assert _analysis_comparisons([one, saved("two", "b", other)], {"a", "b"}) == []
+
+
+def test_explicit_subject_map_changes_only_definition_not_inference_conditions():
+    from ml_platform_symbolic.question_results import same_quantity_binding, same_question
+
+    left, right = question(), question()
+    left["request"]["definition"] = {"expression": "a+b"}
+    right["request"]["definition"] = {"expression": "2*c"}
+    for item, local in ((left, "line"), (right, "proportional")):
+        item["quantity_binding"] = {"kind": "structure_coefficient", "sha256": local,
+            "common_quantity_sha256": "explicit-common-Q", "correspondence": "explicit_subject_definitions"}
+    assert same_quantity_binding(left["quantity_binding"], right["quantity_binding"])
+    assert same_question(left, right)
+    [pair] = _analysis_comparisons([analysis("one", [("a", left)]), analysis("two", [("b", right)])], {"a", "b"})
+    assert pair["comparable"] and pair["left_quantity_binding"] != pair["right_quantity_binding"]
+    changed = deepcopy(right)
+    changed["request"]["confidence_level"] = .8
+    assert not same_question(left, changed)
+    for invalid in (None, [], {}, {"kind": "coefficient", "sha256": None}, {"kind": "coefficient", "sha256": ""}):
+        assert not same_quantity_binding(invalid, invalid)
+        assert not same_question({**left, "quantity_binding": invalid}, {**right, "quantity_binding": invalid})

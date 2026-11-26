@@ -4,6 +4,7 @@ from copy import deepcopy
 import pytest
 from current_flow import prepare_discover
 from ml_platform_symbolic.config import _resolve_config as resolve_config
+from ml_platform_symbolic.config import resolve_config as resolve_public_config
 from ml_platform_symbolic.constraints import check_constraints
 from ml_platform_symbolic.data import prepare, read_json
 from ml_platform_symbolic.equation_comparison import compare_equations
@@ -11,7 +12,7 @@ from ml_platform_symbolic.equation_evaluation.api import create_study, load_stud
 from ml_platform_symbolic.expressions import parse_expression
 from ml_platform_symbolic.hypotheses import load_prediction
 from ml_platform_symbolic.selection import choose_hypothesis, finalize_hypothesis
-from problem_fixtures import public_study_input
+from ml_platform_symbolic.units import canonical_unit
 
 VARIABLES = [{"id": "x0", "column": "temperature", "unit": "1", "domain": [1, 5]}]
 
@@ -84,20 +85,20 @@ def test_invalid_response_requests_fail_before_discovery(synthetic_config, mutat
         resolve_config(cfg)
 
 
-def test_independent_postcheck_studies_preserve_one_source_and_never_open_final(synthetic_config, tmp_path):
-    cfg = resolve_config(synthetic_config)
+def test_independent_postcheck_studies_preserve_one_source_and_never_open_final(synthetic_problem, tmp_path):
+    cfg = resolve_public_config(synthetic_problem)
     refs = prepare(cfg, tmp_path / "source")
     source_bytes = (tmp_path / "source/run.json").read_bytes()
     plan = {
         "prepared_run": refs["run"],
         "sources": [{"manual": {"id": "decreasing", "expression": "0-x"}}],
     }
-    base = create_study(public_study_input(plan), run_dir=tmp_path / "base")
+    base = create_study(plan, run_dir=tmp_path / "base")
     ctx, _, base_rows, _ = load_study(base)
     assert base_rows[0]["eligible"]
     request = {**question(), "feature": "x", "points": [{"x": 1.0}]}
     constrained = create_study(
-        public_study_input({**plan, "additional_constraints": {"response_checks": [request]}}), run_dir=tmp_path / "shape"
+        {**plan, "additional_constraints": {"response_checks": [request]}}, run_dir=tmp_path / "shape"
     )
     added, _, rows, _ = load_study(constrained)
     assert not rows[0]["eligible"]
@@ -129,27 +130,27 @@ def test_independent_postcheck_studies_preserve_one_source_and_never_open_final(
     assert "constraints" not in source_problem["config"]
 
 
-def test_added_study_constraints_cannot_weaken_source(synthetic_config, tmp_path):
-    cfg = resolve_config(synthetic_config)
+def test_added_study_constraints_cannot_weaken_source(synthetic_problem, tmp_path):
+    cfg = resolve_public_config(synthetic_problem)
     refs = prepare(cfg, tmp_path / "source")
     with pytest.raises(ValueError, match="cannot increase"):
         create_study(
-            public_study_input({
+            {
                 "prepared_run": refs["run"],
                 "sources": [{"manual": {"id": "x", "expression": "x"}}],
                 "additional_constraints": {"max_nodes": 60},
-            }),
+            },
             run_dir=tmp_path / "bad",
         )
 
 
-def test_value_bounds_are_kept_with_their_separate_points(synthetic_config, tmp_path):
-    synthetic_config["constraints"].update(probes=[{"x": 0.}], response_bounds=[0., 1.])
-    study = create_study(public_study_input({
-        "problem": synthetic_config,
+def test_value_bounds_are_kept_with_their_separate_points(synthetic_problem, tmp_path):
+    synthetic_problem['requirements']['required_responses'].update(points=[{'x': 0.0}], bounds=[0.0, 1.0])
+    study = create_study({
+        "problem": synthetic_problem,
         "sources": [{"manual": {"id": "linear", "expression": "2*x"}}],
         "additional_constraints": {"probes": [{"x": 1.}], "response_bounds": [2., 3.]},
-    }), run_dir=tmp_path / "study")
+    }, run_dir=tmp_path / "study")
     context, _, rows, _ = load_study(study)
     prepared, additional = rows[0]["response_evaluation"]
     assert rows[0]["eligible"]
@@ -158,15 +159,15 @@ def test_value_bounds_are_kept_with_their_separate_points(synthetic_config, tmp_
     assert context["config"]["constraints"]["response_bounds"] == [0., 1.]
 
 
-def test_export_retains_effective_postcheck_requirements(synthetic_config, tmp_path):
+def test_export_retains_effective_postcheck_requirements(synthetic_problem, tmp_path):
     request = {**question(), "feature": "x", "points": [{"x": 1.0}]}
     study = create_study(
-        public_study_input({
-            "problem": synthetic_config,
+        {
+            "problem": synthetic_problem,
             "sources": [{"manual": {"id": "x", "expression": "x"}}],
-            "engineering_tolerance": 1e6,
+            "engineering_tolerance": {"value": 1e6, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
             "additional_constraints": {"max_free_parameters": 0, "response_checks": [request]},
-        }),
+        },
         run_dir=tmp_path / "study",
     )
     comparison = compare_equations(study, run_dir=tmp_path / "comparison")
@@ -183,20 +184,20 @@ def test_export_retains_effective_postcheck_requirements(synthetic_config, tmp_p
     assert "postcheck" in model.metadata["provenance"]["evaluation_constraint_application"]["kind"]
 
 
-def test_explicit_native_context_allows_method_settings_not_information_changes(synthetic_config, tmp_path):
-    refs, discoveries = prepare_discover(synthetic_config, tmp_path / "native")
+def test_explicit_native_context_allows_method_settings_not_information_changes(synthetic_problem, tmp_path):
+    refs, discoveries = prepare_discover(synthetic_problem, tmp_path / "native")
     source = {
         "discovery": str(discoveries[0]["summary"]),
         "prepared_run": str(refs["run"]),
     }
-    other = deepcopy(synthetic_config)
+    other = deepcopy(synthetic_problem)
     other["search"]["engines"] = ["linear"]
-    study = create_study(public_study_input({"problem": other, "sources": [source]}), run_dir=tmp_path / "study")
+    study = create_study({"problem": other, "sources": [source]}, run_dir=tmp_path / "study")
     context, records, _, _ = load_study(study)
     assert records and not context["final_exposure"]["same_data_exposed"]
     assert all(record["origin"]["search_conditions_match"] for record in records)
     other["search"]["response_mode"] = "filter"
-    control = create_study(public_study_input({"problem": other, "sources": [source]}), run_dir=tmp_path / "control")
+    control = create_study({"problem": other, "sources": [source]}, run_dir=tmp_path / "control")
     _, control_records, _, _ = load_study(control)
     assert all(not record["origin"]["search_conditions_match"] for record in control_records)
     assert all(record["origin"]["search_response_mode"] == "search" for record in control_records)
@@ -204,18 +205,18 @@ def test_explicit_native_context_allows_method_settings_not_information_changes(
     # Same numeric CSV is insufficient when the physical meaning changes.
     other["data"]["units"]["x"] = "s"
     with pytest.raises(ValueError, match="information differs"):
-        create_study(public_study_input({"problem": other, "sources": [source]}), run_dir=tmp_path / "different_units")
+        create_study({"problem": other, "sources": [source]}, run_dir=tmp_path / "different_units")
 
-def test_named_direction_is_preserved_in_normal_csv(synthetic_config, tmp_path):
+def test_named_direction_is_preserved_in_normal_csv(synthetic_problem, tmp_path):
     import csv
     import json
 
     from ml_platform_symbolic.reporting import export_outputs
     request = {'name':'arbitrary-condition','direction':{'x':-1.0},'path_unit':'1',
                'order':1,'sign':1,'step':.1,'tolerance':0,'points':[{'x':1.0}]}
-    study = create_study(public_study_input({'problem':synthetic_config,
+    study = create_study({'problem':synthetic_problem,
         'sources':[{'manual':{'id':'direction','expression':'x'}}],
-        'additional_constraints':{'response_checks':[request]}}),run_dir=tmp_path/'study')
+        'additional_constraints':{'response_checks':[request]}},run_dir=tmp_path/'study')
     comparison=compare_equations(study,run_dir=tmp_path/'comparison')
     export_outputs(comparison,output_dir=tmp_path/'output',figures=False)
     with (tmp_path/'output/tables/response_checks.csv').open() as handle:

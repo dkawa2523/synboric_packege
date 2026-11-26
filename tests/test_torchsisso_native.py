@@ -43,7 +43,15 @@ def test_one_descriptor_export_failure_does_not_discard_other_models(tmp_path, m
     monkeypatch.setattr(torchsisso_oracle, "descriptor_values", fail_once)
     result = discover(request, DiscoveryContext(tmp_path))
     assert len(result.candidates) == 1
-    assert result.summary["rejected_exports"] == [{"index": 0, "reason": "Unreviewed descriptor"}]
+    [rejected] = result.summary["rejected_exports"]
+    assert rejected["index"] == 0 and rejected["reason"] == "Unreviewed descriptor"
+    assert rejected["stage"] == "native_descriptor_replay"
+    native = read_json(tmp_path / "torchsisso_native.json")
+    assert rejected["native_model"] == native["models"][0]
+    assert rejected["inputs"] == [{key: variable.get(key) for key in ("id", "column", "unit", "coordinate_role")} for variable in variables]
+    assert rejected["target"] == {"unit": "1"} and rejected["dimensional"] is False
+    assert native["rejected_exports"] == result.summary["rejected_exports"]
+    assert "cannot be used as a Prediction" in rejected["scope"]
     assert result.candidates[0].candidate_id.endswith("/1")
 
 
@@ -76,7 +84,7 @@ def test_native_descriptor_oracle_keeps_singular_rows_and_batch_meaning():
             descriptor_values(names, X[index : index + 1], variables).numpy(), actual[index : index + 1], equal_nan=True
         )
     equation = _equation([names[2]], [1.0], 0.0, variables)
-    equation["schema_version"] = 2
+    equation["schema_version"] = 3
     equation["arithmetic"] = "numpy_ieee"
     np.testing.assert_allclose(evaluate_native(equation, X, variables), actual[:, 2], equal_nan=True)
     assert actual[1, 2] == 0  # Native IEEE finite recovery is preserved only in raw parity.
@@ -94,21 +102,7 @@ def test_native_log_model_exports_without_claiming_zero_is_valid(tmp_path):
         tmp_path / "split.csv", index=False
     )
     _, discoveries, study = study_flow(
-        {
-            "data": {
-                "local_path": str(tmp_path / "table.csv"),
-                "target_column": "y",
-                "feature_columns": ["x", "z"],
-                "units": {k: "1" for k in ["x", "z", "y"]},
-            },
-            "split": {"file": str(tmp_path / "split.csv")},
-            "search": {
-                "engines": ["torchsisso"],
-                "operators": ["add", "mul", "log"],
-                "max_wall_seconds": 60,
-                "engine_options": {"torchsisso": {"n_expansion": 2, "n_term": 1, "k": 4}},
-            },
-        },
+        {'data': {'local_path': str(tmp_path / 'table.csv'), 'target_column': 'y', 'feature_columns': ['x', 'z'], 'units': {k: '1' for k in ['x', 'z', 'y']}}, 'split': {'file': str(tmp_path / 'split.csv')}, 'search': {'engines': ['torchsisso'], 'max_wall_seconds': 60, 'engine_options': {'torchsisso': {'n_expansion': 2, 'n_term': 1, 'k': 4}}}, 'requirements': {'allowed_operators': ['add', 'mul', 'log']}},
         root=tmp_path / "run",
     )
     context, records, _, _ = load_study(study)
@@ -144,22 +138,7 @@ def test_fresh_native_descriptors_match_reloaded_sparse_model(tmp_path):
         tmp_path / "split.csv", index=False
     )
     _, discoveries, study = study_flow(
-        {
-            "data": {
-                "local_path": str(tmp_path / "table.csv"),
-                "target_column": "y",
-                "feature_columns": columns,
-                "units": {name: "1" for name in [*columns, "y"]},
-                "domain": {**{name: [0.2, 3] for name in columns}, "y": [0, 20]},
-            },
-            "split": {"file": str(tmp_path / "split.csv")},
-            "search": {
-                "engines": ["torchsisso"],
-                "operators": ["add", "mul"],
-                "max_wall_seconds": 60,
-                "engine_options": {"torchsisso": {"n_expansion": 2, "n_term": 2, "k": 8}},
-            },
-        },
+        {'data': {'local_path': str(tmp_path / 'table.csv'), 'target_column': 'y', 'feature_columns': columns, 'units': {name: '1' for name in [*columns, 'y']}, 'domain': {**{name: [0.2, 3] for name in columns}, 'y': [0, 20]}}, 'split': {'file': str(tmp_path / 'split.csv')}, 'search': {'engines': ['torchsisso'], 'max_wall_seconds': 60, 'engine_options': {'torchsisso': {'n_expansion': 2, 'n_term': 2, 'k': 8}}}, 'requirements': {'allowed_operators': ['add', 'mul']}},
         root=tmp_path / "run",
     )
     context, records, _, _ = load_study(study)
@@ -200,23 +179,7 @@ def test_dimensional_native_search_and_fresh_predictions(tmp_path):
         tmp_path / "split.csv", index=False
     )
     _, discoveries, study = study_flow(
-        {
-            "data": {
-                "local_path": str(tmp_path / "table.csv"),
-                "target_column": "distance",
-                "feature_columns": columns,
-                "units": dict(zip([*columns, "distance"], ["m/s", "s", "m", "kg", "K", "m", "m"], strict=True)),
-                "domain": {**{name: [0.2, 3.0] for name in columns}, "distance": [-5, 15]},
-            },
-            "split": {"file": str(tmp_path / "split.csv")},
-            "search": {
-                "engines": ["torchsisso"],
-                "operators": ["add", "sub", "mul", "div"],
-                "max_wall_seconds": 60,
-                "engine_options": {"torchsisso": {"dimensional": True, "n_expansion": 2, "n_term": 2, "k": 8}},
-            },
-            "constraints": {"require_units": True},
-        },
+        {'data': {'local_path': str(tmp_path / 'table.csv'), 'target_column': 'distance', 'feature_columns': columns, 'units': dict(zip([*columns, 'distance'], ['m/s', 's', 'm', 'kg', 'K', 'm', 'm'], strict=True)), 'domain': {**{name: [0.2, 3.0] for name in columns}, 'distance': [-5, 15]}}, 'split': {'file': str(tmp_path / 'split.csv')}, 'search': {'engines': ['torchsisso'], 'max_wall_seconds': 60, 'engine_options': {'torchsisso': {'dimensional': True, 'n_expansion': 2, 'n_term': 2, 'k': 8}}}, 'requirements': {'require_units': True, 'allowed_operators': ['add', 'sub', 'mul', 'div']}},
         root=tmp_path / "run",
     )
     context, records, rows, _ = load_study(study)

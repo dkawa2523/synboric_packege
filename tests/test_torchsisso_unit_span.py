@@ -1,12 +1,11 @@
 """Necessary dimensional reachability at the native TorchSISSO input boundary."""
-from problem_fixtures import public_input
+
 
 from copy import deepcopy
 
 import numpy as np
 import pandas as pd
 import pytest
-
 from ml_platform_symbolic.engines.base import DiscoveryContext, DiscoveryRequest
 from ml_platform_symbolic.engines.torchsisso import validate_request
 from ml_platform_symbolic.equation_templates import validate_template
@@ -85,20 +84,20 @@ def test_slot_uses_formal_target_and_arguments_without_outer_basis(tmp_path, rea
             validate_request(search, context)
 
 
-def test_shared_preflight_uses_the_frozen_projection(synthetic_config):
-    cfg = deepcopy(synthetic_config)
+def test_shared_preflight_uses_the_frozen_projection(synthetic_problem):
+    cfg = deepcopy(synthetic_problem)
     table_path = cfg["data"]["local_path"]
     frame = pd.read_csv(table_path)
     frame["duration"] = 0.37 + frame["x"] ** 2
     frame.to_csv(table_path, index=False)
     cfg["data"].update(feature_columns=["x", "duration"], units={"x": "m/s", "duration": "s", "y": "m"})
-    cfg["search"] = {"engines": ["torchsisso"], "operators": ["add", "mul"]}
-    cfg["requirements"] = {"unit_search": True, "allowed_variables": ["x"]}
-    excluded = review_inputs(public_input(cfg))
+    cfg["search"] = {"engines": ["torchsisso"]}
+    cfg["requirements"] = {"allowed_operators": ["add", "mul"], "unit_search": True, "allowed_variables": ["x"]}
+    excluded = review_inputs(deepcopy(cfg))
     torchsisso = excluded["engines"]["torchsisso"]
     assert excluded["feature_columns"] == ["x", "duration"]
     assert torchsisso["native_input_columns"] == ["x"]
     assert torchsisso["adapter_validation"] == "blocked"
     assert "effective inputs (x [m/s])" in torchsisso["adapter_input_issues"][0]["reason"]
     cfg["requirements"]["allowed_variables"].append("duration")
-    assert review_inputs(public_input(cfg))["engines"]["torchsisso"]["adapter_validation"] == "passed"
+    assert review_inputs(deepcopy(cfg))["engines"]["torchsisso"]["adapter_validation"] == "passed"

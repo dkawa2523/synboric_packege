@@ -1,6 +1,9 @@
 # Task-local optional evaluators. Existing host/discovery environments stay unchanged.
 ARG CORE_IMAGE=symbolic-handoff:core
 FROM ${CORE_IMAGE} AS equation-analysis
+COPY containers/install_node.py /tmp/install_node.py
+RUN python /tmp/install_node.py
+ENV PATH="/opt/node/bin:${PATH}"
 ENV UV_NO_CACHE=1
 RUN uv venv /opt/analysis
 COPY containers/requirements/equation-analysis.txt /opt/requirements/equation-analysis.txt
@@ -11,6 +14,9 @@ RUN uv pip install --python /opt/analysis/bin/python -e /opt/equation-symbolic
 RUN python -c "import effector, reggression; print('optional real evaluator imports passed')"
 
 FROM symbolic-handoff:classic AS equation-evidence
+COPY containers/install_node.py /tmp/install_node.py
+RUN python /tmp/install_node.py
+ENV PATH="/opt/node/bin:${PATH}"
 ENV JULIA_NUM_PRECOMPILE_TASKS=2 JULIA_NUM_THREADS=2 UV_NO_CACHE=1
 COPY containers/julia/equation-evidence /opt/equation-evidence
 RUN /opt/julia/bin/julia --project=/opt/equation-evidence -e \

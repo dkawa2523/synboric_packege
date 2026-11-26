@@ -1,9 +1,9 @@
 # NOAAの同地点年次監査
 
-[main.json](main.json)はNOAA USCRNのNC Asheville 8 SSW、WBAN53877で2022年364行をTrain、2023年365行をSelectionにします。内部Finalはありません。2026年の別表は302行、2025年の既取得表は364行です。両方の原payload・欠測/補正IRによる除外台帳・取得metadataを保持します。
+[main.json](main.json) はNOAA USCRNのNC Asheville 8 SSW（WBAN53877）で2022年をTrain、2023年をSelectionにします。監査には別年の同地点の観測を使います。区画の件数、原データと除外の由来は観測の索引に保持します。[ベンチマーク入力](../../data/README.md)
 
-同地点の年次検証であり、地点間転移の実証ではありません。並行観測の日平均気温と日積算日射から、同じ日の補正済みIR地表温度を予測します。翌日予報ではありません。日射MJ/m²を1e6/86400で24時間平均W/m²へ換算し、温度degCのoffsetを保持します。
+並行観測の日平均気温と日積算日射から、同日の補正済みIR地表温度を推定します。日積算日射はMJ/m²に `1e6 / 86400` を掛けて24時間平均のW/m²へ換算し、温度degCのoffsetを保持します。この入出力と分割で評価できるのは、同地点の別年に固定した式を適用したときの誤差と、宣言条件の充足です。[観測と換算のプロトコル](../../data/noaa/protocol.json)
 
-[study plan](study-plan.json)はSelection代表固定後の絶対RMSE3 Kと、宣言した入力領域でのlinearから0.1 K改善を別々に確認します。閾値は例示の工学条件です。外部表のhistoryはknown_exposedで、既取得表の再利用を未使用testと呼びません。入力範囲内の表から実測OODを主張しません。
+[study plan](study-plan.json) は、絶対RMSEの許容値と、指定入力領域で必要なlinearからの改善幅を宣言しています。改善の対象領域は入力ごとの範囲で指定しており、同時分布による支持とは区別します。外部表は既露出です。
 
-実行・外部採点は[共通入口](../README.md)、採用する表は[data/noaa/external-2026/request.json](../../data/noaa/external-2026/request.json)、出典と列の意味は[protocol](../../data/noaa/protocol.json)を参照します。
+標準の外部監査は2026年表の要求を指定します。[固定代表の明示監査](../README.md#固定代表の明示監査) [外部観測の要求](../../data/noaa/external-2026/request.json)

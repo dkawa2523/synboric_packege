@@ -130,7 +130,7 @@ def export_graph(model, variables):
         raise ValueError(f"Unsupported or invalid native Bingo command {node}")
 
     equation = {
-        "schema_version": 2,
+        "schema_version": 3,
         "arithmetic": "numpy_ieee",
         "ast": visit(len(commands) - 1),
         "parameters": parameters,

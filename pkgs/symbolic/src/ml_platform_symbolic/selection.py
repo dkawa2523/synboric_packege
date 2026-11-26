@@ -15,11 +15,18 @@ from .data import (
     write_json,
 )
 from .equation_evaluation.api import final_exposure, load_study, new_directory
-from .metrics import prediction_metrics
 from .problem import problem_document
 from .question_results import missing_precision, precision_questions, precision_requirements
 
 SELECTION_REPRESENTATIVE_RULE = "Minimum eligible finite Selection RMSE per method/seed; exact ties by ID"
+COMPARISON_SCHEMA = 3
+
+
+def _read_comparison(path):
+    comparison = read_json(path)
+    if comparison.get("schema_version") != COMPARISON_SCHEMA:
+        raise ValueError("Unsupported comparison format; create a fresh comparison")
+    return comparison
 
 
 def _final_access_role(context, provenance, records, **binding):
@@ -253,7 +260,12 @@ def _rational_use_support(comparison, record, request):
         ):
             continue
         path = Path(analysis["path"])
-        if not path.is_file() or digest(path) != analysis["sha256"] or read_json(path) != result:
+        from .equation_evaluation.api import read_evaluation_result
+        try:
+            unchanged = path.is_file() and digest(path) == analysis["sha256"] and read_evaluation_result(path) == result
+        except (OSError, ValueError, KeyError, TypeError):
+            unchanged = False
+        if not unchanged:
             evidence["reason"] = "Saved rational interval analysis changed or is unavailable"
             continue
         status, monotonicity = proof.get("status"), proof.get("monotonicity", {})
@@ -312,7 +324,7 @@ def choose_hypothesis(comparison_dir, *, run_dir, candidate_id=None, reason, ret
                       audit_ids=None):
     directory = new_directory(run_dir)
     comparison_path = Path(comparison_dir) / "comparison.json"
-    comparison = read_json(comparison_path)
+    comparison = _read_comparison(comparison_path)
     context, records, _, _ = load_study(comparison["study"])
     if digest(Path(comparison["study"]) / "study.json") != comparison["study_sha256"]:
         raise ValueError("Comparison evidence changed")
@@ -357,7 +369,7 @@ def choose_hypothesis(comparison_dir, *, run_dir, candidate_id=None, reason, ret
                 missing.append(support["reason"])
         for method in context["required_analyses"]:
             available = any(
-                a["result"]["method"] == method
+                a["result"].get("request", {}).get("kind") == method
                 and a["result"]["outcome"] == "ok"
                 and any(
                     r.get("id") == candidate_id and r.get("outcome") == "ok" for r in a["result"].get("results", [])
@@ -518,7 +530,7 @@ def finalize_hypothesis(study_dir, decision_dir, *, run_dir):
     if decision.get("subject") != record.get("subject"):
         raise ValueError("Decision execution view/state differs from its evaluated subject")
     if request := context.get("required_rational_interval"):
-        comparison = read_json(decision["comparison_path"])
+        comparison = _read_comparison(decision["comparison_path"])
         support = _rational_use_support(comparison, record, request)
         if (decision["criteria"].get("required_rational_interval") != request or not support["established"]
                 or support != decision.get("rational_interval_support")):
@@ -656,7 +668,7 @@ def audit_hypotheses(study_dir, decision_dir, *, run_dir, external=None):
     decision_path = Path(decision_dir) / "decision.json"
     decision = read_json(decision_path)
     comparison_path = Path(decision["comparison_path"])
-    comparison = read_json(comparison_path)
+    comparison = _read_comparison(comparison_path)
     if (
         decision["study_sha256"] != digest(Path(study_dir) / "study.json")
         or decision["study_sha256"] != comparison["study_sha256"]
@@ -700,12 +712,11 @@ def score_representatives(study_dir, *, run_dir, comparison_dir=None, external=N
     comparison_hash, pair_ids = None, None
     if comparison_dir is not None:
         comparison_path = Path(comparison_dir) / "comparison.json"
-        comparison = read_json(comparison_path)
+        comparison = _read_comparison(comparison_path)
         if comparison["study_sha256"] != digest(Path(study_dir) / "study.json"):
             raise ValueError("Frozen comparison differs from this study")
         if comparison.get("display_rule") != SELECTION_REPRESENTATIVE_RULE:
             raise ValueError("Final representative audit needs a comparison with fixed method/seed subjects")
-        # v1 representative_ids names syntax/hypothesis representatives, independent of display_ids.
         if comparison.get("display_ids") != selected:
             raise ValueError("Frozen comparison display subjects differ from the saved Selection rule")
         if comparison.get("prediction_comparison") != prediction_comparison:
@@ -760,7 +771,7 @@ def _prediction_comparison_rows(protocol, scored_rows, arrays, region):
     return results
 
 
-def _score_audit_pairs(pair_ids, scored_rows, arrays, weights, regions, region_masks):
+def _score_audit_pairs(pair_ids, scored_rows, arrays, weights, regions, region_masks, *, risk=None):
     from .equation_comparison import _labeled_members, observation_pair, observation_segments
 
     lookup = {row["id"]: f"c{row['source_index']}" for row in scored_rows}
@@ -781,6 +792,7 @@ def _score_audit_pairs(pair_ids, scored_rows, arrays, weights, regions, region_m
                 tuple(arrays[f"{key}_valid"] for key in prefixes),
                 observed=arrays["observed"], weights=weights, sample_ids=arrays["sample_id"], group_labels=labels,
                 groups=groups, segments=segments,
+                risk=risk, risk_groups=arrays.get("risk_groups"),
             )
             pair_key = f"pair_{index}"
             row.update(summary, array_key=pair_key)
@@ -802,6 +814,7 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
         train_range_labels,
     )
     from .hypotheses import evaluate_prediction, prediction_equations, residual_evidence
+    from .metrics import comparison_weights, score_prediction
 
     if external is None and "final" not in context["prepared"]:
         raise ValueError("The prepared split has no Final partition; Selection is not a substitute")
@@ -812,7 +825,8 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
     provenance = read_json(context["prepared"]["run"])
     external_details = {}
     if external is not None:
-        external, identity = external_observation_identity(external, provenance, context.get("strata_column"))
+        external, identity = external_observation_identity(external, provenance, context.get("strata_column"),
+            comparison_group_column=context.get("comparison_risk", {}).get("group_column"))
         external_details = {"external_observations": external}
     final_groups = None
     if (external is None and (context.get("input_distance") or pair_ids)
@@ -847,26 +861,31 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
     )
     frozen_sha256 = digest(frozen)
     strata = None
-    need_source = bool(evaluated_regions or pair_ids) or context.get("input_distance", False)
+    need_source = True  # Preserve public audit inputs for output without re-reading observations.
+    gaussian_eiv = ((provenance["config"].get("observation_model") or {}).get("errors") or {}).get("kind") == "gaussian_eiv"
     if external is None:
         role = _final_access_role(context, provenance, records, decision_sha256=decision_hash,
                                   frozen_pool_sha256=frozen_sha256)
         history_scope = "Local recorded history and declarations only; external prior exposure cannot be verified"
         X, y, ids, *source = load_prepared(
-            context["prepared"], provenance, "final", include_source=need_source,
+            context["prepared"], provenance, "final", include_source=need_source, include_observation_valid=gaussian_eiv,
         )
     else:
         role = "External observation audit"
         history_scope = "Checked IDs against the prepared observations; prior use and independence require source evidence"
         X, y, ids, strata, *source = load_external_observations(
-            external, identity, provenance, include_source=need_source,
+            external, identity, provenance, include_source=need_source, include_observation_valid=gaussian_eiv,
         )
+    observation_valid = source.pop() if gaussian_eiv else None
     if external is None and context.get("strata_column"):
         label_ids, labels = frozen_arrays["strata_ids"], frozen_arrays["frozen_strata"]
         lookup = dict(zip(label_ids, labels, strict=True))
         strata = np.asarray([lookup[key] for key in ids], dtype=str)
     result = []
-    arrays = {"sample_id": ids, "observed": y}
+    arrays = {"sample_id": ids, "observed": y,
+              "public_inputs": source_public(X, context, source=source[0] if source else None, allow_invalid=True)}
+    if observation_valid is not None:
+        arrays["input_observation_valid"] = observation_valid
     if pair_ids:
         arrays["pair_inputs"] = source_public(X, context, source=source[0] if source else None, allow_invalid=True)
     distance_evidence = {}
@@ -874,7 +893,17 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
         distance_evidence["input_distance"] = save_input_distance(
             context, frozen_arrays, arrays, X, source=source[0] if source else None,
         )
-    weights = np.ones(len(y))
+    risk = context.get("comparison_risk", {})
+    risk_groups = None
+    if risk.get("aggregation") == "equal_groups":
+        if external is not None:
+            risk_groups = identity[risk["group_column"]].to_numpy(dtype=str)
+        else:
+            lookup = dict(zip(frozen_arrays["risk_label_ids"], frozen_arrays["frozen_risk_labels"], strict=True))
+            risk_groups = np.asarray([lookup[key] for key in ids], dtype=str)
+        arrays["risk_groups"] = risk_groups
+    weights = comparison_weights(risk, risk_groups, len(y))
+    arrays["weights"] = weights
     region_masks = {}
     if evaluated_regions:
         source_X = source[0] if source and source[0] is not None else source_input_values(X, context.get("input_geometry"))
@@ -904,7 +933,10 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
         row = {"id": record["id"], "source_index": i, "kind": record["kind"], "selection_eligible": rows[i]["eligible"]}
         if prediction_equations(record):
             prediction, valid = evaluate_prediction(record, X)
-            row["target_metrics"] = prediction_metrics(y, prediction, valid=valid, weights=weights)
+            if observation_valid is not None:
+                valid &= observation_valid
+            row["target_metrics"] = score_prediction(y, prediction, valid=valid, risk=risk, labels=risk_groups,
+                                                     tolerance=context.get("engineering_tolerance"))
             row["coverage"] = float(valid.mean())
             row["prediction_support"] = prediction_support(
                 row["target_metrics"], tolerance=context["engineering_tolerance"], coverage=row["coverage"]
@@ -912,7 +944,8 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
             for name, labels in (("strata", strata), ("train_range", range_labels)):
                 if labels is None:
                     continue
-                groups = group_metrics(y, prediction, valid, weights, labels)
+                groups = group_metrics(y, prediction, valid, weights, labels, risk=risk, risk_groups=risk_groups,
+                                       tolerance=context.get("engineering_tolerance"))
                 row[name] = groups
                 row[f"{name}_prediction_support"] = {
                     name: prediction_support(values, tolerance=context["engineering_tolerance"], coverage=values["coverage"])
@@ -926,7 +959,9 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
                     subset_valid = valid[mask]
                     n_valid = int(subset_valid.sum())
                     coverage = n_valid / n_rows if n_rows else None
-                    metrics = prediction_metrics(y[mask], prediction[mask], valid=subset_valid, weights=weights[mask])
+                    metrics = score_prediction(y[mask], prediction[mask], valid=subset_valid, risk=risk,
+                        labels=None if risk_groups is None else risk_groups[mask], group_universe=risk_groups,
+                        tolerance=context.get("engineering_tolerance"))
                     support = prediction_support(
                         metrics if n_rows else None, tolerance=context["engineering_tolerance"], coverage=coverage,
                     )
@@ -939,6 +974,11 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
             arrays[f"c{i}_valid"] = valid
         if record["kind"] == "implicit":
             evidence, residual, valid = residual_evidence(record, X, y, context["variables"], context["target"])
+            if observation_valid is not None:
+                valid &= observation_valid
+                if not valid.all():
+                    evidence.update(n_finite=int(valid.sum()), residual_rms=None,
+                                    residual_rms_reason="Invalid source-observation or residual coverage; all rows retained")
             row["native_residual_evidence"] = evidence
             arrays[f"c{i}_native_residual"] = residual
             arrays[f"c{i}_native_residual_valid"] = valid
@@ -953,12 +993,13 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
             "scope": "Descriptive threshold comparison for fixed predictors on the observed audit rows",
             "results": _prediction_comparison_rows(prediction_comparison, result, arrays, region),
         })
-    pairs = _score_audit_pairs(pair_ids, result, arrays, weights, named_regions, region_masks) if pair_ids else []
+    pairs = _score_audit_pairs(pair_ids, result, arrays, weights, named_regions, region_masks, risk=risk) if pair_ids else []
     audit = {
         "study_sha256": study_hash,
         "frozen_pool_sha256": frozen_sha256,
         "final_evidence_role": role,
         "error_unit": context["target"].get("unit"),
+        "comparison_risk": risk,
         "results": result,
         "selection_changed": False,
         "refit": False,

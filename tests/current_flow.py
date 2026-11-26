@@ -1,15 +1,15 @@
 """Explicit test stages. No automatic Final, selection, or legacy result facade."""
+from copy import deepcopy
 from pathlib import Path
 
 from ml_platform_symbolic import compare_equations, create_study, prepare_problem, run_discovery, select_representatives
 from ml_platform_symbolic.data import read_json
 from ml_platform_symbolic.equation_evaluation import load_study
-from problem_fixtures import public_input
 
 
 def prepare_discover(config, root):
     root = Path(root)
-    refs = prepare_problem(public_input(config), run_dir=root / 'prepare')
+    refs = prepare_problem(deepcopy(config), run_dir=root / 'prepare')
     search = read_json(refs['run'])['config']['search']
     discoveries = []
     for engine in search['engines']:
@@ -19,9 +19,6 @@ def prepare_discover(config, root):
 
 
 def make_study(refs, discoveries, directory, **plan):
-    tolerance = plan.get('engineering_tolerance')
-    if isinstance(tolerance, (int, float)):
-        plan['engineering_tolerance'] = {'value': tolerance, 'unit': read_json(refs['run'])['target'].get('unit')}
     return create_study({'prepared_run': refs['run'], 'sources': [{'discovery': str(d['summary'])} for d in discoveries],
                          **plan}, run_dir=directory)
 

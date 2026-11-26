@@ -5,7 +5,7 @@ from copy import deepcopy
 
 import pytest
 
-from scripts.benchmark_readout import render, scatter, write_report
+from scripts.benchmark_readout import observation_figure, render, write_report
 
 
 def collection_attempt(method, **values):
@@ -37,6 +37,8 @@ def test_nist_formulas_failures_reference_and_exact_saved_arrays(tmp_path):
     assert '公式開始点 1' in page and '公式開始点 2' in page
     assert '&lt;script&gt;' in page and '<script>alert' not in page
     assert '描画 3 / 保存 3行' in page and 'Certified fitted reference' in page
+    assert 'Observed vs predicted · Full-data fit' in page and 'Residuals · Full-data fit' in page
+    assert page.count('data-math-axis="x"') == page.count('data-math-axis="y"') == 2
     assert (target.parent / 'evidence.json').read_bytes() == source.read_bytes() == raw
     with pytest.raises(FileExistsError):
         write_report(source, target.parent)
@@ -52,14 +54,12 @@ def test_collected_metrics_keep_selection_and_audit_units_separate(tmp_path):
         evidence['attempts'][1].pop(key, None)
     before = deepcopy(evidence)
     page = render(evidence, source_name='source', source_sha256='digest')
-    assert 'RMSE [Pa]' in page and 'RMSE [MPa]' in page
     assert '<td>Final</td><td>MPa</td><td>2</td>' in page
     assert '<td>Selection</td><td>Pa</td><td>2000</td>' in page
     assert '探索seed 17' in page and 'known_exposed' in page
     assert 'dimensional contradiction' in page and 'not_started' in page
-    assert '描画 1 / 保存 2行' in page
     assert 'この要約に実測・予測・残差の行配列は含まれません' in page
-    assert '実測 vs 予測（破線' not in page
+    assert '<svg' not in page
     assert evidence == before
 
 
@@ -97,10 +97,12 @@ def test_reference_and_observational_truth_are_distinct_and_escaped():
 def test_plot_handles_invalid_and_extreme_rows_without_changing_data():
     x, y = [-1e308, 0, 1e308, None], [1e308, 0, -1e308, 2]
     before = deepcopy((x, y))
-    page = scatter(x, y, title='t', xlabel='x', ylabel='y')
-    assert page.count('<circle ') == 3 and 'inf' not in page.lower() and 'nan' not in page.lower()
+    options = dict(valid=None, identifier='fixture', kind='residual', title='Residuals',
+                   unit='m', partition='Final', source_sha256='saved')
+    page = observation_figure(x, y, **options)
+    assert page.count('data-row=') == 3 and 'Infinity' not in page and 'NaN' not in page
     assert (x, y) == before
     with pytest.raises(ValueError, match='different lengths'):
-        scatter([1], [1, 2], title='t', xlabel='x', ylabel='y')
-    page = scatter([1], [None], title='t', xlabel='x', ylabel='y')
+        observation_figure([1], [1, 2], **options)
+    page = observation_figure([1], [None], **options)
     assert '<svg' not in page

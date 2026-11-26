@@ -1,5 +1,4 @@
 from copy import deepcopy
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -20,7 +19,7 @@ from ml_platform_symbolic.execution_views import bind_view
 from ml_platform_symbolic.expressions import parse_expression
 from ml_platform_symbolic.hypotheses import predict_working
 from ml_platform_symbolic.question_results import conditional_request, missing_precision
-from problem_fixtures import public_study_input
+from ml_platform_symbolic.units import canonical_unit
 
 
 def test_deming_recovers_latent_slope_and_coordinate_changes_preserve_it():
@@ -93,11 +92,11 @@ def test_deming_constant_target_does_not_lose_positive_tiny_error_variance():
 
 
 @pytest.mark.parametrize("change", ["column", "public_unit", "requirements", "missing_schema"])
-def test_derived_fit_cannot_be_reassigned_to_another_training_problem(synthetic_config, tmp_path, change):
+def test_derived_fit_cannot_be_reassigned_to_another_training_problem(synthetic_problem, tmp_path, change):
     from ml_platform_symbolic import fit_hypotheses
     from ml_platform_symbolic.equation_evaluation.api import load_study
 
-    config = deepcopy(synthetic_config)
+    config = deepcopy(synthetic_problem)
     frame = pd.read_csv(config["data"]["local_path"])
     frame["z"] = 10 * frame["x"]
     frame.to_csv(config["data"]["local_path"], index=False)
@@ -105,7 +104,7 @@ def test_derived_fit_cannot_be_reassigned_to_another_training_problem(synthetic_
         "a": {"value": 1.0, "unit": "1", "trainable": True},
         "b": {"value": 0.5, "unit": "1", "trainable": True},
     }}}
-    study = create_study(public_study_input({"problem": config, "sources": [source]}), run_dir=tmp_path / "study")
+    study = create_study({"problem": config, "sources": [source]}, run_dir=tmp_path / "study")
     fitted = fit_hypotheses(study, ids=["line@manual"], run_dir=tmp_path / "fit")
     artifact = fitted / "fit_0.json"
     original = artifact.read_bytes()
@@ -115,26 +114,26 @@ def test_derived_fit_cannot_be_reassigned_to_another_training_problem(synthetic_
     elif change == "public_unit":
         modified["data"]["units"]["y"] = "pct"
     elif change == "requirements":
-        modified["constraints"]["max_nodes"] = 29
+        modified['requirements']['max_nodes'] = 29
     else:
         incomplete = read_json(artifact)
         incomplete.pop("fit_schema_version")
         artifact = write_json(tmp_path / "incomplete_fit.json", incomplete)
     with pytest.raises(ValueError, match="prepared Train|Unsupported derived"):
-        create_study(public_study_input({"problem": modified, "sources": [{"derived": str(artifact)}]}), run_dir=tmp_path / "different")
+        create_study({"problem": modified, "sources": [{"derived": str(artifact)}]}, run_dir=tmp_path / "different")
     assert (fitted / "fit_0.json").read_bytes() == original
     assert load_study(study)[1][0]["id"] == "line@manual"
 
 
 @pytest.mark.parametrize("change", ["input_role", "target_unit", "public_conversion", "missing_parent"])
-def test_derived_import_checks_saved_coordinates_beside_the_train_binding(synthetic_config, tmp_path, change):
+def test_derived_import_checks_saved_coordinates_beside_the_train_binding(synthetic_problem, tmp_path, change):
     from ml_platform_symbolic import fit_hypotheses
 
-    study = create_study(public_study_input({"problem": synthetic_config, "sources": [{"manual": {
+    study = create_study({"problem": synthetic_problem, "sources": [{"manual": {
         "id": "law", "expression": "a*x*x+b", "parameters": {
             name: {"value": 1, "unit": "1", "trainable": True} for name in ("a", "b")
         },
-    }}]}), run_dir=tmp_path / "study")
+    }}]}, run_dir=tmp_path / "study")
     fitted = fit_hypotheses(study, ids=["law@manual"], run_dir=tmp_path / "fit")
     artifact = read_json(fitted / "fit_0.json")
     if change == "input_role":
@@ -147,11 +146,11 @@ def test_derived_import_checks_saved_coordinates_beside_the_train_binding(synthe
         artifact["parent"].pop("subject")
     changed = write_json(tmp_path / "changed-fit.json", artifact)
     with pytest.raises(ValueError, match="coordinates differ|conversion differs|parent subject"):
-        create_study(public_study_input({"problem": synthetic_config, "sources": [{"derived": str(changed)}]}),
+        create_study({"problem": synthetic_problem, "sources": [{"derived": str(changed)}]},
                      run_dir=tmp_path / "import")
 
 
-def test_derived_fit_replays_in_an_equivalent_prepare_without_changing_its_parent(synthetic_config, tmp_path):
+def test_derived_fit_replays_in_an_equivalent_prepare_without_changing_its_parent(synthetic_problem, tmp_path):
     from ml_platform_symbolic import fit_hypotheses
     from ml_platform_symbolic.equation_evaluation.api import load_study
 
@@ -159,11 +158,11 @@ def test_derived_fit_replays_in_an_equivalent_prepare_without_changing_its_paren
         "a": {"value": 1.0, "unit": "1", "trainable": True},
         "b": {"value": 0.5, "unit": "1", "trainable": True},
     }}}
-    study = create_study(public_study_input({"problem": synthetic_config, "sources": [source]}), run_dir=tmp_path / "study")
+    study = create_study({"problem": synthetic_problem, "sources": [source]}, run_dir=tmp_path / "study")
     parent_bytes = (study / "hypotheses.json").read_bytes()
     fitted = fit_hypotheses(study, ids=["line@manual"], run_dir=tmp_path / "fit")
     artifact = read_json(fitted / "fit_0.json")
-    replay = create_study(public_study_input({"problem": synthetic_config, "sources": [{"derived": str(fitted / "fit_0.json")}]}),
+    replay = create_study({"problem": synthetic_problem, "sources": [{"derived": str(fitted / "fit_0.json")}]},
                           run_dir=tmp_path / "another-prepare")
     _, records, rows, _ = load_study(replay)
     assert records[0]["equation"] == artifact["equation"]
@@ -176,17 +175,17 @@ def test_derived_fit_replays_in_an_equivalent_prepare_without_changing_its_paren
 
 
 @pytest.mark.parametrize("mode,enforcement", [("search", "hard"), ("search", "soft"), ("filter", None)])
-def test_fit_inherits_the_declared_response_intent(synthetic_config, tmp_path, mode, enforcement):
+def test_fit_inherits_the_declared_response_intent(synthetic_problem, tmp_path, mode, enforcement):
     from ml_platform_symbolic import fit_hypotheses
 
-    config = deepcopy(synthetic_config)
+    config = deepcopy(synthetic_problem)
     config["search"]["response_mode"] = mode
-    config["constraints"].update(probes=[{"x": 1.0}], response_bounds=[None, 1.5], response_enforcement=enforcement)
+    config['requirements']['required_responses'].update(points=[{'x': 1.0}], bounds=[None, 1.5], enforcement=enforcement)
     source = {"manual": {"id": "restricted", "expression": "a*x+fixed", "parameters": {
         "a": {"value": 0.5, "unit": "1", "trainable": True, "bounds": [0, 20]},
         "fixed": {"value": 1.0, "unit": "1", "trainable": False},
     }}}
-    study = create_study(public_study_input({"problem": config, "sources": [source]}), run_dir=tmp_path / "study")
+    study = create_study({"problem": config, "sources": [source]}, run_dir=tmp_path / "study")
     fitted = fit_hypotheses(study, ids=["restricted@manual"], run_dir=tmp_path / "fit")
     artifact = read_json(fitted / "fit_0.json")
     response = artifact["response_fit"]
@@ -203,16 +202,18 @@ def test_fit_inherits_the_declared_response_intent(synthetic_config, tmp_path, m
 
 def test_common_precision_question_does_not_depend_on_backend_name():
     request = conditional_request(
-        {"expression": "slope"},
+        "slope",
         confidence_level=0.95,
         observation_model={"family": "iid_gaussian_known_sigma", "sigma": 0.1, "unit": "N"},
     )
+    request = {**request, "definition": {"expression": "slope"}}
     question = dict(
         request=request,
         candidate_id="law",
         kind="conditional_interval",
         estimand="conditional_model",
         quantity="slope",
+        question_id="slope",
         status="established",
         unit="N/m",
         endpoints=[3.9, 4.1],
@@ -242,13 +243,13 @@ def test_weighted_views_preserve_mass_and_freeze_settings():
         predict_working(high, np.array([[1.0]]), variables)
 
 
-def test_frozen_point_calibration_then_use_not_adoption_before_width(synthetic_config, tmp_path):
+def test_frozen_point_calibration_then_use_not_adoption_before_width(synthetic_problem, tmp_path):
     study = create_study(
-        public_study_input({
-            "problem": synthetic_config,
-            "engineering_tolerance": 0.1,
+        {
+            "problem": synthetic_problem,
+            "engineering_tolerance": {"value": 0.1, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
             "sources": [{"manual": {"id": "point", "expression": "2*x*x+1"}}],
-        }),
+        },
         run_dir=tmp_path / "study",
     )
     comparison = compare_equations(study, run_dir=tmp_path / "comparison")
@@ -302,10 +303,10 @@ def test_frozen_point_calibration_then_use_not_adoption_before_width(synthetic_c
     assert result.artifacts["model_bundle"].is_file()
 
 
-def test_public_estimator_reads_error_assumptions_from_problem_only(synthetic_config, tmp_path):
+def test_public_estimator_reads_error_assumptions_from_problem_only(synthetic_problem, tmp_path):
     from ml_platform_symbolic import fit_hypotheses
 
-    config = deepcopy(synthetic_config)
+    config = deepcopy(synthetic_problem)
     config["observation_model"] = {
         "target_meaning": "observed_response",
         "errors": {
@@ -320,10 +321,10 @@ def test_public_estimator_reads_error_assumptions_from_problem_only(synthetic_co
         for n in ("slope", "offset")
     }
     study = create_study(
-        public_study_input({
+        {
             "problem": config,
             "sources": [{"manual": {"id": "line", "expression": "slope*x+offset", "parameters": params}}],
-        }),
+        },
         run_dir=tmp_path / "study",
     )
     before = (study / "hypotheses.json").read_bytes()
@@ -366,20 +367,18 @@ def test_zero_covariance_deming_horizontal_limit_is_not_misreported_as_unidentif
     assert fitted["parameters"]["b"]["value"] == pytest.approx(2 / 3)
 
 
-def test_declared_constrained_fit_retains_fixed_coefficients_and_is_replayable(synthetic_config, tmp_path):
+def test_declared_constrained_fit_retains_fixed_coefficients_and_is_replayable(synthetic_problem, tmp_path):
     from ml_platform_symbolic import fit_hypotheses
     from ml_platform_symbolic.equation_evaluation.api import load_study
 
-    config = deepcopy(synthetic_config)
+    config = deepcopy(synthetic_problem)
     config["search"]["response_mode"] = "search"
-    config["constraints"].update(
-        probes=[{"x": 1.0}], response_bounds=[None, 1.5], response_enforcement="hard",
-    )
+    config['requirements']['required_responses'].update(points=[{'x': 1.0}], bounds=[None, 1.5], enforcement='hard')
     source = {"manual": {"id": "restricted", "expression": "slope*x+offset", "parameters": {
         "slope": {"value": 0.5, "unit": "1", "trainable": True, "bounds": [0, 20]},
         "offset": {"value": 1.0, "unit": "1", "trainable": False},
     }}}
-    study = create_study(public_study_input({"problem": config, "sources": [source]}), run_dir=tmp_path / "study")
+    study = create_study({"problem": config, "sources": [source]}, run_dir=tmp_path / "study")
     context, parent, _, _ = load_study(study)
     constrained = fit_hypotheses(study, ids=["restricted@manual"], run_dir=tmp_path / "constrained")
     artifact = read_json(constrained / "fit_0.json")
@@ -389,22 +388,22 @@ def test_declared_constrained_fit_retains_fixed_coefficients_and_is_replayable(s
     assert artifact["fit_binding"]["train_sha256"]
     assert artifact["parent"]["subject"] == parent[0]["subject"]
     assert artifact["response_fit"]["finite_point_feasible"] is True
-    replay = create_study(public_study_input({
+    replay = create_study({
         "prepared_run": context["prepared"]["run"], "sources": [source, {"derived": str(constrained / "fit_0.json")}],
-    }), run_dir=tmp_path / "replay")
+    }, run_dir=tmp_path / "replay")
     _, records, rows, _ = load_study(replay)
     assert records[1]["id"] == "restricted@manual/train_response_fit"
     assert records[1]["origin"]["fit"]["response_fit"] == artifact["response_fit"]
     assert records[1]["equation"] == artifact["equation"] and rows[1]["requirements_eligible"] is True
 
-    config["constraints"]["response_enforcement"] = "soft"
-    soft = create_study(public_study_input({"problem": config, "sources": [source]}), run_dir=tmp_path / "soft")
+    config['requirements']['required_responses']['enforcement'] = "soft"
+    soft = create_study({"problem": config, "sources": [source]}, run_dir=tmp_path / "soft")
     with pytest.raises(ValueError, match="no condition overrides"):
         fit_hypotheses(soft, ids=["restricted@manual"], run_dir=tmp_path / "conflict",
                        options={"response_constraints": True})
 
 
-def test_explicit_audit_keeps_subjects_and_external_history(synthetic_config, tmp_path):
+def test_explicit_audit_keeps_subjects_and_external_history(synthetic_problem, tmp_path):
     import csv
 
     from ml_platform_symbolic import audit_hypotheses
@@ -413,13 +412,13 @@ def test_explicit_audit_keeps_subjects_and_external_history(synthetic_config, tm
     from ml_platform_symbolic.selection import load_audit
 
     ids = ["restricted@manual", "full@manual"]
-    study = create_study(public_study_input({
-        "problem": synthetic_config,
+    study = create_study({
+        "problem": synthetic_problem,
         "sources": [{"manual": {"id": name, "expression": expression}} for name, expression in (
             ("full", "2*x*x+1"), ("restricted", "2*x+1"), ("unused", "x"),
         )],
-        "purpose": "local_prediction", "engineering_tolerance": 0.01, "final_history": "declared_unseen",
-    }), run_dir=tmp_path / "study")
+        "purpose": "local_prediction", "engineering_tolerance": {"value": 0.01, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])}, "final_history": "declared_unseen",
+    }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, pair_ids=ids, run_dir=tmp_path / "comparison")
     with pytest.raises(ValueError, match="nonempty, unique"):
         choose_hypothesis(comparison, audit_ids=[ids[0], ids[0]], reason="Compare", run_dir=tmp_path / "duplicate")
@@ -447,7 +446,7 @@ def test_explicit_audit_keeps_subjects_and_external_history(synthetic_config, tm
         assert audit["selection_changed"] is False and audit["refit"] is False
         assert audit["results"][0]["target_metrics"]["rmse"] > 1
         assert audit["results"][1]["target_metrics"]["rmse"] == pytest.approx(0, abs=1e-12)
-        view = build_report_view(comparison, decision_dir=decision, audit_dir=completed, representative_ids=ids)
+        view = build_report_view(comparison, decision_dir=decision, audit_dir=completed, show_ids=ids)
         assert set(view["audit"]["rows"]) == set(ids)
     assert load_audit(external)[0]["final_history"] == "known_exposed"
     with np.load(external / "predictions.npz", allow_pickle=False) as data:
@@ -455,10 +454,10 @@ def test_explicit_audit_keeps_subjects_and_external_history(synthetic_config, tm
         np.testing.assert_allclose(data["pair_0_squared_error_difference"], [-16, -144])
         np.testing.assert_allclose(data["pair_inputs"], [[2], [3]])
     output = export_outputs(comparison, output_dir=tmp_path / "outputs", figures=False, decision_dir=decision,
-                            audit_dir=external, representative_ids=ids)
+                            audit_dir=external, show_ids=ids)
     with (output / "tables/audit_metrics.csv").open(newline="", encoding="utf-8") as file:
         overall = [r for r in csv.DictReader(file) if r["scope"] == "all"]
-    assert [r["candidate_id"] for r in overall] == ids
+    assert [r["subject_id"] for r in overall] == ids
     assert all(r["partition"] == "External" and r["history"] == "known_exposed" for r in overall)
     assert read_json(decision / "decision.json")["status"] == "defer"
 
@@ -476,15 +475,17 @@ def test_predeclared_prediction_criterion_does_not_turn_selection_adopt_into_fin
 
 def test_input_error_cannot_promote_fixed_x_interval_to_latent_coefficients():
     request = conditional_request(
-        {"expression": "slope"},
+        "slope",
         confidence_level=0.95,
         observation_model={"family": "iid_gaussian_known_sigma", "sigma": 0.1, "unit": "N"},
     )
+    request = {**request, "definition": {"expression": "slope"}}
     question = {
         "request": request,
         "kind": "conditional_interval",
         "estimand": "conditional_model",
         "quantity": "slope",
+        "question_id": "slope",
         "status": "established",
         "unit": "N/m",
         "endpoints": [3.0, 3.01],
@@ -495,66 +496,51 @@ def test_input_error_cannot_promote_fixed_x_interval_to_latent_coefficients():
     assert missing_precision(analyses, "line", required, estimand="latent_relation")
 
 
-def test_coefficient_choice_uses_questions_not_prediction_rmse(synthetic_config, tmp_path):
-    from ml_platform_symbolic.data import digest, write_json
+def test_coefficient_choice_uses_questions_not_prediction_rmse(synthetic_problem, tmp_path):
+    from ml_platform_symbolic import evaluate_equations, export_result, load_result
+    from ml_platform_symbolic.equation_evaluation.api import load_study, read_evaluation_result
+    from scipy.stats import chi2
 
-    request = conditional_request(
-        {"expression": "slope"},
-        confidence_level=0.95,
-        observation_model={"family": "iid_gaussian_known_sigma", "sigma": 0.1, "unit": "1"},
-    )
-    study = create_study(
-        public_study_input({
-            "problem": synthetic_config,
-            "purpose": "parameter_interpretation",
-            "engineering_tolerance": 1e-8,
-            "quantity_tolerances": {"slope": {"unit": "1", "max_width": 0.5, "request": request}},
-            "sources": [
-                {
-                    "manual": {
-                        "id": "line",
-                        "expression": "slope*x",
-                        "parameters": {"slope": {"value": 1.0, "unit": "1", "trainable": True}},
-                    }
-                }
-            ],
-        }),
-        run_dir=tmp_path / "study",
-    )
-    # Criteria-only fixture, not claimed native interval evidence.
-    analysis = write_json(
-        tmp_path / "fixture.json",
-        {
-            "method": "replacement",
-            "outcome": "ok",
-            "study_sha256": digest(study / "study.json"),
-            "results": [
-                {
-                    "id": "line@manual",
-                    "outcome": "ok",
-                    "questions": [
-                        {
-                            "kind": "conditional_interval",
-                            "request": request,
-                            "estimand": "conditional_model",
-                            "quantity": "slope",
-                            "unit": "1",
-                            "status": "established",
-                            "endpoints": [0.9, 1.1],
-                        }
-                    ],
-                }
-            ],
-        },
-    )
+    request = conditional_request("slope", confidence_level=.95,
+        observation_model={"family": "iid_gaussian_known_sigma", "sigma": .1, "unit": "1"})
+    quantities = {"slope": {"unit": "1", "definition": {"expression": "slope"}}}
+    config = deepcopy(synthetic_problem)
+    config["requirements"]["required_responses"] = {
+        "points": [{"x": 1.}], "bounds": [0., None], "enforcement": "hard"}
+    study = create_study({"problem": config, "purpose": "parameter_interpretation",
+        "engineering_tolerance": {"value": 1e-8, "unit": "1"},
+        "quantity_tolerances": {"slope_precision": {"unit": "1", "max_width": .5,
+            "quantity": quantities["slope"], "request": request}},
+        "sources": [{"manual": {"id": "line", "expression": "slope*x", "parameters": {
+            "slope": {"value": 1., "unit": "1", "trainable": True, "bounds": [0., 20.]}}}}]}, run_dir=tmp_path / "study")
+    analysis = evaluate_equations(study, {"kind": "interval", "method": "profile", "quantities": quantities,
+        "questions": {"slope_precision": {**request, "range": [0., 20.]}}}, run_dir=tmp_path / "profile")
+    result = read_evaluation_result(analysis)
+    [question] = result["results"][0]["questions"]
+    fitted = result["results"][0]["prediction_record"]
+    assert fitted["id"] != "line@manual" and fitted["native_check"]["passed"] is None
+    assert result["request_subjects"]["line@manual"]["equation"]["parameters"]["slope"]["value"] == 1.
+    arrays = load_study(study)[3]
+    x, y = arrays["train_X"][:, 0], arrays["train_y"]
+    center = x @ y / (x @ x)
+    radius = np.sqrt(chi2.ppf(.95, 1) * .1**2 / (x @ x))
+    np.testing.assert_allclose(question["endpoints"], [center-radius, center+radius], atol=1e-5)
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", evaluations=[analysis])
-    choice = choose_hypothesis(
-        comparison,
-        run_dir=tmp_path / "choice",
-        candidate_id="line@manual",
-        reason="Conditional coefficient question only",
-    )
+    assert read_json(comparison / "comparison.json")["candidates"][0]["rmse"] > 1e-8
+    choice = choose_hypothesis(comparison, run_dir=tmp_path / "choice", candidate_id="line@manual",
+                               reason="Declared fixed-structure coefficient precision, not prediction accuracy")
     assert read_json(choice / "decision.json")["status"] == "adopt"
     result = finalize_hypothesis(study, choice, run_dir=tmp_path / "result")
     assert set(result.artifacts) == {"coefficient_result"} and result.extra["final_accessed"] is False
+    package = export_result(analysis, subjects={"initial": "line@manual", "baseline": fitted["id"]}, run_dir=tmp_path / "handoff")
+    study.rename(tmp_path / "hidden-study")
+    analysis.rename(tmp_path / "hidden-profile")
+    reloaded = load_result(package, load_predictors=True)
+    [template] = [value for value in reloaded["request_templates"].values() if value["kind"] == "interval"]
+    assert template["ids"] == [reloaded["subject_ids"]["initial"]]
+    assert reloaded["subject_ids"]["baseline"] not in template["ids"]
+    point = pd.DataFrame({"x": [1.]})
+    np.testing.assert_allclose(reloaded["predictions"]["baseline"].predict(point), [center], atol=1e-6)
+    np.testing.assert_array_equal(reloaded["predictions"]["initial"].predict(point), [1.])
+    assert reloaded["records"]["baseline"]["equation"] == fitted["equation"]
     assert not list(tmp_path.rglob("final_access.json"))

@@ -132,7 +132,7 @@ def test_required_quantity_role_stays_unknown_through_public_comparison(tmp_path
     assert check["status"] == "unknown" and check["required"]
     assert not rows[0]["requirements_eligible"] and not rows[0]["eligible"]
     assert rows[0]["metrics"]["selection"]["rmse"] == 0
-    comparison = read_json(compare_equations(study, run_dir=tmp_path / "comparison") / "comparison.json")
+    comparison = read_json(compare_equations(study, run_dir=tmp_path / "comparison", by_method=True) / "comparison.json")
     assert not comparison["display_ids"] and not comparison["candidates"][0]["eligible"]
 
 

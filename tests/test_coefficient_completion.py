@@ -1,6 +1,4 @@
 """Quantity semantics and evidence survive completion, interpretation and storage."""
-from problem_fixtures import public_study_input
-
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -13,8 +11,13 @@ from ml_platform_symbolic.data import validate_model_coordinates
 from ml_platform_symbolic.engines.base import DiscoveryRequest, checked_candidate
 from ml_platform_symbolic.engines.parfam import _export
 from ml_platform_symbolic.expressions import evaluate, parse_expression
-from ml_platform_symbolic.model import load_model, save_model
-from ml_platform_symbolic.parameters import complete_coefficient_units, parameter_table
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
+from ml_platform_symbolic.parameters import (
+    complete_coefficient_units,
+    normalization_groups,
+    parameter_table,
+    validate_coefficient_values,
+)
 
 
 @pytest.mark.parametrize("unit", ["m", "K", "Pa", "V", "delta_K", "delta_degC"])
@@ -37,9 +40,9 @@ def test_coherent_differences_complete_dimensions_without_inventing_roles(tmp_pa
     candidate = checked_candidate("quantity", 0, equation, request, lambda p: 2.5 * p[:, 0])
     assert candidate.equation == typed
     assert candidate.native_check["coefficient_unit_inference"] == evidence
-    model = load_model(save_model(tmp_path / "difference.zip", typed, {
+    model = load_prediction(save_prediction(tmp_path / "difference.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": typed}, {
         "variables": variables, "target": target, "feature_ranges": [[-1, 2]],
-    }, {"coefficient_unit_inference": evidence}))
+    }, {"coefficient_unit_inference": evidence})))
     np.testing.assert_array_equal(model.predict(pd.DataFrame({"difference": X[:, 0]})), 2.5 * X[:, 0])
     assert model.equation == typed
 
@@ -75,7 +78,7 @@ def test_source_composition_and_writer_share_equivalent_working_coordinate_rule(
     points = np.array([[50.0], [200.0]])
     np.testing.assert_array_equal(evaluate(source, points, public_variables), [.001, .004])
     assert source_complexity(equation, schema) == 7
-    model = load_model(save_model(tmp_path / "equivalent.zip", equation, schema, {}))
+    model = load_prediction(save_prediction(tmp_path / "equivalent.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, schema, {})))
     np.testing.assert_array_equal(model.predict(pd.DataFrame({"distance": points[:, 0]})), [.001, .004])
     assert schema == original
     incompatible = deepcopy(schema)
@@ -99,28 +102,54 @@ def test_parameter_table_retains_native_denominator_normalization_and_storage(tm
     assert len(normalized) == 2
     assert [row["native_value"] for row in normalized] == [3., 4.]
     assert all(row["normalization_norm"] == 5. for row in normalized)
+    assert all(row["normalization_target"] == 1. for row in normalized)
     assert len({row["normalization_group"] for row in normalized}) == 1
     for row in normalized:
         assert row["value"] == row["native_value"] / row["normalization_norm"]
-    model = load_model(save_model(tmp_path / "normalized.zip", equation, {
+    model = load_prediction(save_prediction(tmp_path / "normalized.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, {
         "variables": variables, "target": {"column": "y", "unit": "1"}, "feature_ranges": [[0, 1]],
-    }, {"parameters": table}))
+    }, {"parameters": table})))
     assert parameter_table(model.equation) == model.metadata["parameters"] == table
 
 
-def test_interpretation_saves_original_relation_unit_consequence(synthetic_config, tmp_path):
+def test_reduced_native_zero_keeps_the_same_normalized_family_after_reload(tmp_path):
+    variables = [{"id": "x0", "column": "x", "unit": "1"}]
+    native = SimpleNamespace(
+        stabilize=False, normalize_denom=True, width=0, n_coefficients_last_layer=4,
+        n_coefficients_last_layer_denominator=2,
+        degree_output_denominator=1, monomial_list_output_numerator=[(0,), (1,)],
+        monomial_list_output_denominator=[(0,), (1,)],
+    )
+    equation = _export(native, [1., 2., 0., 4.], variables, [], reduced=True)
+    assert equation["parameters"]["c2"]["origin"] == "native_reduction_inactive_zero"
+    assert equation["parameters"]["c3"]["origin"] == "native_normalized_denominator_coordinate"
+    assert normalization_groups(equation) == {
+        "denominator_2": {"names": ["c2", "c3"], "norm": 1., "native_norm": 4.}}
+    assert validate_coefficient_values(equation)["denominator_2"]["relative_norm"] == 1.
+    table = parameter_table(equation)
+    saved = save_prediction(tmp_path / "reduced.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, {
+        "variables": variables, "target": {"column": "y", "unit": "1"}, "feature_ranges": [[1, 2]],
+    }, {"parameters": table}))
+    restored = load_prediction(saved)
+    assert restored.equation == equation
+    assert parameter_table(restored.equation) == table
+    x = np.array([1., 1.5, 2.])
+    np.testing.assert_array_equal(restored.predict(pd.DataFrame({"x": x})), (1+2*x)/x)
+
+
+def test_interpretation_saves_original_relation_unit_consequence(synthetic_problem, tmp_path):
     from ml_platform_symbolic import create_study, evaluate_equations
     from ml_platform_symbolic.data import read_json
     from ml_platform_symbolic.equation_evaluation import load_study
 
-    config = deepcopy(synthetic_config)
+    config = deepcopy(synthetic_problem)
     config["data"]["units"] = {"x": "1", "y": "m"}
     parameters = {name: {"value": 1., "unit": None, "trainable": True} for name in ("a", "b", "c")}
-    study = create_study(public_study_input({"problem": config, "sources": [{"manual": {
+    study = create_study({"problem": config, "sources": [{"manual": {
         "id": "product", "expression": "a+b*c*x", "parameters": parameters,
-    }}]}), run_dir=tmp_path / "study")
+    }}]}, run_dir=tmp_path / "study")
     _, records, rows, _ = load_study(study)
-    analysis = evaluate_equations(study, "interpretation", run_dir=tmp_path / "interpretation")
+    analysis = evaluate_equations(study, {'kind': 'interpretation'}, run_dir=tmp_path / "interpretation")
     item = read_json(analysis / "result.json")["results"][0]
     assert item["coefficient_unit_inference"] == rows[0]["coefficient_unit_inference"]
     assert [term["unit_evidence"]["unit"] for term in item["terms"]] == ["m", "m"]
@@ -129,20 +158,20 @@ def test_interpretation_saves_original_relation_unit_consequence(synthetic_confi
     assert records[0]["equation"]["parameters"]["c"]["unit"] is None
 
 
-def test_inconsistent_manual_relation_is_retained_as_ineligible(synthetic_config, tmp_path):
+def test_inconsistent_manual_relation_is_retained_as_ineligible(synthetic_problem, tmp_path):
     from ml_platform_symbolic import create_study
     from ml_platform_symbolic.equation_evaluation import load_study
 
-    config = deepcopy(synthetic_config)
+    config = deepcopy(synthetic_problem)
     frame = pd.read_csv(config["data"]["local_path"])
     frame["seconds"] = 2 * frame["x"]
     frame.to_csv(config["data"]["local_path"], index=False)
     config["data"].update(feature_columns=["x", "seconds"], units={"x": "m", "seconds": "s", "y": "m"})
-    config["constraints"]["require_units"] = True
-    study = create_study(public_study_input({"problem": config, "sources": [{"manual": {
+    config['requirements']['require_units'] = True
+    study = create_study({"problem": config, "sources": [{"manual": {
         "id": "contradiction", "expression": "a*x+x+seconds",
         "parameters": {"a": {"value": 1., "unit": None, "trainable": True}},
-    }}]}), run_dir=tmp_path / "study")
+    }}]}, run_dir=tmp_path / "study")
     _, records, rows, arrays = load_study(study)
     assert records[0]["coefficient_unit_inference"]["status"] == "inconsistent"
     assert records[0]["equation"]["parameters"]["a"]["unit"] is None

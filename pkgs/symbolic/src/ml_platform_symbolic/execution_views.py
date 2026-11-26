@@ -45,6 +45,10 @@ def bind_view(record, specification=None):
             "variables",
             "input_geometry",
             "native_payload",
+            "native_output_id",
+            "formal_declaration",
+            "native_admission",
+            "numerical_availability",
         )
         if key in record
     }

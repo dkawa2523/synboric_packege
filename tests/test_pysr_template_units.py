@@ -1,5 +1,4 @@
 """Declared physical slots use native dimensional fitness in the whole model."""
-
 from copy import deepcopy
 
 import numpy as np
@@ -11,7 +10,7 @@ from ml_platform_symbolic.engines.pysr import discover, unit_profile
 from ml_platform_symbolic.engines.pysr_objective import native_response_objective
 from ml_platform_symbolic.equation_templates import validate_template
 from ml_platform_symbolic.expressions import evaluate
-from ml_platform_symbolic.model import load_model, save_model
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 
 
 def physical_request(units=("A", "C", "s"), *, mode="hard"):
@@ -125,7 +124,7 @@ def test_real_physical_template_search_preserves_outer_fit_and_saved_model(tmp_p
         assert dimensions(candidate.equation, request.variables, request.target)[0] == "pass"
         assert 0.5 <= candidate.equation["parameters"]["a"]["value"] <= 2.0
         prediction = evaluate(candidate.equation, request.X, request.variables)
-        path = save_model(tmp_path / f"model-{index}.zip", candidate.equation, {
+        path = save_prediction(tmp_path / f"model-{index}.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation}, {
             "variables": request.variables, "target": request.target, "feature_ranges": [[0.2, 2], [0.2, 2]],
-        }, {"scope": "physical template native transport, not unique mechanism identification"})
-        np.testing.assert_array_equal(load_model(path).predict(pd.DataFrame(request.X, columns=["first", "second"])), prediction)
+        }, {"scope": "physical template native transport, not unique mechanism identification"}))
+        np.testing.assert_array_equal(load_prediction(path).predict(pd.DataFrame(request.X, columns=["first", "second"])), prediction)

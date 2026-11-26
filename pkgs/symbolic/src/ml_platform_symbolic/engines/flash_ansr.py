@@ -130,7 +130,7 @@ def export_candidate(candidate, variables):
             raise ValueError("Nonfinite Flash literal")
         return {"const": value}
 
-    equation = {"schema_version": 2, "ast": parse(), "parameters": parameters, "arithmetic": "numpy_ieee"}
+    equation = {"schema_version": 3, "ast": parse(), "parameters": parameters, "arithmetic": "numpy_ieee"}
     if cursor != len(tokens):
         raise ValueError("Trailing Flash prefix tokens")
     inspect_equation(equation, variables)

@@ -13,12 +13,16 @@ from .expression_graph import (
     MAX_STORED_NODES,
     expanded_equation,
 )
-from .operators import ARITY, UNARY_FUNCTIONS
+from .operators import ARITY, UNARY_FUNCTIONS, guard_mask
 from .parameters import free_parameter_names, with_parameters
 
 
 def _check_literal(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value):
+    try:
+        finite = np.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        finite = False
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not finite:
         raise ValueError("AST literals must be finite real numbers")
 
 
@@ -28,14 +32,19 @@ def _check_node_limit(node, count, depth):
 
 
 def _check_parameters(parameters):
+    if not isinstance(parameters, dict):
+        raise ValueError("Equation parameters must be a mapping")
     for name, parameter in parameters.items():
-        value = parameter["value"]
+        if not isinstance(parameter, dict):
+            raise ValueError(f"Invalid parameter: {name}")
+        value = parameter.get("value")
         bounds = parameter.get("bounds", [None, None])
         if (
             not isinstance(value, (int, float))
             or isinstance(value, bool)
             or not np.isfinite(value)
             or not isinstance(parameter.get("trainable"), bool)
+            or not isinstance(bounds, (list, tuple))
             or len(bounds) != 2
         ):
             raise ValueError(f"Invalid parameter: {name}")
@@ -74,15 +83,24 @@ def _check_operator(node):
             raise ValueError("rootn requires a fixed nonzero integer index")
 
 
+def inspect_formula(equation: dict, variables: list[dict]) -> dict:
+    """Validate declaration syntax without inventing missing coefficient values."""
+    return _inspect_equation(equation, variables, numeric=False)
+
+
 def inspect_equation(equation: dict, variables: list[dict]) -> dict:
+    return _inspect_equation(equation, variables, numeric=True)
+
+
+def _inspect_equation(equation, variables, *, numeric):
     version = equation.get("schema_version")
     mandatory = {"schema_version", "ast", "parameters"}
     if (
-        version not in {1, 2}
+        version != 3
         or not mandatory <= set(equation)
-        or set(equation) - mandatory - ({"definitions", "arithmetic", "template"} if version == 2 else set())
+        or set(equation) - mandatory - {"definitions", "arithmetic", "template", "guards"}
     ):
-        raise ValueError("Expected data-only equation schema1 or schema2 with local definitions/arithmetic")
+        raise ValueError("Expected current data-only equation schema3")
     if equation.get("arithmetic", "strict_real") not in {"strict_real", "numpy_ieee"}:
         raise ValueError("Unknown numerical arithmetic semantics")
 
@@ -91,17 +109,47 @@ def inspect_equation(equation: dict, variables: list[dict]) -> dict:
             raise ValueError("Invalid AST node")
         count = 1 + sum(stored(child, depth + 1) for child in node.get("args", []))
         if "poly" in node:
-            if version != 2:
-                raise ValueError("Sparse polynomial blocks require equation schema2")
+            if version != 3:
+                raise ValueError("Sparse polynomial blocks require current equation schema")
             count += sum(stored(term["coefficient"], depth + 1) for term in node["poly"])
         return count
 
-    n_stored = stored(equation["ast"]) + sum(stored(node) for node in equation.get("definitions", {}).values())
+    guards = equation.get("guards", [])
+    if not isinstance(guards, list):
+        raise ValueError("Equation guards must be a list")
+    for guard in guards:
+        if (not isinstance(guard, dict) or not {"expression", "relation"} <= guard.keys()
+                or guard.keys() - {"expression", "relation", "lower", "upper", "origin"}):
+            raise ValueError("Invalid stored equation guard")
+        for bound in (guard.get("lower"), guard.get("upper")):
+            if bound is not None:
+                _check_literal(bound)
+        guard_mask(np.asarray([0.0]), guard["relation"], guard.get("lower"), guard.get("upper"))
+    n_stored = (stored(equation["ast"]) + sum(stored(node) for node in equation.get("definitions", {}).values())
+                + sum(stored(guard["expression"]) for guard in guards))
     if n_stored > MAX_STORED_NODES:
         raise ValueError("AST exceeds stored-node execution resource")
     tree = expanded_equation(equation)
     parameters = equation["parameters"]
-    _check_parameters(parameters)
+    if numeric:
+        _check_parameters(parameters)
+    else:
+        for name, parameter in parameters.items():
+            if not isinstance(parameter, dict) or not isinstance(parameter.get("trainable"), bool):
+                raise ValueError(f"Invalid coefficient declaration: {name}")
+            if "value" in parameter:
+                _check_literal(parameter["value"])
+            bounds = parameter.get("bounds", [None, None])
+            if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+                raise ValueError(f"Invalid coefficient bounds: {name}")
+            for bound in bounds:
+                if bound is not None:
+                    _check_literal(bound)
+            if bounds[0] is not None and bounds[1] is not None and bounds[0] > bounds[1]:
+                raise ValueError(f"Reversed coefficient bounds: {name}")
+            if "value" in parameter and ((bounds[0] is not None and parameter["value"] < bounds[0])
+                                         or (bounds[1] is not None and parameter["value"] > bounds[1])):
+                raise ValueError(f"Coefficient value outside declared bounds: {name}")
     ids = {v["id"] for v in variables}
     stats = {"n_nodes": 0, "parameters": set(), "variables": set(), "operators": set()}
 
@@ -129,6 +177,11 @@ def inspect_equation(equation: dict, variables: list[dict]) -> dict:
             raise ValueError(f"Unknown AST node/reference: {node}")
 
     visit(tree["ast"], 1)
+    n_value = stats["n_nodes"]
+    for guard in tree.get("guards", []):
+        visit(guard["expression"], 1)
+    stats["n_guard_nodes"] = stats["n_nodes"] - n_value
+    stats["n_nodes"] = n_value
     stats["n_parameters"] = len(free_parameter_names(equation))
     stats["n_stored_nodes"] = n_stored
     stats["arithmetic"] = equation.get("arithmetic", "strict_real")
@@ -207,6 +260,11 @@ def _execute(equation: dict, X: np.ndarray, variables: list[dict]):
 
     with np.errstate(all="ignore"):
         result, valid = visit(equation["ast"])
+        for guard in equation.get("guards", []):
+            if guard["relation"] == "quantity":
+                continue
+            operand, operand_valid = visit(guard["expression"])
+            valid = valid & operand_valid & guard_mask(operand, guard["relation"], guard.get("lower"), guard.get("upper"))
         result = np.broadcast_to(result, (len(X),)).astype(np.float64, copy=True)
         valid = np.broadcast_to(valid, (len(X),)).copy()
     return result, valid
@@ -247,6 +305,15 @@ def equation_text(equation: dict, variables: list[dict], *, parameter_names=Fals
 def parse_expression(
     text: str, variables: list[dict], *, trainable: bool = True, parameters: dict | None = None
 ) -> dict:
+    return _parse_expression(text, variables, trainable=trainable, parameters=parameters, numeric=True)
+
+
+def parse_formula_expression(text, variables, *, parameters=None):
+    """Parse a symbolic declaration; missing values never become dummy constants."""
+    return _parse_expression(text, variables, trainable=False, parameters=parameters, numeric=False)
+
+
+def _parse_expression(text, variables, *, trainable, parameters, numeric):
     """Translate engine arithmetic only; retain literal exponents and domain holes."""
     parameters = deepcopy(parameters or {})
     allowed = {v["id"] for v in variables}
@@ -289,11 +356,11 @@ def parse_expression(
         raise ValueError(f"Unsupported engine expression: {text}")
 
     equation = {
-        "schema_version": 1,
+        "schema_version": 3,
         "ast": visit(ast.parse(text.replace("^", "**"), mode="eval").body),
         "parameters": parameters,
     }
-    inspect_equation(equation, variables)
+    (inspect_equation if numeric else inspect_formula)(equation, variables)
     return deepcopy(equation)
 
 

@@ -1,5 +1,6 @@
 {
   "purpose": "local_prediction",
   "question": "Compare prediction and expression complexity on a small adsorption curve while preserving pressure/loading units. Predictive agreement does not identify adsorption mechanism.",
+  "data_kind": "Published isobutane adsorption observations at 277 K, AI-Descartes copy of Sun et al. (1998); small fixed split, previously exposed",
   "final_history": "known_exposed"
 }

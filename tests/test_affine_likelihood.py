@@ -4,7 +4,7 @@ from copy import deepcopy
 import numpy as np
 import pytest
 from ml_platform_symbolic.equation_evaluation.backends.likelihood import affine_intervals, profile_likelihood
-from ml_platform_symbolic.question_results import conditional_request, question_signature, resolve_quantities
+from ml_platform_symbolic.question_results import conditional_request, question_signature, resolve_questions
 from test_constrained_likelihood import job, quantity
 
 
@@ -21,7 +21,7 @@ def test_nonlinear_input_bases_have_analytic_full_domain_intervals():
     parameters = {n: {"value": v, "unit": "1", "trainable": True, "bounds": [-5, 5]}
                   for n, v in (("a", 1.), ("b", .5))}
     request = job("a*x0*x0+b*exp(-x0)", parameters, x=x, y=2*x*x+np.exp(-x))
-    request["quantities"] = [quantity("sum", {"op": "add", "args": [{"param": "a"}, {"param": "b"}]}, (-10, 10))]
+    request["quantities"] = [quantity(request, "sum", {"op": "add", "args": [{"param": "a"}, {"param": "b"}]}, (-10, 10))]
     native = projected(request)
     profile = native["quantities"][0]
     assert profile["numerical_scope"]["extent"] == "full_parameter_domain", profile
@@ -36,7 +36,7 @@ def test_active_response_boundary_keeps_native_optimum_and_separate_outer_bound(
     compiled = {"points": [[1.]], "terms": [{"indices": [0], "coefficients": [1.],
                 "lower": 0., "upper": None, "scale": 1.}], "data_scale": 1.}
     request = job(y=-np.linspace(.5, 2, 24), compiled=compiled)
-    request["quantities"] = [quantity()]
+    request["quantities"] = [quantity(request)]
     native = projected(request)
     profile = native["quantities"][0]
     interval = profile["affine_interval"]
@@ -57,7 +57,7 @@ def test_box_truncation_has_tight_dual_and_preserves_the_exact_quantity_bound(ce
     request = job(parameters=parameters, x=x, y=center*x)
     request["likelihood"]["sigma"] = .5
     request["sigma"] = .5
-    definition = quantity("coefficient", {"param": "a"}, (-conversion, conversion))
+    definition = quantity(request, "coefficient", {"param": "a"}, (-conversion, conversion))
     definition["coordinate_conversion"]["scale"] = conversion
     request["quantities"] = [definition]
     original = deepcopy(request)
@@ -77,7 +77,7 @@ def test_box_truncation_has_tight_dual_and_preserves_the_exact_quantity_bound(ce
 def test_full_interval_for_identified_sum_with_ambiguous_individual_coefficients(bounds):
     parameters = {n: {"value": 1., "unit": "1", "trainable": True, "bounds": bounds} for n in ("a", "b")}
     request = job("(a+b)*x0", parameters)
-    request["quantities"] = [quantity("sum", {"op": "add", "args": [{"param": "a"}, {"param": "b"}]}, (-10, 10))]
+    request["quantities"] = [quantity(request, "sum", {"op": "add", "args": [{"param": "a"}, {"param": "b"}]}, (-10, 10))]
     native = projected(request)
     profile = native["quantities"][0]
     expected = np.sqrt(2*request["threshold_increment"]*.2**2/np.sum(np.asarray(request["X"])**2))
@@ -88,7 +88,8 @@ def test_full_interval_for_identified_sum_with_ambiguous_individual_coefficients
 
 
 def test_native_parameter_names_do_not_create_cross_structure_quantity_identity():
-    from ml_platform_symbolic.equation_evaluation.backends.evidence import quantity_binding
+    from ml_platform_symbolic.hypotheses import Prediction
+    from ml_platform_symbolic.question_results import quantity_binding
 
     first, second = job(), job("a*x0*x0")
     context = {"variables": [{"id": "x0", "column": "x", "unit": "1"}], "target": {"unit": "1"}}
@@ -97,15 +98,17 @@ def test_native_parameter_names_do_not_create_cross_structure_quantity_identity(
     second = deepcopy(first)
     second["equation"]["parameters"]["a"]["value"] = 2.
     assert first_binding == quantity_binding({"equation": second["equation"]}, context, {"expression": "a"})
-    assert quantity_binding({"equation": first["equation"]}, context, {"prediction_at": {"x": 1.}}) == quantity_binding(
-        {"equation": job("a*x0*x0")["equation"]}, context, {"prediction_at": {"x": 1.}})
+    first_record = Prediction.bind({"id": "first", "kind": "explicit", "equation": first["equation"]}, context).record
+    second_record = Prediction.bind({"id": "second", "kind": "explicit", "equation": job("a*x0*x0")["equation"]}, context).record
+    assert quantity_binding(first_record, context, {"prediction_at": {"x": 1.}}) == quantity_binding(
+        second_record, context, {"prediction_at": {"x": 1.}})
 
 
 def test_tiny_nonconstant_quantity_is_not_a_zero_width_fixed_quantity():
     request = job(x=np.zeros(24), y=np.zeros(24))
     request["equation"]["parameters"]["a"].update(value=0., bounds=[-1e200, 1e200])
     request.update(lower=[-1e200], upper=[1e200], parameter_scales=[1.])
-    request["quantities"] = [quantity("tiny", {"op": "mul", "args": [{"param": "a"}, {"const": 1e-200}]}, (-2, 2))]
+    request["quantities"] = [quantity(request, "tiny", {"op": "mul", "args": [{"param": "a"}, {"const": 1e-200}]}, (-2, 2))]
     native = {"outcome": "ok", "optimum": [0.], "objective_min": 24*np.log(.2*np.sqrt(2*np.pi)),
               "profiles": [], "quantities": [{"name": "tiny"}]}
     request["sigma"] = .2
@@ -123,7 +126,7 @@ def test_partial_quantity_scaling_underflow_does_not_erase_one_parameter():
     request = job("(a+b)*x0", parameters, x=np.zeros(24), y=np.zeros(24))
     request.update(sigma=.2, parameter_scales=[1e-200, 1.])
     ast = {"op": "add", "args": [{"op": "mul", "args": [{"param": "a"}, {"const": 1e-200}]}, {"param": "b"}]}
-    request["quantities"] = [quantity("mixed", ast, (-2, 2))]
+    request["quantities"] = [quantity(request, "mixed", ast, (-2, 2))]
     native = {"outcome": "ok", "optimum": [0., 0.], "objective_min": 24*np.log(.2*np.sqrt(2*np.pi)),
               "profiles": [], "quantities": [{"name": "mixed"}]}
     affine_intervals(request, native)
@@ -139,7 +142,7 @@ def test_cancellation_keeps_exact_dependence_and_encloses_original_float_variati
     parameters = {"a": {"value": 0., "unit": "1", "trainable": True, "bounds": [-100., 100.]}}
     request = job("(a*1e16+a)-a*1e16", parameters, x=np.ones(4), y=np.zeros(4))
     request["likelihood"]["sigma"] = 100.
-    request["quantities"] = [quantity("output", request["equation"]["ast"], (-2000., 2000.))]
+    request["quantities"] = [quantity(request, "output", request["equation"]["ast"], (-2000., 2000.))]
     original = deepcopy(request["equation"])
     model = _affine_model(original, ["a"], np.ones((4, 1)), [{"id": "x0"}])
     np.testing.assert_array_equal(model["matrix"], np.ones((4, 1)))
@@ -177,7 +180,7 @@ def test_original_response_units_and_quantity_conversion_have_the_same_outer_int
     request = job("a*x0", parameters, x=x, y=2*factor*x, compiled=compiled)
     request["parameter_scales"] = [10*factor]
     request["likelihood"]["sigma"] = .2*factor
-    definition = quantity("normalized", {"param": "a"}, (-5, 5))
+    definition = quantity(request, "normalized", {"param": "a"}, (-5, 5))
     definition["coordinate_conversion"] = {"scale": 1/factor, "offset": 0.}
     request["quantities"] = [definition]
     native = projected(request)
@@ -192,7 +195,7 @@ def test_tiny_unit_conversion_retains_a_useful_finite_box_enclosure():
     parameters = {"a": {"value": 0., "unit": "1", "trainable": True, "bounds": [-1e200, 1e200]}}
     request = job("a*x0", parameters, x=np.zeros(24), y=np.zeros(24))
     request["parameter_scales"] = [2e200]
-    definition = quantity("scaled", {"param": "a"}, (-2, 2))
+    definition = quantity(request, "scaled", {"param": "a"}, (-2, 2))
     definition["coordinate_conversion"] = {"scale": 1e-200, "offset": 0.}
     request["quantities"] = [definition]
     native = projected(request)
@@ -222,15 +225,17 @@ def test_error_envelope_covers_independent_original_float_evaluations():
 
 
 def test_quantity_id_reference_resolves_once_and_conflicts_are_rejected():
-    request = conditional_request({"expression": "a+b"}, confidence_level=.9,
+    request = conditional_request("sum", confidence_level=.9,
         observation_model={"family": "iid_gaussian_known_sigma", "sigma": .2, "unit": "1"})
-    context = {"questions": {"sum": {"unit": "1", "request": request}}}
-    resolved = resolve_quantities(context, {"quantities": [{"id": "sum", "range": [-5, 5]}]})
-    assert resolved[0]["expression"] == "a+b" and resolved[0]["_required_request"] == request
-    with pytest.raises(ValueError, match="accept only"):
-        resolve_quantities(context, {"quantities": [{"id": "sum", "expression": "a", "range": [-5, 5]}]})
-    with pytest.raises(ValueError, match="accept only"):
-        resolve_quantities({}, {"quantities": [{"id": "q", "expression": "a", "prediction_at": {"x": 1}, "range": [-5, 5]}]})
-    invalid = deepcopy(request)
+    context = {"quantities": {"sum": {"unit": "1", "definition": {"expression": "a+b"}}},
+               "questions": {"sum_interval": request}}
+    resolved = resolve_questions(context, {"questions": [{"id": "sum_interval", "range": [-5, 5]}]})
+    expected = {**request, "definition": {"expression": "a+b"}}
+    assert resolved[0]["expression"] == "a+b" and resolved[0]["_required_request"] == expected
+    with pytest.raises(ValueError, match="accept question"):
+        resolve_questions(context, {"questions": [{"id": "sum_interval", "expression": "a", "range": [-5, 5]}]})
+    with pytest.raises(ValueError, match="accept question"):
+        resolve_questions({}, {"questions": [{"id": "q", "expression": "a", "prediction_at": {"x": 1}, "range": [-5, 5]}]})
+    invalid = deepcopy(expected)
     invalid["scope"] = {"extent": "global_by_label"}
     assert question_signature({"request": invalid}) is None

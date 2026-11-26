@@ -1,4 +1,4 @@
-from problem_fixtures import public_study_input
+
 import runpy
 from pathlib import Path
 
@@ -74,11 +74,11 @@ def test_manual_only_study_has_only_the_explicit_source():
     assert not row["planned"]
 
 
-def test_shared_saved_audit_reader_binds_records_without_loading_final(synthetic_config, tmp_path):
-    study = create_study(public_study_input({
-        "problem": synthetic_config,
+def test_shared_saved_audit_reader_binds_records_without_loading_final(synthetic_problem, tmp_path):
+    study = create_study({
+        "problem": synthetic_problem,
         "sources": [{"manual": {"id": "manual", "expression": "2*x*x+1"}}],
-    }), run_dir=tmp_path / "study")
+    }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "compare", by_method=True)
     audit_dir = score_representatives(study, run_dir=tmp_path / "audit", comparison_dir=comparison)
     with open_study_evidence(study) as (context, records, _, _arrays):
@@ -92,18 +92,18 @@ def test_shared_saved_audit_reader_binds_records_without_loading_final(synthetic
         read_saved_audit(study, comparison, audit_dir, records)
 
 
-def test_named_regions_use_saved_public_bounds_for_final_external_and_replay(synthetic_config, tmp_path, monkeypatch):
-    config = synthetic_config
+def test_named_regions_use_saved_public_bounds_for_final_external_and_replay(synthetic_problem, tmp_path, monkeypatch):
+    config = synthetic_problem
     config["data"].update(units={"x": "cm", "y": "cm"}, domain={"x": [0, 3]})
     table = Path(config["data"]["local_path"])
     frame = pd.read_csv(table)
     frame.assign(y=frame.x).to_csv(table, index=False)
-    study = create_study(public_study_input({
+    study = create_study({
         "problem": config,
         "engineering_tolerance": {"value": 0.1, "unit": "cm"},
         "regions": {"band": {"x": [2, 3]}, "overlapping": {"x": [2.8, 4]}, "empty": {"x": [7, 8]}},
         "sources": [{"manual": {"id": "sensor", "expression": "x"}}],
-    }), run_dir=tmp_path / "study")
+    }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "compare", by_method=True)
     [candidate_id] = read_json(comparison / "comparison.json")["display_ids"]
     score = SCORE["main"]

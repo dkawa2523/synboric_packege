@@ -1,4 +1,5 @@
 """The same finite conditions guide search and remain independently testable."""
+from copy import deepcopy
 from types import SimpleNamespace
 
 import numpy as np
@@ -216,10 +217,10 @@ def test_explicit_response_scope_is_not_widened_by_domain_validity(target_domain
                                {'operators': ['add'], 'requires_assets': False}) == []
 
 
-def test_public_box_sampling_is_data_free_and_deterministic(synthetic_config):
+def test_public_box_sampling_is_data_free_and_deterministic(synthetic_problem):
     from ml_platform_symbolic.config import resolve_config
-    from problem_fixtures import public_input
-    cfg = public_input(synthetic_config)
+
+    cfg = deepcopy(synthetic_problem)
     cfg['data'].update(local_path='never-read.csv', units={'x': 'cm', 'y': 'm'}, domain={'x': [0, 100]})
     spec = {'domain': {'x': [0, 100]}, 'points': 8, 'corners': 2, 'seed': 17}
     cfg['requirements'] = {'required_responses': {'points': [{'x': 50}, {'x': 50}], 'sampling': spec,
@@ -264,12 +265,12 @@ def test_sampling_rejects_invalid_budgets_and_empty_stencil_box(change):
         materialize_response_sampling(cfg)
 
 
-def test_sampling_provenance_survives_in_memory_prepare(synthetic_config, tmp_path):
+def test_sampling_provenance_survives_in_memory_prepare(synthetic_problem, tmp_path):
     from ml_platform_symbolic.config import resolve_config
     from ml_platform_symbolic.data import prepare, read_json
     from ml_platform_symbolic.problem import problem_config
-    from problem_fixtures import public_input
-    raw = public_input(synthetic_config)
+
+    raw = deepcopy(synthetic_problem)
     raw['requirements'] = {'required_responses': {'sampling': {
         'domain': {'x': [-1, 1]}, 'points': 4, 'corners': 2, 'seed': 8}}}
     cfg = resolve_config(raw)
@@ -279,10 +280,10 @@ def test_sampling_provenance_survives_in_memory_prepare(synthetic_config, tmp_pa
     assert stored['constraints']['probes'] == cfg['constraints']['probes']
 
 
-def test_sampling_affine_temperature_coordinates_preserve_stencil(synthetic_config):
+def test_sampling_affine_temperature_coordinates_preserve_stencil(synthetic_problem):
     from ml_platform_symbolic.config import resolve_config
-    from problem_fixtures import public_input
-    raw = public_input(synthetic_config)
+
+    raw = deepcopy(synthetic_problem)
     raw['data'].update(units={'x': 'degC', 'y': 'm'}, domain={'x': [0, 100]}, coordinate_roles={'x': 'value'})
     raw['requirements'] = {'required_responses': {'checks': [{'feature': 'x', 'order': 1,
         'sign': 1, 'step': 10, 'tolerance': 0, 'sampling': {

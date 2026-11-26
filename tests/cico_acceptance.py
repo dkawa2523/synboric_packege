@@ -176,7 +176,7 @@ def prepare_case(directory, name):
                          "allowed_operators": ["add", "mul", "pow_int", "sin", "exp", "neg"]},
     }
     request = conditional_request(
-        {"expression": quantity},
+        "q",
         confidence_level=0.95,
         observation_model={
             "family": "iid_gaussian_known_sigma",
@@ -189,10 +189,10 @@ def prepare_case(directory, name):
         "problem": problem,
         "purpose": "parameter_interpretation",
         "parameter_target": "conditional_model",
-        "required_analyses": ["likelihood_profiler"],
-        "questions": {"q": {"unit": unit, "request": request}},
+        "required_analyses": ["interval"],
         "quantity_tolerances": {
-            "q": {"unit": unit, "max_width": width}
+            "q_interval": {"unit": unit, "max_width": width,
+                "quantity": {"unit": unit, "definition": {"expression": quantity}}, "request": request}
         },
         "sources": [
             {"manual": {"id": name, "expression": expression, "parameters": parameters}}
@@ -203,12 +203,16 @@ def prepare_case(directory, name):
     options = {
         "maxiters": 500,
         "max_wall_seconds": 900,
-        "quantities": [{"id": "q", "range": scan, "scan_tolerance": 1e-8}],
+        "questions": [{"id": "q_interval", "range": scan, "scan_tolerance": 1e-8}],
     }
     if name in {"coefficient-curve", "coefficient-bound-full"}:
-        options["quantities"][0]["step"] = 0.1
+        options["questions"][0]["step"] = 0.1
         if name == "coefficient-bound-full":
-            options["quantities"][0]["range"] = [-1.0, 1.0]
+            options["questions"][0]["range"] = [-1.0, 1.0]
+    evaluation = {"kind": "interval", "method": "profile",
+        "quantities": {"q": {"unit": unit, "definition": {"expression": quantity}}},
+        "questions": {"q_interval": {**request, **{key: value for key, value in options["questions"][0].items() if key != "id"}}},
+        **{key: value for key, value in options.items() if key != "questions"}}
     return {
         "name": name,
         "study": str(study),
@@ -216,7 +220,7 @@ def prepare_case(directory, name):
         "extent": extent,
         "n_train": n_train,
         "sigma": sigma,
-        "options": options,
+        "request": evaluation,
         "oracle": oracle,
     }
 
@@ -281,9 +285,8 @@ def run_case(case):
     }
     analysis = evaluate_equations(
         study,
-        "likelihood_profiler",
+        case["request"],
         run_dir=directory / "analysis",
-        options=case["options"],
     )
     result = read_json(analysis / "result.json")
     assert result["outcome"] == "ok", result
@@ -393,13 +396,12 @@ def run_case(case):
 
 def negatives(linear, local):
     study = Path(local["study"])
-    options = deepcopy(local["options"])
-    options["quantities"][0]["range"] = [-0.01, 0.01]
+    request = deepcopy(local["request"])
+    request["questions"]["q_interval"]["range"] = [-0.01, 0.01]
     analysis = evaluate_equations(
         study,
-        "likelihood_profiler",
+        request,
         run_dir=study.parent / "scan-limit",
-        options=options,
     )
     (item,) = read_json(analysis / "result.json")["results"]
     assert item["native"]["version"] == "1.6.1"
@@ -409,11 +411,11 @@ def negatives(linear, local):
         study, analysis, study.parent / "scan-decision", local["candidate_id"]
     )
     assert decision["status"] == "defer"
-    options = deepcopy(linear["options"])
-    options["maxiters"] = 1
+    request = deepcopy(linear["request"])
+    request["maxiters"] = 1
     directory = Path(linear["study"]).parent / "budget-failure"
     exhausted = evaluate_equations(
-        linear["study"], "likelihood_profiler", run_dir=directory, options=options
+        linear["study"], request, run_dir=directory
     )
     result = read_json(exhausted / "result.json")
     assert read_json(exhausted / "job_0.json")["maxiters"] == 1

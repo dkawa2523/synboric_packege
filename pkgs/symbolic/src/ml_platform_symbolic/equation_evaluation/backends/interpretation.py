@@ -6,78 +6,127 @@ The renderer consumes these values; it never executes the hypotheses itself.
 
 from copy import deepcopy
 from fractions import Fraction
+from pathlib import Path
 
 import numpy as np
-import pandas as pd
 
 from ...constraints import equation_unit
-from ...coordinates import source_equation
-from ...data import input_variables, model_matrix, model_output, public_unit, value_digest
+from ...coordinates import prediction_schema, source_equation
+from ...data import input_variables, public_unit, value_digest
 from ...domains import rational_domain_check, validate_bounds
 from ...equation_output import condition_text, format_equation
-from ...expression_graph import expanded_equation
+from ...expression_graph import expanded_equation, structure_pattern_results
 from ...expressions import equation_text, evaluate, inspect_equation
-from ...hypotheses import prediction_equations
-from ...operators import operand_guard
-from ...parameters import free_parameter_names, infer_quantity_unit
+from ...hypotheses import evaluate_prediction, prediction_equations
+from ...operators import guard_mask, operand_guard
+from ...parameters import free_parameter_names, infer_quantity_unit, parameter_table
 from ...units import coherent_unit_label
-from ...hypotheses import evaluate_prediction
-from ..numerical import input_reference_geometry, prerequisite_failure, source_public
+from ..numerical import (
+    analytic_partials,
+    input_membership,
+    input_reference_geometry,
+    path_derivative,
+    path_local_exponent,
+    path_secants,
+    prerequisite_failure,
+    public_points,
+    public_prediction,
+    source_public,
+)
+
+
+def describe_parts(equation, variables, target=None):
+    """One AST-owned identity for equation legends, term rows and exports."""
+    from ...formula import _parts as parts
+
+    return parts(equation, variables, target)
 
 
 def _paths(context, options, schema):
     columns = [v["column"] for v in input_variables(schema)]
     units = {v["column"]: public_unit(schema, v) for v in input_variables(schema)}
     paths, names = [], set()
-    for spec in options.get("paths", []):
+    declarations = options.get("paths", [])
+    if not isinstance(declarations, list) or any(not isinstance(spec, dict) for spec in declarations):
+        raise ValueError("Paths must be an explicit list of objects")
+    requested = list(declarations)
+    for name, saved in context.get("slices", {}).items():
+        feature = saved["feature"]
+        requested.append({
+            "id": name, "at": {**saved["at"], feature: 0.0},
+            "direction": {c: float(c == feature) for c in columns}, "steps": saved["grid"],
+            "path_unit": saved["input_units"][feature],
+            **({"derivative_step": saved["derivative_step"]} if "derivative_step" in saved else {}),
+            "scope": "Explicit Study slice; domain membership checked, joint observational support not established",
+        })
+    for spec in requested:
         name = spec.get("id")
         if not isinstance(name, str) or not name.strip() or name in names:
             raise ValueError("Interpretation paths need unique nonempty string IDs within one analysis")
         names.add(name)
         if (
-            set(spec) - {"id", "at", "direction", "steps", "path_unit", "scope"}
+            set(spec) - {"id", "at", "direction", "steps", "path_unit", "scope", "derivative_step", "local_exponent",
+                         "analytic_orders", "horizontal_scale"}
             or set(spec.get("at", {})) != set(columns)
             or set(spec.get("direction", {})) != set(columns)
         ):
             raise ValueError("Path fixes every source column, direction, steps, units and assumptions")
+        varying = [column for column in columns if spec["direction"][column] != 0]
+        if not varying:
+            raise ValueError("Path direction must be nonzero")
+        analytic_orders = spec.get("analytic_orders", [])
+        if "analytic_orders" in spec and (len(varying) != 1 or not isinstance(analytic_orders, list) or not analytic_orders
+                or any(type(order) is not int or order not in (1, 2) for order in analytic_orders)
+                or len(set(analytic_orders)) != len(analytic_orders)):
+            raise ValueError("Path analytic_orders is a unique nonempty subset of [1, 2] for one varying input")
+        h = spec.get("derivative_step")
+        if "derivative_step" in spec and (type(h) not in (int, float) or not np.isfinite(h) or h <= 0 or h / 2 == 0):
+            raise ValueError("Path derivative_step must be a positive finite representable path-unit increment")
+        if "local_exponent" in spec:
+            origins = spec["local_exponent"]
+            if (not isinstance(origins, dict) or set(origins) != {"input_origin", "output_origin"}
+                    or any(type(value) not in (int, float) or not np.isfinite(value) for value in origins.values())
+                    or (h is None or not spec.get("path_unit")) and 1 not in analytic_orders
+                    or len(varying) != 1 or not units[varying[0]]
+                    or not public_unit(schema, schema["target"])):
+                raise ValueError("A local exponent needs one varying input, known public units, a first derivative request, and finite input_origin and output_origin")
         steps = np.asarray(spec["steps"], dtype=float)
         if (
             steps.ndim != 1
             or not len(steps)
             or not np.isfinite(steps).all()
             or len(steps) > 301
-            or not spec.get("path_unit")
+            or "path_unit" not in spec
+            or (spec["path_unit"] is not None and (not isinstance(spec["path_unit"], str) or not spec["path_unit"].strip()))
         ):
             raise ValueError("Path needs1..301finite steps and a declared parameter unit")
         points = np.array([[spec["at"][c] + t * spec["direction"][c] for c in columns] for t in steps])
         if not np.isfinite(points).all():
             raise ValueError("Path inputs are not finite")
-        frame = pd.DataFrame(points, columns=columns)
-        try:
-            X = model_matrix(frame, schema, allow_invalid=True)
-            reasons = [None if valid else "Outside declared input domain or unrepresentable chart coordinate"
-                       for valid in np.isfinite(X).all(axis=1)]
-        except ValueError:
-            X = np.full((len(points), len(schema["variables"])), np.nan)
-            reasons = []
-            for i in range(len(points)):
-                try:
-                    X[i] = model_matrix(frame.iloc[i:i + 1], schema, allow_invalid=True)[0]
-                    reasons.append(None if np.isfinite(X[i]).all() else "Outside declared input domain or unrepresentable chart coordinate")
-                except ValueError as exc:
-                    reasons.append(str(exc))
+        scale = spec.get("horizontal_scale", "linear")
+        if (scale not in ("linear", "log") or scale == "log" and
+                (len(varying) != 1 or not (points[:, columns.index(varying[0])] > 0).all())):
+            raise ValueError("A logarithmic horizontal scale requires a single varying public input with strictly positive sampled values")
+        X, evidence = public_points(points, schema)
         with np.errstate(over="ignore", invalid="ignore"):
             step_widths = [float(width) if np.isfinite(width) else None for width in np.diff(steps)]
         paths.append(
             (
                 {
                     **deepcopy(spec),
+                    **evidence,
                     "input_units": units,
                     "step_widths": step_widths,
                     "source_points": points.tolist(),
                     "source_columns": columns,
-                    "input_valid": np.isfinite(X).all(axis=1).tolist(),
-                    "input_invalid_reason": reasons,
+                    "path_identity": value_digest({
+                        "study_sha256": context.get("study_sha256") or context.get("formula_context_sha256"),
+                        "source_columns": columns, "source_points": points.tolist(), "input_units": units,
+                        "at": {c: float(spec["at"][c]) for c in columns},
+                        "direction": {c: float(spec["direction"][c]) for c in columns},
+                        "steps": steps.tolist(), "path_unit": spec["path_unit"],
+                        "target": schema["target"], "unit_coordinates": schema.get("unit_coordinates"),
+                    }),
                     "scope": spec.get(
                         "scope",
                         "User-declared source path; domain membership checked, joint observational support and causal meaning not certified",
@@ -87,6 +136,18 @@ def _paths(context, options, schema):
             )
         )
     return paths
+
+
+def add_path_rates(record, X, spec, schema, path):
+    """Append each explicitly requested derivative quantity to its original saved path."""
+    if "derivative_step" in spec:
+        path["derivative"] = path_derivative(record, spec, schema)
+    if orders := spec.get("analytic_orders"):
+        column, = (name for name, direction in spec["direction"].items() if direction != 0)
+        path["analytic_derivatives"] = analytic_partials(record, X, path, [[column] * order for order in orders],
+                                                         exponent_origins=spec.get("local_exponent"))
+    if "local_exponent" in spec:
+        path["local_exponent"] = path_local_exponent(spec, path)
 
 
 def _parts(node):
@@ -127,13 +188,7 @@ def _mathematics(equation):
 
 def _sampled_condition(values, ids, prediction_valid, relation, lower, upper):
     finite = np.isfinite(values)
-    allowed = np.ones(len(values), dtype=bool)
-    if relation == "nonzero":
-        allowed = values != lower
-    elif relation in {"open", "closed"}:
-        allowed = values > lower if relation == "open" else values >= lower
-        if upper is not None:
-            allowed &= values < upper if relation == "open" else values <= upper
+    allowed = guard_mask(values, relation, lower, upper)
     violations = finite & ~allowed
     boundary_distance = None
     if lower is not None and finite.any():
@@ -158,25 +213,14 @@ def _sampled_condition(values, ids, prediction_valid, relation, lower, upper):
     )
 
 
-def _conditions(equation, index, variables, arrays, schema=None):
+def _conditions(equation, index, variables, arrays, schema=None, *, residual=False):
     equation = expanded_equation(equation)
     conditions = []
     named_variables = [{**v, "column": v["column"] + "_work"} for v in variables]
 
-    def visit(node, path):
-        args = node.get("args", [])
-        for i, arg in enumerate(args):
-            visit(arg, [*path, i])
-        spec = operand_guard(node)
-        if spec is None:
-            return
-        operand_index, relation, lower, upper = spec
-        operand = node if operand_index is None else args[operand_index]
-        part = {**equation, "ast": operand}
-        condition = dict(
-            operator_path=path, path=path if operand_index is None else [*path, operand_index],
-            operator=node["op"], relation=relation, lower=lower, upper=upper, coordinates="working",
-        )
+    def add_condition(operand, condition):
+        relation, lower, upper = (condition[k] for k in ("relation", "lower", "upper"))
+        part = {key: value for key, value in equation.items() if key != "guards"} | {"ast": operand}
         try:
             stats = inspect_equation(part, variables)
         except ValueError as exc:
@@ -196,7 +240,9 @@ def _conditions(equation, index, variables, arrays, schema=None):
         finite_rows = {}
         for partition in ("train", "selection"):
             X, ids = (arrays[f"{partition}_{field}"] for field in ("X", "ids"))
-            prediction_valid = arrays[f"c{index}_{partition}_valid"]
+            if residual:
+                X = np.column_stack([X, arrays[f"{partition}_y"]])
+            prediction_valid = arrays[f"c{index}_{partition}_native_residual_valid" if residual else f"c{index}_{partition}_valid"]
             finite_rows[partition] = _sampled_condition(
                 evaluate(part, X, variables), ids, prediction_valid, relation, lower, upper,
             )
@@ -210,8 +256,39 @@ def _conditions(equation, index, variables, arrays, schema=None):
             sample=finite_rows,
         ))
 
+    def visit(node, path):
+        args = node.get("args", [])
+        for i, arg in enumerate(args):
+            visit(arg, [*path, i])
+        spec = operand_guard(node)
+        if spec is not None:
+            operand_index, relation, lower, upper = spec
+            operand = node if operand_index is None else args[operand_index]
+            add_condition(operand, dict(
+                operator_path=path, path=path if operand_index is None else [*path, operand_index],
+                operator=node["op"], relation=relation, lower=lower, upper=upper, coordinates="working",
+            ))
+
     visit(equation["ast"], [])
+    for i, guard in enumerate(equation.get("guards", [])):
+        if guard["relation"] == "quantity":
+            part = {key: value for key, value in equation.items() if key != "guards"} | {"ast": guard["expression"]}
+            spec, errors = equation_unit(part, variables)
+            conditions.append({"operator_path": ["guards", i], "path": ["guards", i, "expression"],
+                               "operator": "retained_quantity", "relation": "quantity", "coordinates": "working",
+                               "formula": equation_text(part, named_variables, parameter_names=True),
+                               "unit": coherent_unit_label(spec) if spec is not None and not errors else None,
+                               "unit_errors": errors, "sample": {}, "origin": deepcopy(guard.get("origin")),
+                               "condition_text": "Retained original quantity constraints only; not a numeric validity check"})
+            continue
+        add_condition(guard["expression"], dict(
+            operator_path=["guards", i], path=["guards", i, "expression"], operator="retained_guard",
+            relation=guard["relation"], lower=guard.get("lower"), upper=guard.get("upper"),
+            coordinates="working", origin=deepcopy(guard.get("origin")),
+        ))
     for condition in conditions:
+        if condition["relation"] == "quantity":
+            continue
         condition["condition_text"] = condition_text(condition)
         condition["source_condition_text"] = condition_text(condition, source=True) if condition.get("source_formula") else None
     return conditions
@@ -333,202 +410,325 @@ def _rational_interval(equation, schema, applicable, request):
         return dict(evidence, status="unknown", reason="source_composition_failed", detail=str(error))
 
 
-def _term_values(equation, record, context, arrays, schema, reference):
+def _finite_values(values, valid):
+    return [float(v) if ok and np.isfinite(v) else None for v, ok in zip(values, valid, strict=True)]
+
+
+def _structure(equation, variables):
     expanded = expanded_equation(equation)
-    nodes = _parts(expanded["ast"])
-    additive = len(nodes) > 1
+    stats = inspect_equation(expanded, variables)
+    positions = {}
+
+    def visit(node, path, parent=None, operand=None):
+        if "param" in node:
+            positions.setdefault(node["param"], []).append({"path": path, "operator": parent, "operand": operand})
+        for i, child in enumerate(node.get("args", [])):
+            visit(child, [*path, i], node.get("op"), i)
+
+    visit(expanded["ast"], [])
+    return {
+        "top_operator": expanded["ast"].get("op", "literal/variable"),
+        "operators": sorted(stats["operators"]),
+        "active_inputs": [v["column"] for v in variables if v["id"] in stats["variables"]],
+        "parameter_positions": positions,
+        "parameter_references": [{key: p[key] for key in ("name", "role", "referenced_in_value", "referenced_in_domain", "referenced_in_quantity", "numeric_free")}
+                                 for p in parameter_table(equation)],
+        "arithmetic": stats["arithmetic"],
+        "meaning": "Syntactic roles in the frozen equation; no inferred mechanism, causal importance or unique decomposition",
+    }
+
+
+def _public_structure(record, equations, patterns=()):
+    """List syntax of the frozen public-input value and guard trees separately."""
+    def unavailable(reason):
+        return {"status": "unavailable", "reason": reason,
+                **({"patterns": structure_pattern_results(patterns, (), reason)} if patterns else {})}
+
+    if not equations:
+        return unavailable("No saved target prediction equation")
+    schema = prediction_schema(record)
+    components, value_trees = [], []
+    for index, equation in enumerate(equations):
+        try:
+            source, variables = source_equation(equation, schema)
+            tree = expanded_equation(source)
+        except (ValueError, KeyError, NotImplementedError, OverflowError) as exc:
+            return unavailable(str(exc))
+        value = inspect_equation({key: val for key, val in tree.items() if key != "guards"}, variables)
+        guards = []
+        for guard in tree.get("guards", []):
+            check = inspect_equation({**tree, "ast": guard["expression"], "guards": []}, variables)
+            guards.append({"relation": guard["relation"], "operators": sorted(check["operators"]),
+                           "inputs": [var["column"] for var in variables if var["id"] in check["variables"]]})
+        components.append({"equation_index": index, "operators": sorted(value["operators"]), "guards": guards,
+                           "inputs": [var["column"] for var in variables if var["id"] in value["variables"]]})
+        if patterns:
+            value_trees.append((tree["ast"], {var["id"]: var["column"] for var in variables}))
+    return {"status": "ok", "components": components,
+            **({"patterns": structure_pattern_results(patterns, value_trees),
+                "pattern_scope": "Exact ordered syntax in original public-input value trees; guards are reported separately"}
+               if patterns else {})}
+
+
+def _term_values(equation, record, context, arrays, schema, reference=None):
+    return sample_parts(equation, record, context, arrays["selection_X"], arrays["selection_ids"], schema, reference)
+
+
+def sample_parts(equation, record, context, observed_X, sample_ids, schema, reference=None, *, partition="selection"):
+    """Evaluate query/observation parts with separate operand and whole masks."""
+    expanded = expanded_equation(equation)
+    descriptors = describe_parts(equation, context["variables"], context["target"])
+    nodes = [item["equation"]["ast"] for item in descriptors]
+    additive = len(nodes) > 1 and all(item["role"] == "additive_term" for item in descriptors)
     if not additive and expanded["ast"].get("op") == "div":
-        nodes = expanded["ast"]["args"]
-        names = ["numerator", "denominator"]
-        scope = "Numerator/denominator values in native coordinates; no additive contribution allocation"
+        nodes, names = expanded["ast"]["args"], ["numerator", "denominator"]
+        scope = "Numerator/denominator values in working coordinates; not additive contributions"
     else:
         names = [f"term{i + 1}" for i in range(len(nodes))]
-        scope = (
-            "Values of additive terms in THIS expression only"
-            if additive
-            else "Whole nested expression only; additive decomposition is unavailable"
-        )
-    terms = []
-    X = np.vstack([reference, arrays["selection_X"]])
-    # Subexpression values do not authorize execution outside the full relation's
-    # source/context domain intersection. Reuse the same numerical authority.
-    _, admissible = evaluate_prediction(record, X)
-    for name, node in zip(names, nodes, strict=True):
-        part = {**expanded, "ast": node}
+        scope = "Syntactic additive terms in working coordinates" if additive else "Whole nested expression; no additive decomposition"
+    X = np.vstack([reference, observed_X]) if reference is not None else observed_X
+    offset = int(reference is not None)
+    whole_values, whole_valid = evaluate_prediction(record, X)
+    input_valid = input_membership(X, prediction_schema(record))
+    terms, raw = [], []
+    for descriptor, name, node in zip(descriptors, names, nodes, strict=True):
+        part = {key: value for key, value in expanded.items() if key != "guards"} | {"ast": node}
         values = evaluate(part, X, context["variables"])
+        operand_valid = input_valid & np.isfinite(values)
+        comparison_valid = operand_valid & whole_valid
         spec, errors = equation_unit(part, context["variables"])
-        label = coherent_unit_label(spec) if spec is not None and not errors else "unknown / unverified dimensions"
-        # A product can have a determined dimension even while its individual
-        # factors remain ambiguous. Ask the original relation, never the term
-        # as a new independent constraint system, and save the consequence.
+        label = coherent_unit_label(spec) if spec is not None and not errors else None
         unit_evidence = infer_quantity_unit(expanded, context["variables"], context["target"], node)
         if unit_evidence["status"] == "unique":
             label = unit_evidence["unit"]
-        output_part = additive or len(nodes) == 1
-        converted = model_output(values, schema, difference=additive) if output_part else values
-        finite = np.isfinite(converted) & admissible
-        terms.append(
-            dict(
-                name=name,
-                formula=equation_text(
-                    part, [{**v, "column": v["column"] + "_work"} for v in context["variables"]], parameter_names=True
-                ),
-                formula_coordinates="working",
-                reference_value=float(converted[0]) if finite[0] else None,
-                min=float(np.min(converted[1:])) if finite[1:].all() else None,
-                max=float(np.max(converted[1:])) if finite[1:].all() else None,
-                n_valid=int(finite[1:].sum()),
-                n_rows=len(arrays["selection_X"]),
-                unit_evidence={**unit_evidence, "working_equation_sha256": value_digest(equation)},
-                unit=f"{'additive difference-scale' if additive else 'whole output coordinate'} {public_unit(schema, context['target'])}; inferred native term unit {label}"
-                if output_part
-                else label,
-                meaning="Representation-dependent numerical term, not physical importance. Unknown dimensional compatibility does not authorize a physical contribution.",
-            )
-        )
+        selection_values, selected = values[offset:], operand_valid[offset:]
+        term = {
+            "name": name,
+            "component_id": descriptor["id"], "ast_path": descriptor["ast_path"],
+            "role": descriptor["role"], "sign": descriptor["sign"],
+            "formula": equation_text(part, [{**v, "column": v["column"] + "_work"} for v in context["variables"]], parameter_names=True),
+            "formula_coordinates": "working", "coordinates": "working", "unit": label,
+            "partition": partition, "sample_ids": list(sample_ids),
+            "values": _finite_values(selection_values, operand_valid[offset:]),
+            "input_valid": input_valid[offset:].tolist(), "operand_valid": operand_valid[offset:].tolist(),
+            "whole_prediction_valid": whole_valid[offset:].tolist(), "comparison_valid": comparison_valid[offset:].tolist(),
+            "min": float(selection_values.min()) if len(selected) and selected.all() else None,
+            "max": float(selection_values.max()) if len(selected) and selected.all() else None,
+            "n_valid": int(selected.sum()), "n_rows": len(observed_X),
+            "unit_evidence": {**unit_evidence, "working_equation_sha256": value_digest(equation)},
+            "meaning": "Representation-dependent numerical part. Operand validity and whole-prediction validity are separate; not physical importance",
+        }
+        if reference is not None:
+            relative_valid = selected & operand_valid[0]
+            with np.errstate(all="ignore"):
+                relative = selection_values - values[0]
+            relative_valid &= np.isfinite(relative)
+            relative_comparison_valid = relative_valid & comparison_valid[offset:] & comparison_valid[0]
+            term.update(reference_value=float(values[0]) if operand_valid[0] else None,
+                        reference_valid=bool(operand_valid[0]), reference_whole_prediction_valid=bool(whole_valid[0]),
+                        reference_comparison_valid=bool(comparison_valid[0]),
+                        relative_values=_finite_values(relative, relative_valid), relative_valid=relative_valid.tolist(),
+                        relative_comparison_valid=relative_comparison_valid.tolist(),
+                        relative_meaning="Term(x) minus term(explicit reference), in the same working quantity; not a ratio")
+        terms.append(term)
+        raw.append(values)
     match = None
     if additive:
-        total = evaluate(expanded, X, context["variables"])
-        with np.errstate(over="ignore", invalid="ignore"):
-            summed = sum(evaluate({**expanded, "ast": n}, X, context["variables"]) for n in nodes)
-            discrepancy = np.abs(total - summed)
-        valid = np.isfinite(total) & np.isfinite(summed) & admissible
-        match = dict(
-            n_valid=int(valid.sum()),
-            n_rows=len(X),
-            max_roundoff_difference=float(np.max(discrepancy[valid])) if valid.any() and np.isfinite(discrepancy[valid]).all() else None,
-            meaning="This syntactic sum reconstructs the same expression at these points; not unique/causal contributions",
-        )
+        with np.errstate(all="ignore"):
+            summed = sum(raw)
+            difference = whole_values - summed
+        valid = whole_valid & np.isfinite(summed) & np.isfinite(difference)
+        match = {
+            "n_valid": int(valid[offset:].sum()), "n_rows": len(observed_X), "coordinates": "working",
+            "residual": _finite_values(difference[offset:], valid[offset:]), "valid": valid[offset:].tolist(),
+            "max_roundoff_difference": float(abs(difference[valid]).max()) if valid.any() else None,
+            "meaning": "Original whole prediction minus sum of syntactic terms; Float reconstruction error, not an unexplained mechanism",
+        }
+        if reference is not None:
+            with np.errstate(all="ignore"):
+                relative_residual = (whole_values[offset:] - whole_values[0]) - sum(v[offset:] - v[0] for v in raw)
+            relative_valid = valid[offset:] & valid[0] & np.isfinite(relative_residual)
+            match.update(relative_residual=_finite_values(relative_residual, relative_valid), relative_valid=relative_valid.tolist())
     return terms, scope, match
 
 
+def _path_bands(results, paths, ids):
+    """Summarize the same explicit candidate cohort at every saved public path point."""
+    by_id = {item["id"]: item for item in results}
+    for specification, _ in paths:
+        identity = specification["path_identity"]
+        cohort = [next((path for path in by_id.get(subject, {}).get("paths", [])
+                        if path.get("path_identity") == identity), None) for subject in ids]
+        binding = {"path_id": specification["id"], "path_identity": identity, "subject_ids": ids,
+                   "scope": "Min/max and population variance of the same frozen candidate predictions at common declared inputs. Train shading is the marginal range of the swept input."}
+        if any(path is None for path in cohort):
+            yield {**binding, "outcome": "unavailable", "reason": "A declared candidate lacks a frozen numerical response for this path"}
+            continue
+        unit = cohort[0]["unit"]
+        if any(path["source_points"] != specification["source_points"] or path["unit"] != unit for path in cohort):
+            raise ValueError("Candidate range requires an identical ordered public grid and output unit")
+        rows = []
+        for i, point in enumerate(specification["source_points"]):
+            valid = [subject for subject, path in zip(ids, cohort, strict=True) if path["valid"][i]]
+            row = {"point_index": i, "source_point": point, "lower": None, "upper": None, "variance": None,
+                   "valid": len(valid) == len(ids), "valid_subject_ids": valid}
+            if row["valid"]:
+                values = np.asarray([path["prediction"][i] for path in cohort], dtype=float)
+                scale = float(np.max(np.abs(values)))
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    spread = float(np.var(values / scale)) if scale else 0.0
+                    variance = float((np.sqrt(spread) * scale) ** np.float64(2))
+                row.update(lower=float(values.min()), upper=float(values.max()),
+                           variance=variance if np.isfinite(variance) and (variance != 0 or spread == 0) else None)
+            else:
+                row["reason"] = "At least one member of the declared cohort has no valid prediction"
+            rows.append(row)
+        yield {**binding, "outcome": "ok", "unit": unit, "rows": rows}
+
+
 def run(context, records, rows, arrays, directory, options):
-    schema = {
-        key: context[key] for key in ("variables", "target", "unit_coordinates", "input_geometry") if key in context
-    }
+    from ...formula import _sample_surfaces, _surface_inputs
+
+    schema = {key: context[key] for key in ("variables", "target", "unit_coordinates", "input_geometry", "public_units") if key in context}
     interval = _rational_request(options, schema)
-    conditions_only = options.get("conditions_only", False)
-    paths = []
-    if not conditions_only:
-        paths = _paths(context, options, schema)
-        columns = [v["column"] for v in input_variables(schema)]
+    paths = _paths(context, options, schema)
+    surface_specs = _surface_inputs(schema, options.get("surfaces", []))
+    columns = [v["column"] for v in input_variables(schema)]
+    if paths:
         train_public = source_public(arrays["train_X"], schema, source=arrays.get("train_source_X"))
         for spec, _ in paths:
             spec["reference_geometry"] = input_reference_geometry(train_public, spec["source_points"], columns)
-        reference_public = options.get("reference", dict(zip(columns, train_public[0].tolist(), strict=True)))
-        if set(reference_public) != set(columns):
-            raise ValueError("Reference must fix every original column")
-        reference = model_matrix(pd.DataFrame([reference_public]), schema)
+    reference_public, reference = options.get("reference"), None
+    if reference_public is not None:
+        if not isinstance(reference_public, dict) or set(reference_public) != set(columns):
+            raise ValueError("Reference must explicitly fix every original column")
+        reference, _ = public_points([[reference_public[c] for c in columns]], schema)
     results = []
     for index, (record, row) in enumerate(zip(records, rows, strict=True)):
         if options.get("ids") and record["id"] not in options["ids"]:
             continue
         equations = prediction_equations(record)
-        proofs = {}
-        if interval is not None:
-            proofs["rational_interval"] = [
-                dict(_rational_interval(equation, schema, row.get("applicable_schema", {}), interval),
-                     equation_index=i, subject=record.get("subject"))
-                for i, equation in enumerate(equations)
-            ]
-        failure = prerequisite_failure(record, row)
-        if failure:
-            results.append(
-                dict(id=record["id"], outcome="unavailable", reason=failure, mathematics=[], terms=[], paths=[],
-                     conditions=[], **proofs)
-            )
-            continue
-        conditions = [
-            dict(condition, equation_index=equation_index)
-            for equation_index, equation in enumerate(equations)
-            for condition in _conditions(equation, index, context["variables"], arrays, schema)
-        ]
-        if conditions_only:
-            results.append(dict(
-                id=record["id"], outcome="ok" if equations else "unavailable",
-                reason=None if equations else "No X-only prediction",
-                conditions=conditions, mathematics=[], terms=[], paths=[], **proofs,
-            ))
-            continue
-        item = dict(
-            id=record["id"],
-            outcome="ok",
-            mathematics=[],
-            terms=[],
-            paths=[],
-            conditions=conditions,
-            **proofs,
-            reference=reference_public,
-            reference_scope="Explicit point or first actually observed Train row, not a measured zero baseline",
-            identifiability="Parameter/structure identifiability not established by prediction error. Conditional profiles, if provided separately, retain their own assumptions.",
-            **{key: deepcopy(row[key]) for key in ("coefficient_unit_inference", "component_coefficient_units")
-               if key in row},
-        )
+        conditions = [dict(condition, equation_index=i, component="prediction")
+                      for i, equation in enumerate(equations)
+                      for condition in _conditions(equation, index, context["variables"], arrays, schema)]
+        structure = [_structure(eq, context["variables"]) for eq in equations]
         if record["kind"] == "implicit":
-            item["mathematics"] = [
-                "Implicit R(X,y)=0; residual scale is arbitrary and not a cross-equation target loss"
-            ]
+            residual_variables = [*context["variables"], {"id": "target", **context["target"]}]
+            conditions.extend(dict(condition, component="implicit_residual") for condition in
+                              _conditions(record["residual"], index, residual_variables, arrays, schema, residual=True))
+            structure.append({**_structure(record["residual"], residual_variables), "component": "implicit_residual"})
+        item = {
+            "id": record["id"], "subject": record.get("subject"), "outcome": "ok", "mathematics": [],
+            "structure": structure, "public_structure": _public_structure(record, equations, options.get("structure_patterns", ())),
+            "terms": [], "paths": [], "conditions": conditions,
+            "identifiability": "Prediction error does not establish parameter/structure identifiability; optional fixed-structure profiles retain their assumptions",
+            "output_coordinate": deepcopy((schema.get("unit_coordinates") or {}).get("columns", {}).get(schema["target"]["column"])),
+            **{key: deepcopy(row[key]) for key in ("coefficient_unit_inference", "component_coefficient_units") if key in row},
+        }
+        if reference_public is not None:
+            item.update(reference=reference_public,
+                        reference_input_units={variable["column"]: public_unit(schema, variable) for variable in input_variables(schema)},
+                        reference_scope="Explicit public input point; relative terms are differences from this point only")
+        if interval is not None:
+            item["rational_interval"] = [dict(_rational_interval(eq, schema, row.get("applicable_schema", {}), interval),
+                                              equation_index=i, subject=record.get("subject")) for i, eq in enumerate(equations)]
+        failure = prerequisite_failure(record, row)
         if record["kind"] == "explicit":
             item["mathematics"] = _mathematics(expanded_equation(equations[0]))
-            try:
+            if not failure:
                 item["terms"], item["decomposition_scope"], item["term_sum_check"] = _term_values(
-                    equations[0], record, context, arrays, schema, reference
-                )
-            except ValueError as exc:
-                item["decomposition_scope"] = "Term values unavailable in the requested coordinate: " + str(exc)
+                    equations[0], record, context, arrays, schema, reference)
         elif record["kind"] == "ensemble":
-            item["mathematics"] = [
-                "Native-weighted formula view; individual members/weights/duplicates remain authoritative",
-                "A structural empirical quantile is not an observation interval or mechanism probability",
-            ]
+            item["mathematics"] = ["Frozen ensemble execution view; members, weights and duplicate identities retained",
+                                   "Structural quantiles are not observation intervals or mechanism probabilities"]
             item["decomposition_scope"] = "No additive attribution across different member formulas"
-        if not equations:
-            item.update(
-                outcome="unavailable",
-                reason=record.get(
-                    "prediction_unavailable_reason", record.get("unavailable_reason", "No target-free prediction")
-                ),
-                decomposition_scope="Native relation retained; no invented target prediction",
-            )
+        elif record["kind"] == "implicit":
+            item["mathematics"] = ["Implicit R(X,y)=0; arbitrary residual scale is not a cross-relation target loss"]
+        formal = None
+        if record["kind"] in {"explicit", "native_result"}:
+            from ...formula import mathematical_declaration, analyze_formula, read_formula_analysis
+
+            try:
+                formal = mathematical_declaration(record, context)
+            except ValueError as error:
+                if "math" in options:
+                    item["math"] = {"outcome": "unavailable", "reason": str(error)}
+            else:
+                if record["kind"] == "native_result":
+                    item["mathematics"] = _mathematics(expanded_equation(formal["equation"]))
+                    item["structure"] = [_structure(formal["equation"], formal["schema"]["variables"])]
+                    item["formal_semantics"] = deepcopy(formal["source"]["formal_semantics"])
+                    item["native_admission"] = deepcopy(formal["source"]["native_admission"])
+                    item["native_output_id"] = formal["source"]["native_output_id"]
+                if "math" in options:
+                    math_directory = Path(directory) / "math" / f"{index:03d}"
+                    mathematical_options = deepcopy(options["math"])
+                    known = {candidate["id"]: candidate for candidate in records}
+                    mathematical_options["compare"] = [
+                        {"source": mathematical_declaration(known[reference["subject"]], context),
+                         **{key: deepcopy(reference[key]) for key in ("tolerance", "domain") if key in reference}}
+                        for reference in mathematical_options.get("compare", [])]
+                    analyze_formula({"source": formal, "options": mathematical_options}, run_dir=math_directory)
+                    _, item["math"] = read_formula_analysis(math_directory)
+                    item["math_artifacts"] = math_directory.relative_to(Path(directory)).as_posix()
+        if failure or not equations:
+            reason = failure or record.get("prediction_unavailable_reason", record.get("unavailable_reason", "No X-only prediction"))
+            if formal is not None and record["kind"] == "native_result":
+                item.update(numerical_outcome="unavailable", numerical_reason=reason)
+                item["paths"] = [{"id": spec["id"], "outcome": "unavailable", "reason": reason} for spec, _ in paths]
+            else:
+                item.update(outcome="unavailable", reason=reason)
+            if surface_specs:
+                item["surfaces"] = [{"id": surface["id"], "outcome": "unavailable", "reason": reason,
+                                    "request_index": index, "request": deepcopy(request)}
+                                    for index, (surface, _, _, _, request) in enumerate(surface_specs)]
         else:
+            if surface_specs:
+                item["surfaces"] = _sample_surfaces(record, schema, surface_specs)
             for spec, X in paths:
-                input_valid = np.asarray(spec["input_valid"])
-                prediction = np.full(len(X), np.nan)
-                valid = np.zeros(len(X), dtype=bool)
-                if input_valid.any():
-                    prediction[input_valid], valid[input_valid] = evaluate_prediction(
-                        record, X[input_valid]
-                    )
-                try:
-                    public = np.asarray(model_output(prediction, schema))
-                except ValueError:
-                    public = np.full(len(prediction), np.nan)
-                    for i in np.flatnonzero(valid):
-                        try:
-                            public[i] = model_output(prediction[i], schema)
-                        except ValueError:
-                            continue
-                prediction_valid = valid & np.isfinite(public)
-                item["paths"].append(
-                    {
-                        **spec,
-                        "prediction": [float(v) if ok else None for v, ok in zip(public, prediction_valid, strict=True)],
-                        "invalid_reason": [None if ok else spec["input_invalid_reason"][i] or (
-                            "Prediction cannot be represented in public unit" if valid[i] else "Undefined or outside candidate domain"
-                        ) for i, ok in enumerate(prediction_valid)],
-                        "valid": prediction_valid.tolist(),
-                        "coverage": float(prediction_valid.mean()),
-                        "unit": public_unit(schema, context["target"]),
-                    }
-                )
+                public, valid, working, input_valid, whole_valid = public_prediction(record, X, schema)
+                unit = public_unit(schema, context["target"])
+                path = {
+                    **spec, "input_valid": input_valid.tolist(), "whole_prediction_valid": whole_valid.tolist(),
+                    "prediction": _finite_values(public, valid), "valid": valid.tolist(), "coverage": float(valid.mean()), "unit": unit,
+                    "working_prediction": _finite_values(working, whole_valid), "working_valid": whole_valid.tolist(),
+                    "working_unit": schema["target"].get("unit"),
+                    "working_coordinate_role": schema["target"].get("coordinate_role"),
+                    "output_schema_sha256": value_digest({key: schema.get(key) for key in ("target", "unit_coordinates", "public_units")}),
+                    "output_conversion": "Working values use the frozen target affine map once; contrasts use its signed scale without the origin",
+                    "invalid_reason": [None if ok else spec["input_invalid_reason"][i] or (
+                        "Outside candidate input domain" if not input_valid[i] else
+                        "Prediction cannot be represented in public unit" if whole_valid[i] else "Undefined or outside target domain")
+                        for i, ok in enumerate(valid)],
+                    "secants": path_secants(working, valid, spec["steps"], schema=schema, unit=
+                                            f"{unit}/{spec['path_unit']}" if unit is not None and spec["path_unit"] is not None else None),
+                }
+                add_path_rates(record, X, spec, schema, path)
+                if record["kind"] == "explicit":
+                    path_arrays = {"selection_X": X, "selection_ids": np.asarray(
+                        [f"{spec['id']}:{i}" for i in range(len(X))], dtype=str)}
+                    path["terms"], path["decomposition_scope"], path["term_sum_check"] = _term_values(
+                        equations[0], record, context, path_arrays, schema, reference)
+                    for term in path["terms"]:
+                        term["partition"] = "explicit_path"
+                item["paths"].append(path)
         results.append(item)
-    return dict(
-        outcome="ok" if any(r["outcome"] == "ok" for r in results) else "unavailable",
-        result_kind="interpretation.readout/v1",
-        results=results,
-        condition_scope="Per-operand finite checks on frozen observation rows and saved coefficients. The range uses finite operand values; the prediction mask applies to the whole candidate. Distances are in operand coordinates and do not certify conditioning or validity between points.",
-        data_role="Frozen Train and Selection observation rows" if conditions_only else
-        "Train reference / Selection term distribution / explicitly requested feasible paths; no Final",
-        options=options,
-        meaning="Mathematical/model-property evidence only. Representation-dependent parts, no inferred mechanism or causal attribution",
-    )
+    result = {
+        "outcome": "ok" if any(r["outcome"] == "ok" for r in results) else "unavailable",
+        "result_kind": "interpretation.readout/v3", "results": results,
+        "condition_scope": "Per-operand finite checks at frozen observation rows; not continuity or global validity between points",
+        "data_role": "Train/Selection conditions, Selection absolute term values, explicit references/paths only; no Final",
+        "options": options,
+        "meaning": "Mathematical/model-property evidence only; representation-dependent parts, no inferred mechanism or causal attribution",
+    }
+    if options.get("candidate_band"):
+        result["path_bands"] = list(_path_bands(results, paths, options["ids"]))
+    if any(item["terms"] for item in results):
+        result["term_inputs"] = {
+            "role": "Selection", "columns": columns,
+            "input_units": {variable["column"]: public_unit(schema, variable) for variable in input_variables(schema)},
+            "source_points": source_public(arrays["selection_X"], schema,
+                                            source=arrays.get("selection_source_X")).tolist(),
+            "sample_ids": arrays["selection_ids"].tolist(),
+        }
+    return result

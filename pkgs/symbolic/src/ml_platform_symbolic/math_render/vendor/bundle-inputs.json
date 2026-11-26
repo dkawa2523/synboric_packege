@@ -1,0 +1,4765 @@
+{
+  "inputs": {
+    "node_modules/@mathjax/src/mjs/components/version.js": {
+      "bytes": 67,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/util/PrioritizedList.js": {
+      "bytes": 933,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/HandlerList.js": {
+      "bytes": 699,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/PrioritizedList.js",
+          "kind": "import-statement",
+          "original": "../util/PrioritizedList.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/util/Retries.js": {
+      "bytes": 1155,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/util/context.js": {
+      "bytes": 1577,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/mathjax.js": {
+      "bytes": 588,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/components/version.js",
+          "kind": "import-statement",
+          "original": "./components/version.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/HandlerList.js",
+          "kind": "import-statement",
+          "original": "./core/HandlerList.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Retries.js",
+          "kind": "import-statement",
+          "original": "./util/Retries.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/context.js",
+          "kind": "import-statement",
+          "original": "./util/context.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/util/Options.js": {
+      "bytes": 4200,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/util/FunctionList.js": {
+      "bytes": 1376,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/PrioritizedList.js",
+          "kind": "import-statement",
+          "original": "./PrioritizedList.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/InputJax.js": {
+      "bytes": 1200,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Options.js",
+          "kind": "import-statement",
+          "original": "../util/Options.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/FunctionList.js",
+          "kind": "import-statement",
+          "original": "../util/FunctionList.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/FindMath.js": {
+      "bytes": 320,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Options.js",
+          "kind": "import-statement",
+          "original": "../util/Options.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/util/string.js": {
+      "bytes": 944,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MathItem.js": {
+      "bytes": 3102,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/FindTeX.js": {
+      "bytes": 4275,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/FindMath.js",
+          "kind": "import-statement",
+          "original": "../../core/FindMath.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/string.js",
+          "kind": "import-statement",
+          "original": "../../util/string.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MathItem.js",
+          "kind": "import-statement",
+          "original": "../../core/MathItem.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/Attributes.js": {
+      "bytes": 2230,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/Tree/Node.js": {
+      "bytes": 3110,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js": {
+      "bytes": 19382,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/Attributes.js",
+          "kind": "import-statement",
+          "original": "./Attributes.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/Tree/Node.js",
+          "kind": "import-statement",
+          "original": "../Tree/Node.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/OperatorDictionary.js": {
+      "bytes": 39879,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "./MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mo.js": {
+      "bytes": 11401,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/OperatorDictionary.js",
+          "kind": "import-statement",
+          "original": "../OperatorDictionary.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/string.js",
+          "kind": "import-statement",
+          "original": "../../../util/string.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/NodeUtil.js": {
+      "bytes": 4218,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../../core/MmlTree/MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mo.js",
+          "kind": "import-statement",
+          "original": "../../core/MmlTree/MmlNodes/mo.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/TexConstants.js": {
+      "bytes": 3299,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/FilterUtil.js": {
+      "bytes": 7563,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../../core/MmlTree/MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/NodeUtil.js",
+          "kind": "import-statement",
+          "original": "./NodeUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexConstants.js",
+          "kind": "import-statement",
+          "original": "./TexConstants.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/HandlerTypes.js": {
+      "bytes": 972,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/UnitUtil.js": {
+      "bytes": 2352,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/Stack.js": {
+      "bytes": 2102,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/NodeUtil.js",
+          "kind": "import-statement",
+          "original": "./NodeUtil.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/TexError.js": {
+      "bytes": 1404,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/StackItem.js": {
+      "bytes": 4055,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexError.js",
+          "kind": "import-statement",
+          "original": "./TexError.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexConstants.js",
+          "kind": "import-statement",
+          "original": "./TexConstants.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/TexParser.js": {
+      "bytes": 14399,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/HandlerTypes.js",
+          "kind": "import-statement",
+          "original": "./HandlerTypes.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/UnitUtil.js",
+          "kind": "import-statement",
+          "original": "./UnitUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/Stack.js",
+          "kind": "import-statement",
+          "original": "./Stack.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexError.js",
+          "kind": "import-statement",
+          "original": "./TexError.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../../core/MmlTree/MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/StackItem.js",
+          "kind": "import-statement",
+          "original": "./StackItem.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexConstants.js",
+          "kind": "import-statement",
+          "original": "./TexConstants.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/Tree/Factory.js": {
+      "bytes": 1104,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/StackItemFactory.js": {
+      "bytes": 481,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/StackItem.js",
+          "kind": "import-statement",
+          "original": "./StackItem.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/Tree/Factory.js",
+          "kind": "import-statement",
+          "original": "../../core/Tree/Factory.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/NodeFactory.js": {
+      "bytes": 1924,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/NodeUtil.js",
+          "kind": "import-statement",
+          "original": "./NodeUtil.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/util/AsyncLoad.js": {
+      "bytes": 512,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/mathjax.js",
+          "kind": "import-statement",
+          "original": "../mathjax.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/util/Entities.js": {
+      "bytes": 10935,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Retries.js",
+          "kind": "import-statement",
+          "original": "./Retries.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/AsyncLoad.js",
+          "kind": "import-statement",
+          "original": "./AsyncLoad.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/ParseUtil.js": {
+      "bytes": 18480,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../../core/MmlTree/MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/NodeUtil.js",
+          "kind": "import-statement",
+          "original": "./NodeUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexParser.js",
+          "kind": "import-statement",
+          "original": "./TexParser.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexError.js",
+          "kind": "import-statement",
+          "original": "./TexError.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Entities.js",
+          "kind": "import-statement",
+          "original": "../../util/Entities.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/UnitUtil.js",
+          "kind": "import-statement",
+          "original": "./UnitUtil.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/ColumnParser.js": {
+      "bytes": 8753,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexError.js",
+          "kind": "import-statement",
+          "original": "./TexError.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Options.js",
+          "kind": "import-statement",
+          "original": "../../util/Options.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseUtil.js",
+          "kind": "import-statement",
+          "original": "./ParseUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/UnitUtil.js",
+          "kind": "import-statement",
+          "original": "./UnitUtil.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/ParseOptions.js": {
+      "bytes": 3202,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/StackItemFactory.js",
+          "kind": "import-statement",
+          "original": "./StackItemFactory.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/NodeFactory.js",
+          "kind": "import-statement",
+          "original": "./NodeFactory.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/NodeUtil.js",
+          "kind": "import-statement",
+          "original": "./NodeUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexConstants.js",
+          "kind": "import-statement",
+          "original": "./TexConstants.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Options.js",
+          "kind": "import-statement",
+          "original": "../../util/Options.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ColumnParser.js",
+          "kind": "import-statement",
+          "original": "./ColumnParser.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/Tags.js": {
+      "bytes": 7223,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexParser.js",
+          "kind": "import-statement",
+          "original": "./TexParser.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/Token.js": {
+      "bytes": 682,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/TokenMap.js": {
+      "bytes": 4021,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/Token.js",
+          "kind": "import-statement",
+          "original": "./Token.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/MapHandler.js",
+          "kind": "import-statement",
+          "original": "./MapHandler.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/MapHandler.js": {
+      "bytes": 3856,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TokenMap.js",
+          "kind": "import-statement",
+          "original": "./TokenMap.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/PrioritizedList.js",
+          "kind": "import-statement",
+          "original": "../../util/PrioritizedList.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/FunctionList.js",
+          "kind": "import-statement",
+          "original": "../../util/FunctionList.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/Configuration.js": {
+      "bytes": 6234,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/HandlerTypes.js",
+          "kind": "import-statement",
+          "original": "./HandlerTypes.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Options.js",
+          "kind": "import-statement",
+          "original": "../../util/Options.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/MapHandler.js",
+          "kind": "import-statement",
+          "original": "./MapHandler.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/FunctionList.js",
+          "kind": "import-statement",
+          "original": "../../util/FunctionList.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/PrioritizedList.js",
+          "kind": "import-statement",
+          "original": "../../util/PrioritizedList.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/Tags.js",
+          "kind": "import-statement",
+          "original": "./Tags.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/util/Styles.js": {
+      "bytes": 12664,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/base/BaseItems.js": {
+      "bytes": 30940,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/MapHandler.js",
+          "kind": "import-statement",
+          "original": "../MapHandler.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Entities.js",
+          "kind": "import-statement",
+          "original": "../../../util/Entities.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexError.js",
+          "kind": "import-statement",
+          "original": "../TexError.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseUtil.js",
+          "kind": "import-statement",
+          "original": "../ParseUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/UnitUtil.js",
+          "kind": "import-statement",
+          "original": "../UnitUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/NodeUtil.js",
+          "kind": "import-statement",
+          "original": "../NodeUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/StackItem.js",
+          "kind": "import-statement",
+          "original": "../StackItem.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Styles.js",
+          "kind": "import-statement",
+          "original": "../../../util/Styles.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexConstants.js",
+          "kind": "import-statement",
+          "original": "../TexConstants.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/util/lengths.js": {
+      "bytes": 2108,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/base/BaseMethods.js": {
+      "bytes": 45036,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/HandlerTypes.js",
+          "kind": "import-statement",
+          "original": "../HandlerTypes.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/base/BaseItems.js",
+          "kind": "import-statement",
+          "original": "./BaseItems.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/NodeUtil.js",
+          "kind": "import-statement",
+          "original": "../NodeUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexError.js",
+          "kind": "import-statement",
+          "original": "../TexError.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexParser.js",
+          "kind": "import-statement",
+          "original": "../TexParser.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexConstants.js",
+          "kind": "import-statement",
+          "original": "../TexConstants.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseUtil.js",
+          "kind": "import-statement",
+          "original": "../ParseUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/UnitUtil.js",
+          "kind": "import-statement",
+          "original": "../UnitUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mo.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/mo.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/Tags.js",
+          "kind": "import-statement",
+          "original": "../Tags.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/lengths.js",
+          "kind": "import-statement",
+          "original": "../../../util/lengths.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Entities.js",
+          "kind": "import-statement",
+          "original": "../../../util/Entities.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Options.js",
+          "kind": "import-statement",
+          "original": "../../../util/Options.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/string.js",
+          "kind": "import-statement",
+          "original": "../../../util/string.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/ParseMethods.js": {
+      "bytes": 3791,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/HandlerTypes.js",
+          "kind": "import-statement",
+          "original": "./HandlerTypes.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/NodeUtil.js",
+          "kind": "import-statement",
+          "original": "./NodeUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexConstants.js",
+          "kind": "import-statement",
+          "original": "./TexConstants.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseUtil.js",
+          "kind": "import-statement",
+          "original": "./ParseUtil.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/base/BaseMappings.js": {
+      "bytes": 23645,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TokenMap.js",
+          "kind": "import-statement",
+          "original": "../TokenMap.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexConstants.js",
+          "kind": "import-statement",
+          "original": "../TexConstants.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/base/BaseMethods.js",
+          "kind": "import-statement",
+          "original": "./BaseMethods.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseMethods.js",
+          "kind": "import-statement",
+          "original": "../ParseMethods.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseUtil.js",
+          "kind": "import-statement",
+          "original": "../ParseUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/lengths.js",
+          "kind": "import-statement",
+          "original": "../../../util/lengths.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/base/BaseConfiguration.js": {
+      "bytes": 6001,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/HandlerTypes.js",
+          "kind": "import-statement",
+          "original": "../HandlerTypes.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/Configuration.js",
+          "kind": "import-statement",
+          "original": "../Configuration.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/MapHandler.js",
+          "kind": "import-statement",
+          "original": "../MapHandler.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexError.js",
+          "kind": "import-statement",
+          "original": "../TexError.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/NodeUtil.js",
+          "kind": "import-statement",
+          "original": "../NodeUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TokenMap.js",
+          "kind": "import-statement",
+          "original": "../TokenMap.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/base/BaseItems.js",
+          "kind": "import-statement",
+          "original": "./BaseItems.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/Tags.js",
+          "kind": "import-statement",
+          "original": "../Tags.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/base/BaseMappings.js",
+          "kind": "import-statement",
+          "original": "./BaseMappings.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/OperatorDictionary.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/OperatorDictionary.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseMethods.js",
+          "kind": "import-statement",
+          "original": "../ParseMethods.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseUtil.js",
+          "kind": "import-statement",
+          "original": "../ParseUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexConstants.js",
+          "kind": "import-statement",
+          "original": "../TexConstants.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/context.js",
+          "kind": "import-statement",
+          "original": "../../../util/context.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex.js": {
+      "bytes": 4296,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/InputJax.js",
+          "kind": "import-statement",
+          "original": "../core/InputJax.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Options.js",
+          "kind": "import-statement",
+          "original": "../util/Options.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/FindTeX.js",
+          "kind": "import-statement",
+          "original": "./tex/FindTeX.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/FilterUtil.js",
+          "kind": "import-statement",
+          "original": "./tex/FilterUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/NodeUtil.js",
+          "kind": "import-statement",
+          "original": "./tex/NodeUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexParser.js",
+          "kind": "import-statement",
+          "original": "./tex/TexParser.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexError.js",
+          "kind": "import-statement",
+          "original": "./tex/TexError.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseOptions.js",
+          "kind": "import-statement",
+          "original": "./tex/ParseOptions.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/Tags.js",
+          "kind": "import-statement",
+          "original": "./tex/Tags.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/Configuration.js",
+          "kind": "import-statement",
+          "original": "./tex/Configuration.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexConstants.js",
+          "kind": "import-statement",
+          "original": "./tex/TexConstants.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/base/BaseConfiguration.js",
+          "kind": "import-statement",
+          "original": "./tex/base/BaseConfiguration.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/OutputJax.js": {
+      "bytes": 1105,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Options.js",
+          "kind": "import-statement",
+          "original": "../util/Options.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/FunctionList.js",
+          "kind": "import-statement",
+          "original": "../util/FunctionList.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Direction.js": {
+      "bytes": 184,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/FontData.js": {
+      "bytes": 20322,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/mathjax.js",
+          "kind": "import-statement",
+          "original": "../../mathjax.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Options.js",
+          "kind": "import-statement",
+          "original": "../../util/Options.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/AsyncLoad.js",
+          "kind": "import-statement",
+          "original": "../../util/AsyncLoad.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Retries.js",
+          "kind": "import-statement",
+          "original": "../../util/Retries.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Direction.js",
+          "kind": "import-statement",
+          "original": "./Direction.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Direction.js",
+          "kind": "import-statement",
+          "original": "./Direction.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/Tree/Visitor.js": {
+      "bytes": 1148,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/util/BBox.js": {
+      "bytes": 2011,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/lengths.js",
+          "kind": "import-statement",
+          "original": "./lengths.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/LineBBox.js": {
+      "bytes": 2041,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/BBox.js",
+          "kind": "import-statement",
+          "original": "../../util/BBox.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/LinebreakVisitor.js": {
+      "bytes": 17494,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/Tree/Visitor.js",
+          "kind": "import-statement",
+          "original": "../../core/Tree/Visitor.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/LineBBox.js",
+          "kind": "import-statement",
+          "original": "./LineBBox.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../../core/MmlTree/MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/OperatorDictionary.js",
+          "kind": "import-statement",
+          "original": "../../core/MmlTree/OperatorDictionary.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/util/StyleJson.js": {
+      "bytes": 1809,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common.js": {
+      "bytes": 19273,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/OutputJax.js",
+          "kind": "import-statement",
+          "original": "../core/OutputJax.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MathItem.js",
+          "kind": "import-statement",
+          "original": "../core/MathItem.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../core/MmlTree/MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/FontData.js",
+          "kind": "import-statement",
+          "original": "./common/FontData.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Options.js",
+          "kind": "import-statement",
+          "original": "../util/Options.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/LinebreakVisitor.js",
+          "kind": "import-statement",
+          "original": "./common/LinebreakVisitor.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/lengths.js",
+          "kind": "import-statement",
+          "original": "../util/lengths.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/lengths.js",
+          "kind": "import-statement",
+          "original": "../util/lengths.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Styles.js",
+          "kind": "import-statement",
+          "original": "../util/Styles.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/StyleJson.js",
+          "kind": "import-statement",
+          "original": "../util/StyleJson.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/Tree/WrapperFactory.js": {
+      "bytes": 240,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/Tree/Factory.js",
+          "kind": "import-statement",
+          "original": "./Factory.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/WrapperFactory.js": {
+      "bytes": 360,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/Tree/WrapperFactory.js",
+          "kind": "import-statement",
+          "original": "../../core/Tree/WrapperFactory.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/Tree/Wrapper.js": {
+      "bytes": 568,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrapper.js": {
+      "bytes": 24116,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/Tree/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../../core/Tree/Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../../core/MmlTree/MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/string.js",
+          "kind": "import-statement",
+          "original": "../../util/string.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/lengths.js",
+          "kind": "import-statement",
+          "original": "../../util/lengths.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Styles.js",
+          "kind": "import-statement",
+          "original": "../../util/Styles.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Options.js",
+          "kind": "import-statement",
+          "original": "../../util/Options.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/BBox.js",
+          "kind": "import-statement",
+          "original": "../../util/BBox.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/LineBBox.js",
+          "kind": "import-statement",
+          "original": "./LineBBox.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/FontData.js",
+          "kind": "import-statement",
+          "original": "./FontData.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js": {
+      "bytes": 15645,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/string.js",
+          "kind": "import-statement",
+          "original": "../../util/string.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../common/Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg.js",
+          "kind": "import-statement",
+          "original": "../svg.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/math.js": {
+      "bytes": 823,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/math.js": {
+      "bytes": 1945,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/zero.js": {
+      "bytes": 2011,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/math.js": {
+      "bytes": 3619,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/math.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/math.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/math.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/math.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/BBox.js",
+          "kind": "import-statement",
+          "original": "../../../util/BBox.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/zero.js",
+          "kind": "import-statement",
+          "original": "./zero.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/mrow.js": {
+      "bytes": 8336,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/BBox.js",
+          "kind": "import-statement",
+          "original": "../../../util/BBox.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/LineBBox.js",
+          "kind": "import-statement",
+          "original": "../LineBBox.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/FontData.js",
+          "kind": "import-statement",
+          "original": "../FontData.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mrow.js": {
+      "bytes": 3038,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mrow.js": {
+      "bytes": 4416,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/mrow.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/mrow.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mrow.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/mrow.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/mi.js": {
+      "bytes": 253,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mi.js": {
+      "bytes": 1325,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mi.js": {
+      "bytes": 402,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/mi.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/mi.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mi.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/mi.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/FontData.js": {
+      "bytes": 899,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/FontData.js",
+          "kind": "import-statement",
+          "original": "../common/FontData.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/FontData.js",
+          "kind": "import-statement",
+          "original": "../common/FontData.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/mo.js": {
+      "bytes": 11314,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/BBox.js",
+          "kind": "import-statement",
+          "original": "../../../util/BBox.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/LineBBox.js",
+          "kind": "import-statement",
+          "original": "../LineBBox.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/string.js",
+          "kind": "import-statement",
+          "original": "../../../util/string.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/FontData.js",
+          "kind": "import-statement",
+          "original": "../FontData.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mo.js": {
+      "bytes": 9019,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/FontData.js",
+          "kind": "import-statement",
+          "original": "../FontData.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/mo.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/mo.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mo.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/mo.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/FontData.js",
+          "kind": "import-statement",
+          "original": "../FontData.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/mn.js": {
+      "bytes": 632,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mn.js": {
+      "bytes": 350,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mn.js": {
+      "bytes": 402,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/mn.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/mn.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mn.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/mn.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/ms.js": {
+      "bytes": 974,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/ms.js": {
+      "bytes": 395,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/ms.js": {
+      "bytes": 402,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/ms.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/ms.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/ms.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/ms.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/mtext.js": {
+      "bytes": 3946,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/LineBBox.js",
+          "kind": "import-statement",
+          "original": "../LineBBox.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mtext.js": {
+      "bytes": 573,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mtext.js": {
+      "bytes": 2146,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/mtext.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/mtext.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mtext.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/mtext.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/merror.js": {
+      "bytes": 452,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/merror.js": {
+      "bytes": 1300,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/merror.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/merror.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/mspace.js": {
+      "bytes": 1580,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/BBox.js",
+          "kind": "import-statement",
+          "original": "../../../util/BBox.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/LineBBox.js",
+          "kind": "import-statement",
+          "original": "../LineBBox.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mspace.js": {
+      "bytes": 1316,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mspace.js": {
+      "bytes": 438,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/mspace.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/mspace.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mspace.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/mspace.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/mpadded.js": {
+      "bytes": 3148,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mpadded.js": {
+      "bytes": 677,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mpadded.js": {
+      "bytes": 1115,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/mpadded.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/mpadded.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mpadded.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/mpadded.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mphantom.js": {
+      "bytes": 377,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mphantom.js": {
+      "bytes": 429,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mphantom.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/mphantom.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/mfrac.js": {
+      "bytes": 5161,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/FontData.js",
+          "kind": "import-statement",
+          "original": "../FontData.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mfrac.js": {
+      "bytes": 1759,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mfrac.js": {
+      "bytes": 4164,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/mfrac.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/mfrac.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mfrac.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/mfrac.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/msqrt.js": {
+      "bytes": 2512,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/BBox.js",
+          "kind": "import-statement",
+          "original": "../../../util/BBox.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/FontData.js",
+          "kind": "import-statement",
+          "original": "../FontData.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/msqrt.js": {
+      "bytes": 792,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/msqrt.js": {
+      "bytes": 1726,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/msqrt.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/msqrt.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/msqrt.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/msqrt.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/mroot.js": {
+      "bytes": 1239,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mroot.js": {
+      "bytes": 924,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mroot.js": {
+      "bytes": 702,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/mroot.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/mroot.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mroot.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/mroot.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/msqrt.js",
+          "kind": "import-statement",
+          "original": "./msqrt.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/mfenced.js": {
+      "bytes": 1662,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mfenced.js": {
+      "bytes": 2902,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mfenced.js": {
+      "bytes": 855,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/mfenced.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/mfenced.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mfenced.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/mfenced.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/msubsup.js": {
+      "bytes": 3397,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/scriptbase.js": {
+      "bytes": 14266,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/LineBBox.js",
+          "kind": "import-statement",
+          "original": "../LineBBox.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/FontData.js",
+          "kind": "import-statement",
+          "original": "../FontData.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/scriptbase.js": {
+      "bytes": 859,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/scriptbase.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/scriptbase.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/msubsup.js": {
+      "bytes": 1387,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/msubsup.js": {
+      "bytes": 1635,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/msubsup.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/msubsup.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/scriptbase.js",
+          "kind": "import-statement",
+          "original": "./scriptbase.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/msubsup.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/msubsup.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/munderover.js": {
+      "bytes": 3997,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/munderover.js": {
+      "bytes": 2653,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/munderover.js": {
+      "bytes": 3970,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/msubsup.js",
+          "kind": "import-statement",
+          "original": "./msubsup.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/munderover.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/munderover.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/munderover.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/munderover.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/mmultiscripts.js": {
+      "bytes": 5717,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/BBox.js",
+          "kind": "import-statement",
+          "original": "../../../util/BBox.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/LineBBox.js",
+          "kind": "import-statement",
+          "original": "../LineBBox.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mmultiscripts.js": {
+      "bytes": 3338,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/msubsup.js",
+          "kind": "import-statement",
+          "original": "./msubsup.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mmultiscripts.js": {
+      "bytes": 2902,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/mmultiscripts.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/mmultiscripts.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/msubsup.js",
+          "kind": "import-statement",
+          "original": "./msubsup.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mmultiscripts.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/mmultiscripts.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/string.js",
+          "kind": "import-statement",
+          "original": "../../../util/string.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/util/numeric.js": {
+      "bytes": 180,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/mtable.js": {
+      "bytes": 25653,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/BBox.js",
+          "kind": "import-statement",
+          "original": "../../../util/BBox.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/FontData.js",
+          "kind": "import-statement",
+          "original": "../FontData.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/string.js",
+          "kind": "import-statement",
+          "original": "../../../util/string.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/numeric.js",
+          "kind": "import-statement",
+          "original": "../../../util/numeric.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Styles.js",
+          "kind": "import-statement",
+          "original": "../../../util/Styles.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mtable.js": {
+      "bytes": 3830,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/string.js",
+          "kind": "import-statement",
+          "original": "../../../util/string.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mtable.js": {
+      "bytes": 12770,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/mtable.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/mtable.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mtable.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/mtable.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/mtr.js": {
+      "bytes": 2643,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/FontData.js",
+          "kind": "import-statement",
+          "original": "../FontData.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mtr.js": {
+      "bytes": 2641,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/Attributes.js",
+          "kind": "import-statement",
+          "original": "../Attributes.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/string.js",
+          "kind": "import-statement",
+          "original": "../../../util/string.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mtr.js": {
+      "bytes": 3500,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/mtr.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/mtr.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mtr.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/mtr.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/mtd.js": {
+      "bytes": 727,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mtd.js": {
+      "bytes": 986,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/Attributes.js",
+          "kind": "import-statement",
+          "original": "../Attributes.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mtd.js": {
+      "bytes": 1573,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/mtd.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/mtd.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mtd.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/mtd.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/maction.js": {
+      "bytes": 2157,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/string.js",
+          "kind": "import-statement",
+          "original": "../../../util/string.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/maction.js": {
+      "bytes": 2222,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/maction.js": {
+      "bytes": 9507,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/maction.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/maction.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/maction.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/maction.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/maction.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/maction.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MathItem.js",
+          "kind": "import-statement",
+          "original": "../../../core/MathItem.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Notation.js": {
+      "bytes": 6236,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/menclose.js": {
+      "bytes": 5734,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Notation.js",
+          "kind": "import-statement",
+          "original": "../Notation.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/string.js",
+          "kind": "import-statement",
+          "original": "../../../util/string.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/menclose.js": {
+      "bytes": 653,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Notation.js": {
+      "bytes": 2378,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Notation.js",
+          "kind": "import-statement",
+          "original": "../common/Notation.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Notation.js",
+          "kind": "import-statement",
+          "original": "../common/Notation.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/menclose.js": {
+      "bytes": 9653,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/menclose.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/menclose.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/menclose.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/menclose.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Notation.js",
+          "kind": "import-statement",
+          "original": "../Notation.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/semantics.js": {
+      "bytes": 591,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/XmlNode.js": {
+      "bytes": 3950,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/string.js",
+          "kind": "import-statement",
+          "original": "../../../util/string.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/semantics.js": {
+      "bytes": 1056,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/semantics.js": {
+      "bytes": 3324,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/semantics.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/semantics.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/XmlNode.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/XmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/semantics.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/semantics.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/mglyph.js": {
+      "bytes": 1313,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mglyph.js": {
+      "bytes": 847,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mglyph.js": {
+      "bytes": 1353,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/mglyph.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/mglyph.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mglyph.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/mglyph.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/TeXAtom.js": {
+      "bytes": 379,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/TeXAtom.js": {
+      "bytes": 824,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mo.js",
+          "kind": "import-statement",
+          "original": "./mo.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/TeXAtom.js": {
+      "bytes": 700,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/TeXAtom.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/TeXAtom.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/TeXAtom.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/TeXAtom.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/common/Wrappers/TextNode.js": {
+      "bytes": 3310,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/TextNode.js": {
+      "bytes": 1911,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "../Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrappers/TextNode.js",
+          "kind": "import-statement",
+          "original": "../../common/Wrappers/TextNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/HtmlNode.js": {
+      "bytes": 947,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers/HtmlNode.js": {
+      "bytes": 333,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/semantics.js",
+          "kind": "import-statement",
+          "original": "./semantics.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/HtmlNode.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNodes/HtmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/Wrappers.js": {
+      "bytes": 2906,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js",
+          "kind": "import-statement",
+          "original": "./Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/math.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/math.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mrow.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/mrow.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mi.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/mi.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mo.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/mo.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mn.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/mn.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/ms.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/ms.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mtext.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/mtext.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/merror.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/merror.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mspace.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/mspace.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mpadded.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/mpadded.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mphantom.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/mphantom.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mfrac.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/mfrac.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/msqrt.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/msqrt.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mroot.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/mroot.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mfenced.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/mfenced.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/msubsup.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/msubsup.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/munderover.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/munderover.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mmultiscripts.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/mmultiscripts.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mtable.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/mtable.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mtr.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/mtr.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mtd.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/mtd.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/maction.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/maction.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/menclose.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/menclose.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/semantics.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/semantics.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mglyph.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/mglyph.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/TeXAtom.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/TeXAtom.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/TextNode.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/TextNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers/HtmlNode.js",
+          "kind": "import-statement",
+          "original": "./Wrappers/HtmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/WrapperFactory.js": {
+      "bytes": 265,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/WrapperFactory.js",
+          "kind": "import-statement",
+          "original": "../common/WrapperFactory.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/Wrappers.js",
+          "kind": "import-statement",
+          "original": "./Wrappers.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/FontCache.js": {
+      "bytes": 931,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/common.js": {
+      "bytes": 1298,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/FontData.js",
+          "kind": "import-statement",
+          "original": "@mathjax/src/mjs/output/common/FontData.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/normal.js": {
+      "bytes": 889769,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/bold.js": {
+      "bytes": 104443,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/italic.js": {
+      "bytes": 31226,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/bold-italic.js": {
+      "bytes": 2322,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/fraktur.js": {
+      "bytes": 19963,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/fraktur-bold.js": {
+      "bytes": 20535,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/sans-serif.js": {
+      "bytes": 20738,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/sans-serif-bold.js": {
+      "bytes": 20425,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/sans-serif-italic.js": {
+      "bytes": 32677,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/monospace.js": {
+      "bytes": 38302,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/smallop.js": {
+      "bytes": 32404,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/largeop.js": {
+      "bytes": 22607,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/tex-calligraphic.js": {
+      "bytes": 23769,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/tex-calligraphic-bold.js": {
+      "bytes": 25672,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/tex-oldstyle.js": {
+      "bytes": 30206,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/tex-oldstyle-bold.js": {
+      "bytes": 31283,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/tex-mathit.js": {
+      "bytes": 45534,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/tex-variant.js": {
+      "bytes": 25571,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/size3.js": {
+      "bytes": 7350,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/size4.js": {
+      "bytes": 15559,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/delimiters.js": {
+      "bytes": 19568,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Direction.js",
+          "kind": "import-statement",
+          "original": "@mathjax/src/mjs/output/common/Direction.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg.js": {
+      "bytes": 2967,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/FontData.js",
+          "kind": "import-statement",
+          "original": "@mathjax/src/mjs/output/svg/FontData.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/common.js",
+          "kind": "import-statement",
+          "original": "./common.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/normal.js",
+          "kind": "import-statement",
+          "original": "./svg/normal.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/bold.js",
+          "kind": "import-statement",
+          "original": "./svg/bold.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/italic.js",
+          "kind": "import-statement",
+          "original": "./svg/italic.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/bold-italic.js",
+          "kind": "import-statement",
+          "original": "./svg/bold-italic.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/fraktur.js",
+          "kind": "import-statement",
+          "original": "./svg/fraktur.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/fraktur-bold.js",
+          "kind": "import-statement",
+          "original": "./svg/fraktur-bold.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/sans-serif.js",
+          "kind": "import-statement",
+          "original": "./svg/sans-serif.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/sans-serif-bold.js",
+          "kind": "import-statement",
+          "original": "./svg/sans-serif-bold.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/sans-serif-italic.js",
+          "kind": "import-statement",
+          "original": "./svg/sans-serif-italic.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/monospace.js",
+          "kind": "import-statement",
+          "original": "./svg/monospace.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/smallop.js",
+          "kind": "import-statement",
+          "original": "./svg/smallop.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/largeop.js",
+          "kind": "import-statement",
+          "original": "./svg/largeop.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/tex-calligraphic.js",
+          "kind": "import-statement",
+          "original": "./svg/tex-calligraphic.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/tex-calligraphic-bold.js",
+          "kind": "import-statement",
+          "original": "./svg/tex-calligraphic-bold.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/tex-oldstyle.js",
+          "kind": "import-statement",
+          "original": "./svg/tex-oldstyle.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/tex-oldstyle-bold.js",
+          "kind": "import-statement",
+          "original": "./svg/tex-oldstyle-bold.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/tex-mathit.js",
+          "kind": "import-statement",
+          "original": "./svg/tex-mathit.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/tex-variant.js",
+          "kind": "import-statement",
+          "original": "./svg/tex-variant.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/size3.js",
+          "kind": "import-statement",
+          "original": "./svg/size3.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/size4.js",
+          "kind": "import-statement",
+          "original": "./svg/size4.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/delimiters.js",
+          "kind": "import-statement",
+          "original": "./svg/delimiters.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/mathjax-tex-font/mjs/svg/default.js": {
+      "bytes": 165,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg.js",
+          "kind": "import-statement",
+          "original": "../svg.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg/DefaultFont.js": {
+      "bytes": 176,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg/default.js",
+          "kind": "import-statement",
+          "original": "#default-font/svg/default.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/output/svg.js": {
+      "bytes": 11415,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common.js",
+          "kind": "import-statement",
+          "original": "./common.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/WrapperFactory.js",
+          "kind": "import-statement",
+          "original": "./svg/WrapperFactory.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/StyleJson.js",
+          "kind": "import-statement",
+          "original": "../util/StyleJson.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/FontCache.js",
+          "kind": "import-statement",
+          "original": "./svg/FontCache.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/string.js",
+          "kind": "import-statement",
+          "original": "../util/string.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/lengths.js",
+          "kind": "import-statement",
+          "original": "../util/lengths.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/common/Wrapper.js",
+          "kind": "import-statement",
+          "original": "./common/Wrapper.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg/DefaultFont.js",
+          "kind": "import-statement",
+          "original": "./svg/DefaultFont.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/DOMAdaptor.js": {
+      "bytes": 1824,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/adaptors/NodeMixin.js": {
+      "bytes": 4469,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Options.js",
+          "kind": "import-statement",
+          "original": "../util/Options.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/AsyncLoad.js",
+          "kind": "import-statement",
+          "original": "../util/AsyncLoad.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/adaptors/lite/Element.js": {
+      "bytes": 364,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/adaptors/lite/Document.js": {
+      "bytes": 456,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/adaptors/lite/Element.js",
+          "kind": "import-statement",
+          "original": "./Element.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/adaptors/lite/Text.js": {
+      "bytes": 263,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/adaptors/lite/List.js": {
+      "bytes": 484,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/adaptors/lite/Parser.js": {
+      "bytes": 8602,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Entities.js",
+          "kind": "import-statement",
+          "original": "../../util/Entities.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/adaptors/lite/Element.js",
+          "kind": "import-statement",
+          "original": "./Element.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/adaptors/lite/Text.js",
+          "kind": "import-statement",
+          "original": "./Text.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/adaptors/lite/Window.js": {
+      "bytes": 537,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/adaptors/lite/Element.js",
+          "kind": "import-statement",
+          "original": "./Element.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/adaptors/lite/Document.js",
+          "kind": "import-statement",
+          "original": "./Document.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/adaptors/lite/List.js",
+          "kind": "import-statement",
+          "original": "./List.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/adaptors/lite/Parser.js",
+          "kind": "import-statement",
+          "original": "./Parser.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/adaptors/liteAdaptor.js": {
+      "bytes": 13298,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/DOMAdaptor.js",
+          "kind": "import-statement",
+          "original": "../core/DOMAdaptor.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/adaptors/NodeMixin.js",
+          "kind": "import-statement",
+          "original": "./NodeMixin.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/adaptors/lite/Document.js",
+          "kind": "import-statement",
+          "original": "./lite/Document.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/adaptors/lite/Element.js",
+          "kind": "import-statement",
+          "original": "./lite/Element.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/adaptors/lite/Text.js",
+          "kind": "import-statement",
+          "original": "./lite/Text.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/adaptors/lite/Window.js",
+          "kind": "import-statement",
+          "original": "./lite/Window.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/adaptors/lite/Parser.js",
+          "kind": "import-statement",
+          "original": "./lite/Parser.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Styles.js",
+          "kind": "import-statement",
+          "original": "../util/Styles.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/util/LinkedList.js": {
+      "bytes": 4636,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MathList.js": {
+      "bytes": 274,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/LinkedList.js",
+          "kind": "import-statement",
+          "original": "../util/LinkedList.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/Tree/NodeFactory.js": {
+      "bytes": 259,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/Tree/Factory.js",
+          "kind": "import-statement",
+          "original": "./Factory.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mstyle.js": {
+      "bytes": 1900,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/Attributes.js",
+          "kind": "import-statement",
+          "original": "../Attributes.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/maligngroup.js": {
+      "bytes": 672,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/Attributes.js",
+          "kind": "import-statement",
+          "original": "../Attributes.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/malignmark.js": {
+      "bytes": 390,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mathchoice.js": {
+      "bytes": 709,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../MmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MML.js": {
+      "bytes": 3672,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "./MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/math.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/math.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mi.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/mi.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mn.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/mn.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mo.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/mo.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mtext.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/mtext.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mspace.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/mspace.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/ms.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/ms.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mrow.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/mrow.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mfrac.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/mfrac.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/msqrt.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/msqrt.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mroot.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/mroot.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mstyle.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/mstyle.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/merror.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/merror.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mpadded.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/mpadded.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mphantom.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/mphantom.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mfenced.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/mfenced.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/menclose.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/menclose.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/maction.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/maction.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/msubsup.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/msubsup.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/munderover.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/munderover.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mmultiscripts.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/mmultiscripts.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mtable.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/mtable.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mtr.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/mtr.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mtd.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/mtd.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/maligngroup.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/maligngroup.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/malignmark.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/malignmark.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mglyph.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/mglyph.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/semantics.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/semantics.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/TeXAtom.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/TeXAtom.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mathchoice.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/mathchoice.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/HtmlNode.js",
+          "kind": "import-statement",
+          "original": "./MmlNodes/HtmlNode.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MmlTree/MmlFactory.js": {
+      "bytes": 267,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/Tree/NodeFactory.js",
+          "kind": "import-statement",
+          "original": "../Tree/NodeFactory.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MML.js",
+          "kind": "import-statement",
+          "original": "./MML.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/util/BitField.js": {
+      "bytes": 1243,
+      "imports": [],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/MathDocument.js": {
+      "bytes": 15781,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Options.js",
+          "kind": "import-statement",
+          "original": "../util/Options.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/InputJax.js",
+          "kind": "import-statement",
+          "original": "./InputJax.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/OutputJax.js",
+          "kind": "import-statement",
+          "original": "./OutputJax.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MathList.js",
+          "kind": "import-statement",
+          "original": "./MathList.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MathItem.js",
+          "kind": "import-statement",
+          "original": "./MathItem.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlFactory.js",
+          "kind": "import-statement",
+          "original": "../core/MmlTree/MmlFactory.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/BitField.js",
+          "kind": "import-statement",
+          "original": "../util/BitField.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/PrioritizedList.js",
+          "kind": "import-statement",
+          "original": "../util/PrioritizedList.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Retries.js",
+          "kind": "import-statement",
+          "original": "../util/Retries.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/core/Handler.js": {
+      "bytes": 615,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MathDocument.js",
+          "kind": "import-statement",
+          "original": "./MathDocument.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/handlers/html/HTMLMathItem.js": {
+      "bytes": 3028,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MathItem.js",
+          "kind": "import-statement",
+          "original": "../../core/MathItem.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/handlers/html/HTMLMathList.js": {
+      "bytes": 154,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MathList.js",
+          "kind": "import-statement",
+          "original": "../../core/MathList.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/handlers/html/HTMLDomStrings.js": {
+      "bytes": 4079,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Options.js",
+          "kind": "import-statement",
+          "original": "../../util/Options.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/handlers/html/HTMLDocument.js": {
+      "bytes": 5691,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MathDocument.js",
+          "kind": "import-statement",
+          "original": "../../core/MathDocument.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Options.js",
+          "kind": "import-statement",
+          "original": "../../util/Options.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/handlers/html/HTMLMathItem.js",
+          "kind": "import-statement",
+          "original": "./HTMLMathItem.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/handlers/html/HTMLMathList.js",
+          "kind": "import-statement",
+          "original": "./HTMLMathList.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/handlers/html/HTMLDomStrings.js",
+          "kind": "import-statement",
+          "original": "./HTMLDomStrings.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MathItem.js",
+          "kind": "import-statement",
+          "original": "../../core/MathItem.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/handlers/html/HTMLHandler.js": {
+      "bytes": 1343,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/Handler.js",
+          "kind": "import-statement",
+          "original": "../../core/Handler.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/handlers/html/HTMLDocument.js",
+          "kind": "import-statement",
+          "original": "./HTMLDocument.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/handlers/html.js": {
+      "bytes": 281,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/mathjax.js",
+          "kind": "import-statement",
+          "original": "../mathjax.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/handlers/html/HTMLHandler.js",
+          "kind": "import-statement",
+          "original": "./html/HTMLHandler.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/ams/AmsItems.js": {
+      "bytes": 4547,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/base/BaseItems.js",
+          "kind": "import-statement",
+          "original": "../base/BaseItems.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseUtil.js",
+          "kind": "import-statement",
+          "original": "../ParseUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/NodeUtil.js",
+          "kind": "import-statement",
+          "original": "../NodeUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexError.js",
+          "kind": "import-statement",
+          "original": "../TexError.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexConstants.js",
+          "kind": "import-statement",
+          "original": "../TexConstants.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/newcommand/NewcommandUtil.js": {
+      "bytes": 7288,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/HandlerTypes.js",
+          "kind": "import-statement",
+          "original": "../HandlerTypes.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/MapHandler.js",
+          "kind": "import-statement",
+          "original": "../MapHandler.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/UnitUtil.js",
+          "kind": "import-statement",
+          "original": "../UnitUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexError.js",
+          "kind": "import-statement",
+          "original": "../TexError.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/Token.js",
+          "kind": "import-statement",
+          "original": "../Token.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/ams/AmsMethods.js": {
+      "bytes": 14562,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseUtil.js",
+          "kind": "import-statement",
+          "original": "../ParseUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/UnitUtil.js",
+          "kind": "import-statement",
+          "original": "../UnitUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseMethods.js",
+          "kind": "import-statement",
+          "original": "../ParseMethods.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/NodeUtil.js",
+          "kind": "import-statement",
+          "original": "../NodeUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexConstants.js",
+          "kind": "import-statement",
+          "original": "../TexConstants.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexParser.js",
+          "kind": "import-statement",
+          "original": "../TexParser.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexError.js",
+          "kind": "import-statement",
+          "original": "../TexError.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/base/BaseMethods.js",
+          "kind": "import-statement",
+          "original": "../base/BaseMethods.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/base/BaseMethods.js",
+          "kind": "import-statement",
+          "original": "../base/BaseMethods.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/newcommand/NewcommandUtil.js",
+          "kind": "import-statement",
+          "original": "../newcommand/NewcommandUtil.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/ams/AmsMappings.js": {
+      "bytes": 13482,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ams/AmsMethods.js",
+          "kind": "import-statement",
+          "original": "./AmsMethods.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TokenMap.js",
+          "kind": "import-statement",
+          "original": "../TokenMap.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexConstants.js",
+          "kind": "import-statement",
+          "original": "../TexConstants.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseMethods.js",
+          "kind": "import-statement",
+          "original": "../ParseMethods.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseUtil.js",
+          "kind": "import-statement",
+          "original": "../ParseUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/lengths.js",
+          "kind": "import-statement",
+          "original": "../../../util/lengths.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/newcommand/NewcommandItems.js": {
+      "bytes": 765,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexError.js",
+          "kind": "import-statement",
+          "original": "../TexError.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/StackItem.js",
+          "kind": "import-statement",
+          "original": "../StackItem.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/newcommand/NewcommandMethods.js": {
+      "bytes": 6251,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/HandlerTypes.js",
+          "kind": "import-statement",
+          "original": "../HandlerTypes.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexError.js",
+          "kind": "import-statement",
+          "original": "../TexError.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TokenMap.js",
+          "kind": "import-statement",
+          "original": "../TokenMap.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/base/BaseMethods.js",
+          "kind": "import-statement",
+          "original": "../base/BaseMethods.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseUtil.js",
+          "kind": "import-statement",
+          "original": "../ParseUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/UnitUtil.js",
+          "kind": "import-statement",
+          "original": "../UnitUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/newcommand/NewcommandUtil.js",
+          "kind": "import-statement",
+          "original": "./NewcommandUtil.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/newcommand/NewcommandMappings.js": {
+      "bytes": 462,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/newcommand/NewcommandMethods.js",
+          "kind": "import-statement",
+          "original": "./NewcommandMethods.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TokenMap.js",
+          "kind": "import-statement",
+          "original": "../TokenMap.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/newcommand/NewcommandConfiguration.js": {
+      "bytes": 1630,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/HandlerTypes.js",
+          "kind": "import-statement",
+          "original": "../HandlerTypes.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/Configuration.js",
+          "kind": "import-statement",
+          "original": "../Configuration.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/newcommand/NewcommandItems.js",
+          "kind": "import-statement",
+          "original": "./NewcommandItems.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/newcommand/NewcommandUtil.js",
+          "kind": "import-statement",
+          "original": "./NewcommandUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/newcommand/NewcommandMappings.js",
+          "kind": "import-statement",
+          "original": "./NewcommandMappings.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseMethods.js",
+          "kind": "import-statement",
+          "original": "../ParseMethods.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TokenMap.js",
+          "kind": "import-statement",
+          "original": "../TokenMap.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/ams/AmsConfiguration.js": {
+      "bytes": 1471,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/HandlerTypes.js",
+          "kind": "import-statement",
+          "original": "../HandlerTypes.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/Configuration.js",
+          "kind": "import-statement",
+          "original": "../Configuration.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ams/AmsItems.js",
+          "kind": "import-statement",
+          "original": "./AmsItems.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/Tags.js",
+          "kind": "import-statement",
+          "original": "../Tags.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ams/AmsMappings.js",
+          "kind": "import-statement",
+          "original": "./AmsMappings.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/newcommand/NewcommandConfiguration.js",
+          "kind": "import-statement",
+          "original": "../newcommand/NewcommandConfiguration.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/textmacros/TextParser.js": {
+      "bytes": 3627,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexParser.js",
+          "kind": "import-statement",
+          "original": "../TexParser.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexError.js",
+          "kind": "import-statement",
+          "original": "../TexError.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseUtil.js",
+          "kind": "import-statement",
+          "original": "../ParseUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js",
+          "kind": "import-statement",
+          "original": "../../../core/MmlTree/MmlNode.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/NodeUtil.js",
+          "kind": "import-statement",
+          "original": "../NodeUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/base/BaseItems.js",
+          "kind": "import-statement",
+          "original": "../base/BaseItems.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/textmacros/TextMacrosMethods.js": {
+      "bytes": 4808,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/HandlerTypes.js",
+          "kind": "import-statement",
+          "original": "../HandlerTypes.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexParser.js",
+          "kind": "import-statement",
+          "original": "../TexParser.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/Retries.js",
+          "kind": "import-statement",
+          "original": "../../../util/Retries.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/base/BaseMethods.js",
+          "kind": "import-statement",
+          "original": "../base/BaseMethods.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/textmacros/TextMacrosMappings.js": {
+      "bytes": 5674,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TokenMap.js",
+          "kind": "import-statement",
+          "original": "../TokenMap.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexConstants.js",
+          "kind": "import-statement",
+          "original": "../TexConstants.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/textmacros/TextMacrosMethods.js",
+          "kind": "import-statement",
+          "original": "./TextMacrosMethods.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/util/lengths.js",
+          "kind": "import-statement",
+          "original": "../../../util/lengths.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/textmacros/TextMacrosConfiguration.js": {
+      "bytes": 3227,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/HandlerTypes.js",
+          "kind": "import-statement",
+          "original": "../HandlerTypes.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/Configuration.js",
+          "kind": "import-statement",
+          "original": "../Configuration.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseOptions.js",
+          "kind": "import-statement",
+          "original": "../ParseOptions.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/Tags.js",
+          "kind": "import-statement",
+          "original": "../Tags.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/base/BaseItems.js",
+          "kind": "import-statement",
+          "original": "../base/BaseItems.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/textmacros/TextParser.js",
+          "kind": "import-statement",
+          "original": "./TextParser.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/textmacros/TextMacrosMethods.js",
+          "kind": "import-statement",
+          "original": "./TextMacrosMethods.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/textmacros/TextMacrosMappings.js",
+          "kind": "import-statement",
+          "original": "./TextMacrosMappings.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/textcomp/TextcompMappings.js": {
+      "bytes": 5488,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TokenMap.js",
+          "kind": "import-statement",
+          "original": "../TokenMap.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/TexConstants.js",
+          "kind": "import-statement",
+          "original": "../TexConstants.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/textmacros/TextMacrosMethods.js",
+          "kind": "import-statement",
+          "original": "../textmacros/TextMacrosMethods.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ParseUtil.js",
+          "kind": "import-statement",
+          "original": "../ParseUtil.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/textmacros/TextParser.js",
+          "kind": "import-statement",
+          "original": "../textmacros/TextParser.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "node_modules/@mathjax/src/mjs/input/tex/textcomp/TextcompConfiguration.js": {
+      "bytes": 802,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/HandlerTypes.js",
+          "kind": "import-statement",
+          "original": "../HandlerTypes.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/Configuration.js",
+          "kind": "import-statement",
+          "original": "../Configuration.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/textcomp/TextcompMappings.js",
+          "kind": "import-statement",
+          "original": "./TextcompMappings.js"
+        }
+      ],
+      "format": "esm"
+    },
+    "runtime_entry.mjs": {
+      "bytes": 2720,
+      "imports": [
+        {
+          "path": "node_modules/@mathjax/src/mjs/mathjax.js",
+          "kind": "import-statement",
+          "original": "@mathjax/src/mjs/mathjax.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex.js",
+          "kind": "import-statement",
+          "original": "@mathjax/src/mjs/input/tex.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/output/svg.js",
+          "kind": "import-statement",
+          "original": "@mathjax/src/mjs/output/svg.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/adaptors/liteAdaptor.js",
+          "kind": "import-statement",
+          "original": "@mathjax/src/mjs/adaptors/liteAdaptor.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/handlers/html.js",
+          "kind": "import-statement",
+          "original": "@mathjax/src/mjs/handlers/html.js"
+        },
+        {
+          "path": "node_modules/@mathjax/mathjax-tex-font/mjs/svg.js",
+          "kind": "import-statement",
+          "original": "@mathjax/mathjax-tex-font/mjs/svg.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/ams/AmsConfiguration.js",
+          "kind": "import-statement",
+          "original": "@mathjax/src/mjs/input/tex/ams/AmsConfiguration.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/textmacros/TextMacrosConfiguration.js",
+          "kind": "import-statement",
+          "original": "@mathjax/src/mjs/input/tex/textmacros/TextMacrosConfiguration.js"
+        },
+        {
+          "path": "node_modules/@mathjax/src/mjs/input/tex/textcomp/TextcompConfiguration.js",
+          "kind": "import-statement",
+          "original": "@mathjax/src/mjs/input/tex/textcomp/TextcompConfiguration.js"
+        }
+      ],
+      "format": "esm"
+    }
+  },
+  "outputs": {
+    "mathjax.mjs": {
+      "imports": [],
+      "exports": [
+        "render"
+      ],
+      "entryPoint": "runtime_entry.mjs",
+      "inputs": {
+        "node_modules/@mathjax/src/mjs/components/version.js": {
+          "bytesInOutput": 15
+        },
+        "node_modules/@mathjax/src/mjs/util/PrioritizedList.js": {
+          "bytesInOutput": 442
+        },
+        "node_modules/@mathjax/src/mjs/core/HandlerList.js": {
+          "bytesInOutput": 294
+        },
+        "node_modules/@mathjax/src/mjs/util/Retries.js": {
+          "bytesInOutput": 498
+        },
+        "node_modules/@mathjax/src/mjs/util/context.js": {
+          "bytesInOutput": 746
+        },
+        "node_modules/@mathjax/src/mjs/mathjax.js": {
+          "bytesInOutput": 175
+        },
+        "node_modules/@mathjax/src/mjs/util/Options.js": {
+          "bytesInOutput": 1652
+        },
+        "node_modules/@mathjax/src/mjs/util/FunctionList.js": {
+          "bytesInOutput": 437
+        },
+        "node_modules/@mathjax/src/mjs/core/InputJax.js": {
+          "bytesInOutput": 555
+        },
+        "node_modules/@mathjax/src/mjs/core/FindMath.js": {
+          "bytesInOutput": 101
+        },
+        "node_modules/@mathjax/src/mjs/util/string.js": {
+          "bytesInOutput": 499
+        },
+        "node_modules/@mathjax/src/mjs/core/MathItem.js": {
+          "bytesInOutput": 1537
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/FindTeX.js": {
+          "bytesInOutput": 1777
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/Attributes.js": {
+          "bytesInOutput": 1248
+        },
+        "node_modules/@mathjax/src/mjs/core/Tree/Node.js": {
+          "bytesInOutput": 1494
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNode.js": {
+          "bytesInOutput": 9626
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/OperatorDictionary.js": {
+          "bytesInOutput": 23679
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mo.js": {
+          "bytesInOutput": 5784
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/NodeUtil.js": {
+          "bytesInOutput": 1871
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/TexConstants.js": {
+          "bytesInOutput": 2063
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/FilterUtil.js": {
+          "bytesInOutput": 3308
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/HandlerTypes.js": {
+          "bytesInOutput": 402
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/UnitUtil.js": {
+          "bytesInOutput": 1210
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/Stack.js": {
+          "bytesInOutput": 936
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/TexError.js": {
+          "bytesInOutput": 589
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/StackItem.js": {
+          "bytesInOutput": 2202
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/TexParser.js": {
+          "bytesInOutput": 6550
+        },
+        "node_modules/@mathjax/src/mjs/core/Tree/Factory.js": {
+          "bytesInOutput": 600
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/StackItemFactory.js": {
+          "bytesInOutput": 186
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/NodeFactory.js": {
+          "bytesInOutput": 868
+        },
+        "node_modules/@mathjax/src/mjs/util/AsyncLoad.js": {
+          "bytesInOutput": 211
+        },
+        "node_modules/@mathjax/src/mjs/util/Entities.js": {
+          "bytesInOutput": 7681
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/ParseUtil.js": {
+          "bytesInOutput": 7301
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/ColumnParser.js": {
+          "bytesInOutput": 4204
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/ParseOptions.js": {
+          "bytesInOutput": 1386
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/Tags.js": {
+          "bytesInOutput": 3853
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/Token.js": {
+          "bytesInOutput": 343
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/TokenMap.js": {
+          "bytesInOutput": 1670
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/MapHandler.js": {
+          "bytesInOutput": 1564
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/Configuration.js": {
+          "bytesInOutput": 2853
+        },
+        "node_modules/@mathjax/src/mjs/util/Styles.js": {
+          "bytesInOutput": 6416
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/base/BaseItems.js": {
+          "bytesInOutput": 15690
+        },
+        "node_modules/@mathjax/src/mjs/util/lengths.js": {
+          "bytesInOutput": 1173
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/base/BaseMethods.js": {
+          "bytesInOutput": 21139
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/ParseMethods.js": {
+          "bytesInOutput": 1728
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/base/BaseMappings.js": {
+          "bytesInOutput": 14355
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/base/BaseConfiguration.js": {
+          "bytesInOutput": 2567
+        },
+        "node_modules/@mathjax/src/mjs/input/tex.js": {
+          "bytesInOutput": 2048
+        },
+        "node_modules/@mathjax/src/mjs/core/OutputJax.js": {
+          "bytesInOutput": 515
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Direction.js": {
+          "bytesInOutput": 72
+        },
+        "node_modules/@mathjax/src/mjs/output/common/FontData.js": {
+          "bytesInOutput": 11434
+        },
+        "node_modules/@mathjax/src/mjs/core/Tree/Visitor.js": {
+          "bytesInOutput": 584
+        },
+        "node_modules/@mathjax/src/mjs/util/BBox.js": {
+          "bytesInOutput": 914
+        },
+        "node_modules/@mathjax/src/mjs/output/common/LineBBox.js": {
+          "bytesInOutput": 941
+        },
+        "node_modules/@mathjax/src/mjs/output/common/LinebreakVisitor.js": {
+          "bytesInOutput": 8364
+        },
+        "node_modules/@mathjax/src/mjs/util/StyleJson.js": {
+          "bytesInOutput": 747
+        },
+        "node_modules/@mathjax/src/mjs/output/common.js": {
+          "bytesInOutput": 9631
+        },
+        "node_modules/@mathjax/src/mjs/core/Tree/WrapperFactory.js": {
+          "bytesInOutput": 73
+        },
+        "node_modules/@mathjax/src/mjs/output/common/WrapperFactory.js": {
+          "bytesInOutput": 125
+        },
+        "node_modules/@mathjax/src/mjs/core/Tree/Wrapper.js": {
+          "bytesInOutput": 232
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrapper.js": {
+          "bytesInOutput": 11491
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrapper.js": {
+          "bytesInOutput": 7516
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/math.js": {
+          "bytesInOutput": 392
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/math.js": {
+          "bytesInOutput": 1322
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/zero.js": {
+          "bytesInOutput": 1837
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/math.js": {
+          "bytesInOutput": 1561
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/mrow.js": {
+          "bytesInOutput": 3367
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mrow.js": {
+          "bytesInOutput": 1383
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mrow.js": {
+          "bytesInOutput": 1573
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/mi.js": {
+          "bytesInOutput": 100
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mi.js": {
+          "bytesInOutput": 747
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mi.js": {
+          "bytesInOutput": 95
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/FontData.js": {
+          "bytesInOutput": 268
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/mo.js": {
+          "bytesInOutput": 5020
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mo.js": {
+          "bytesInOutput": 3642
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/mn.js": {
+          "bytesInOutput": 212
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mn.js": {
+          "bytesInOutput": 142
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mn.js": {
+          "bytesInOutput": 95
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/ms.js": {
+          "bytesInOutput": 446
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/ms.js": {
+          "bytesInOutput": 181
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/ms.js": {
+          "bytesInOutput": 95
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/mtext.js": {
+          "bytesInOutput": 1647
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mtext.js": {
+          "bytesInOutput": 302
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mtext.js": {
+          "bytesInOutput": 738
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/merror.js": {
+          "bytesInOutput": 201
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/merror.js": {
+          "bytesInOutput": 576
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/mspace.js": {
+          "bytesInOutput": 682
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mspace.js": {
+          "bytesInOutput": 837
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mspace.js": {
+          "bytesInOutput": 95
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/mpadded.js": {
+          "bytesInOutput": 1419
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mpadded.js": {
+          "bytesInOutput": 346
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mpadded.js": {
+          "bytesInOutput": 393
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mphantom.js": {
+          "bytesInOutput": 150
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mphantom.js": {
+          "bytesInOutput": 117
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/mfrac.js": {
+          "bytesInOutput": 2427
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mfrac.js": {
+          "bytesInOutput": 954
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mfrac.js": {
+          "bytesInOutput": 1747
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/msqrt.js": {
+          "bytesInOutput": 1222
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/msqrt.js": {
+          "bytesInOutput": 422
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/msqrt.js": {
+          "bytesInOutput": 662
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/mroot.js": {
+          "bytesInOutput": 552
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mroot.js": {
+          "bytesInOutput": 513
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mroot.js": {
+          "bytesInOutput": 209
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/mfenced.js": {
+          "bytesInOutput": 805
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mfenced.js": {
+          "bytesInOutput": 1514
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mfenced.js": {
+          "bytesInOutput": 278
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/msubsup.js": {
+          "bytesInOutput": 1597
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/scriptbase.js": {
+          "bytesInOutput": 6282
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/scriptbase.js": {
+          "bytesInOutput": 330
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/msubsup.js": {
+          "bytesInOutput": 701
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/msubsup.js": {
+          "bytesInOutput": 591
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/munderover.js": {
+          "bytesInOutput": 2003
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/munderover.js": {
+          "bytesInOutput": 1414
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/munderover.js": {
+          "bytesInOutput": 1543
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/mmultiscripts.js": {
+          "bytesInOutput": 2439
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mmultiscripts.js": {
+          "bytesInOutput": 1609
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mmultiscripts.js": {
+          "bytesInOutput": 1103
+        },
+        "node_modules/@mathjax/src/mjs/util/numeric.js": {
+          "bytesInOutput": 100
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/mtable.js": {
+          "bytesInOutput": 11322
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mtable.js": {
+          "bytesInOutput": 1993
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mtable.js": {
+          "bytesInOutput": 5492
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/mtr.js": {
+          "bytesInOutput": 1014
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mtr.js": {
+          "bytesInOutput": 1365
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mtr.js": {
+          "bytesInOutput": 1317
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/mtd.js": {
+          "bytesInOutput": 357
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mtd.js": {
+          "bytesInOutput": 544
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mtd.js": {
+          "bytesInOutput": 614
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/maction.js": {
+          "bytesInOutput": 1102
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/maction.js": {
+          "bytesInOutput": 1329
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/maction.js": {
+          "bytesInOutput": 3377
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Notation.js": {
+          "bytesInOutput": 2519
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/menclose.js": {
+          "bytesInOutput": 2513
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/menclose.js": {
+          "bytesInOutput": 339
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Notation.js": {
+          "bytesInOutput": 998
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/menclose.js": {
+          "bytesInOutput": 3688
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/semantics.js": {
+          "bytesInOutput": 266
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/XmlNode.js": {
+          "bytesInOutput": 1890
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/semantics.js": {
+          "bytesInOutput": 566
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/semantics.js": {
+          "bytesInOutput": 1321
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/mglyph.js": {
+          "bytesInOutput": 645
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mglyph.js": {
+          "bytesInOutput": 464
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/mglyph.js": {
+          "bytesInOutput": 514
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/TeXAtom.js": {
+          "bytesInOutput": 165
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/TeXAtom.js": {
+          "bytesInOutput": 399
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/TeXAtom.js": {
+          "bytesInOutput": 201
+        },
+        "node_modules/@mathjax/src/mjs/output/common/Wrappers/TextNode.js": {
+          "bytesInOutput": 1227
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/TextNode.js": {
+          "bytesInOutput": 637
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/HtmlNode.js": {
+          "bytesInOutput": 505
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers/HtmlNode.js": {
+          "bytesInOutput": 84
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/Wrappers.js": {
+          "bytesInOutput": 501
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/WrapperFactory.js": {
+          "bytesInOutput": 45
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/FontCache.js": {
+          "bytesInOutput": 502
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/common.js": {
+          "bytesInOutput": 665
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/normal.js": {
+          "bytesInOutput": 870355
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/bold.js": {
+          "bytesInOutput": 100954
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/italic.js": {
+          "bytesInOutput": 30241
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/bold-italic.js": {
+          "bytesInOutput": 2175
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/fraktur.js": {
+          "bytesInOutput": 19340
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/fraktur-bold.js": {
+          "bytesInOutput": 19932
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/sans-serif.js": {
+          "bytesInOutput": 19649
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/sans-serif-bold.js": {
+          "bytesInOutput": 19663
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/sans-serif-italic.js": {
+          "bytesInOutput": 31317
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/monospace.js": {
+          "bytesInOutput": 37141
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/smallop.js": {
+          "bytesInOutput": 31338
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/largeop.js": {
+          "bytesInOutput": 21848
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/tex-calligraphic.js": {
+          "bytesInOutput": 23247
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/tex-calligraphic-bold.js": {
+          "bytesInOutput": 25115
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/tex-oldstyle.js": {
+          "bytesInOutput": 29576
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/tex-oldstyle-bold.js": {
+          "bytesInOutput": 30678
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/tex-mathit.js": {
+          "bytesInOutput": 44671
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/tex-variant.js": {
+          "bytesInOutput": 24968
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/size3.js": {
+          "bytesInOutput": 6963
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/size4.js": {
+          "bytesInOutput": 14763
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/delimiters.js": {
+          "bytesInOutput": 10378
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg.js": {
+          "bytesInOutput": 1073
+        },
+        "node_modules/@mathjax/mathjax-tex-font/mjs/svg/default.js": {
+          "bytesInOutput": 47
+        },
+        "node_modules/@mathjax/src/mjs/output/svg/DefaultFont.js": {
+          "bytesInOutput": 37
+        },
+        "node_modules/@mathjax/src/mjs/output/svg.js": {
+          "bytesInOutput": 6044
+        },
+        "node_modules/@mathjax/src/mjs/core/DOMAdaptor.js": {
+          "bytesInOutput": 883
+        },
+        "node_modules/@mathjax/src/mjs/adaptors/NodeMixin.js": {
+          "bytesInOutput": 1901
+        },
+        "node_modules/@mathjax/src/mjs/adaptors/lite/Element.js": {
+          "bytesInOutput": 167
+        },
+        "node_modules/@mathjax/src/mjs/adaptors/lite/Document.js": {
+          "bytesInOutput": 198
+        },
+        "node_modules/@mathjax/src/mjs/adaptors/lite/Text.js": {
+          "bytesInOutput": 121
+        },
+        "node_modules/@mathjax/src/mjs/adaptors/lite/List.js": {
+          "bytesInOutput": 217
+        },
+        "node_modules/@mathjax/src/mjs/adaptors/lite/Parser.js": {
+          "bytesInOutput": 3540
+        },
+        "node_modules/@mathjax/src/mjs/adaptors/lite/Window.js": {
+          "bytesInOutput": 176
+        },
+        "node_modules/@mathjax/src/mjs/adaptors/liteAdaptor.js": {
+          "bytesInOutput": 5631
+        },
+        "node_modules/@mathjax/src/mjs/util/LinkedList.js": {
+          "bytesInOutput": 2159
+        },
+        "node_modules/@mathjax/src/mjs/core/MathList.js": {
+          "bytesInOutput": 111
+        },
+        "node_modules/@mathjax/src/mjs/core/Tree/NodeFactory.js": {
+          "bytesInOutput": 71
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mstyle.js": {
+          "bytesInOutput": 944
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/maligngroup.js": {
+          "bytesInOutput": 304
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/malignmark.js": {
+          "bytesInOutput": 173
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlNodes/mathchoice.js": {
+          "bytesInOutput": 329
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MML.js": {
+          "bytesInOutput": 998
+        },
+        "node_modules/@mathjax/src/mjs/core/MmlTree/MmlFactory.js": {
+          "bytesInOutput": 72
+        },
+        "node_modules/@mathjax/src/mjs/util/BitField.js": {
+          "bytesInOutput": 662
+        },
+        "node_modules/@mathjax/src/mjs/core/MathDocument.js": {
+          "bytesInOutput": 7356
+        },
+        "node_modules/@mathjax/src/mjs/core/Handler.js": {
+          "bytesInOutput": 255
+        },
+        "node_modules/@mathjax/src/mjs/handlers/html/HTMLMathItem.js": {
+          "bytesInOutput": 1372
+        },
+        "node_modules/@mathjax/src/mjs/handlers/html/HTMLMathList.js": {
+          "bytesInOutput": 26
+        },
+        "node_modules/@mathjax/src/mjs/handlers/html/HTMLDomStrings.js": {
+          "bytesInOutput": 2108
+        },
+        "node_modules/@mathjax/src/mjs/handlers/html/HTMLDocument.js": {
+          "bytesInOutput": 2653
+        },
+        "node_modules/@mathjax/src/mjs/handlers/html/HTMLHandler.js": {
+          "bytesInOutput": 533
+        },
+        "node_modules/@mathjax/src/mjs/handlers/html.js": {
+          "bytesInOutput": 64
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/ams/AmsItems.js": {
+          "bytesInOutput": 2371
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/newcommand/NewcommandUtil.js": {
+          "bytesInOutput": 3307
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/ams/AmsMethods.js": {
+          "bytesInOutput": 6584
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/ams/AmsMappings.js": {
+          "bytesInOutput": 8840
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/newcommand/NewcommandItems.js": {
+          "bytesInOutput": 390
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/newcommand/NewcommandMethods.js": {
+          "bytesInOutput": 2414
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/newcommand/NewcommandMappings.js": {
+          "bytesInOutput": 177
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/newcommand/NewcommandConfiguration.js": {
+          "bytesInOutput": 581
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/ams/AmsConfiguration.js": {
+          "bytesInOutput": 573
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/textmacros/TextParser.js": {
+          "bytesInOutput": 1773
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/textmacros/TextMacrosMethods.js": {
+          "bytesInOutput": 2028
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/textmacros/TextMacrosMappings.js": {
+          "bytesInOutput": 2602
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/textmacros/TextMacrosConfiguration.js": {
+          "bytesInOutput": 1284
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/textcomp/TextcompMappings.js": {
+          "bytesInOutput": 3325
+        },
+        "node_modules/@mathjax/src/mjs/input/tex/textcomp/TextcompConfiguration.js": {
+          "bytesInOutput": 333
+        },
+        "runtime_entry.mjs": {
+          "bytesInOutput": 1152
+        }
+      },
+      "bytes": 1823936
+    }
+  }
+}

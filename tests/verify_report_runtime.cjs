@@ -1,444 +1,134 @@
 'use strict';
-// Unit checks for the shipped JavaScript, not browser or visual acceptance.
-// Run: node tests/verify_report_runtime.cjs [path/to/report_template.html]
-const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const vm = require('node:vm');
-const template = fs.readFileSync(process.argv[2] || path.join(__dirname,
-  '../pkgs/symbolic/src/ml_platform_symbolic/report_template.html'), 'utf8');
-const start = template.indexOf('function plot(');
-const end = template.indexOf('function curves(', start);
-assert(start >= 0 && end > start, 'The shipped plot implementation must be tested');
-const context = {esc: String, fmt: String};
-vm.createContext(context);
-vm.runInContext(template.slice(start, end), context);
-const plot = (x, y, extra = {}) => context.plot([{x, y, label: 'probe', ...extra}], 'x', 'y');
-const coordinates = html => [...html.matchAll(/<circle cx="([^"]+)" cy="([^"]+)"/g)]
-  .map(match => match.slice(1).map(Number));
-function checkCoordinates(html, count) {
-  const values = coordinates(html);
-  assert.equal(values.length, count);
-  for (const [x, y] of values) {
-    assert(Number.isFinite(x) && Number.isFinite(y), 'All SVG coordinates must be finite');
-    assert(x >= 65 && x <= 675 && y >= 45 && y <= 245, 'Points must stay inside the plot');
-  }
-  return values;
-}
-let passed = 0;
-function test(name, run) { run(); passed++; console.log(`PASS ${name}`); }
-test('retains every valid row beyond the JavaScript argument limit', () => {
-  const x = Array.from({length: 150000}, (_, i) => i);
-  checkCoordinates(plot(x, x.map(i => i % 17)), x.length);
+// The report chooses saved answers and rows; shared geometry has its own checks.
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const template=fs.readFileSync(process.argv[2]||path.join(__dirname,'../pkgs/symbolic/src/ml_platform_symbolic/report_template.html'),'utf8');
+const script=template.slice(template.indexOf('const report=JSON.parse'),template.lastIndexOf('</script>'));
+let passed=0;function test(name,run){run();passed++;console.log('PASS '+name);}
+function subject(id,name=id){return {id,label:'state-'+id,display_name:name,state_role:'保存した式',kind:'explicit',parameters:[],conditions:[id+' > 0'],guard_coordinates:'working',equation_output:{public_display_text:'y='+id+'*x'}};}
+function fixture(){return {schema_version:10,question:'指定した数量への答え',purpose:'quantity',display_ids:['a'],subjects:[subject('a','対象の式'),subject('b','比較相手の式'),subject('c','無関係な式')],sections:[{id:'quantity',title:'数量の比較',subject_ids:['a','b'],tables:[{id:'Q',title:'指定した数量',role:'answer',columns:[{key:'subject_id',label:'対象'},{key:'quantity_name',label:'数量'},{key:'value',label:'値'},{key:'condition_summary',label:'成立条件'},{key:'reason',label:'完全な理由'}],primary_columns:['subject_id','quantity_name','value','condition_summary'],rows:[{subject_id:'a',quantity_name:'初期勾配',value:2,condition_summary:'有限点での値',reason:'full-reason'},{subject_id:'b',quantity_name:'初期勾配',value:3,condition_summary:'有限点での値'}]}],answer_items:[{id:'q-answer',title:'同じ数量を比較',request_item:'quantity',request_items:['quantities/Q'],target_subject_ids:['a','b'],subject_ids:['a','b'],comparison_subject_ids:['a','b'],answer_refs:[{table_id:'Q',row_indices:[0,1]}],detail_refs:[],figure_ids:['curve'],condition_table_ids:[]}],figure_ids:['curve'],evidence_ids:['owner'],request_ids:['request']}],reading_order:['quantity'],plots:{models:{ma:{candidate_id:'a',subject_fields:{conditions:['conditions']}},mb:{candidate_id:'b',subject_fields:{conditions:['conditions']}}},figures:[{id:'curve',kind:'observed_prediction',collection:'request',title:'Observed vs predicted',x_label:'x [m]',y_label:'y [m]',scope:'保存した条件と点のみ',condition_label:'z=0.2 [m]',section_id:'quantity',model_ids:['ma','mb'],comparison_groups:[{subject_ids:['a','b']}],rows:[{x:0,y:2,series:'a',candidate_id:'a',plotted:true},{x:0,y:3,series:'b',candidate_id:'b',plotted:true}]}]},presentation:{figures:{curve:{csv:'embedded:curve',sha:'saved',row_count:2,selection:{common:[],subjects:{a:[0],b:[1]},groups:[['a','b']],paired:[],scope:null}}},reuse_available_aliases:[]},requests:[{id:'request',subject_ids:['a','b'],request:{quantities:{Q:{definition:'saved-Q'}}},tables:[]}],attachments:[{id:'owner',title:'元の保存根拠',subject_ids:['a','b'],result:{ast:'not-visible-at-start'}}],context:{target:{column:'y',unit:'m'}},hypotheses:{contexts:[],records:[]}};}
+function open(declaration){const elements=new Map(),report=JSON.parse(JSON.stringify(declaration));const get=id=>{if(!elements.has(id))elements.set(id,{innerHTML:'',textContent:'',value:'',dataset:{},addEventListener(){},querySelectorAll(){return[];}});return elements.get(id);};get('report-data').textContent=JSON.stringify(report);const context={document:{getElementById:get,addEventListener(){},querySelectorAll(){return[];}},console};vm.createContext(context);vm.runInContext(fs.readFileSync(path.join(__dirname,'../pkgs/symbolic/src/ml_platform_symbolic/figure_render.js'),'utf8'),context);vm.runInContext(script,context);return {get,context,elements,report};}
+const evaluate=(o,expression)=>vm.runInContext(expression,o.context);
+const answerDetails=o=>evaluate(o,'Array.from(deferredContent.values()).map(builder=>builder()).join(\'\')');
+function focus(o,id){o.get('subject-filter').value=id;evaluate(o,'render()');}
+function operation(id,changes={}){return {id,title:id,input_kind:'csv',required_columns:[],input_meaning:'この操作へ渡す入力',identifier:{column:'sample_id',required:false,meaning:'行の対応'},guard_summary:'saved-guard',guard_coordinates:'public',condition_refs:[],domain_meaning:'宣言域は精度保証ではない',selection_meaning:'閲覧と採用は別',invalid_meaning:'凍結式の有限実行のみ',output_meaning:'saved-quantity',support_meaning:'新入力の精度は未評価',missing_parameters:[],next_action:'execute-saved-state',...changes};}
+test('main answers use explicit references and defer shared geometry to visible plots',()=>{const o=open(fixture()),html=o.get('answers').innerHTML;assert(html.includes('初期勾配'));assert(html.includes('data-lazy-plot="curve"'));assert(answerDetails(o).includes('z=0.2 [m]'));assert(!html.includes('<svg'));assert(!script.includes('.variants'));assert(!script.includes('function localParameterHtml'));});
+test('focus keeps the direct partner, answer, condition and anchor',()=>{const o=open(fixture());focus(o,'subject:a');const html=o.get('answers').innerHTML;assert(html.includes('比較相手の式'));assert(html.includes('href="#subject-b"'));assert(o.get('subject-list').innerHTML.includes('id="subject-b"'));assert(o.get('condition-list').innerHTML.includes('b &gt; 0'));assert.equal(JSON.stringify(evaluate(o,'figureView(report.plots.figures[0],["a"]).subject_ids')),JSON.stringify(['a','b']));assert(!o.get('condition-list').innerHTML.includes('c &gt; 0'));});
+test('focus does not pull another pair transitively into a comparison',()=>{const r=fixture();r.plots.figures[0].rows.push({candidate_id:'c',series:'c',x:0,y:4,plotted:true});r.presentation.figures.curve.row_count=3;r.presentation.figures.curve.selection.subjects.c=[2];r.presentation.figures.curve.selection.groups.push(['b','c']);const o=open(r);focus(o,'subject:a');assert.equal(JSON.stringify(evaluate(o,'figureView(report.plots.figures[0],["a"]).indices')),JSON.stringify([0,1]));});
+test('all-subject control is distinct from a legal subject named __all',()=>{const r=fixture();r.subjects.push(subject('__all'));const o=open(r);focus(o,'subject:__all');assert.equal(JSON.stringify(evaluate(o,'activeIds()')),JSON.stringify(['__all']));focus(o,'__all');assert.equal(evaluate(o,'activeIds().length'),4);assert(o.get('subject-list').innerHTML.includes('data-lazy-subject="__all"'));});
+test('symbolic and unbound answers do not fabricate numerical success',()=>{const r=fixture();Object.assign(r.sections[0].tables[0].rows[0],{value:null,value_display:'係数未指定',reason:'aの明示bindが必要'});r.sections[0].tables[0].primary_columns.push('value_display');const o=open(r);assert(o.get('answers').innerHTML.includes('係数未指定'));assert(answerDetails(o).includes('aの明示bindが必要'));assert(!o.get('answers').innerHTML.includes('式は不成立'));});
+test('unanswered requested quantities stay beside available answers',()=>{const r=fixture();r.sections[0].tables[0].rows.push({subject_id:'a',quantity_name:'次の数量',value:null,reason:'第二項目の保存回答なし'});r.sections[0].answer_items[0].answer_refs[0].row_indices.push(2);const o=open(r);assert(o.get('answers').innerHTML.includes('次の数量'));assert(answerDetails(o).includes('第二項目の保存回答なし'));});
+test('raw evidence and hypothesis records parse only on request',()=>{const r=fixture();r.attachments[0].result={embedded_element:'owner-chunk'};r.hypotheses.records=[{embedded_element:'record-chunk'}];const o=open(r);o.get('owner-chunk').textContent=JSON.stringify({ast:'saved-tree'});o.get('record-chunk').textContent=JSON.stringify({context:0,record:{id:'a'}});assert(!o.get('evidence').innerHTML.includes('saved-tree'));o.context.element={dataset:{evidence:'owner'},nextElementSibling:{textContent:''}};evaluate(o,'loadEvidence(element)');assert(o.context.element.nextElementSibling.textContent.includes('saved-tree'));o.context.element={dataset:{record:'0'},nextElementSibling:{textContent:''}};evaluate(o,'loadRecord(element)');assert(o.context.element.nextElementSibling.textContent.includes('"context_index": 0'));});
+test('request snapshots restore their checked frozen owner only when evidence is opened',()=>{const r=fixture();r.attachments[0].result={embedded_element:'request-owner'};r.attachments[0].request_subject_refs={a:{record_index:0,record_sha256:'checked-state'}};r.hypotheses.records=[{embedded_element:'request-record'}];r.hypotheses.contexts=[{embedded_element:'request-context'}];const o=open(r);o.get('request-owner').textContent='{"meaning":"same saved request"}';o.get('request-record').textContent='{"context":0,"record":{"id":"a","equation":{"parameters":{"a":{"value":2}}}},"sha256":"checked-state"}';o.get('request-context').textContent='{"origin":{"all_native_outputs":[1,2,3]}}';assert.equal(evaluate(o,'evidenceValue(report.attachments[0]).request_subjects.a.equation.parameters.a.value'),2);evaluate(o,'evidenceValue(report.attachments[0]).request_subjects.a.equation.parameters.a.value=7');assert.equal(evaluate(o,'ownerValue(report.hypotheses.records[0]).record.equation.parameters.a.value'),2);assert.equal(evaluate(o,'evidenceValue(report.attachments[0]).request_subjects.a.origin.all_native_outputs.length'),3);});
+test('packed rows preserve null, missing keys and original order',()=>{const r=fixture(),t=r.sections[0].tables[0];delete t.rows;t.row_storage={keys:['subject_id','quantity_name','value','reason'],values:['a','初期勾配',null,7],row_count:2,chunks:[{offset:0,count:2,rows:[[0,1,2,-1],[0,1,3,-1]]}]};const o=open(r);assert.equal(evaluate(o,'byTable.get("Q").rows[0].value'),null);assert.equal(evaluate(o,'byTable.get("Q").rows[1].value'),7);assert(!evaluate(o,'Object.hasOwn(byTable.get("Q").rows[0],"reason")'));});
+test('closed supporting tables do not parse their values during the primary readout',()=>{const r=fixture();r.sections.push({id:'deep',title:'補助解析',tables:[{id:'deep-values',columns:[],row_storage:{keys:['value'],values_element:'deep-values-json',chunks_element:'deep-rows-json',row_count:1}}],answer_items:[],figure_ids:[]});const o=open(r);assert(o.get('supporting-sections').innerHTML.includes('補助解析'));assert(!o.get('supporting-sections').innerHTML.includes('深い値'));o.get('deep-values-json').textContent='["深い値"]';o.get('deep-rows-json').textContent='[{"offset":0,"count":1,"rows":[[0]]}]';assert.equal(evaluate(o,'byTable.get("deep-values").rows[0].value'),'深い値');});
+test('unselected equation components resolve once with private mutable coefficients',()=>{const r=fixture();r.equation_display={schema_version:1,texts:{id:'equation_display_texts',row_storage:{keys:['value'],values_element:'equation-texts',chunks_element:'equation-text-rows',row_count:1}},parameters:{id:'equation_display_parameters',rows:[{name:'a',value:-0,bounds:[-1,1]}]}};for(const card of r.subjects.slice(1))card.equation_output={display_fields:{public_display_text:0},parameters_refs:[0]};const o=open(r);o.get('equation-texts').textContent='["y=a*x"]';o.get('equation-text-rows').textContent='[{"offset":0,"count":1,"rows":[[0]]}]';assert.equal(evaluate(o,'byId.get("b").equation_output.public_display_text'),'y=a*x');evaluate(o,'byId.get("b").equation_output.parameters[0].bounds[0]=-7');assert.equal(evaluate(o,'byId.get("c").equation_output.parameters[0].bounds[0]'),-1);assert.equal(evaluate(o,'byId.get("b").equation_output.parameters[0].bounds[0]'),-7);});
+test('ordered equation lines and native admission resolve their exact saved owners',()=>{const r=fixture();r.equation_display={schema_version:1,texts:{id:'equation_display_texts',rows:[{value:'first line'},{value:'second line'}]}};Object.assign(r.subjects[1],{record_index:0,record_sha256:'state',native_result:{native_output_id:'native',native_snapshot_sha256:'snapshot',admission_output_ref:0},equation_output:{readable:{display_fields:{symbolic_lines:[1,0,1]}}}});r.hypotheses.records=[{record:{id:'b'},context:0,sha256:'state'}];r.hypotheses.contexts=[{origin:{summary:{native_outputs:[{native_output_id:'native',native_snapshot_sha256:'snapshot',admission:{status:'rejected',details:{signed:-0}}}]}}}];const o=open(r);assert.equal(JSON.stringify(evaluate(o,'byId.get("b").equation_output.readable.symbolic_lines')),JSON.stringify(['second line','first line','second line']));assert.equal(evaluate(o,'byId.get("b").native_result.admission.status'),'rejected');evaluate(o,'byId.get("b").native_result.admission.details.signed=7');assert.equal(evaluate(o,'report.hypotheses.contexts[0].origin.summary.native_outputs[0].admission.details.signed'),0);});
+test('unselected equations stay folded without rendering every formula',()=>{const o=open(fixture());assert(o.get('subject-list').innerHTML.includes('data-lazy-subject="b"'));assert(o.get('subject-list').innerHTML.includes('元ID: b'));assert(!o.get('subject-list').innerHTML.includes('y=b*x'));assert(o.get('purpose').innerHTML.includes('y=a*x'));});
+test('equation details link to fitted slots in their archived coordinates',()=>{
+  const r=fixture(), table={id:'subject_structure',title:'Saved fitted slots',role:'evidence',
+    columns:['subject_id','coordinates','formula','arguments','parameters'].map(key=>({key,label:key})),
+    rows:[{subject_id:'a',coordinates:'canonical working',formula:'c*u',arguments:[{name:'u',unit:'m'}],parameters:[{name:'c',value:2,unit:'1/m',role:'free'}]}]};
+  r.sections.push({id:'conditions_and_rows',title:'Saved evidence',tables:[table],answer_items:[],figure_ids:[],subject_ids:['a']});
+  const o=open(r);
+  assert(o.get('subject-list').innerHTML.includes('href="#condition-table-subject_structure"'));
+  const key='deferredTargets.get("condition-table-subject_structure")';
+  evaluate(o,'deferredContent.get('+key+')()');
+  const evidence=evaluate(o,'deferredContent.get('+key+')()');
+  for(const value of ['id="condition-table-subject_structure"','canonical working','c*u','&quot;u&quot;','1/m','free'])assert(evidence.includes(value));
 });
-test('finite opposite extremes do not overflow the displayed span', () => {
-  assert.deepEqual(checkCoordinates(plot([-1e308, 0, 1e308], [-1e308, 0, 1e308]), 3),
-    [[65, 245], [370, 145], [675, 45]]);
+test('HTML labels, formulas, conditions and IDs are escaped',()=>{const r=fixture();r.sections[0].tables[0].rows[0].quantity_name='<img onerror="bad()">';r.subjects[0].equation_output.public_display_text='<script>bad()</script>';const o=open(r);assert(o.get('answers').innerHTML.includes('&lt;img'));assert(!o.get('answers').innerHTML.includes('<img'));assert(!o.get('purpose').innerHTML.includes('<script>bad'));});
+test('an implicit relation does not gain an invented predictor',()=>{const r=fixture();r.subjects[0]={...subject('a'),kind:'implicit',equation_output:undefined,residual:{equation_output:{public_display_text:'R(x,y)=0'},prediction_unavailable_reason:'明示枝なし'}};const o=open(r);assert(o.get('subject-list').innerHTML.includes('R(x,y)=0'));assert(o.get('subject-list').innerHTML.includes('target予測誤差とは別'));assert(o.get('subject-list').innerHTML.includes('明示枝なし'));});
+test('native original admission and current mathematical/numerical states stay separate',()=>{const r=fixture();Object.assign(r.subjects[0],{native_admission:{status:'accepted',stage:'original-check'},numerical_availability:{available:false,reason:'outside comparison pool'},native_state:{id:'original-point'},mathematical_state:{id:'changed-point',same_as_native:false}});const html=open(r).get('subject-list').innerHTML;for(const value of ['元nativeで実施した数値検査','この保存状態での数値実行・比較pool','original-check','outside comparison pool','original-point','changed-point'])assert(html.includes(value));});
+test('an ensemble retains zero-weight members and their original guards',()=>{const r=fixture();r.subjects[0]={...subject('a'),kind:'ensemble',equation_output:undefined,execution_view:{name:'mixture'},members:[{index:0,weight:0,conditions:['x != 0'],guard_coordinates:'public',equation_output:{public_display_text:'1/x'}}]};const o=open(r),html=o.get('subject-list').innerHTML;assert(html.includes('保存重み 0'));assert(html.includes('1/x'));assert(html.includes('x != 0'));assert(html.includes('mixture'));});
+test('reuse names actual files and operation-specific input meaning',()=>{const r=fixture();r.reuse={scope:'同梱は採用ではない',next_action:'load_result',operations:{point:'CSV入力'},subjects:{a:{source_id:'a',file:'subjects/a.json',kind:'explicit',operations:[operation('point_prediction')]}}};r.presentation.reuse_available_aliases=['a'];const o=open(r),html=o.get('reuse-state').innerHTML;assert(html.includes('download href="subjects/a.json"'));assert(html.includes('この操作へ渡す入力'));assert(html.includes('新入力の精度は未評価'));assert(html.includes('同梱は採用ではない'));});
+test('an interval-only result names its own calibration and prediction files',()=>{const r=fixture();r.reuse={subjects:{},interval_artifact:{subject_id:'a',file:'interval/interval.json',prediction_file:'interval/prediction.json',operation:operation('observation_interval',{calibration:{alpha:.1}})}};r.presentation.reuse_interval_available=true;const html=open(r).get('reuse-state').innerHTML;assert(html.includes('href="interval/interval.json"'));assert(html.includes('href="interval/prediction.json"'));assert(html.includes('組で使います'));});
+test('method and ordered-pair views do not reuse subject focus or each other',()=>{
+  const r=fixture(), f={id:'tradeoff',title:'Method X · Selection',kind:'selection_tradeoff',collection:'method',subject_ids:['a','b'],supplementary:true,
+    model_ids:['ma','mb'],x_label:'AST nodes',y_label:'Selection RMSE [m]',
+    rows:[{candidate_id:'a',x:1,y:2,eligible:true,pareto:true,plotted:true},{candidate_id:'b',x:3,y:1,eligible:true,representative:true,pareto:false,plotted:true}]};
+  const candidate={id:'b-fit',title:'Residuals · B · Selection',kind:'residual',collection:'method',subject_ids:['b'],model_ids:['mb'],
+    rows:[{candidate_id:'b',x:1,y:-1,plotted:true}]};
+  const pair={id:'pair-ba',title:'Prediction difference · B − A · Selection',kind:'selection_pair_difference',collection:'comparison',
+    subject_ids:['b','a'],model_ids:['mb','ma'],rows:[{left:'b',right:'a',x:1,y:4,plotted:true}]};
+  const observed={id:'b-comparison',title:'Observed vs predicted · B · Selection',kind:'observed_prediction',collection:'comparison',
+    subject_ids:['b'],model_ids:['mb'],rows:[{candidate_id:'b',x:1,y:2,plotted:true}]};
+  r.plots.figures.push(f,candidate,pair,observed);
+  r.display_ids=['b'];
+  r.subjects[1].parameters=[{name:'b1',value:2.5,unit:'m',role:'free'}];
+  r.plots.method_groups=[
+    {id:'method_1',method:'Method X',seed:7,candidate_ids:['a','b'],representative_id:'a',figure_id:'tradeoff',
+     n_eligible:2,n_plotted:2,n_pareto_plotted:1,n_other_plotted:1,
+     condition_sha256:'abcdef1234567',execution_states:[{status:'ok',native_execution_status:'completed'}],evaluation:{comparison_risk:{loss:'squared_error',aggregation:'rows'}}},
+    {id:'method_2',method:'Method Y',seed:8,candidate_ids:[],status:'No candidate',reason:'No accepted equation'}];
+  r.plots.comparison={active:true,subject_ids:['a','b'],overview_figure_ids:[],labels:{a:'A',b:'B'},
+    partitions:[{partition:'Selection',role:'Selection observations',diagnostics:[{subject_id:'b',observed_prediction_id:'b-comparison'}]},
+      {partition:'Final',role:'Final audit',history:'known_exposed',diagnostics:[]}],
+    pairs:[{left:'b',right:'a',partition:'Selection',figure_id:'pair-ba',summary:{n_difference_valid:1,prediction_rms_difference:4,target_unit:'m'},detail_figure_ids:['curve']},
+      {left:'b',right:'a',partition:'Final',figure_id:null,reason:'No joint finite audit rows'}]};
+  for(const figure of [f,candidate,pair,observed])r.presentation.figures[figure.id]={row_count:figure.rows.length};
+  r.presentation.figures.tradeoff.files={svg:'figures/method_x.svg',csv:'tables/method_x.csv'};
+  const o=open(r);
+  const method=o.get('method-readout').innerHTML,comparison=o.get('comparison-readout').innerHTML;
+  assert(method.includes('data-lazy-plot="tradeoff"')&&method.includes('data-lazy-plot="b-fit"'));
+  assert(method.includes('<details open class="figure-block" id="figure-tradeoff"'));
+  for(const value of ['abcdef1234','Eligible 2','Execution · completed','Equal weight per row'])assert(method.includes(value));
+  assert(method.includes('download>SVG')&&method.includes('download>CSV'));
+  assert(!method.includes('pair-ba')&&comparison.includes('pair-ba')&&!comparison.includes('tradeoff'));
+  assert(comparison.includes('B − A · Selection'));
+  for(const value of ['Left · B','Right · A','b1','y=b*x','y=a*x','b &gt; 0','a &gt; 0','RMS prediction difference','b-comparison','href="#item-q-answer"'])assert(comparison.includes(value),value);
+  assert(!comparison.includes('data-lazy-plot="curve"'));
+  assert(!comparison.includes('Equation key'));
+  assert(!o.get('answers').innerHTML.includes('pair-ba'));
+  evaluate(o,'selectGraph("partition","Final")');
+  const final=o.get('comparison-readout').innerHTML;
+  for(const value of ['Left · B','Right · A','known_exposed','No joint finite audit rows'])assert(final.includes(value),value);
+  assert(!final.includes('pair-ba'));
+  assert.equal(o.get('method-readout').innerHTML,method);
+  focus(o,'subject:a');
+  assert.equal(JSON.stringify(evaluate(o,'figureView(plotById.get("tradeoff"),["a"]).indices')),'[0,1]');
+  assert.equal(JSON.stringify(evaluate(o,'figureView(plotById.get("pair-ba"),["a"]).subject_ids')),'["b","a"]');
+  assert(o.get('comparison-readout').innerHTML.includes('No joint finite audit rows'));
+  const marks=[{row:'1',centerX:'110',centerY:'100'},{row:'0',centerX:'100',centerY:'100'}].map(dataset=>({dataset}));
+  const chart={dataset:{figureId:'tradeoff'},querySelectorAll:()=>marks};
+  const inspection={};
+  o.context.mockElement={querySelector:()=>inspection};
+  o.context.mockEvent={target:{closest:()=>({...marks[0],closest:()=>chart})}};
+  evaluate(o,'inspectPoint(mockElement,mockEvent)');
+  assert(inspection.innerHTML.includes('Selected saved rows · 2'));
+  assert(inspection.innerHTML.indexOf('href="#subject-a"')<inspection.innerHTML.indexOf('href="#subject-b"'));
+  marks[1].dataset.centerX='40';
+  evaluate(o,'inspectPoint(mockElement,mockEvent)');
+  assert(inspection.innerHTML.includes('Selected saved rows · 1'));
+  evaluate(o,'selectGraph("method","method_2")');
+  assert(o.get('method-readout').innerHTML.includes('No accepted equation'));
+  assert(!o.get('method-readout').innerHTML.includes('data-lazy-plot'));
+  assert(o.get('comparison-readout').innerHTML.includes('No joint finite audit rows'));
 });
-test('subnormal scales do not collapse distinct points', () => {
-  assert.deepEqual(checkCoordinates(plot([5e-324, 1e-323], [5e-324, 1e-323]), 2),
-    [[65, 245], [675, 45]]);
+test('fixed comparison with no representatives retains its saved failure',()=>{
+  const r=fixture();
+  r.plots.comparison={active:true,subject_ids:[],overview_figure_ids:[],labels:{},partitions:[{partition:'Selection',diagnostics:[]}],
+    pairs:[],metrics_table_ids:['observation_summary']};
+  r.sections[0].tables.push({id:'observation_summary',title:'Saved run outcomes',columns:[{key:'method',label:'Method'},{key:'reason',label:'Reason'}],
+    rows:[{subject_id:null,method:'PySR',reason:'No eligible result'}]});
+  const o=open(r),comparison=o.get('comparison-readout').innerHTML;
+  assert(!o.get('comparison-link').hidden);
+  assert(comparison.includes('No eligible result'));
+  assert(comparison.includes('No fixed equation'));
+  assert(!comparison.includes('data-lazy-plot'));
 });
-test('constant series uses the center of each axis', () => {
-  assert.deepEqual(checkCoordinates(plot([7, 7], [0, 0]), 2), [[370, 145], [370, 145]]);
+test('mathematical comparison keeps its exact saved pair and answer without observation plots',()=>{
+  const r=fixture(),section=r.sections[0];
+  section.tables.push({id:'math-pair',title:'Guard-aware equality',primary_columns:['equality_status_display'],
+    columns:[{key:'equality_status_display',label:'Saved proof status'}],
+    rows:[{left:'a',right:'b',equality_status_display:'Proof unavailable on original guard'},
+      {left:'b',right:'c',equality_status_display:'Unrelated comparison'}]});
+  section.answer_items[0].detail_refs=[{table_id:'math-pair',row_indices:[0]}];
+  r.plots.comparison={active:true,subject_ids:['a','b'],overview_figure_ids:[],labels:{a:'A',b:'B'},
+    partitions:[],pairs:[{left:'a',right:'b',partition:null,figure_id:null,detail_table_ids:['math-pair']}]};
+  const o=open(r),comparison=o.get('comparison-readout').innerHTML;
+  assert(comparison.includes('Left · A')&&comparison.includes('Right · B'));
+  assert(comparison.includes('Proof unavailable on original guard')&&comparison.includes('href="#item-q-answer"'));
+  assert(!comparison.includes('Unrelated comparison')&&!comparison.includes('data-lazy-plot')&&!comparison.includes('Observed vs predicted'));
 });
-test('invalid rows remain gaps and are never painted as zero', () => {
-  const html = plot([0, 1, 2, 3, 4, 5], [0, 1, 2, null, 4, Infinity],
-    {valid: [true, false, true, true, true, true], line: true});
-  checkCoordinates(html, 3);
-  assert.equal((html.match(/<path/g) || []).length, 1, 'No line may bridge invalid rows');
-});
-test('all invalid input produces no SVG', () => {
-  assert(!plot([NaN, 1], [0, Infinity]).includes('<svg'));
-});
-test('plot formatting does not mutate stored evidence', () => {
-  const series = [{x: [1, 2], y: [2, 3], valid: [true, false], label: 'unchanged'}];
-  const before = JSON.stringify(series);
-  context.plot(series, 'x', 'y');
-  assert.equal(JSON.stringify(series), before);
-});
-// Run the actual comparison renderer and handlers with a small DOM adapter.
-// This verifies render scope, not browser layout or accessibility behavior.
-const script = template.split('<script>')[1].split('</script>')[0];
-assert(script.includes('header();candidateTable();renderComparison();context();'));
-function comparisonHarness(localEvidence, templateEvidence, customize) {
-  const candidates = Array.from({length: 9}, (_, i) => ({
-    id: `candidate-${i}`, method: 'probe', kind: 'explicit', parameters: [], members: [], questions: [],
-    complexity: {nodes: 1, free: 0}, source: {}, selection: {rmse: i},
-    interpretation: {paths: [{id: 'common', steps: [0, 1], prediction: [i, i + 1],
-      valid: [true, true], path_unit: 's', coverage: 1}]},
-    residual_scatter: {x: [0, 1], y: [i, i + 1]},
-  }));
-  candidates[0].local_parameter_identifiability = localEvidence;
-  candidates[0].template = templateEvidence;
-  candidates[8].interpretation.paths.push({...candidates[8].interpretation.paths[0], id: 'hidden-only'});
-  const pairs = candidates.flatMap((left, i) => candidates.slice(i + 1).map(right => ({
-    left: left.id, right: right.id, equivalence: 'unproven', common_coverage: 1,
-  })));
-  const evidence = {candidates, display_ids: candidates.map(c => c.id),
-    decision: {selected_id: candidates[7].id}, unit: 'm', working_unit: 'm',
-    pairs, analyses: [], residual_axis: {x_label: 'x', y_label: 'residual'},
-    analysis_comparisons: pairs.map(pair => ({...pair, axis: 'path_response_difference',
-      path_id: 'common', steps: [0, 1], difference: [1, 1], valid: [true, true],
-      path_unit: 's', unit: 'm', meaning: 'stored-only'})),
-  };
-  if(customize)customize(evidence);
-  const nodes = new Map();
-  function node(id) {
-    if (!nodes.has(id)) nodes.set(id, {value: '', textContent: '', checked: false,
-      addEventListener() {}, scrollIntoView() {},
-      get innerHTML() { return this.html || ''; },
-      set innerHTML(value) {
-        this.html = value;
-        // Native select chooses its first option when its option list is replaced.
-        if (id === 'path') {const option=/<option(?: value="([^"]*)")?>([^<]*)<\/option>/.exec(value);this.value=option?.[1]||option?.[2]||'';}
-      }});
-    return nodes.get(id);
-  }
-  node('report-data').textContent = JSON.stringify(evidence);
-  const dom = {getElementById: node, querySelectorAll: () => []};
-  const runtime = vm.createContext({document: dom});
-  vm.runInContext("'use strict';\n" + script.replace('header();candidateTable();renderComparison();context();', ''), runtime);
-  const run = code => vm.runInContext(code, runtime);
-  run('function freeze(value){if(value&&typeof value===\"object\"){Object.values(value).forEach(freeze);Object.freeze(value)}};freeze(report);');
-  const original = run('JSON.stringify(report)');
-  return {node, run, original, visible: () => JSON.parse(run('JSON.stringify(visibleCards().map(c=>c.id))'))};
-}
-function assertScope(harness, count) {
-  const {node, run, original} = harness, ids = harness.visible();
-  assert.equal(ids.length, count);
-  assert.equal((node('cards').innerHTML.match(/<article /g) || []).length, count);
-  assert.equal((node('response-plot').innerHTML.match(/<circle /g) || []).length, count * 2);
-  const expectedPairs = count < 2 ? 0 : count * (count - 1) / 2;
-  assert.equal((node('difference-plot').innerHTML.match(/<svg /g) || []).length, expectedPairs);
-  assert.equal((node('disagreement').innerHTML.match(/<p>/g) || []).length, expectedPairs);
-  const tbody = node('pair-summary').innerHTML.split('<tbody>')[1].split('</tbody>')[0];
-  assert.equal((tbody.match(/<tr>/g) || []).length, expectedPairs);
-  for (let i = 0; i < 9; i++) if (!ids.includes(`candidate-${i}`)) {
-    for (const name of ['cards', 'response-plot', 'difference-plot', 'pair-summary', 'residual-plot']) {
-      assert(!node(name).innerHTML.includes(`candidate-${i}`), `${name} must exclude hidden candidates`);
-    }
-  }
-  assert.equal(run('JSON.stringify(report)'), original, 'Display controls must not alter scientific evidence');
-}
-
-test('external observations use their own evidence label and source in the report', () => {
-  const h = comparisonHarness(null, null, evidence => {
-    evidence.decision = null;
-    evidence.purpose = 'local_prediction';
-    evidence.audit = {provided: true, role: 'External observation audit', rows: {},
-      external_observations: {source: '<instrument>', history: 'unknown', n_rows: 3, n_groups: 2}};
-    evidence.exposure = {current_access_record: false, selection_snapshot: {status: 'unknown'}};
-    evidence.candidates[0].final = {target_metrics: {rmse: 0.125}};
-  });
-  h.run('header();candidateTable();renderComparison();');
-  assert.match(h.node('stages').innerHTML, /外部観測監査.*&lt;instrument&gt;/);
-  assert.match(h.node('exposure').textContent, /元の分割のFinal露出/);
-  assert.match(h.node('candidate-table').innerHTML, /外部観測 RMSE/);
-  assert.match(h.node('cards').innerHTML, /外部観測 RMSE/);
-  assert.doesNotMatch(h.node('candidate-table').innerHTML, /Final RMSE/);
-});
-
-test('choice exposure stays distinct from the earlier Study snapshot', () => {
-  const h = comparisonHarness(null, null, evidence => {
-    evidence.purpose = 'local_prediction';
-    evidence.decision.status = 'defer';
-    evidence.decision.final_exposure_at_choice = {status: 'known prior Final exposure on these data'};
-    evidence.decision.use_scope = 'Exploratory judgment after recorded prior Final exposure';
-    evidence.audit = {provided: false, label: 'not provided', rows: {}};
-    evidence.exposure = {current_access_record: true, selection_snapshot: {status: 'prior exposure unknown'}};
-  });
-  h.run('header();');
-  assert.match(h.node('exposure').textContent, /Study固定時点の履歴: prior exposure unknown/);
-  assert.match(h.node('exposure').textContent, /判断固定時点の履歴: known prior Final exposure/);
-  assert.match(h.node('decision-id').innerHTML, /Exploratory judgment/);
-  assert.match(h.node('stages').innerHTML, /保存された用途判断.*defer/);
-  assert.equal(h.run('JSON.stringify(report)'), h.original);
-});
-
-for (const count of [0, 1, 6, 9]) test(`comparison panels share the visible scope for ${count} selected`, () => {
-  const h = comparisonHarness();
-  h.run(`selected.clear();report.candidates.slice(0,${count}).forEach(c=>selected.add(c.id));renderComparison();`);
-  assertScope(h, count);
-});
-
-test('pinned decision stays visible while hidden-only paths are excluded', () => {
-  const h = comparisonHarness();h.run('selected.delete("candidate-8");renderComparison();');
-  assert.equal(h.visible()[0], 'candidate-7');
-  assert(!h.node('path').innerHTML.includes('hidden-only'));
-  assertScope(h, 8);
-});
-
-test('promoting a candidate updates every panel and available path consistently', () => {
-  const h = comparisonHarness();h.run('promote("candidate-8");renderComparison();');
-  assert.deepEqual(h.visible().slice(0, 2), ['candidate-7', 'candidate-8']);
-  assert(h.node('path').innerHTML.includes('hidden-only'));
-  h.node('path').value = 'hidden-only';h.run('curves();renderComparison();');
-  assert.equal(h.node('path').value, 'hidden-only', 'Keep a path when it is still visible');
-  h.run('selected.delete("candidate-8");renderComparison();');
-  assert.equal(h.node('path').value, 'common', 'Drop a path when its last visible candidate leaves');
-  assert(!h.node('path').innerHTML.includes('hidden-only'));
-  assertScope(h, 8);
-});
-
-test('repeated clear and decision restore leave no stale plots or duplicate selections', () => {
-  const h = comparisonHarness();h.run('renderComparison();');
-  for (let i = 0; i < 3; i++) {
-    h.node('clear').onclick();assertScope(h, 0);
-    assert.equal(h.node('path').innerHTML, '');
-    assert.equal(h.node('difference-plot').innerHTML, '');
-    h.node('show-decision').onclick();h.node('show-decision').onclick();
-    assertScope(h, 1);assert.equal(h.run('selected.size'), 1);
-  }
-});
-
-test('stored local rank evidence renders bounds, insensitivity, warnings without mutation', () => {
-  const h = comparisonHarness({status: 'computed', rank: 1, n_parameters: 2, nullity: 1,
-    n_samples: 13, full_column_rank: false, insensitive_parameters: ['<a>'],
-    singular_values: [2, 0], rank_threshold: 2e-7,
-    parameters: [{name: '<a>', scale: 4, unit: '1', step_minus: 0, step_plus: 0.001,
-      difference: 'forward', bounds: [0, 4], active_bound: 'lower'}]});
-  h.run('selected.clear();selected.add("candidate-0");renderComparison();');
-  const html = h.node('cards').innerHTML;
-  for (const text of ['局所ランク 1 / 2', 'Selection全 13', 'ランク不足', '低感度係数',
-    '&lt;a&gt;', 'lower', 'forward', '成分の一意性を証明しません']) assert(html.includes(text), text);
-  assert(!html.includes('<a>'), 'Parameter labels must be escaped');
-  assert.equal(h.run('JSON.stringify(report)'), h.original);
-});
-test('missing or unavailable local evidence is not called identified', () => {
-  for (const evidence of [undefined, {status: 'unavailable', reason: 'audit pending'},
-    {status: 'not_applicable', reason: 'No independent free parameters'}]) {
-    const h = comparisonHarness(evidence);
-    h.run('selected.clear();selected.add("candidate-0");renderComparison();');
-    const html = h.node('cards').innerHTML;
-    assert(html.includes(evidence?.status === 'not_applicable' ? '対象外' : '不明'));
-    assert(!html.includes('この点では列フルランクです'));
-    assert.equal(h.run('JSON.stringify(report)'), h.original);
-  }
-});
-test('unresolved numerical rank never renders as insensitive or full rank', () => {
-  const h = comparisonHarness({status: 'unavailable', reason: 'finite-difference numerical resolution',
-    numerical_resolution: 1e-9, rank_threshold: 1e-15, singular_values: [1e-8, 1e-10],
-    parameters: [{name: 'a', step_plus: 1e-5, verification_step_plus: 5e-6}]});
-  h.run('selected.clear();selected.add("candidate-0");renderComparison();');
-  const html = h.node('cards').innerHTML;
-  assert(html.includes('不明 / 診断不可'));
-  assert(html.includes('いずれとも断定しません'));
-  assert(html.includes('numerical_resolution'));
-  assert(!html.includes('この点では列フルランクです'));
-  assert(!html.includes('低感度係数:'));
-  assert.equal(h.run('JSON.stringify(report)'), h.original);
-});
-test('full local rank still carries non-uniqueness warning', () => {
-  const h = comparisonHarness({status: 'computed', rank: 1, n_parameters: 1, nullity: 0,
-    n_samples: 10, full_column_rank: true, insensitive_parameters: [], singular_values: [1], parameters: []});
-  h.run('selected.clear();selected.add("candidate-0");renderComparison();');
-  assert(h.node('cards').innerHTML.includes('この点では列フルランクです'));
-  assert(h.node('cards').innerHTML.includes('成分の一意性を証明しません'));
-});
-
-
-test('slot coefficient tables expand outside table cells without changing evidence', () => {
-  const h = comparisonHarness(undefined, {status: 'computed',
-    knowledge: {kind: 'hypothesis', statement: 'Test'}, slots: [{name: 'h<probe>',
-      arguments: [{name: 'u'}], formula: 'a*u', unit: '1', description: 'shared slot',
-      parameters: [{name: 'a', value: 0.1234567890123456, unit: '1', role: 'free',
-        bounds: [null, null], origin: 'declared'}]}], interpretation_limit: 'Not unique'});
-  h.run('selected.clear();selected.add("candidate-0");renderComparison();');
-  const html = h.node('cards').innerHTML;
-  const detail = html.indexOf('<details class="slot-parameters">');
-  assert(detail > 0, 'Slot coefficients need their own full-width disclosure');
-  let tableDepth = 0;
-  for(const match of html.slice(0, detail).matchAll(/<(\/?)table\b[^>]*>/g))
-    tableDepth += match[1] ? -1 : 1;
-  assert.equal(tableDepth, 0, 'A scrollable coefficient table must not be nested in another table cell');
-  assert(html.includes('h&lt;probe&gt;: この関数内の係数'));
-  assert(html.slice(detail).includes('class="parameter-table"'));
-  assert(html.includes('0.1234567890123456'), 'Retain full saved coefficient precision');
-  assert.equal(h.run('JSON.stringify(report)'), h.original);
-});
-
-test('same-named paths keep both analyses and never overlay different conditions', () => {
-  const h = comparisonHarness(undefined, undefined, evidence => {
-    for(const c of evidence.candidates){
-      c.interpretations = ['primary', 'supplement'].map((source, index) => ({
-        analysis_sha256: source, reference: {x: index + 1}, paths: [{
-          id: 'response', display_id: source + ':0', at: {x: index + 1}, direction: {x: 1},
-          steps: [0, 0.1], prediction: [index + 1, index + 1.1], valid: [true, true],
-          path_unit: 's', input_units: {x: 'm'}, unit: 'm', coverage: 1,
-        }],
-      }));
-      c.interpretation=c.interpretations[0];
-    }
-    evidence.analysis_comparisons=['primary', 'supplement'].map((source,index)=>({
-      left:'candidate-0',right:'candidate-1',axis:'path_response_difference',path_id:'response',
-      path_display_id:source+':0',steps:[0,0.1],difference:[index+1,index+1.1],valid:[true,true],
-      maximum_point:{x:index+1.1},path_unit:'s',unit:'m',
-    }));
-  });
-  h.run('selected.clear();selected.add("candidate-0");selected.add("candidate-1");renderComparison();');
-  assert.equal((h.node('path').innerHTML.match(/<option /g)||[]).length,2);
-  assert(h.node('cards').innerHTML.includes('primary')&&h.node('cards').innerHTML.includes('supplement'));
-  for(const [source, x] of [['primary',1], ['supplement',2]]){
-    h.node('path').value=source+':0';h.run('curves();');
-    assert.equal((h.node('response-plot').innerHTML.match(/<circle /g)||[]).length,4);
-    assert.equal((h.node('difference-plot').innerHTML.match(/<svg /g)||[]).length,1);
-    assert(h.node('path-context').innerHTML.includes('&quot;x&quot;:'+x));
-    assert(h.node('disagreement').innerHTML.includes('&quot;x&quot;:'+(x+0.1)));
-  }
-  assert.equal(h.run('JSON.stringify(report)'),h.original);
-});
-
-test('ambiguous path differences remain visible as raw evidence, not curves', () => {
-  const h = comparisonHarness(undefined,undefined,evidence=>{
-    for(const item of evidence.analysis_comparisons)item.path_display_id=null;
-  });
-  h.run('selected.clear();selected.add("candidate-0");selected.add("candidate-1");renderComparison();');
-  assert(!h.node('difference-plot').innerHTML.includes('<svg'));
-  assert(h.node('axis-analyses').innerHTML.includes('経路の出所を一意に照合できない差分（1）'));
-  assert.equal(h.run('JSON.stringify(report)'),h.original);
-});
-
-test('empty selection is distinct from missing stored path or residual evidence', () => {
-  const h = comparisonHarness(undefined, undefined, evidence => {
-    evidence.candidates[0].interpretation.paths=[];
-    delete evidence.candidates[0].residual_scatter;
-  });
-  h.run('selected.clear();renderComparison();');
-  for(const panel of ['path-context','residual-plot']){
-    assert(h.node(panel).innerHTML.includes('比較対象が選択されていません'));
-    assert(!h.node(panel).innerHTML.includes('未実施'));
-  }
-  assert.equal(h.node('response-plot').innerHTML,'');
-  assert.equal(h.node('difference-plot').innerHTML,'');
-  assert.equal(h.node('disagreement').innerHTML,'');
-  h.run('selected.add("candidate-0");renderComparison();');
-  assert(h.node('path-context').innerHTML.includes('表示中候補には保存された共通経路の評価がありません'));
-  assert(h.node('residual-plot').innerHTML.includes('target予測残差がありません'));
-  h.run('selected.add("candidate-1");renderComparison();');
-  assert(h.node('response-plot').innerHTML.includes('<svg'));
-  assert(h.node('residual-plot').innerHTML.includes('<svg'));
-  assert.equal(h.run('JSON.stringify(report)'),h.original);
-});
-
-
-test('metric failures and missing audits stay distinct and saved reasons are escaped', () => {
-  const h = comparisonHarness(undefined, undefined, evidence => {
-    Object.assign(evidence.candidates[0], {eligible: false,
-      selection: {rmse: null, mae: null, r2: null, reason: 'invalid <probe>; all rows retained'},
-      checks: [{name: 'units<probe>', required: true, status: 'fail', method: 'structural', reason: 'unit mismatch'}]});
-    evidence.candidates[1].selection={rmse: 3, mae: 2, r2: null, reason: 'R2 undefined; RMSE/MAE retained'};
-  });
-  h.run('selected.clear();selected.add("candidate-0");renderComparison();candidateTable();');
-  const html=h.node('cards').innerHTML;
-  assert(html.includes('算出不可'));
-  assert(html.includes('invalid &lt;probe&gt;; all rows retained'));
-  assert(html.includes('このレポートに未提供'));
-  assert(html.includes('units&lt;probe&gt;'));
-  assert(html.includes('structural')&&html.includes('unit mismatch'));
-  assert(!html.includes('<probe>'));
-  assert(h.node('candidate-table').innerHTML.includes('要求検査で不適格（理由未記録）'));
-  h.run('selected.clear();selected.add("candidate-1");renderComparison();');
-  assert(h.node('cards').innerHTML.includes('<td>3</td><td>2</td><td>算出不可</td>'));
-  assert.equal(h.run('JSON.stringify(report)'),h.original);
-});
-
-test('metric guide distinguishes observed error, model disagreement, validity and interval coverage', () => {
-  const h=comparisonHarness(undefined,undefined,evidence=>Object.assign(evidence,{
-    columns:[{column:'length<probe>',public_unit:'cm',working_unit:'m',scale:0.01,offset:0}],
-    context:{target:{column:'response<probe>',unit:'m'}},mappings:[],
-  }));
-  h.run('context();renderComparison();');
-  const guide=h.node('metric-guide').innerHTML;
-  assert(guide.includes('length&lt;probe&gt; [cm]'));
-  assert(guide.includes('response&lt;probe&gt;'));
-  for(const label of ['RMSE =','MAE =','R² =','正解確率','候補間の予測RMS差','数値有効率','観測予測区間の被覆率','点間の成立'])
-    assert(guide.includes(label),label);
-  assert(h.node('response-plot').innerHTML.includes('経路の数値有効率'));
-  assert(h.node('pair-summary').innerHTML.includes('共通数値有効率'));
-  assert.equal(h.run('JSON.stringify(report)'),h.original);
-});
-
-test('saved prediction scatter shares selection scope and retains invalid-row gaps', () => {
-  const h = comparisonHarness(undefined, undefined, evidence => {
-    for(const candidate of evidence.candidates)candidate.prediction_scatter={
-      observed:[1,2,3], predicted:[1,null,4], valid:[true,false,true]};
-  });
-  h.run('selected.clear();selected.add("candidate-0");renderComparison();');
-  const rendered=h.node('prediction-plot').innerHTML;
-  assert(rendered.includes('<svg'));
-  assert.equal((rendered.match(/<circle /g)||[]).length,4); // two rows plus identity endpoints
-  assert(rendered.includes('candidate-0'));
-  assert(!rendered.includes('candidate-1'));
-  assert.equal(h.run('JSON.stringify(report)'),h.original);
-  h.run('selected.clear();renderComparison();');
-  assert(!h.node('prediction-plot').innerHTML.includes('<svg'));
-});
-
-
-
-test('Final coverage is shown only when actually saved', () => {
-  for (const coverage of [undefined, null, 0, 0.5, 1]) {
-    const h = comparisonHarness(undefined, undefined, evidence => {
-      evidence.purpose = 'local_prediction';
-      evidence.exposure = {current_access_record: null, selection_snapshot: {status: 'none'}};
-      evidence.candidates.forEach(c => {c.source = {status: 'ok'};});
-      evidence.decision = {selected_id: evidence.candidates[0].id};
-      evidence.audit = {label: 'saved audit', rows: {
-        [evidence.candidates[0].id]: {target_metrics: {rmse: 1}, coverage}
-      }};
-    });
-    h.run('header();');
-    const html = h.node('stages').innerHTML;
-    assert.equal(html.includes('有効予測率'), coverage !== undefined && coverage !== null);
-    if (coverage !== undefined && coverage !== null) assert(html.includes('有効予測率 ' + coverage));
-  }
-});
-
-// Existing status semantics are displayed, never recomputed or changed.
-const scopeStart = template.indexOf('function constraintScope(c){');
-const scopeEnd = template.indexOf('function metricDetails(c){', scopeStart);
-assert(scopeStart >= 0 && scopeEnd > scopeStart);
-vm.runInContext(template.slice(scopeStart, scopeEnd), context);
-test('scope distinguishes missing, unknown, failure and limited proof', () => {
- const missing = context.constraintScope({});
- assert(missing.includes('記録がありません'));
- assert(!missing.includes('必須検査の失敗が記録'));
- const unknown = context.constraintScope({checks:[{required:true,status:'unknown'}],native_check:{rational_domain_admission:{proof:{status:'unknown'}}}});
- assert(unknown.includes('unknown'));
- assert(!unknown.includes('必須検査の失敗が記録'));
- const multiple = context.constraintScope({native_check:{rational_domain_admission:{proof:{status:['safe','unknown']}}}});
- assert(multiple.includes('未確認') && !multiple.includes('safe,unknown'));
- const fail = context.constraintScope({checks:[{required:true,status:'fail'}]});
- assert(fail.includes('必須検査の失敗が記録'));
- const safe = context.constraintScope({native_check:{rational_domain_admission:{proof:{status:'safe'}}}});
- assert(safe.includes('safe'));
- assert(safe.includes('単調性・IEEE有限性の証明ではありません'));
- assert(safe.includes('集計されたunsafe回数は、この候補の判定ではありません'));
-});
-
-test('equation card reads common coefficient dimensions and saved source guard inequalities', () => {
-  const h = comparisonHarness(undefined, undefined, evidence => {
-    evidence.candidates[0].coefficient_unit_inference = {
-      status:'underdetermined',units:{a:'m'},unknown_parameters:['b','c'],
-      unit_relations:[{powers:{b:'1',c:'1'},unit:'m'}]
-    };
-    evidence.candidates[0].native_check = {passed:true};
-    evidence.candidates[0].interpretations = [{outcome:'ok',conditions:[
-      {operator:'asin',path:[0],formula:'fraction_work',unit:'1',dependency:'input-dependent',
-       condition_text:'-1.0 <= (fraction_work) <= 1.0',source_condition_text:'-1.0 <= (0.01 * fraction) <= 1.0',
-       sample:{selection:{n_guard_pass:3,n_rows:3,n_prediction_valid:3,minimum:0.2,maximum:0.8}}},
-      {operator:'atanh',path:[1],formula:'fraction_work',unit:'1',dependency:'input-dependent',
-       condition_text:'-1.0 < (fraction_work) < 1.0',source_condition_text:'-1.0 < (0.01 * fraction) < 1.0',
-       sample:{selection:{n_guard_pass:3,n_rows:3,n_prediction_valid:3,minimum:0.2,maximum:0.8}}}
-    ]}];
-  });
-  const html = h.run('equationCard(report.candidates[0])');
-  assert(html.includes('次元制約から一意に定まる単位'));
-  assert(html.includes('保存された係数積の次元関係'));
-  assert(html.includes('-1.0 &lt;= (0.01 * fraction) &lt;= 1.0'));
-  assert(html.includes('-1.0 &lt; (0.01 * fraction) &lt; 1.0'));
-  assert.equal(h.run('JSON.stringify(report)'),h.original);
-});
-
-console.log(JSON.stringify({passed, scope: 'JavaScript unit checks; no browser or visual QA'}));
+test('repeated presentation does not change the caller declaration',()=>{const r=fixture(),before=JSON.stringify(r),o=open(r);evaluate(o,'render();render()');assert.equal(JSON.stringify(r),before);});
+console.log(passed+' offline report behavior checks passed');

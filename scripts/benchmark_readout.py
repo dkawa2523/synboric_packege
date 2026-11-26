@@ -43,62 +43,49 @@ def metric_rows(row, target_unit):
     return result
 
 
-def scatter(x, y, *, title, xlabel, ylabel, valid=None, diagonal=False):
+def observation_figure(x, y, *, valid, identifier, kind, title, unit, partition, source_sha256):
     if len(x) != len(y) or (valid is not None and len(valid) != len(x)):
         raise ValueError("Stored plot arrays have different lengths")
     valid = [True] * len(x) if valid is None else valid
-    points = [(a, b, i) for i, (a, b, ok) in enumerate(zip(x, y, valid, strict=True))
-              if ok and finite(a) and finite(b)]
-    if not points:
-        return ('<figure><figcaption>' + text(title) + '</figcaption><p class="warning">'
-                + f'図に描ける有効な保存行がありません。描画 0 / 保存 {len(x)}行。全行を分母に残します。</p></figure>')
-    # Scale first: finite opposite extremes must not overflow the axis span.
-    xs, ys = [p[0] for p in points], [p[1] for p in points]
-    if diagonal:
-        xs = ys = xs + ys
-    def axis(values):
-        scale = max(abs(min(values)), abs(max(values))) or 1.0
-        low, high = min(values) / scale, max(values) / scale
-        return lambda value: 0.5 if high == low else (value / scale - low) / (high - low)
-    sx, sy = axis(xs), axis(ys)
-    lo_x, hi_x, lo_y, hi_y = min(xs), max(xs), min(ys), max(ys)
-    svg = f'<svg viewBox="0 0 720 320" role="img" aria-label="{text(title)}"><title>{text(title)}</title>'
-    svg += '<path d="M80 35 V255 H675" fill="none" stroke="#8596a5"/>'
-    if diagonal:
-        svg += '<path d="M80 255 L675 35" fill="none" stroke="#888" stroke-dasharray="6 4"/>'
-    elif lo_y <= 0 <= hi_y:
-        yy = 255 - 220 * sy(0)
-        svg += f'<path d="M80 {yy} H675" fill="none" stroke="#888" stroke-dasharray="6 4"/>'
-    for a, b, i in points:
-        svg += f'<circle cx="{80 + 595 * sx(a):.4f}" cy="{255 - 220 * sy(b):.4f}" r="3" fill="#146889" opacity=".62"><title>row {i}: {text(a)}, {text(b)}</title></circle>'
-    for yy, label in [(255, lo_y), (35, hi_y)]:
-        svg += f'<text x="75" y="{yy}" text-anchor="end">{text(label)}</text>'
-    svg += f'<text x="80" y="274">{text(lo_x)}</text><text x="675" y="274" text-anchor="end">{text(hi_x)}</text>'
-    svg += f'<text x="375" y="307" text-anchor="middle">{text(xlabel)}</text><text x="80" y="20">{text(ylabel)}</text></svg>'
-    return '<figure><figcaption>' + text(title) + '</figcaption>' + svg + f'<p class="small">描画 {len(points)} / 保存 {len(x)}行。無効・欠損 {len(x) - len(points)}行は非表示、指標は再計算しません。</p></figure>'
+    rows = []
+    for index, (observed_x, observed_y, ok) in enumerate(zip(x, y, valid, strict=True)):
+        plotted = bool(ok and finite(observed_x) and finite(observed_y))
+        rows.append({"x": observed_x if finite(observed_x) else None, "y": observed_y if finite(observed_y) else None,
+                     "plotted": plotted, "valid": bool(ok), "point_index": index, "series": "Saved observations"})
+    count = sum(row["plotted"] for row in rows)
+    if count == 0:
+        return f'<p class="warning">{text(title)} ／ 描画できる保存行 0 / {len(rows)}</p>'
+    from ml_platform_symbolic.figure_render import prepare_axes, render_figure
+
+    parity = kind == "observed_prediction"
+    x_quantity, y_quantity = ("observed", "predicted") if parity else ("predicted", "residual")
+    figure = {"id": identifier, "kind": kind, "partition": partition, "title": title,
+              "x_label": f"{'Observed' if parity else 'Predicted'} [{unit}]",
+              "y_label": f"{'Predicted' if parity else 'Observed − predicted'} [{unit}]",
+              "reference": "identity" if parity else "zero",
+              "axes": {"x": {"quantity": x_quantity, "unit": unit}, "y": {"quantity": y_quantity, "unit": unit}},
+              "scope": partition, "models": [], "rows": rows}
+    axes = prepare_axes([figure], {})
+    svg = render_figure(figure, None, source_sha256, width=580, axes=axes.get(identifier))
+    return f'<figure>{svg}<figcaption>描画 {count} / 保存 {len(rows)}行</figcaption></figure>'
 
 
-def error_chart(rows, partition, unit, target_unit):
-    entries = [(i, next((m.get("rmse") for label, saved_unit, m in metric_rows(row, target_unit)
-                         if (label, saved_unit) == (partition, unit)), None))
-               for i, row in enumerate(rows, 1)]
-    unit_label = str(unit) if unit is not None else "未記録"
-    return scatter([i for i, _ in entries], [v for _, v in entries], title=partition + " の保存RMSE",
-                   xlabel="下の試行番号（値の大小で並べ替えない）", ylabel="RMSE [" + unit_label + "]")
-
-
-def prediction_figures(row, unit):
+def prediction_figures(row, unit, *, identifier, source_sha256):
     saved = row.get("prediction_rows")
     if not saved:
         return '<p>この要約に実測・予測・残差の行配列は含まれません。行単位のグラフは元の比較出力を参照してください。</p>'
     observed, predicted = saved["observed"], saved["predicted"]
     valid = saved["valid"]
-    scope = text(saved["partition"])
-    body = '<p>描画対象: ' + scope + '。各点は実際の入力条件での1行です。</p><div class="figures">'
-    body += scatter(observed, predicted, valid=valid, diagonal=True, title="実測 vs 予測（破線は一致線）",
-                    xlabel="実測 [" + unit + "]", ylabel="予測 [" + unit + "]")
-    body += scatter(predicted, saved["residual"], valid=valid, title="予測 vs 残差（実測 − 予測）",
-                    xlabel="予測 [" + unit + "]", ylabel="残差 [" + unit + "]")
+    partition = saved["partition"]
+    # The NIST writer supplies an all-observations fit. Use a concise title and retain its exact role outside the plot.
+    role = "Full-data fit" if "start" in row else partition
+    body = '<p>描画対象 ' + text(partition) + '。各点は実際の入力条件での1行です。</p><div class="figures">'
+    body += observation_figure(observed, predicted, valid=valid, identifier=identifier + "-parity",
+                               kind="observed_prediction", title="Observed vs predicted · " + role,
+                               unit=unit, partition=partition, source_sha256=source_sha256)
+    body += observation_figure(predicted, saved["residual"], valid=valid, identifier=identifier + "-residual",
+                               kind="residual", title="Residuals · " + role,
+                               unit=unit, partition=partition, source_sha256=source_sha256)
     return body + '</div>'
 
 
@@ -117,14 +104,14 @@ def render(evidence, *, source_name, source_sha256, context=None):
     contexts.update(context or {})
     body = '<header><p class="eyebrow">SAVED BENCHMARK EVIDENCE</p><h1>ベンチマーク結果を読む</h1>'
     body += '<p>対象: <strong>' + text(source_name) + '</strong> ／ ' + str(len(rows)) + '保存試行 ／ ' + str(len(cases)) + 'ケース</p>'
-    body += '<p>ケース → 指標の図 → 全試行の式・精度・失敗理由の順に読みます。保存値のみを表示し、探索・再fit・再選択・新しいFinal評価は行いません。</p>'
+    body += '<p>ケース → 全試行の式・精度・失敗理由 → 保存された観測図の順に読みます。表示は保存結果を使います。</p>'
     body += '<p class="warning">実行完了、要求適格、予測精度、真式の同定は別です。異なるデータ・単位・予算のケースを一つのランキングにしません。</p>'
     body += '<p>' + text(evidence.get("purpose", "各ケースに保存した目的と監査区分を確認してください。")) + '</p>'
     body += '<p><a href="evidence.json">元の保存結果 JSON</a> · <a href="#guide">指標の読み方</a></p></header><nav>'
     body += ''.join(f'<a href="#case-{i}">{text(name)} ({len(items)}試行)</a> ' for i, (name, items) in enumerate(cases.items())) + '</nav>'
     for case_index, (name, items) in enumerate(cases.items()):
         info = contexts.get(name, {})
-        unit = str(info.get("target_unit") or "未記録")
+        unit = str(info.get("target_unit") or "unit unavailable")
         body += f'<section id="case-{case_index}"><h2>{text(name)}</h2>'
         if "execution_status" in info:
             body += '<p><strong>実行状態:</strong> ' + text(info["execution_status"]) + ' ／ phase: ' + text(info.get("execution_phase")) + '</p>'
@@ -141,10 +128,6 @@ def render(evidence, *, source_name, source_sha256, context=None):
             body += '<p>' + text(info["scope"]) + '</p>'
         if info.get("source"):
             body += '<p class="small">出典: ' + text(info["source"]) + '</p>'
-        labels = list(dict.fromkeys((label, saved_unit) for row in items
-                                    for label, saved_unit, m in metric_rows(row, unit) if "rmse" in m))
-        body += '<div class="figures">' + ''.join(error_chart(items, label, saved_unit, unit)
-                                                 for label, saved_unit in labels) + '</div>'
         body += '<h3>全試行の保存状態と指標</h3><p>探索seedと公式開始点を区別し、同じデータの試行を独立データとして平均しません。</p>'
         for number, row in enumerate(items, 1):
             engine = row["method"] if "method" in row else "supplied-form least squares"
@@ -168,7 +151,7 @@ def render(evidence, *, source_name, source_sha256, context=None):
                 extras = {key: m[key] for key in ("rss", "certified_rss", "rss_relative_error", "prediction_relative_l2") if key in m}
                 if extras:
                     body += table(["保存診断 / " + label, "値"], [[text(k), text(v)] for k, v in extras.items()])
-            body += prediction_figures(row, unit)
+            body += prediction_figures(row, unit, identifier=f"case-{case_index}-attempt-{number}", source_sha256=source_sha256)
             body += '<details><summary>この試行の保存値（省略なし）</summary><pre>' + text(json.dumps(row, ensure_ascii=False, indent=2)) + '</pre></details></article>'
         body += '</section>'
     body += '<section id="guide"><h2>指標の読み方・再現性</h2><ul><li>RMSE / MAE は小さいほど観測との差が小さく、targetと同じ単位です。単位未保存の場合は推測しません。</li><li>R² は1が完全一致で、負にもなります。真の構造・因果・外挿保証ではありません。</li><li>有効率は数値計算できた行の割合で、予測区間のcoverageとは別です。欠損や失敗はゼロ誤差ではありません。</li><li>Selectionは選択に使用。Test / Finalは固定後の評価。NISTの全点fitは独立testではありません。</li><li>残差は保存された実測 − 予測。ノイズなし真値との誤差は clean_rmse と区別します。</li></ul>'

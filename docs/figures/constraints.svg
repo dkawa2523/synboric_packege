@@ -9,11 +9,11 @@
 <text x="57.0" y="167" font-size="20" font-weight="700">生成</text>
 <text x="57.0" y="204" font-size="16">operator・変数</text>
 <text x="57.0" y="233" font-size="16">単位prior</text>
-<text x="57.0" y="262" font-size="16">source式サイズ</text>
+<text x="57.0" y="262" font-size="16">対応手法の生成予算</text>
 <path d="M283.5,214 H302.5" stroke="#64748b" fill="none" stroke-width="1.8" marker-end="url(#arrow)"/>
 <rect x="306.5" y="132" width="240.5" height="164" rx="9" fill="#f3f7fa" stroke="#a6bac9"/>
 <text x="323.5" y="167" font-size="20" font-weight="700">fit / fitness</text>
-<text x="323.5" y="204" font-size="16">有限点の応答条件</text>
+<text x="323.5" y="204" font-size="16">応答と元ASTの検査</text>
 <text x="323.5" y="233" font-size="16">hard / softを区別</text>
 <text x="323.5" y="262" font-size="16">全体yに対して評価</text>
 <path d="M550.0,214 H569.0" stroke="#64748b" fill="none" stroke-width="1.8" marker-end="url(#arrow)"/>
@@ -27,7 +27,7 @@
 <text x="856.5" y="167" font-size="20" font-weight="700">保存・説明</text>
 <text x="856.5" y="204" font-size="16">適用段階と状態</text>
 <text x="856.5" y="233" font-size="16">候補なし / partial</text>
-<text x="856.5" y="262" font-size="16">保証しない範囲</text>
+<text x="856.5" y="262" font-size="16">検査点と適用範囲</text>
 <rect x="40" y="329" width="1040" height="54" rx="6" fill="#eef5f3"/>
-<text x="58" y="363" font-size="17">有限点pass ≠ 全域保証。E2Eの任意有理式証明も、固定式・宣言区間の零分母不在だけ。</text>
+<text x="58" y="363" font-size="17">有限点の応答検査と、固定式に対する指定閉区間の数学的証明は、別の条件と根拠で扱います。</text>
 </g></svg>

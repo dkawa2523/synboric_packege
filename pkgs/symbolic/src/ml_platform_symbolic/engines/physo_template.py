@@ -109,7 +109,7 @@ class SharedSlot:
         from ..coordinates import source_complexity
 
         def cost(ast):
-            slot = {"schema_version": 1, "ast": ast, "parameters": {}}
+            slot = {"schema_version": 3, "ast": ast, "parameters": {}}
             eq, _ = instantiate_template(self.template, {self.name: slot}, variables=self.variables)
             return source_complexity(eq, self.coordinate_context)
 

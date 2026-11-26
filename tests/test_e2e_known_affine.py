@@ -1,5 +1,4 @@
 """Ordinary E2E template dispatch, without importing native torch in unit checks."""
-
 import json
 from contextlib import nullcontext
 from copy import deepcopy
@@ -11,7 +10,7 @@ from ml_platform_symbolic.engines import e2e
 from ml_platform_symbolic.engines.base import Candidate, DiscoveryContext, DiscoveryRequest, DiscoveryResult
 from ml_platform_symbolic.engines.e2e_template import prepare_known_affine
 from ml_platform_symbolic.expressions import evaluate, inspect_equation
-from ml_platform_symbolic.model import load_model, save_model
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 
 
 def request():
@@ -93,9 +92,9 @@ def test_ordinary_e2e_dispatches_identified_observations_then_original_response_
     assert r.equation_template == saved.equation_template
     np.testing.assert_array_equal(r.y, saved.y)
     schema = {"variables": r.variables, "target": r.target, "feature_ranges": [[-1, 1]]}
-    path = save_model(tmp_path / "saved.zip", candidate.equation, schema, {"native_check": candidate.native_check})
+    path = save_prediction(tmp_path / "saved.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation}, schema, {"native_check": candidate.native_check}))
     np.testing.assert_array_equal(
-        load_model(path).predict(pd.DataFrame(r.X, columns=["x"])), evaluate(candidate.equation, r.X, r.variables)
+        load_prediction(path).predict(pd.DataFrame(r.X, columns=["x"])), evaluate(candidate.equation, r.X, r.variables)
     )
 
 
@@ -210,7 +209,7 @@ def test_source_conversion_counts_every_call_and_the_target_only_once(tmp_path, 
     np.testing.assert_allclose(evaluate(candidate.equation, r.X, r.variables), r.y, atol=2e-6)
     assert candidate.native_check["source_n_nodes"] == 21
     schema = {**provenance, "variables": r.variables, "target": r.target, "feature_ranges": [[-1, 1]]}
-    model = load_model(save_model(tmp_path / "percent.zip", candidate.equation, schema, {}))
+    model = load_prediction(save_prediction(tmp_path / "percent.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation}, schema, {})))
     np.testing.assert_allclose(model.predict(pd.DataFrame(r.X * 100, columns=["x"])), r.y * 100, atol=2e-4)
 
 

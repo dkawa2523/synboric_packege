@@ -7,7 +7,7 @@ name = "workbench-demo-extension"
 version = "1.0.0"
 description = "Explicit installed region, native adapter and evaluation extension example"
 requires-python = ">=3.11"
-dependencies = ["ml-platform-symbolic>=0.97.0,<0.98"]
+dependencies = ["ml-platform-symbolic==2.2.0"]
 
 [tool.setuptools]
 py-modules = ["workbench_demo_extension"]

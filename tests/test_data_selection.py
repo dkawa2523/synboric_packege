@@ -14,15 +14,15 @@ from ml_platform_symbolic.hypotheses import load_prediction
 from ml_platform_symbolic.metrics import prediction_metrics
 
 
-def test_final_targets_do_not_change_selection(synthetic_config, tmp_path):
-    _, _, first_study = study_flow(synthetic_config, tmp_path / 'first', purpose='local_prediction', engineering_tolerance=1e-4)
+def test_final_targets_do_not_change_selection(synthetic_problem, tmp_path):
+    _, _, first_study = study_flow(synthetic_problem, tmp_path / 'first', purpose='local_prediction', engineering_tolerance={"value": 1e-4, "unit": "1"})
     _, first_decision = explicit_choice(first_study, tmp_path / 'first')
     first = finalize_hypothesis(first_study, first_decision, run_dir=tmp_path / 'first/audit')
-    frame = pd.read_csv(synthetic_config['data']['local_path'])
-    split = pd.read_csv(synthetic_config['split']['file'])
+    frame = pd.read_csv(synthetic_problem['data']['local_path'])
+    split = pd.read_csv(synthetic_problem['split']['file'])
     frame.loc[split.partition == 'final', 'y'] += 1000
-    frame.to_csv(synthetic_config['data']['local_path'], index=False)
-    _, _, second_study = study_flow(synthetic_config, tmp_path / 'second', purpose='local_prediction', engineering_tolerance=1e-4)
+    frame.to_csv(synthetic_problem['data']['local_path'], index=False)
+    _, _, second_study = study_flow(synthetic_problem, tmp_path / 'second', purpose='local_prediction', engineering_tolerance={"value": 1e-4, "unit": "1"})
     _, second_decision = explicit_choice(second_study, tmp_path / 'second')
     second = finalize_hypothesis(second_study, second_decision, run_dir=tmp_path / 'second/audit')
     assert load_prediction(first.artifacts['model_bundle']).equation == load_prediction(second.artifacts['model_bundle']).equation
@@ -73,13 +73,13 @@ def test_missing_engine_and_changed_partition_are_not_silently_accepted(syntheti
 
 
 @pytest.mark.parametrize('stage', ['study', 'finalize'])
-def test_cross_prepared_stage_artifacts_are_rejected(synthetic_config, tmp_path, stage):
-    refs, discoveries, first = study_flow(synthetic_config, tmp_path / 'first', purpose='local_prediction', engineering_tolerance=1e-4)
+def test_cross_prepared_stage_artifacts_are_rejected(synthetic_problem, tmp_path, stage):
+    refs, discoveries, first = study_flow(synthetic_problem, tmp_path / 'first', purpose='local_prediction', engineering_tolerance={"value": 1e-4, "unit": "1"})
     _, decision = explicit_choice(first, tmp_path / 'first')
-    frame = pd.read_csv(synthetic_config['data']['local_path'])
+    frame = pd.read_csv(synthetic_problem['data']['local_path'])
     frame['x'] *= 10
-    frame.to_csv(synthetic_config['data']['local_path'], index=False)
-    other_refs, other_discoveries = prepare_discover(synthetic_config, tmp_path / 'other')
+    frame.to_csv(synthetic_problem['data']['local_path'], index=False)
+    other_refs, other_discoveries = prepare_discover(synthetic_problem, tmp_path / 'other')
     if stage == 'study':
         with pytest.raises(ValueError, match='prepared run identity mismatch'):
             make_study(other_refs, discoveries, tmp_path / 'cross-study')
@@ -90,8 +90,8 @@ def test_cross_prepared_stage_artifacts_are_rejected(synthetic_config, tmp_path,
         assert not (tmp_path / 'cross-final').exists()
 
 
-def test_discovery_summary_is_bound_to_candidate_file(synthetic_config, tmp_path):
-    refs, discoveries = prepare_discover(synthetic_config, tmp_path / 'run')
+def test_discovery_summary_is_bound_to_candidate_file(synthetic_problem, tmp_path):
+    refs, discoveries = prepare_discover(synthetic_problem, tmp_path / 'run')
     candidates = Path(discoveries[0]['candidates'])
     candidates.write_bytes(candidates.read_bytes() + b'\n')
     with pytest.raises(ValueError, match='candidates checksum mismatch'):
@@ -121,13 +121,17 @@ def test_asset_manifest_corruption_is_rejected(tmp_path):
 
 
 
-def test_native_relation_does_not_count_as_scalar_comparison(synthetic_config, tmp_path):
-    refs, discoveries = prepare_discover(synthetic_config, tmp_path / 'run')
+def test_unavailable_native_output_does_not_count_as_scalar_comparison(synthetic_problem, tmp_path):
+    refs, discoveries = prepare_discover(synthetic_problem, tmp_path / 'run')
     summary = read_json(discoveries[0]['summary'])
-    summary['portable_status'] = 'implicit_relations'
+    summary['portable_status'] = 'unavailable'
     write_json(discoveries[0]['summary'], summary)
     study = make_study(refs, discoveries, tmp_path / 'study')
     _, records, rows, _ = load_study(study)
-    assert len(records) == 1 and records[0]['kind'] == 'native_result'
-    assert not rows[0]['eligible']
+    returned = summary['native_outputs']
+    assert {record['native_output_id'] for record in records} == {output['native_output_id'] for output in returned}
+    assert all(record['kind'] == 'native_result' for record in records)
+    assert all(not row['eligible'] and row['prediction_available'] is False for row in rows)
+    assert all(record['native_admission']['status'] == output['admission']['status']
+               for record, output in zip(records, returned, strict=True))
     assert select_representatives(records, rows) == {}

@@ -1,10 +1,56 @@
 """Run-scoped profile evidence. A completed call is not a scientific readiness verdict."""
 
+from copy import deepcopy
 from pathlib import Path
 
-from .data import digest, read_json
+from .data import digest, read_json, value_digest
 from .problem import problem_document, requirement_reference
 from .response_search import requested_response_constraints, response_enforcement
+
+
+def _native_probe_table_ids(output):
+    admission = output.get("admission", {})
+    details = admission.get("details", {})
+    return {check["probe_table_id"] for check in (
+        admission.get("check", {}), details, details.get("check", {}))
+        if check.get("probe_table_id") is not None}
+
+
+def native_output_evidence(record):
+    """Return the closed original/check evidence for one native-only subject."""
+    identifier = record.get("native_output_id")
+    existing = record.get("native_evidence")
+    if existing is not None:
+        evidence = deepcopy(existing)
+    else:
+        summary = record.get("origin", {}).get("summary", record.get("native_payload", {}))
+        outputs = [item for item in summary.get("native_outputs", []) if item["native_output_id"] == identifier]
+        if len(outputs) != 1:
+            raise ValueError("Native output reference must resolve to exactly one original returned state")
+        output = outputs[0]
+        probes = summary.get("native_probe_tables", {})
+        table_ids = _native_probe_table_ids(output)
+        if table_ids - probes.keys():
+            raise ValueError("Native check lost its probe coordinates and row provenance")
+        evidence = {"output": deepcopy(output), "input_context": deepcopy(summary.get("native_output_context", {})),
+                    "probe_tables": {table_id: deepcopy(probes[table_id]) for table_id in sorted(table_ids)}}
+    output = evidence["output"]
+    if output.get("native_output_id") != identifier or value_digest(output["native"]) != output.get("native_snapshot_sha256"):
+        raise ValueError("Native original snapshot differs from its saved identity")
+    if (not isinstance(output.get("native_context_sha256"), str)
+            or value_digest(evidence.get("input_context", {})) != output["native_context_sha256"]):
+        raise ValueError("Native input coordinates differ from their saved identity")
+    if _native_probe_table_ids(output) - evidence["probe_tables"].keys():
+        raise ValueError("Native check lost its probe coordinates and row provenance")
+    source = (record.get("formal_declaration") or {}).get("source", {})
+    if source and any(source.get(key) != output.get(key) for key in (
+        "native_output_id", "native_snapshot_sha256", "native_context_sha256"
+    )):
+        raise ValueError("Formal native interpretation differs from its original snapshot/input binding")
+    for identity, table in evidence["probe_tables"].items():
+        if value_digest(table) != identity:
+            raise ValueError("Native probe coordinates differ from their saved identity")
+    return evidence
 
 
 def profile_evidence(summary_path):
@@ -30,6 +76,12 @@ def profile_evidence(summary_path):
         "exported_candidates": summary.get("exported_candidates"),
         "retained_candidates": summary.get("selection_candidates"),
         "candidate_pool": summary.get("candidate_pool"),
+        "rejected_output_ids": [item["native_output_id"] for item in summary.get("rejected_exports", [])
+                                if "native_output_id" in item],
+        "rejected_count": len(summary.get("rejected_exports") or []),
+        "native_output_ids": [item["native_output_id"] for item in summary.get("native_outputs", [])],
+        "native_output_scope": "Actual returned native states; formal readings and numerical admissions are separate",
+        "native_probe_table_ids": list(summary.get("native_probe_tables", {})),
         "constraint_application": summary["constraint_application"],
         "capability_declaration": summary["capability_declaration"],
         "response_enforcement": summary["response_enforcement"],

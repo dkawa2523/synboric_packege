@@ -1,5 +1,5 @@
 """Optional PhySO token horizon, distinct from frozen source/slot AST limits."""
-from problem_fixtures import public_input
+
 from copy import deepcopy
 
 import numpy as np
@@ -98,10 +98,10 @@ def test_actual_native_entry_receives_horizon_without_search(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize('value,expected', [(5, 'inputs_valid'), (True, 'blocked'), (0, 'blocked')])
-def test_common_public_input_review(synthetic_config, value, expected):
+def test_common_public_input_review(synthetic_problem, value, expected):
     from ml_platform_symbolic.input_review import review_inputs
-    synthetic_config['search'].update(engines=['physo'], engine_options={'physo': {'max_time_step': value}})
-    assert review_inputs(public_input(synthetic_config))['status'] == expected
+    synthetic_problem['search'].update(engines=['physo'], engine_options={'physo': {'max_time_step': value}})
+    assert review_inputs(deepcopy(synthetic_problem))['status'] == expected
 
 
 @pytest.mark.native

@@ -4,19 +4,21 @@ import csv
 import html
 import json
 import math
+import re
 import tempfile
-from copy import deepcopy
+from collections import defaultdict
 from pathlib import Path
 
-from .equation_output import condition_text
-from .report_data import build_report_view
+from .report_data import REPORT_SCHEMA, build_formula_view, build_report_view, build_statistical_view
+
+OUTPUT_LAYOUT = 12
 
 
 def load_report_view(
     comparison_dir,
     *,
     decision_dir=None,
-    representative_ids=None,
+    show_ids=None,
     prediction_interval=None,
     coverage=None,
     audit_dir=None,
@@ -24,13 +26,27 @@ def load_report_view(
     display_units=None,
 ):
     """Read the existing evidence boundary, without loading predictor runtimes."""
+    if Path(comparison_dir).is_file():
+        if any(value is not None for value in (decision_dir, prediction_interval, coverage,
+                                               audit_dir, supplemental_comparison, display_units)):
+            raise ValueError("An analysis file keeps its frozen subjects and conditions")
+        return _show_analysis(build_statistical_view(comparison_dir), show_ids)
+    root = Path(comparison_dir).resolve()
+    if (root / "manifest.json").is_file():
+        from .data import read_json
+
+        kind = read_json(root / "manifest.json").get("kind")
+        if kind in {"formula_analysis", "formula_binding", "stability_result", "equation_evaluation", "finite_measurement_plan"}:
+            if any(value is not None for value in (decision_dir, prediction_interval, coverage,
+                                                   audit_dir, supplemental_comparison, display_units)):
+                raise ValueError("A saved analysis keeps its frozen subjects/conditions; request a new analysis to change them")
+            view = build_formula_view(root) if kind.startswith("formula_") else build_statistical_view(root)
+            return _show_analysis(view, show_ids)
     if (Path(comparison_dir) / "result_manifest.json").is_file():
         if any(
             value is not None
             for value in (
                 decision_dir,
-                representative_ids,
-                prediction_interval,
                 coverage,
                 audit_dir,
                 supplemental_comparison,
@@ -40,34 +56,57 @@ def load_report_view(
             raise ValueError("A detached result keeps its frozen evidence; do not mix new decision/audit sources")
         from .portable_results import load_result
 
-        return load_result(comparison_dir, load_predictors=False)["view"]
+        received = load_result(root, load_predictors=False)
+        if prediction_interval is not None and (received["manifest"].get("interval") != "interval"
+                or Path(prediction_interval).resolve() != root / "interval"):
+            raise ValueError("A detached result accepts only its owned calibrated interval; do not mix another calibration")
+        return _show_analysis(received["view"], show_ids)
     # Presentation bundles are replayable without loading original data or runtimes.
     root = Path(comparison_dir).resolve()
     index_name, report_name = "metadata/output_index.json", "metadata/report.json"
     if (root / index_name).is_file():
-        if any(value is not None for value in (decision_dir, representative_ids, prediction_interval,
+        if any(value is not None for value in (decision_dir, prediction_interval,
                                                coverage, audit_dir, supplemental_comparison, display_units)):
             raise ValueError("A saved output keeps its frozen evidence; do not mix new decision/audit sources")
         from .data import digest, read_json
 
         index = read_json(root / index_name)
-        if index.get("layout_version") != 3 or report_name not in index.get("files", {}):
+        if index.get("layout_version") != OUTPUT_LAYOUT or report_name not in index.get("files", {}):
             raise ValueError("Saved output index does not identify its report data")
         for name, expected in index["files"].items():
             path = (root / name).resolve()
             if not path.is_relative_to(root) or not path.is_file() or digest(path) != expected:
                 raise ValueError(f"Saved output artifact changed or missing: {name}")
-        return read_json(root / report_name)
+        report_path = root / report_name
+        if report_path.stat().st_size > 100_000_000:
+            raise ValueError(f"Report entry {report_path}: {report_path.stat().st_size} bytes exceeds 100000000 bytes")
+        view = read_json(report_path)
+        if view.get("schema_version") != REPORT_SCHEMA:
+            raise ValueError("Unsupported saved report format; generate a fresh output")
+        from .report_data import resolve_report_view
+
+        view = resolve_report_view(view)
+        return _show_analysis(view, show_ids)
     return build_report_view(
         comparison_dir,
         decision_dir=decision_dir,
-        representative_ids=representative_ids,
+        show_ids=show_ids,
         prediction_interval=prediction_interval,
         coverage=coverage,
         audit_dir=audit_dir,
         supplemental_comparison=supplemental_comparison,
         display_units=display_units,
     )
+
+
+def _show_analysis(view, show_ids):
+    if show_ids is not None:
+        if (not isinstance(show_ids, (list, tuple)) or len(set(show_ids)) != len(show_ids)
+                or not set(show_ids) <= {card["id"] for card in view["subjects"]}):
+            raise ValueError("Display IDs must be unique frozen analysis subjects")
+        view["display_ids"] = list(show_ids)
+        view["display_rule"] = "Explicit display subjects only; the frozen analysis and full candidate pool are unchanged"
+    return view
 
 
 def render_report(comparison_dir, *, output, **view_options):
@@ -77,35 +116,258 @@ def render_report(comparison_dir, *, output, **view_options):
     return render_report_data(load_report_view(comparison_dir, **view_options), output=output)
 
 
-def normalize_report_data(value):
+def normalize_report_data(value, _memo=None):
     """JSON display convention only; validity/evidence remains explicitly stored."""
     if isinstance(value, float) and not math.isfinite(value):
         return None
-    if isinstance(value, dict):
-        return {key: normalize_report_data(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [normalize_report_data(item) for item in value]
+    if isinstance(value, (dict, list, tuple)):
+        memo = {} if _memo is None else _memo
+        if id(value) in memo:
+            return memo[id(value)]
+        result = {} if isinstance(value, dict) else []
+        memo[id(value)] = result
+        if isinstance(value, dict):
+            result.update((key, normalize_report_data(item, memo)) for key, item in value.items())
+        else:
+            result.extend(normalize_report_data(item, memo) for item in value)
+        return result
     return value
 
 
-def render_report_data(view, *, output):
+def _figure_presentation(figure, known, saved_files):
+    """One saved-row index; no target/viewport SVG cross product."""
+    from hashlib import sha256
+
+    from .figure_output import _csv_bytes
+
+    files = saved_files.get("files", {})
+    source = files.get("csv", "embedded:" + figure["id"])
+    sha = saved_files.get("csv_sha256") or sha256(_csv_bytes(figure["rows"])).hexdigest()
+    presentation = {"csv": source, "sha": sha, "row_count": len(figure["rows"]), "files": files}
+    if figure["collection"] != "request":
+        return presentation
+
+    common, by_subject, paired = [], defaultdict(list), []
+    fields = ("candidate_id", "subject_id", "fit_subject_id", "left", "right",
+              "left_fit_subject_id", "right_fit_subject_id", "rival", "saved_candidate_id")
+    for index, row in enumerate(figure["rows"]):
+        subjects = {row[key] for key in fields if isinstance(row.get(key), str) and row[key] in known}
+        if not subjects and figure.get("candidate_id") in known:
+            subjects.add(figure["candidate_id"])
+        if all(isinstance(row.get(key), str) and row[key] in known for key in ("left", "right")):
+            paired.append(index)
+        if not subjects:
+            common.append(index)
+        for identifier in sorted(subjects):
+            by_subject[identifier].append(index)
+    groups = []
+    for group in figure.get("comparison_groups", []):
+        ids = group.get("subject_ids")
+        if not isinstance(ids, list) or any(not isinstance(identifier, str) or identifier not in known for identifier in ids):
+            raise ValueError("Figure comparison groups must reference saved subjects")
+        groups.append(sorted(set(ids)))
+    scope = figure.get("source_subject_ids")
+    if scope is not None and (not isinstance(scope, list) or any(
+            not isinstance(identifier, str) or identifier not in known for identifier in scope)):
+        raise ValueError("Figure applicability must reference saved subjects")
+    presentation["selection"] = {"common": common, "subjects": dict(by_subject), "groups": groups,
+                                 "paired": paired, "scope": None if scope is None else sorted(set(scope))}
+    return presentation
+
+
+def _html_json(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).replace(
+        "<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
+def _html_assets(view, axes=None):
+    """Store equation SVG and table payloads once, parsed only when requested."""
+    assets, asset_index, chunks = {}, {}, []
+
+    def register_asset(svg):
+        from .math_render import validate_math_svg
+
+        svg = validate_math_svg(svg, "shared-equation-image")
+        if svg not in asset_index:
+            identity = "eqi" + str(len(assets))
+            asset_index[svg] = identity
+            assets[identity] = svg
+        return asset_index[svg]
+
+    def embed(value):
+        identifier = "saved-owner-" + str(len(chunks))
+        chunks.append((identifier, value))
+        return {"embedded_element": identifier}
+
+    view = {**view, "attachments": [{**attachment,
+        **({"result": embed(attachment["result"])} if "result" in attachment else {})}
+        for attachment in view.get("attachments", [])]}
+    if "hypotheses" in view:
+        view["hypotheses"] = dict(view["hypotheses"])
+    for key in ("contexts", "records"):
+        owner = view.get("hypotheses") or {}
+        if key in owner:
+            owner[key] = [embed(item) for item in owner[key]]
+    if "sources" in view:
+        view["sources"] = [embed(item) for item in view["sources"]]
+
+    memo = {}
+
+    def visit(value):
+        if isinstance(value, (dict, list)) and id(value) in memo:
+            return memo[id(value)]
+        if isinstance(value, dict):
+            result = {}
+            memo[id(value)] = result
+            for key, item in value.items():
+                if key == "symbolic_svg":
+                    result[key.removesuffix("_svg") + "_asset_ids"] = [register_asset(svg) for svg in item]
+                elif key == "row_storage":
+                    result[key] = {name: content for name, content in item.items() if name not in {"values", "chunks"}}
+                    for field in ("values", "chunks"):
+                        if field in item:
+                            identity = "saved-table-" + str(len(chunks))
+                            chunks.append((identity, item[field]))
+                            result[key][field + "_element"] = identity
+                else:
+                    result[key] = visit(item)
+            return result
+        elif isinstance(value, list):
+            result = []
+            memo[id(value)] = result
+            result.extend(visit(item) for item in value)
+            return result
+        return value
+
+    view = visit(view)
+    for figure_id, labels in (axes or {}).items():
+        view["presentation"]["figures"][figure_id]["axis_math"] = {
+            axis: register_asset(label["svg"]) for axis, label in labels.items()}
+    from .math_render import compile_math_atlas
+
+    assets, glyphs = compile_math_atlas(assets)
+    math_elements = {}
+    for identity, asset in assets.items():
+        element_id = "saved-math-" + str(len(chunks))
+        chunks.append((element_id, asset))
+        math_elements[identity] = element_id
+    view["math_assets"] = math_elements
+    view["math_glyphs_element"] = "math-glyph-atlas"
+    chunks.append(("math-glyph-atlas", glyphs))
+    return view, chunks
+
+
+def render_report_data(view, *, output, plots=None, figure_inventory=None, axes=None):
     """Render an already materialized view without opening data/model sources."""
+    if view.get("schema_version") != REPORT_SCHEMA:
+        raise ValueError("Unsupported report view; generate the current saved readout")
     output = Path(output)
     if output.exists():
         raise ValueError("Report output already exists; preserve earlier readout")
     # Data cannot terminate the script element or inject markup.
 
-    payload = (
-        json.dumps(normalize_report_data(view), ensure_ascii=False, allow_nan=False)
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("&", "\\u0026")
-    )
+    payload_view = prepare_math_view(view)
+    from .figure_output import build_plot_data
+    from .figure_render import glyph_atlas, prepare_axes, renderer_source
+    from .report_data import pack_report_view
+
+    plot_data = build_plot_data(view) if plots is None else plots
+    if axes is None:
+        axes = prepare_axes(plot_data["figures"], view)
+    inventory = {} if figure_inventory is None else figure_inventory
+    known = {subject["id"] for subject in payload_view["subjects"]}
+    presentation = {"figures": {figure["id"]: _figure_presentation(figure, known, inventory.get(figure["id"], {}))
+                                for figure in plot_data["figures"]}}
+    available = []
+    for alias, entry in (payload_view.get("reuse") or {}).get("subjects", {}).items():
+        path = (output.parent / entry["file"]).resolve()
+        if path.is_relative_to(output.parent.resolve()) and path.is_file():
+            available.append(alias)
+    presentation["reuse_available_aliases"] = available
+    interval = (payload_view.get("reuse") or {}).get("interval_artifact")
+    presentation["reuse_interval_available"] = bool(interval) and all(
+        (path := (output.parent / interval[key]).resolve()).is_relative_to(output.parent.resolve()) and path.is_file()
+        for key in ("file", "prediction_file"))
+    payload_view["presentation"] = presentation
+    payload_view = pack_report_view(payload_view)
+    payload_view, chunks = _html_assets(payload_view, axes)
+    font = glyph_atlas(plot_data["figures"]) if plot_data["figures"] else {}
+    chunks.append(("figure-glyphs", font))
+    payload = _html_json(payload_view)
     template = Path(__file__).with_name("report_template.html").read_text(encoding="utf-8")
-    result = template.replace("@@QUESTION@@", html.escape(view["question"])).replace("@@DATA@@", payload)
+    replacements = {"@@QUESTION@@": html.escape(view["question"]), "@@DATA@@": payload,
+                    "@@FIGURE_RENDERER@@": renderer_source()}
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(result, encoding="utf-8")
+    written = 0
+    encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".html-", suffix=".tmp", delete=False) as stream:
+        staged = Path(stream.name)
+        try:
+            def write(value):
+                nonlocal written
+                content = value.encode("utf-8")
+                written += len(content)
+                if written > 100_000_000:
+                    raise ValueError(f"Report entry {output}: {written} bytes exceeds 100000000 bytes")
+                stream.write(content)
+
+            for part in re.split(r"(@@(?:QUESTION|DATA|CHUNKS|FIGURE_RENDERER)@@)", template):
+                if part == "@@CHUNKS@@":
+                    for identifier, value in chunks:
+                        write('<script id="' + identifier + '" type="application/json">')
+                        for piece in encoder.iterencode(value):
+                            write(piece.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+                        write('</script>\n')
+                else:
+                    write(replacements.get(part, part))
+        except BaseException:
+            stream.close()
+            staged.unlink(missing_ok=True)
+            raise
+    staged.replace(output)
     return output
+
+
+def prepare_math_view(view):
+    """Typeset saved equations only; the returned view is independent of the source."""
+    view = normalize_report_data(view)
+    outputs = []
+    for card in view.get("subjects", []):
+        outputs.append(card.get("equation_output"))
+        outputs.append((card.get("residual") or {}).get("equation_output"))
+        outputs.extend(member.get("equation_output") for member in card.get("members", []))
+    items, assignments, keys_by_latex = [], [], {}
+    for index, output in enumerate(outputs):
+        readable = (output or {}).get("readable")
+        if not readable:
+            continue
+        lines = readable.get("symbolic_lines", [])
+        if "symbolic_svg" in readable:
+            from .math_render import validate_math_svg
+
+            saved = readable["symbolic_svg"]
+            if not isinstance(saved, list) or len(saved) != len(lines):
+                raise ValueError("Saved equation SVG lines differ from the complete display equation")
+            readable["symbolic_svg"] = [
+                validate_math_svg(svg, f"saved-{index}-symbolic-{line}") for line, svg in enumerate(saved)]
+            continue
+        keys = []
+        for latex in lines:
+            if latex not in keys_by_latex:
+                key = f"equation-{len(items)}"
+                keys_by_latex[latex] = key
+                items.append({"id": key, "latex": latex})
+            keys.append(keys_by_latex[latex])
+        assignments.append((readable, keys))
+    if items:
+        from .math_render import render_math_equations
+
+        rendered = render_math_equations(items, width_px=960)
+        for readable, keys in assignments:
+            readable["symbolic_svg"] = [rendered[key]["svg"] for key in keys]
+            if keys:
+                readable["renderer"] = rendered[keys[0]]["renderer"]
+    return view
 
 
 def csv_cell(value):
@@ -127,50 +389,6 @@ def _write_csv(path, rows, fields):
             writer.writerow({key: csv_cell(value) for key, value in row.items()})
 
 
-def _pair_rows(evidence, forecasts, unit, distance):
-    distance_rows = (distance or {}).get("rows")
-    if distance_rows is not None and [row["sample_id"] for row in distance_rows] != evidence.get("sample_id"):
-        raise ValueError("Saved input distances and paired observations do not align")
-    groups = evidence.get("group")
-    strata = evidence.get("strata")
-    ranges = evidence.get("train_range")
-    regions = evidence.get("regions", {})
-    for pair in evidence.get("pairs", []):
-        left, right = pair["left"], pair["right"]
-        left_scatter, right_scatter = forecasts[left], forecasts[right]
-        for scatter in (left_scatter, right_scatter):
-            if "sample_id" in scatter and scatter["sample_id"] != evidence["sample_id"]:
-                raise ValueError("Saved paired predictions and observations do not align")
-        for i, sample_id in enumerate(evidence["sample_id"]):
-            row = {
-                "left": left, "right": right, "sample_id": sample_id, "group": groups[i] if groups is not None else None,
-                "stratum": strata[i] if strata is not None else None,
-                "train_range": ranges[i] if ranges is not None else None,
-                "regions": [name for name, member in regions.items() if member[i]],
-                "inputs": {name: values[i] for name, values in evidence["inputs"].items()},
-                "observed": evidence["observed"][i],
-                "left_prediction": left_scatter["predicted"][i], "right_prediction": right_scatter["predicted"][i],
-                "left_valid": left_scatter["valid"][i], "right_valid": right_scatter["valid"][i],
-                "unit": unit, "left_minus_right": pair["difference"][i],
-                "joint_prediction_valid": pair["joint_prediction_valid"][i],
-                "working_difference_valid": pair["working_difference_valid"][i],
-                "difference_valid": pair["difference_valid"][i],
-                **({k: v for k, v in distance_rows[i].items() if k not in {"sample_id", "group"}}
-                   if distance_rows is not None else {}),
-            }
-            if "squared_error_difference" in pair:
-                row.update(squared_error_difference=pair["squared_error_difference"][i],
-                           working_squared_error_difference_valid=pair["working_squared_error_difference_valid"][i],
-                           squared_error_difference_valid=pair["squared_error_difference_valid"][i],
-                           paired_mse_difference_unit=f"({unit})^2" if unit is not None else None)
-            for quantity in ("difference", "squared_error_difference"):
-                if row.get(f"{quantity}_valid") is False:
-                    row[f"{quantity}_reason"] = (
-                        "Both saved predictions must be valid" if not row["joint_prediction_valid"]
-                        else "Saved contrast is unavailable" if not row[f"working_{quantity}_valid"]
-                        else "Saved contrast cannot be represented in the public unit"
-                    )
-            yield row
 
 
 def _source_budget(card, cards):
@@ -184,52 +402,15 @@ def _source_budget(card, cards):
     return source.get("source_complexity_budget") or {}
 
 
-def export_output_data(view, *, output_dir, figures=True, include_html=False, representatives_only=False):
+def export_output_data(view, *, output_dir, figures=True, include_html=True):
     """Publish views beside an existing calculation, without changing its evidence.
 
     A calculation-only directory is allowed. Existing presentation files are never
     overwritten. All rendering finishes first; failed publication rolls back only
     the newly published files, leaving calculation records untouched.
     """
-    if representatives_only:
-        view = deepcopy(view)
-        selected = set(view.get("display_ids", []))
-        represented = {(c.get("method"), c.get("seed")) for c in view["candidates"] if c["id"] in selected}
-        original_count = len(view["candidates"])
-        original_cards = {card["id"]: card for card in view["candidates"]}
-        view["candidates"] = [c for c in view["candidates"] if c["id"] in selected
-                              or c["kind"] == "native_result"
-                              or (not c.get("eligible") and (c.get("method"), c.get("seed")) not in represented)]
-        retained = {c["id"] for c in view["candidates"]}
-        relocated = {}
-        for card in view["candidates"]:
-            source = card.get("source") or {}
-            reference = source.get("source_complexity_budget_ref")
-            if reference and reference not in retained:
-                if reference in relocated:
-                    source["source_complexity_budget_ref"] = relocated[reference]
-                else:
-                    source["source_complexity_budget"] = _source_budget(card, original_cards)
-                    source.pop("source_complexity_budget_ref")
-                    relocated[reference] = card["id"]
-        view["simpler_alternatives"] = [row for row in view.get("simpler_alternatives", [])
-                                        if row["representative_id"] in selected]
-        view["pairs"] = [pair for pair in view.get("pairs", [])
-                         if pair.get("left") in retained and pair.get("right") in retained]
-        if evidence := view.get("selection_pair_evidence"):
-            evidence["pairs"] = [pair for pair in evidence["pairs"] if {pair["left"], pair["right"]} <= retained]
-        if slice_rows := view.get("slice_pair_rows"):
-            view["slice_pair_rows"] = [row for row in slice_rows if {row["left"], row["right"]} <= retained]
-        view["analysis_comparisons"] = [pair for pair in view.get("analysis_comparisons", [])
-                                        if pair.get("left") in retained and pair.get("right") in retained]
-        if view.get("audit", {}).get("rows"):
-            # Explicit audit pairs are frozen independently of display subjects.
-            audit_pairs = {pair[key] for pair in view["audit"].get("pairs", []) for key in ("left", "right")}
-            view["audit"]["rows"] = {key: value for key, value in view["audit"]["rows"].items() if key in retained | audit_pairs}
-        view["export_scope"] = {"candidates": "Explicit display representatives and failed/unrepresented method rows",
-                                "original_count": original_count, "retained_count": len(retained),
-                                "omitted_candidates": "Unchanged in the source study; not re-evaluated or deleted"}
-        view["display_rule"] = "Frozen display representatives only; failed/unrepresented methods retained. Full candidate pool remains in the source study."
+    if view.get("schema_version") != REPORT_SCHEMA:
+        raise ValueError("Unsupported report view; generate the current saved readout")
     directory = Path(output_dir)
     def check_destination():
         if directory.exists() and (not directory.is_dir() or directory.is_symlink() or
@@ -240,7 +421,8 @@ def export_output_data(view, *, output_dir, figures=True, include_html=False, re
     directory.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".result-", dir=directory.parent) as temporary:
         staged = Path(temporary) / "result"
-        _write_output_data(view, output_dir=staged, figures=figures, include_html=include_html)
+        _write_output_data(view, output_dir=staged, figures=figures, include_html=include_html,
+                           readout_directory=directory)
         check_destination()
         if not directory.exists():
             staged.rename(directory)
@@ -262,13 +444,11 @@ def export_output_data(view, *, output_dir, figures=True, include_html=False, re
 
 def _write_equation_tables(view, equations, candidate_numbers, card_by_id, tables):
     """Project saved equation, coefficient, family and quantity rows."""
-    equation_fields = ["candidate_id", "method", "kind", "component", "member_index", "member_id", "weight",
-                       "eligible", "reason", "variant", "display_status", "text", "public_text", "display_text", "public_display_text", "latex",
-                       "public_latex", "arithmetic", "operators", "semantic_notes", "subject", "execution_view", "fixed_normalizations",
-                       "uncertainty_scope", "branch", "prediction_unavailable_reason", "native_result", "coefficient_unit_inference"]
+    identity_fields = ["candidate_id", "method", "kind", "component", "member_index", "member_id", "weight", "eligible"]
+    equation_fields = list(dict.fromkeys([*identity_fields, *(key for row in equations for key in row)]))
     _write_csv(tables / "equations.csv", [{**row, "candidate_number": candidate_numbers[row["candidate_id"]]} for row in equations], [*equation_fields, "candidate_number"])
     search_rows, seen_searches = [], set()
-    for card in view["candidates"]:
+    for card in view["subjects"]:
         budget = _source_budget(card, card_by_id)
         key = (card.get("method"), card.get("seed"), json.dumps(budget, sort_keys=True))
         if key in seen_searches:
@@ -294,28 +474,31 @@ def _write_equation_tables(view, equations, candidate_numbers, card_by_id, table
                                 "native_evaluations": family.get("native_evaluations")})
     if search_rows:
         _write_csv(tables / "search_families.csv", search_rows, list(search_rows[0]))
-    parameters = [{**{key: row.get(key) for key in equation_fields[:8]}, **parameter,
+    parameters = [{**{key: row.get(key) for key in identity_fields}, **parameter,
                    "dimensionally_implied_unit": (row.get("coefficient_unit_inference") or {}).get("units", {}).get(parameter["name"]),
                    "unit_inference_status": (row.get("coefficient_unit_inference") or {}).get("status"),
                    "unit_inference_basis": (row.get("coefficient_unit_inference") or {}).get("basis")}
                   for row in equations for parameter in row["parameters"]]
     _write_csv(tables / "parameters.csv", parameters,
-               [*equation_fields[:8], "name", "value", "unit", "unit_origin", "coordinate_role", "role",
-                "tied_to", "bounds", "origin", "native_value", "normalization_group", "normalization_norm",
+               [*identity_fields, "name", "value", "value_status", "unit", "unit_origin", "coordinate_role", "role",
+                "tied_to", "bounds", "origin", "native_value", "normalization_group", "normalization_norm", "normalization_target",
+                "referenced_in_value", "referenced_in_domain", "referenced_in_quantity", "referenced_in_feasible_set", "numeric_free",
                 "dimensionally_implied_unit", "unit_inference_status", "unit_inference_basis"])
-    quantities = [{**question, "candidate_id": card["id"], "details": question}
-                  for card in view["candidates"] for question in card.get("questions", [])]
-    if quantities:
-        _write_csv(tables / "quantities.csv", quantities,
-                   ["candidate_id", "quantity", "kind", "definition", "estimand", "status", "endpoints", "unit",
-                    "numerical_endpoints", "endpoint_error_bounds", "coordinate_role", "confidence_level",
-                    "scope", "inference_policy_version", "request", "quantity_binding", "assumptions", "endpoint_kinds",
-                    "fit_artifact", "fit_sha256", "inference_validation", "meaning",
-                    "data_role", "n_rows", "n_points", "n_valid", "values", "details"])
-    return parameters, quantities
+    parts = []
+    for row in equations:
+        readable = row.get("readable") or {}
+        if reference := row.get("readable_ref"):
+            readable = view
+            for step in reference["view_path"]:
+                readable = readable[step]
+        parts.extend({"candidate_id": row["candidate_id"], "component": row["component"], "member_index": row["member_index"], **part}
+                     for part in readable.get("parts", []))
+    if parts:
+        _write_csv(tables / "parts.csv", parts, list(dict.fromkeys(key for row in parts for key in row)))
+    return parameters
 
 
-def _write_equation_details(view, equations, templates, details):
+def _write_equation_details(view, equations, templates, directory):
     """Render exact saved working/public equations and coefficient provenance."""
     from .equation_output import latex_name, template_lines
 
@@ -325,6 +508,7 @@ def _write_equation_details(view, equations, templates, details):
     tex = ["% LaTeX fragments require amsmath; labels are escaped text.",
            "% Equations are display only. See equations.json for exact AST, units and arithmetic semantics.",
            "% Parameters refer to working coordinates. Unknown units are not dimensionless."]
+    native_states = ("native_admission", "numerical_availability", "native_state", "mathematical_state")
     for row in equations:
         identity = f"{row['candidate_id']} / {row['component']}"
         if row["member_index"] is not None:
@@ -332,23 +516,39 @@ def _write_equation_details(view, equations, templates, details):
         text.extend([identity, f"Method: {row['method']}; eligible: {row['eligible']}; {row['display_status']}",
                      "Public: " + (row.get("public_text") or "unavailable"),
                      "Working: " + (row.get("text") or "unavailable")])
-        for field in ("execution_view", "subject", "uncertainty_scope", "branch", "prediction_unavailable_reason"):
-            if row.get(field) is not None:
+        for field in ("state_role", "prediction_available", *native_states, "native_result", "execution_view", "subject", "uncertainty_scope", "branch", "prediction_unavailable_reason", "coefficient_unit_inference", "readable_ref"):
+            if row.get(field) is not None or field in native_states and field in row:
                 text.append(f"{field}: " + json.dumps(row[field], ensure_ascii=False, allow_nan=False))
         tex.append(r"\[" + latex_name(identity) + r"\]")
-        for field in ("execution_view", "uncertainty_scope", "branch", "prediction_unavailable_reason"):
-            if row.get(field) is not None:
+        for field in ("state_role", "prediction_available", *native_states, "execution_view", "uncertainty_scope", "branch", "prediction_unavailable_reason"):
+            if row.get(field) is not None or field in native_states and field in row:
                 tex.append(r"\noindent " + latex_name(field + ": " + json.dumps(row[field], ensure_ascii=False)) + r"\par")
         for coordinate in ("public_latex", "latex"):
             if row.get(coordinate):
                 tex.append(r"\[" + row[coordinate] + r"\]")
+        for coordinates, field in (("public", "public_domain_conditions"), ("working", "domain_conditions")):
+            if row.get(field):
+                line = coordinates + " domain guards: " + "; ".join(row[field])
+                text.append(line)
+                tex.append(r"\noindent " + latex_name(line) + r"\par")
+            elif coordinates == "public" and not row.get("public_text"):
+                line = ("Public-coordinate equation/guards unavailable; use the saved working equation, input map and conditions."
+                        if row.get("text") else "No public or working equation is available for this component; no executable equation is implied.")
+                text.append(line)
+                tex.append(r"\noindent " + latex_name(line) + r"\par")
+        for title, value in (("Stored coefficient declarations", (row.get("equation") or {}).get("parameters")),
+                             ("Saved subject conditions", row.get("subject_conditions"))):
+            if value:
+                line = title + ": " + json.dumps(value, ensure_ascii=False, allow_nan=False)
+                text.append(line)
+                tex.append(r"\noindent " + latex_name(line) + r"\par")
         if not row.get("latex"):
             tex.append(r"\[" + latex_name(row["display_status"]) + r"\]")
         for parameter in row["parameters"]:
             line = (f"  {parameter['name']} = {parameter['value']!r}; unit={parameter.get('unit') or 'unknown'}; "
                     f"role={parameter.get('role')}; tied_to={parameter.get('tied_to')}; "
                     f"bounds={parameter.get('bounds')}; origin={parameter.get('origin')}")
-            for field in ("native_value", "normalization_group", "normalization_norm"):
+            for field in ("native_value", "normalization_group", "normalization_norm", "normalization_target"):
                 if field in parameter:
                     line += f"; {field}={parameter[field]!r}"
             text.append(line)
@@ -356,506 +556,320 @@ def _write_equation_details(view, equations, templates, details):
         text.extend(template_lines(templates.get(row["candidate_id"])))
         text.extend([*row["semantic_notes"], ""])
         tex.extend(r"\noindent " + latex_name(note) + r"\par" for note in row["semantic_notes"])
-    (details / "equations.txt").write_text("\n".join(text) + "\n", encoding="utf-8")
-    (details / "equations.tex").write_text("\n".join(tex) + "\n", encoding="utf-8")
+    (directory / "equations.txt").write_text("\n".join(text) + "\n", encoding="utf-8")
+    (directory / "metadata" / "equations.tex").write_text("\n".join(tex) + "\n", encoding="utf-8")
 
 
-def _write_readme(view, tables, parameters, figures, include_html):
-    """Describe the saved evidence actually emitted into the staged tables."""
-    directory = tables.parent
-    shown = set(view.get("display_ids", []))
-    card_by_id = {card["id"]: card for card in view["candidates"]}
-    pairs = view.get("pairs", [])
-
-    readme = [str(view["question"]), f"Purpose: {view.get('purpose') or 'not recorded'}",
-              f"Selection rows: {view.get('selection_rows', 'not recorded')} (saved observations)",
-              view.get("display_rule", "Stored display subjects"), "", "Methods and Selection representatives"]
-    attempts = {}
-    for card in view["candidates"]:
-        key = (card.get("method"), card.get("seed"))
-        if key not in attempts or card["id"] in shown:
-            attempts[key] = card
-    for (method, seed), card in attempts.items():
-        source = card.get("source") or {}
-        lead = f"  {method}, seed {seed}: {source.get('status', 'not recorded')}"
-        if source.get("requested_max_nodes") is not None:
-            readme.append(f"  {method}, seed {seed}: source-input AST limit={source['requested_max_nodes']} nodes; not native token count or slot-local size.")
-        budget = _source_budget(card, card_by_id)
-        families = budget.get("families", [])
-        if families:
-            counts = {}
-            for family in families:
-                status = family.get("fit_status", "not_recorded")
-                counts[status] = counts.get(status, 0) + 1
-            admitted = sum(row.get("included") is True for row in families)
-            readme.append(f"  {method}: {admitted}/{len(families)} family occurrences admitted before fit; fit states={counts}. "
-                          "Details: tables/search_families.csv. Admission is not a completed fit; a finite result is not solver convergence.")
-            if budget.get("function_aliases"):
-                readme.append(f"  Native function names: {budget['function_aliases']}")
-        if card["id"] not in shown:
-            readme.append(lead + "; no displayed representative" + (f" ({source['reason']})" if source.get("reason") else ""))
-            continue
-        metrics = card.get("selection") or {}
-        score = metrics.get("rmse")
-        score_text = f"{score:.6g}" if score is not None else "unavailable"
-        group_count = len(card.get("selection_groups", {}))
-        readme.append(f"{lead}; {card['id']}; eligible={card.get('eligible')}; RMSE={score_text}; "
-                      f"nodes={(card.get('complexity') or {}).get('nodes')}; groups={group_count or 'not declared'}")
-    if (tables / "paired_response.csv").is_file():
-        readme.extend(["", "Observed paired changes: tables/paired_response.csv shows level and change RMSE with pair coverage."])
-    if (tables / "quantities.csv").is_file():
-        readme.extend(["", "Saved question results: tables/quantities.csv and equations.txt. The details column retains each complete question.",
-                       "Status, actual scope, request, assumptions and fit identity are saved evidence; "
-                       "missing scope is unrecorded."])
-    if any(parameter.get("normalization_group") is not None for parameter in parameters):
-        readme.extend(["", "Native normalization columns in parameters.csv describe export history, "
-                       "not new physical constraints or a refit of current coefficients."])
-    if (tables / "interpretation_conditions.csv").is_file():
-        readme.extend(["", "Formula conditions on frozen Train and Selection rows: tables/interpretation_conditions.csv.",
-                       "Operand validity and whole-prediction validity are separate. Boundary distances are sampled in operand units."])
-    if (tables / "interpretation_terms.csv").is_file():
-        readme.append("Requested formula-part evaluations: tables/interpretation_terms.csv.")
-    if (tables / "rational_intervals.csv").is_file():
-        readme.extend(["", "Requested exact rational interval audit: tables/rational_intervals.csv.",
-                       "The certificate concerns frozen equations in exact real arithmetic. "
-                       "IEEE finiteness, conditioning, target bounds and observational support are separate."])
-    mismatched = sum((card.get("constraint_application") or {}).get("search_conditions_match") is False
-                     for card in view["candidates"])
-    if mismatched:
-        readme.extend(["", f"{mismatched} candidates used other search conditions. Comparable Selection values use the common study conditions. "
-                       "See search and evaluation requirement references in tables/candidates.csv."])
-    if view.get("selection_pair_evidence"):
-        readme.extend(["", "Representative differences: tables/selection_pair_rows.csv gives signed prediction differences, "
-                       "observations and group/row IDs on the same Selection rows."])
-    if (tables / "slice_pair_rows.csv").is_file():
-        readme.extend(["", "Declared slice predictions: tables/slice_pair_rows.csv gives the saved left-minus-right difference "
-                       "at each requested input point, with domain, prediction and difference validity.",
-                       "Left and right prediction validity comes from the saved working-coordinate predictions. "
-                       "Difference validity also accounts for public unit representation.",
-                       "The rows describe formula disagreement at fixed inputs. Observed errors are reported separately."])
-    if (tables / "input_distances.csv").is_file():
-        readme.extend(["", "Nearest Train inputs by observation ID: tables/input_distances.csv.",
-                       "Distances are dimensionless in Train-range-scaled public coordinates; "
-                       "constant-axis changes and unavailable distances have separate fields. "
-                       "Train scales and duplicate-design counts are in metadata/report.json."])
-    if any(pair.get("selection_groups") or pair.get("selection_segments") for pair in pairs):
-        readme.extend(["", "Tables selection_pair_groups.csv and selection_pair_segments.csv, when present, "
-                       "give prediction RMS differences and left-minus-right MSE on the same Selection rows. "
-                       "Positive MSE differences mean larger loss for the left equation. Groups, strata, "
-                       "named regions and marginal Train ranges give descriptive subsets."])
-    if view.get("simpler_alternatives"):
-        readme.extend(["", "Tables simpler_alternatives.csv shows eligible lower-node Selection alternatives "
-                       "on the same method/seed and applicable schema, with the error/size trade-off. "
-                       "Rows are a descriptive Pareto front relative to the display representative."])
-    if external := (view.get("audit") or {}).get("external_observations"):
-        readme.extend(["", "External observation audit of frozen hypotheses",
-                       f"  Source: {external['source']}",
-                       f"  {external['n_rows']} observation rows, {external['n_groups']} groups; declared history: {external['history']}",
-                       "  Recorded units, table hash and saved audit evidence: metadata/report.json"])
-    if ranges := (view.get("audit") or {}).get("train_ranges"):
-        counts = ranges["n_rows"]
-        readme.append(f"  Audit rows by frozen Train ranges: within={counts['in_range']}, outside={counts['out_of_range']}, "
-                      f"invalid input coordinates={counts['invalid_inputs']}. Marginal bounds in working inputs.")
-    if (tables / "audit_metrics.csv").is_file():
-        readme.extend(["", "Table audit_metrics.csv contains stored observation audit metrics by frozen hypothesis and subset."])
-    if (tables / "audit_pair_metrics.csv").is_file():
-        readme.extend(["", "Table audit_pair_metrics.csv compares the fixed pairs on the same observations within each recorded subset.",
-                       "Signed contrasts use left minus right. Positive squared-error differences mean larger loss for the left equation."])
-    if (tables / "audit_pair_rows.csv").is_file():
-        readme.append("Table audit_pair_rows.csv contains the observation IDs, saved predictions and signed contrasts for those pairs.")
-    readme.extend(["", "Results",
-              "  equations.txt  Representative equations, terms and applicability",
-              "  tables/  Candidate scores, constraints and graph data"]
-    )
-    if figures:
-        readme.append("  figures/  Method folders with separate graphs and equation sheets")
-    readme.append("Constraint columns project stored checks; empty means unrecorded, unknown is not safe. Domain proof safe concerns only declared-interval intermediate denominators, not monotonicity or IEEE finiteness; full evidence remains in native_check.")
-    if include_html:
-        readme.append("  report.html  Optional interactive view")
-    readme += ["", "Reproduce or inspect",
-               "  calculation/  Computation records, when generated in this run",
-               "  comparisons/  Additional evaluations, when requested",
-               "  metadata/  Machine-readable display data and file integrity index", "",
-               f"Candidates: {len(view['candidates'])}", f"Output unit: {view.get('unit') or 'not recorded'}",
-               f"Decision: {(view.get('decision') or {}).get('status') or 'not selected'}"]
-    readme += ["", "Graphs and tables display saved calculation values without refitting or reselection.",
-               "response_checks.csv: prepared/additional point checks, violation rates and units. Additional checks affect Selection, not independent Test.",
-               "Invalid points are counted separately; absent evaluation points mean not evaluated, never globally valid."]
-    readme += ["candidates.csv: Selection scores compare candidates; they are not independent Final scores.",
-               "response_enforcement is the search-time effective mode, not permission to violate final admissibility checks.",
-                 "Different adapter defaults/stages are not equivalent guarantees; not_recorded is not inferred.",
-                 "run_status describes execution, not equation quality. run_wall_seconds is the entire discovery run",
-               "including worker startup, search, export and recovery, excluding common Selection evaluation.",
-               "It repeats for candidates from the same run: do not sum candidate rows. Blank means not recorded."]
-    (directory / "README.txt").write_text("\n".join(readme) + "\n", encoding="utf-8")
 
 
-def _write_output_data(view, *, output_dir, figures=True, include_html=False):
-    """Export a materialized readout to reusable files, never to a new model.
+def _operation_lines(operation, subject):
+    """Read the same saved operation guide as HTML; never infer its capability."""
+    lines = ["", "操作: " + operation["title"]]
+    output = ((subject.get("residual") or {}).get("equation_output") if operation["id"] == "relation_residual" else
+              subject.get("equation_output")) or {}
+    expression = output.get("public_text") or output.get("text")
+    if expression:
+        lines.append("この操作の式: " + expression)
+    else:
+        lines.append("この操作の対象: " + subject["display_name"] + " / " + subject["kind"] +
+                     " / 保存した実行view " + json.dumps(subject.get("execution_view"), ensure_ascii=False))
+    if subject["kind"] == "ensemble":
+        for member in subject.get("members", []):
+            output = member.get("equation_output") or {}
+            lines.append("  member " + str(member["index"]) + " / 保存重み " + str(member.get("weight")) + ": " +
+                         str(output.get("public_text") or output.get("text") or "portable式は保存されていません"))
+            guards = output.get("public_domain_conditions") or output.get("domain_conditions") or []
+            lines.append("  member固有guard [" + ("public" if output.get("public_domain_conditions") else "working") + "]: " +
+                         ("; ".join(guards) if guards else "保存したportable式の追加guardなし" if output else "元の実行物で確認が必要"))
+        lines.append("memberを単一の式へ簡約せず、保存した実行viewと各memberの有効性を使います。重み0からguard無視を推論しません。")
+    for column in operation["required_columns"]:
+        unit = " [" + str(column["unit"]) + "]" if column.get("unit") is not None else ""
+        lines.append("必要列: " + column["column"] + unit + " / " + column["role"])
+        if column.get("declared_working_domain") is not None:
+            lines.append("  元の宣言域 [" + str(column["working_unit"]) + "; " + column["domain_coordinates"] + "]: " +
+                         json.dumps(column["declared_working_domain"], ensure_ascii=False))
+    if operation["input_kind"] == "csv":
+        lines.append("ID: " + operation["identifier"]["meaning"])
+    if operation.get("csv_example"):
+        lines.extend([operation["input_meaning"], "CSV書式:", operation["csv_example"].rstrip()])
+    else:
+        lines.append(operation["input_meaning"])
+    if operation.get("missing_parameters"):
+        lines.append("明示bindが必要な係数: " + ", ".join(operation["missing_parameters"]))
+    lines.extend(["演算guard [" + operation["guard_coordinates"] + "]: " + operation["guard_summary"],
+                  operation["domain_meaning"], operation["selection_meaning"],
+                  "無効時: " + operation["invalid_meaning"],
+                  "出力の量: " + operation["output_meaning"], operation["support_meaning"]])
+    for title, field in (("フォルダー一式からの手順:", "next_action"),
+                         ("個別ファイルからの手順:", "file_next_action")):
+        if operation.get(field):
+            lines.extend([title, operation[field]])
+    return lines
 
-    Same view as HTML/detached results. Adding a renderer does not change the
-    evaluator, comparison, decision or persisted predictor contract.
-    """
-    from .data import digest, write_json
-    from .equation_output import equation_rows, template_lines, template_rows
+
+def _readout_reuse_lines(view, directory):
+    """Explain readout-only reuse from saved subjects and verified local artifacts."""
+    from .data import digest
+
+    table_ids = {table["id"] for section in view["sections"] for table in section["tables"]}
+    lines = ["この出力は読解資料です。名前付き実行ファイルを同梱したpackageではありません。",
+             "prediction_availableは保存した式状態の数値実行可能性で、実行ファイルの同梱判定ではありません。",
+             "対象IDはtables/subjects.csv、完全な凍結schemaはmetadata/report.jsonで確認します。",
+             "点値の入力に観測targetは不要です。陰関係の残差はtargetも必要で、未値式は明示bindが必要です。",
+             "新入力の有限実行と、元観測の精度・用途支持を区別してください。"]
+    if "subject_inputs" in table_ids:
+        lines.append("元problemの公開入力・操作別の入力roleと単位: tables/subject_inputs.csv。native_resultの列は実行用入力ではありません。")
+    if any(subject["kind"] == "native_result" for subject in view["subjects"]):
+        lines.append("native_resultは非可搬の実行記録です。packageへ保存して読み返せますが、予測や再計算の実行物にはなりません。")
+    if "subject_conditions" in table_ids:
+        lines.append("元guardと係数条件: tables/subject_conditions.csv")
+    interval = view.get("interval")
+    if interval:
+        decision = view.get("decision") or {}
+        interval_path = decision.get("interval_path")
+        if isinstance(interval_path, str):
+            artifact = Path(interval_path).resolve()
+            root = directory.resolve()
+            interval_file = artifact / "interval.json"
+            if (artifact.is_relative_to(root) and interval_file.is_file()
+                    and (artifact / "prediction.json").is_file()
+                    and digest(interval_file) == interval.get("artifact_sha256")):
+                relative = artifact.relative_to(root).as_posix()
+                inputs = [row for section in view["sections"] for table in section["tables"]
+                          if table["id"] == "subject_inputs" for row in table["rows"]]
+                units = {row["column"]: row["public_unit"] for row in inputs
+                         if row["subject_id"] == interval["candidate_id"]}
+                lines.extend(["", "この出力内に実在する、表示した校正と同じ利用物: " + relative,
+                    "読み込む単位はinterval.jsonとprediction.jsonのあるdirectory全体です。2fileを一組で保持します。",
+                    "公開入力と実単位: " + json.dumps(units, ensure_ascii=False),
+                    "このREADMEのあるdirectoryを作業場所にし、新CSVと未作成の保存先を指定する例:",
+                    "from ml_platform_symbolic import predict_csv",
+                    "predict_csv(" + repr(relative) + ", 'new-input.csv', interval=True, units=" + repr(units)
+                    + ", output_unit=" + repr(view.get("unit")) + ", run_dir='new-interval-predictions')",
+                    "新結果のREADME.txt・inputs.csv・predictions.csv・prediction_info.jsonを一組で渡します。",
+                    "この計算は元校正を保持した新入力の実行で、新観測の被覆監査ではありません。"])
+        decision_name = "ASSESSED_DECISION" if decision.get("interval_sha256") else "SAVED_DECISION"
+        arguments = ["              decision_dir=" + repr(decision_name), "prediction_interval='SAVED_INTERVAL'"]
+        if interval.get("heldout"):
+            arguments.append("coverage='SAVED_COVERAGE.json'")
+        if (view.get("audit") or {}).get("provided"):
+            arguments.append("audit_dir='FINALIZED_RESULT'")
+        lines.extend(["", "校正物も含む完全packageを作る場合は、送信者が次の元保存対象を指定します:",
+            "元比較directory、表示した判断に対応するdecision directory、同じinterval directoryの2file。",
+            "被覆監査とFinalも引き継ぐ場合は、対応するcoverage JSONとfinalized result directoryも必要です。",
+            "下の大文字の保存先を実際の元保存対象へ、対象IDをtables/subjects.csvから選んで置き換えます。",
+            "from ml_platform_symbolic import export_result",
+            "export_result('SAVED_COMPARISON', subjects={'chosen': 'SUBJECT_ID'}, run_dir='NEW_PACKAGE',",
+            ", ".join(arguments) + ")",
+            "校正済み判断に別校正を混ぜたり、読む資料だけから校正2fileを再構成したりしません。"])
+    else:
+        lines.extend(["", "保存した対象をpackageとして渡す操作（native実行記録は読取のみ。このREADMEのあるdirectoryを作業場所にする）:",
+            "SUBJECT_IDをtables/subjects.csvの対象IDへ置き換え、subjectsに受取名と対象を明示します。",
+            "from ml_platform_symbolic import export_result",
+            "export_result('.', subjects={'chosen': 'SUBJECT_ID'}, run_dir='../received-result')",
+            "元入力はこの読解directory全体です。metadata/と全保存表を保ち、HTMLだけを入力にしません。",
+            "新packageのREADME.txtに、実際に同梱したファイル・必要な依存と対象別の手順が出ます。native実行記録は読取手順のみで、利用可能な式には入力例と実行操作が付きます。",
+            "未値式や予測枝のない関係を点予測器に変換せず、同梱を採用とも扱いません。"])
+    return lines
+
+
+def _primary_table_lines(table, row_indices, shown_conditions):
+    """Read the same primary rows and required conditions as the HTML answer."""
+    labels = {column["key"]: column["label"] for column in table["columns"]}
+    keys = table["primary_columns"] or list(labels)
+    rows = [table["rows"][index] for index in row_indices]
+    lines = [table["title"]]
+    if "condition_summary" not in keys:
+        for value in dict.fromkeys(row["condition_summary"] for row in rows if row.get("condition_summary")):
+            if value not in shown_conditions:
+                lines.append("必要条件: " + value)
+                shown_conditions.add(value)
+    for row in rows:
+        lines.append("; ".join(labels.get(key, key) + ": " + json.dumps(row.get(key), ensure_ascii=False, allow_nan=False)
+                               for key in keys))
+    if table.get("scope"):
+        lines.append("対象範囲: " + table["scope"])
+    return lines
+
+
+def _write_output_data(view, *, output_dir, figures=True, include_html=True, readout_directory=None):
+    """Publish the single materialized answer projection and its complete evidence."""
+    from .data import digest, value_digest, write_json
+    from .equation_output import equation_rows
+    from .figure_output import build_plot_data, write_figures
+    from .report_data import pack_report_view
 
     directory = Path(output_dir)
-    if directory.exists():
-        raise ValueError("Output directory already exists; preserve earlier readout")
+    if directory.is_symlink() or directory.exists() and not directory.is_dir():
+        raise ValueError("Output stage must be an owned directory")
+    generated = ("tables", "metadata", "figures", "report.html", "README.txt", "equations.txt")
+    if any((directory / name).exists() or (directory / name).is_symlink() for name in generated):
+        raise ValueError("Output stage already contains presentation files; preserve earlier readout")
     view = normalize_report_data(view)
-    equations = equation_rows(view)
-    card_by_id = {card["id"]: card for card in view["candidates"]}
-    shown = set(view.get("display_ids", []))
-    candidate_numbers = {card["id"]: index for index, card in enumerate(view["candidates"], 1)}
-    plot_data = None
-    if figures:
-        from .figure_output import build_plot_data
-
-        plot_data = build_plot_data(view)
-    directory.mkdir(parents=True, exist_ok=False)
-    tables = directory / "tables"
-    details = directory / "metadata"
+    # The public writer owns an unpublished temporary directory. A portable
+    # writer may already have placed its selected scientific members here.
+    directory.mkdir(parents=True, exist_ok=True)
+    tables, metadata = directory / "tables", directory / "metadata"
     tables.mkdir()
-    details.mkdir()
-    write_json(details / "report.json", view, indent=None)
+    metadata.mkdir()
+    saved_report = pack_report_view(view)
+    write_json(metadata / "report.json", saved_report, indent=None, max_bytes=100_000_000)
+    report_reference = {"artifact": "metadata/report.json", "sha256": digest(metadata / "report.json")}
+    write_json(metadata / "analysis_evidence.json", view["attachments"], indent=None)
+    (metadata / "analysis_evidence.txt").write_text(json.dumps(view["attachments"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    equations = equation_rows(view, report_reference=report_reference)
+    write_json(metadata / "equations.json", equations, indent=None)
+    by_id = {subject["id"]: subject for subject in view["subjects"]}
+    numbers = {subject["id"]: i for i, subject in enumerate(view["subjects"], 1)}
+    _write_equation_tables(view, equations, numbers, by_id, tables)
+    _write_equation_details(view, equations, {s["id"]: s.get("template") for s in view["subjects"]}, directory)
+    catalog = [{"id": subject["id"], "label": subject["label"], "display_name": subject["display_name"], "state_role": subject["state_role"], "kind": subject["kind"],
+                "formula": subject.get("formula_display"), "method": subject.get("method"),
+                "eligible": subject.get("eligible"), "reason": subject.get("reason"),
+                "prediction_available": subject.get("prediction_available"), "conditions": subject.get("conditions"),
+                "subject": subject.get("subject"), "execution_view": subject.get("execution_view"),
+                "evidence_id": subject.get("evidence_id"),
+                "run_status": (subject.get("source") or {}).get("status"),
+                "run_wall_seconds": (subject.get("source") or {}).get("wall_seconds")} for subject in view["subjects"]]
+    _write_csv(tables / "subjects.csv", catalog, list(catalog[0]) if catalog else ["id", "label", "kind", "formula"])
+    table_inventory = []
+    exported_table_rows = {}
+    for section in [*view["sections"], *[{"id": request["id"], "tables": request.get("tables", [])} for request in view.get("requests", [])]]:
+        for table in section["tables"]:
+            rows = table["rows"]
+            if table["id"] == "execution_states":
+                subjects = {card["id"]: card for card in saved_report["subjects"]}
+                rows = []
+                for original in table["rows"]:
+                    row = dict(original)
+                    source_index = subjects[row["subject_id"]]["source_ref"]
+                    source = saved_report["sources"][source_index]
+                    for field in ("rejected_exports", "profile_evidence", "source_complexity_budget"):
+                        if field not in row:
+                            continue
+                        path = ["sources", source_index, field]
+                        owner = source.get(field)
+                        if field == "source_complexity_budget" and "source_complexity_budget_context" in source:
+                            context_index = source["source_complexity_budget_context"]
+                            path = ["hypotheses", "contexts", context_index, "origin", "summary", field]
+                            owner = saved_report["hypotheses"]["contexts"][context_index]["origin"]["summary"][field]
+                        if value_digest(owner) != value_digest(row[field]):
+                            raise ValueError("Execution evidence differs from its saved report owner")
+                        row[field] = {**report_reference, "reader": "read_json", "path": path,
+                                      "value_sha256": value_digest(row[field])}
+                    rows.append(row)
+            fields = list(dict.fromkeys([column["key"] for column in table["columns"]] +
+                                       [key for row in rows for key in row]))
+            _write_csv(tables / (table["id"] + ".csv"), rows, fields)
+            exported_table_rows[table["id"]] = rows
+            text = [table["title"], "条件: " + str(table.get("scope") or "保存した解析要求を参照"), ""]
+            for row in rows:
+                text.extend(key + ": " + json.dumps(row.get(key), ensure_ascii=False, allow_nan=False) for key in fields)
+                text.append("")
+            (metadata / (table["id"] + ".txt")).write_text("\n".join(text) + "\n", encoding="utf-8")
+            table_inventory.append({"id": table["id"], "section": section["id"], "title": table["title"],
+                                    "rows": len(table["rows"]), "columns": fields, "primary_columns": table.get("primary_columns", []),
+                                    "role": table["role"], "request_ids": section.get("request_ids", []),
+                                    "evidence_id": section.get("evidence_id")})
+    write_json(metadata / "tables.json", table_inventory)
+    plot_data = build_plot_data(view)
+    axes = {}
+    if include_html or figures and plot_data["figures"]:
+        from .figure_render import prepare_axes
+
+        axes = prepare_axes(plot_data["figures"], view)
+    figure_inventory = write_figures(plot_data, directory, table_rows=exported_table_rows,
+                                     display_ids=view.get("display_ids", []), images=figures, axes=axes,
+                                     subjects={subject["id"]: subject for subject in view["subjects"]})
     if include_html:
-        render_report_data(view, output=directory / "report.html")
-    write_json(details / "equations.json", equations)
-    parameters, quantities = _write_equation_tables(view, equations, candidate_numbers, card_by_id, tables)
-    candidates = []
-    constraints = []
-    for card in view["candidates"]:
-        metrics = card.get("selection") or {}
-        conditions = card.get("constraint_application") or {}
-        admission = (card.get("native_check") or {}).get("rational_domain_admission")
-        proof = admission.get("proof") if isinstance(admission, dict) else None
-        proof_status = proof.get("status") if isinstance(proof, dict) else None
-        proof_stage = admission.get("stage") if isinstance(proof, dict) else None
-        candidates.append({
-            **{key: card.get(key) for key in ("id", "method", "kind", "variant", "seed", "eligible", "reason",
-                                             "native_check", "source", "complexity", "syntax", "hypothesis")},
-            "candidate_number": candidate_numbers[card["id"]],
-            "run_status": (card.get("source") or {}).get("status"),
-            "run_wall_seconds": (card.get("source") or {}).get("wall_seconds"),
-            "response_enforcement": ((card.get("source") or {}).get("response_enforcement") or {}).get("effective", "not_recorded"),
-            "response_enforcement_requested": ((card.get("source") or {}).get("response_enforcement") or {}).get("requested"),
-            "response_enforcement_stage": ((card.get("source") or {}).get("response_enforcement") or {}).get("stage"),
-            "partition": "Selection", "unit": view.get("unit"), "rmse": metrics.get("rmse"),
-            "search_conditions_match": conditions.get("search_conditions_match"),
-            "search_requirements_ref": conditions.get("search_requirements_ref"),
-            "search_response_mode": conditions.get("search_response_mode"),
-            "evaluation_requirements_ref": conditions.get("requirements_ref"),
-            "mae": metrics.get("mae"), "r2": metrics.get("r2"),
-            "metric_reason": metrics.get("reason"), "metrics": metrics,
-            "selected": card["id"] == (view.get("decision") or {}).get("selected_id"),
-            "decision_status": (view.get("decision") or {}).get("status"),
-            "domain_proof_status": proof_status if isinstance(proof_status, str) else None,
-            "domain_proof_stage": proof_stage if isinstance(proof_status, str) and isinstance(proof_stage, str) else None,
-        })
-        for index, check in enumerate(card.get("checks", [])):
-            constraints.append(dict(candidate_id=card["id"], check_index=index, evidence=check,
-                                    **{key: check.get(key) for key in ("name", "status", "required", "method")}))
-    _write_csv(tables / "candidates.csv", candidates,
-               ["id", "method", "kind", "variant", "seed", "eligible", "reason", "native_check", "source",
-                "complexity", "syntax", "hypothesis", "partition", "unit", "rmse", "mae", "r2",
-                "metric_reason", "metrics", "selected", "decision_status", "candidate_number",
-                "search_conditions_match", "search_requirements_ref", "search_response_mode", "evaluation_requirements_ref",
-                "run_status", "run_wall_seconds", "response_enforcement", "response_enforcement_requested", "response_enforcement_stage", "domain_proof_status", "domain_proof_stage"])
-    _write_csv(tables / "constraints.csv", constraints, ["candidate_id", "check_index", "evidence", "name", "status", "required", "method"])
-    response_rows = [{"candidate_id": card["id"], "engine": card.get("method"), **check}
-                     for card in view["candidates"] for check in card.get("response_evaluation", [])]
-    _write_csv(tables / "response_checks.csv", response_rows,
-               ["candidate_id", "engine", "method", "point_origin", "name", "status", "reason", "data_role",
-                "independence", "coordinates", "point_units", "response_bounds", "feature", "direction", "working_direction", "path_unit", "order", "sign", "bounds_scope", "n_points", "n_valid", "n_violating",
-                "n_invalid", "violation_rate", "failure_rate", "rate_denominator", "max_violation",
-                "max_finite_violation", "response_unit", "overlap_with_prepared_points", "points",
-                "worst_point", "worst_response", "worst_prediction", "step", "tolerance"])
-    templates = {card["id"]: card.get("template") for card in view["candidates"]}
-    named_rows = [{"candidate_id": card["id"], "method": card.get("method"), **row}
-                  for card in view["candidates"] for row in template_rows(card.get("template"))]
-    if named_rows:
-        _write_csv(tables / "template_parts.csv", named_rows,
-                   ["candidate_id", "method", "section", "name", "formula", "declared_formula", "arguments",
-                    "unit", "value", "parameters", "knowledge", "description", "coordinates", "status", "reason"])
-
-    condition_rows, term_rows, interval_rows = [], [], []
-    for card in view["candidates"]:
-        for analysis in card.get("interpretations", []):
-            identity = dict(candidate_id=card["id"], method=card.get("method"),
-                            analysis_sha256=analysis.get("analysis_sha256"))
-            for condition in analysis.get("conditions", []):
-                fields = {key: value for key, value in condition.items() if key != "sample"}
-                fields.setdefault("condition_text", condition_text(condition))
-                if condition.get("source_formula"):
-                    fields.setdefault("source_condition_text", condition_text(condition, source=True))
-                if condition["sample"]:
-                    condition_rows.extend(
-                        {**identity, **fields, "partition": partition, **sample}
-                        for partition, sample in condition["sample"].items()
-                    )
-                else:
-                    condition_rows.append({**identity, **fields})
-            term_rows.extend({**identity, **term} for term in analysis.get("terms", []))
-            interval_rows.extend(
-                {**item, **identity, "proof_method": item.get("method")}
-                for item in analysis.get("rational_interval", [])
-            )
-    if condition_rows:
-        _write_csv(tables / "interpretation_conditions.csv", condition_rows,
-                   ["candidate_id", "method", "analysis_sha256", "equation_index", "operator_path", "path", "operator", "relation", "lower",
-                    "upper", "formula", "coordinates", "condition_text", "source_formula", "source_condition_text",
-                    "source_coordinates", "source_unavailable_reason", "unit", "dependency", "inputs", "parameters", "free_parameters",
-                    "partition", "n_rows", "n_operand_finite", "n_guard_pass", "n_prediction_valid", "n_nonfinite_operand",
-                    "n_violating", "minimum", "maximum", "nearest_boundary", "nonfinite_operand_sample_id",
-                    "guard_violation_sample_id", "unavailable_reason"])
-    if term_rows:
-        _write_csv(tables / "interpretation_terms.csv", term_rows,
-                   ["candidate_id", "method", "analysis_sha256", "name", "formula", "formula_coordinates", "reference_value",
-                    "min", "max", "n_valid", "n_rows", "unit", "meaning"])
-    if interval_rows:
-        _write_csv(tables / "rational_intervals.csv", interval_rows,
-                   ["candidate_id", "method", "proof_method", "analysis_sha256", "equation_index", "stage", "request",
-                    "coordinates", "fixed_input_units", "output_unit", "status", "reason", "scope", "witness",
-                    "checked_divisors", "monotonicity", "working_equation_sha256", "source_slice_equation_sha256",
-                    "budgets", "arithmetic_operations", "detail"])
-
-    pairs = view.get("pairs", [])
-    _write_csv(tables / "pair_comparisons.csv", pairs,
-               list(dict.fromkeys(["left", "right", *[key for pair in pairs for key in pair]])))
-    if alternatives := view.get("simpler_alternatives"):
-        _write_csv(tables / "simpler_alternatives.csv", alternatives,
-                   ["representative_id", "alternative_id", "representative_n_nodes", "alternative_n_nodes",
-                    "nodes_saved", "representative_rmse", "alternative_rmse", "rmse_increase", "unit",
-                    "alternative_formula"])
-    geometry_parts = [part for part in (
-        view.get("selection_input_distance"), (view.get("audit") or {}).get("input_distance"),
-    ) if part is not None]
-    geometry_fields = ["input_distance", "input_distance_status", "outside_train_marginal_range",
-                       "changed_train_constant_input"]
-    if geometry_parts:
-        _write_csv(
-            tables / "input_distances.csv",
-            ({"partition": part["partition"], **row} for part in geometry_parts for row in part["rows"]),
-            ["partition", "sample_id", "group", *geometry_fields],
-        )
-    pair_fields = ["left", "right", "sample_id", "group", "inputs", "observed", "left_prediction",
-                   "right_prediction", "left_valid", "right_valid", "unit", "left_minus_right",
-                   "joint_prediction_valid", "working_difference_valid", "difference_valid", "difference_reason",
-                   "squared_error_difference", "working_squared_error_difference_valid", "squared_error_difference_valid",
-                   "squared_error_difference_reason", "paired_mse_difference_unit"]
-    if selection_pairs := view.get("selection_pair_evidence"):
-        forecasts = {cid: card["prediction_scatter"] for cid, card in card_by_id.items() if "prediction_scatter" in card}
-        distance = view.get("selection_input_distance")
-        _write_csv(tables / "selection_pair_rows.csv", _pair_rows(selection_pairs, forecasts, view.get("unit"), distance),
-                   [*pair_fields, *(geometry_fields if distance is not None else [])])
-    if slice_rows := view.get("slice_pair_rows"):
-        _write_csv(tables / "slice_pair_rows.csv", slice_rows,
-                   ["left", "right", "slice", "point_index", "feature", "inputs", "input_coordinates", "input_units",
-                    "input_valid", "unit", "left_prediction", "right_prediction", "left_valid", "right_valid",
-                    "joint_prediction_valid", "left_minus_right", "working_difference_valid", "difference_valid"])
-    for key, label_fields in (("groups", ["group"]), ("segments", ["kind", "label"])):
-        subsets = f"selection_{key}"
-        if any(pair.get(subsets) for pair in pairs):
-            _write_csv(tables / f"selection_pair_{key}.csv",
-                       ({"left": pair["left"], "right": pair["right"], "unit": view.get("unit"), **subset}
-                        for pair in pairs for subset in pair.get(subsets, [])),
-                       ["left", "right", *label_fields, "n_rows", "n_prediction_valid", "n_difference_valid",
-                        "prediction_rms_difference", "unit", "n_left_valid", "n_right_valid", "reason",
-                        "paired_mse_difference", "paired_mse_difference_unit", "paired_mse_difference_reason"])
-    if any(card.get("selection_groups") for card in view["candidates"]):
-        _write_csv(tables / "selection_groups.csv",
-                   ({"candidate_id": card["id"], "group": group, "unit": view.get("unit"), **metrics}
-                    for card in view["candidates"] for group, metrics in card.get("selection_groups", {}).items()),
-                   ["candidate_id", "group", "n_rows", "rmse", "mae", "r2", "reason", "unit"])
-    audit = view.get("audit") or {}
-    audit_rows = []
-    partition = audit.get("partition") or ("External" if audit.get("external_observations") else "Final")
-    for candidate_id, candidate in audit.get("rows", {}).items():
-        identity = {"candidate_id": candidate_id, "partition": partition, "history": audit.get("history"),
-                    "role": audit.get("role"), "unit": view.get("unit")}
-        for scope, subsets in (
-            ("all", {"all": candidate["target_metrics"]} if candidate.get("target_metrics") is not None else {}),
-            *((key, candidate.get(key, {})) for key in ("strata", "train_range", "regions")),
-        ):
-            for label, metrics in subsets.items():
-                support = (candidate.get("prediction_support") if scope == "all"
-                           else candidate.get(f"{scope}_prediction_support", {}).get(label)) or {}
-                audit_rows.append({
-                    **identity, "scope": scope, "subset": label,
-                    **({"coverage": candidate.get("coverage")} if scope == "all" else {}), **metrics,
-                    "prediction_support": support.get("established"), "support_reason": support.get("reason"),
-                })
-    if audit_rows:
-        _write_csv(tables / "audit_metrics.csv", audit_rows,
-                   ["candidate_id", "partition", "history", "role", "scope", "subset", "unit", "n_rows", "n_valid",
-                    "coverage", "rmse", "mae", "r2", "reason", "prediction_support", "support_reason"])
-    audit_identity = {"partition": partition, "history": audit.get("history"), "role": audit.get("role"), "unit": view.get("unit")}
-    if audit_pairs := audit.get("pairs"):
-        pair_metrics = (
-            {**audit_identity, "left": pair["left"], "right": pair["right"], "scope": scope, "subset": label, **values}
-            for pair in audit_pairs for scope, label, values in [
-                ("all", "all", pair),
-                *(("group", subset["group"], subset) for subset in pair.get("groups", [])),
-                *((subset["kind"], subset["label"], subset) for subset in pair.get("segments", [])),
-            ]
-        )
-        _write_csv(tables / "audit_pair_metrics.csv", pair_metrics,
-                   ["left", "right", "partition", "history", "role", "scope", "subset", "unit", "n_rows",
-                    "n_left_valid", "n_right_valid", "n_prediction_valid", "n_difference_valid", "n_squared_error_difference_valid",
-                    "coverage_left", "coverage_right", "common_coverage", "difference_coverage",
-                    "prediction_rms_difference", "maximum_prediction_difference", "maximum_difference_sample_id", "maximum_difference_group",
-                    "reason", "difference_reason",
-                    "paired_mse_difference", "paired_mse_difference_unit", "paired_mse_difference_reason", "squared_error_difference_reason"])
-    if audit_pairs_on_rows := audit.get("pair_evidence"):
-        forecasts = {cid: row["prediction_scatter"] for cid, row in audit["rows"].items() if "prediction_scatter" in row}
-        distance = audit.get("input_distance")
-        _write_csv(tables / "audit_pair_rows.csv", ({**audit_identity, **row} for row in
-                   _pair_rows(audit_pairs_on_rows, forecasts, view.get("unit"), distance)),
-                   ["partition", "history", "role", "stratum", "regions", "train_range", *pair_fields,
-                    *(geometry_fields if distance is not None else [])])
-    response_cards = [card for card in view["candidates"] if card.get("response_validation")]
-    if response_cards:
-        _write_csv(tables / "paired_response.csv", (
-            {"candidate_id": card["id"], "level_rmse": (card.get("selection") or {}).get("rmse"),
-             "change_rmse": (card["response_validation"].get("metrics") or {}).get("rmse"),
-             "reason": (card["response_validation"].get("metrics") or {}).get("reason"),
-             **card["response_validation"]} for card in response_cards),
-            ["candidate_id", "level_rmse", "change_rmse", "max_rmse", "unit", "n_valid_pairs", "n_pairs",
-             "pairs", "observed_difference", "predicted_difference", "valid", "scope", "reason"])
-    _write_equation_details(view, equations, templates, details)
-    if plot_data is not None:
-        from .figure_output import _render_figures
-
-        # This directory is unpublished, so each finished figure can be written directly.
-        _render_figures(plot_data, directory / "figures", table_dir=tables, metadata_dir=details,
-                        per_method=True, staged=True)
-    concise = [str(view["question"]), "", view.get("display_rule", "Stored display subjects"), ""]
-    columns = view.get("columns", [])
-    if (view.get("geometry") or {}).get("map") or any(
-        column.get("scale", 1.0) != 1.0 or column.get("offset", 0.0) != 0.0 for column in columns
-    ) or view.get("unit") != view.get("working_unit"):
-        mappings = view.get("mappings", [])
-        if mappings:
-            concise.extend(["Frozen coordinate transformations", *mappings, ""])
-    if not shown:
-        concise.extend(["No eligible display equation for this comparison. See README.txt and tables/candidates.csv.", ""])
-    for row in equations:
-        if row["candidate_id"] not in shown:
-            continue
-        card = card_by_id[row["candidate_id"]]
-        concise.extend([f"{row['method']} | {row['candidate_id']} | {row['component']}",
-                        row.get("public_display_text") or row.get("public_text") or row.get("display_text") or row.get("text") or "Equation unavailable"])
-        if row["member_index"] is not None:
-            concise.append(f"Member {row['member_index']}; weight = {row['weight']!r}")
-        if "active_inputs" in row:
-            concise.append("Inputs used: " + (", ".join(row["active_inputs"]) or "constant expression"))
-        for normalization in row.get("fixed_normalizations", []):
-            center_role = f" ({normalization['center_role']})" if normalization["center_role"] else ""
-            concise.append(
-                f"Fixed Train input transform {normalization['formula']} "
-                f"(center {normalization['center']!r} [{normalization['center_unit'] or 'unknown'}]{center_role}; "
-                f"scale {normalization['scale']!r} [{normalization['scale_unit'] or 'unknown'}] as an increment)"
-            )
-        if row.get("domain_conditions"):
-            concise.append("Applicability: " + ". ".join(row["domain_conditions"]) + ".")
-        for analysis in card.get("interpretations", []):
-            for proof in analysis.get("rational_interval", []):
-                if row["component"] == "implicit_residual" or (
-                    row["member_index"] is not None and row["member_index"] != proof["equation_index"]
-                ):
-                    continue
-                request = proof["request"]
-                monotonic = proof.get("monotonicity") or {}
-                concise.append(
-                    f"  Declared rational interval {request['column']} {request['interval']} "
-                    f"[{request['unit'] or 'unit unverified'}]; divisor check {proof['status']} ({proof['reason']})"
-                )
-                if request.get("at"):
-                    concise.append(f"    Fixed public inputs {request['at']}")
-                if monotonic:
-                    concise.append(
-                        f"    Monotonicity {monotonic['direction']} {monotonic['status']} ({monotonic['reason']})"
-                    )
-            for condition in analysis.get("conditions", []):
-                index = condition["equation_index"]
-                if row["component"] == "implicit_residual" or (
-                    row["member_index"] is not None and row["member_index"] != index
-                ):
-                    continue
-                sample = condition["sample"].get("selection")
-                if sample is None:
-                    concise.append(
-                        f"  {condition['operator']} operand {condition['path']} unavailable. {condition['unavailable_reason']}"
-                    )
-                    continue
-                boundary = sample["nearest_boundary"]
-                evidence = f", nearest boundary distance {boundary['distance']:.6g} at {boundary['sample_id']}" if boundary else ""
-                concise.append(
-                    f"  {condition['operator']} operand {condition['path']} {condition.get('source_condition_text') or condition.get('condition_text') or condition_text(condition)} "
-                    f"[{condition['unit'] or 'unit unverified'}], {condition['dependency']}; "
-                    f"Selection {sample['n_guard_pass']}/{sample['n_rows']} pass, "
-                    f"finite range {sample['minimum']} to {sample['maximum']}{evidence}"
-                )
-        bounds = [f"{v['column']} {v['domain']} [{v.get('unit') or 'unknown'}]"
-                  for v in (card.get("applicable_schema") or {}).get("variables", []) if v.get("domain") is not None]
-        if bounds:
-            concise.append("Declared working input bounds: " + ", ".join(bounds))
-        if row["parameters"]:
-            roles = sorted({str(p.get("role", "unknown")) for p in row["parameters"]})
-            concise.append("Coefficients: " + ", ".join(f"{sum(str(p.get('role', 'unknown')) == role for p in row['parameters'])} {role}" for role in roles))
-        dimensions = row.get("coefficient_unit_inference") or {}
-        if dimensions.get("unknown_parameters"):
-            concise.append("Coefficient dimensions remain unknown: " + ", ".join(dimensions["unknown_parameters"]))
-        for relation in dimensions.get("unit_relations", []):
-            concise.append(f"Coefficient-product dimension: powers={relation['powers']}; unit={relation['unit']}. "
-                           "This does not identify individual coefficient units or physical parameters.")
-        concise.extend(template_lines(templates.get(row["candidate_id"])))
-        if row.get("reason"):
-            concise.append("Status: " + str(row["reason"]))
-        concise.append("")
-    concise.append("Coefficient values use the saved working coordinates. Details: metadata/equations.txt")
-    if quantities:
-        concise.extend(["", "Saved question results; numerical completion and scientific support are separate."])
-        for quantity in quantities:
-            if quantity.get("kind") != "conditional_interval":
-                concise.extend([
-                    f"{quantity['candidate_id']} / {quantity.get('quantity', quantity.get('kind'))}: "
-                    f"{quantity.get('status', 'not_recorded')} [{quantity.get('unit') or 'unknown'}]",
-                    "  Saved result: " + json.dumps(quantity["details"], ensure_ascii=False),
-                ])
-                continue
-            concise.extend([
-                f"{quantity['candidate_id']} / {quantity.get('quantity')}: {quantity.get('status', 'not_recorded')}; "
-                f"endpoints={quantity.get('endpoints')} [{quantity.get('unit') or 'unknown'}]; "
-                f"confidence={quantity.get('confidence_level')}; estimand={quantity.get('estimand')}",
-                "  Actual scope: " + json.dumps(quantity.get("scope", "not_recorded"), ensure_ascii=False)
-                + "; inference policy: " + str(quantity.get("inference_policy_version", "not_recorded")),
-                "  Request: " + json.dumps(quantity.get("request", "not_recorded"), ensure_ascii=False),
-                f"  Assumptions: {quantity.get('assumptions', 'not_recorded')}; "
-                f"fit={quantity.get('fit_artifact', 'not_recorded')}; sha256={quantity.get('fit_sha256', 'not_recorded')}",
-            ])
-            if "numerical_endpoints" in quantity:
-                concise.append(f"  Feasible numerical endpoints: {quantity['numerical_endpoints']}; "
-                               f"outer error bounds: {quantity.get('endpoint_error_bounds', 'not_recorded')}")
-    (directory / "equations.txt").write_text("\n".join(concise) + "\n", encoding="utf-8")
-    _write_readme(view, tables, parameters, figures, include_html)
-    files = {path.relative_to(directory).as_posix(): digest(path) for path in sorted(directory.rglob("*"))
-             if path.is_file()}
-    write_json(details / "output_index.json", dict(
-        layout_version=3,
-        scope="Presentation files from one saved readout; not a new evaluation, selection or predictor bundle.",
-        study_sha256=view.get("study_sha256"), comparison_sha256=view.get("comparison_sha256"),
-        decision_sha256=view.get("decision_sha256"), files=files,
-        unavailable=(plot_data or {}).get("unavailable", []),
-        coefficient_scope="Values, bounds and units are the original working-coordinate coefficients.",
-        latex_scope="Native results without an explicit formula retain their saved output and reason.",
-        csv_scope="Potential spreadsheet-formula text is apostrophe-prefixed; exact original strings remain in JSON.",
-        formula_size_scope="Display expands bounded local definitions/polynomial blocks; large formulas may need manual layout in TeX.",
-    ))
+        render_report_data(view, output=directory / "report.html", plots=plot_data, figure_inventory=figure_inventory,
+                           axes=axes)
+    lines = [view["question"], "", "report.html: 今回の問い、対象式・数量、条件、答え、根拠。" if include_html else
+             "HTML: この出力では省略。主回答と完全値はtables/、式と条件はequations.txtを参照。",
+             "tables/: HTMLと同じ主表および全保存列。metadata/: 完全な根拠・数式・条件。",
+             "表示は探索・予測・fit・採点・採用を実行しません。式の同梱・表示と運用採用は別です。", "", "対象式:"]
+    if figure_inventory:
+        lines[3:3] = ["手法内と式間比較の図・元データはmetadata/output_index.jsonのfiguresを参照。",
+                      "別の式の画像発行はoutputs --showにその式のIDを指定して再出力します。" if figures else
+                      "独立PNG/SVGは省略されています。図の元CSVと条件TXTを参照。"]
+    lines.extend(s["display_name"] + " | " + s["state_role"] + " | " + s["id"] + " | " + str(s.get("formula_display") or s["kind"]) for s in view["subjects"])
+    lines.extend(["", "問いと保存された答え:"])
+    all_tables = {table["id"]: table for section in [*view["sections"], *view.get("requests", [])]
+                  for table in section.get("tables", [])}
+    for identifier in view["reading_order"]:
+        section = next(section for section in view["sections"] if section["id"] == identifier)
+        for item in section["answer_items"]:
+            lines.extend(["", item["title"]])
+            shown_conditions = set()
+            for reference in item["answer_refs"]:
+                table = all_tables[reference["table_id"]]
+                lines.extend(_primary_table_lines(table, reference["row_indices"], shown_conditions))
+            for identifier in item["condition_table_ids"]:
+                table = all_tables[identifier]
+                lines.append("関連する元の条件: " + table["title"] + " | tables/" + identifier
+                             + ".csv | metadata/" + identifier + ".txt")
+    lines.extend(["", "保存と次の利用:"])
+    reuse = view.get("reuse") or {}
+    if not reuse:
+        lines.extend(_readout_reuse_lines(view, Path(readout_directory) if readout_directory is not None else directory))
+    elif (reuse.get("subjects") or reuse.get("interval_artifact")) and not any(
+            (directory / entry["file"]).is_file() for entry in reuse.get("subjects", {}).values()) and not all(
+            (directory / "interval" / name).is_file() for name in ("interval.json", "prediction.json")):
+        lines.append("このdirectoryは元packageの読解再出力です。下の操作には元の完全packageが必要です。")
+    runtime = reuse.get("runtime") or {}
+    if runtime:
+        package = runtime.get("package") or {}
+        lines.extend(["", "受取側の実行環境:",
+                      str(package.get("name")) + " " + str(package.get("version")),
+                      str(runtime.get("installation") or ""), str(runtime.get("rendering") or ""),
+                      "拡張の扱い: " + str(runtime.get("extensions") or "")])
+    if reuse.get("operations"):
+        lines.extend(["", "操作ごとに必要なもの:"])
+        lines.extend(str(name) + ": " + str(requirement) for name, requirement in reuse["operations"].items())
+    if reuse.get("quantity_actions"):
+        lines.extend(["", "回答した数量と同じ式状態を使う操作:"])
+        for action in reuse["quantity_actions"]:
+            lines.extend(["数量: " + str(action["quantity_id"]),
+                          "対象状態: " + str(action["target_subject_id"]),
+                          "回答参照: " + json.dumps(action["answer_ref"], ensure_ascii=False),
+                          "実行物: " + str(action["status"]) + " / " + str(action.get("included_alias") or action.get("reason") or ""),
+                          str(action.get("scope") or "")])
+            if action.get("include_action"):
+                lines.extend(["名前付き実行物を明示して持ち出す操作:", action["include_action"]])
+            if action.get("next_action"):
+                lines.extend(["同じ状態で数量の点値を解析する操作:", action["next_action"]])
+    interval_artifact = reuse.get("interval_artifact")
+    if interval_artifact:
+        available = all((directory / "interval" / name).is_file() for name in ("interval.json", "prediction.json"))
+        lines.extend(["", ("同梱した予測区間: " if available else "元の完全packageで使う予測区間: ") + interval_artifact["file"],
+                      "元の校正条件: " + json.dumps(interval_artifact.get("conditions"), ensure_ascii=False),
+                      "区間の実行依存: " + json.dumps(interval_artifact.get("runtime"), ensure_ascii=False)])
+        if interval_artifact.get("operation"):
+            lines.extend(_operation_lines(interval_artifact["operation"], by_id[interval_artifact["subject_id"]]))
+    for alias, entry in (view.get("reuse") or {}).get("subjects", {}).items():
+        subject = by_id[entry["source_id"]]
+        available = (directory / entry["file"]).is_file()
+        lines.extend(["", "持出し名: " + alias + " → " + subject["display_name"] + " | " + subject["state_role"],
+                      ("包内ファイル: " if available else "元の完全package内のファイル: ") + entry["file"]])
+        extensions = (entry.get("runtime") or {}).get("extensions", [])
+        lines.append("この対象に必要なdomain拡張: " + (", ".join(item["module"] + "@" + item["version"] for item in extensions) or "なし"))
+        if not available:
+            lines.append("この閲覧directoryへ実行物を複製していません。元の完全packageを別に保持してください。")
+        for operation in entry.get("operations", []):
+            lines.extend(_operation_lines(operation, subject))
+    lines.extend(["", "全保存表:"] + [t["id"] + " | " + t["role"] + " | " + t["title"] + " | " + str(t["rows"]) + "行" for t in table_inventory])
+    (directory / "README.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    files = {path.relative_to(directory).as_posix(): digest(path) for path in sorted(directory.rglob("*")) if path.is_file()}
+    write_json(metadata / "output_index.json", {"layout_version": OUTPUT_LAYOUT,
+        "scope": "One saved answer projection; rendering executes no scientific analysis.",
+        "study_sha256": view.get("study_sha256"), "comparison_sha256": view.get("comparison_sha256"),
+        "files": files, "figures": figure_inventory, "unavailable": plot_data["unavailable"], "tables": table_inventory,
+        "csv_scope": "Spreadsheet formula-like strings are apostrophe-prefixed; JSON preserves exact values."})
     return directory
 
 
-def export_outputs(comparison_dir, *, output_dir, figures=True, include_html=False, representatives_only=False, **view_options):
+
+def export_outputs(comparison_dir, *, output_dir, figures=True, include_html=True, **view_options):
     """Comparison or verified detached result to text/LaTeX/tables/plot files."""
     return export_output_data(load_report_view(comparison_dir, **view_options), output_dir=output_dir,
-                              figures=figures, include_html=include_html, representatives_only=representatives_only)
+                              figures=figures, include_html=include_html)

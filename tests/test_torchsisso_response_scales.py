@@ -1,13 +1,13 @@
 """Physical scale changes must not change the same constrained linear fit."""
-
 import json
+from copy import deepcopy
 
 import numpy as np
 import pandas as pd
 import pytest
 from ml_platform_symbolic.engines.base import DiscoveryContext, DiscoveryRequest
 from ml_platform_symbolic.expressions import evaluate
-from ml_platform_symbolic.model import load_model, save_model
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 
 pytestmark = pytest.mark.native
 
@@ -52,13 +52,8 @@ def test_ordinary_adapter_analytic_constrained_solution_and_replay(tmp_path, sca
     assert model["optimizer_converged"]
     assert model["solution_origin"] in {"optimized", "inward_optimized"}
     assert model["solver"]["coefficient_coordinates"]["scale"] > 0
-    bundle = save_model(
-        tmp_path / "model.zip",
-        equation,
-        {"variables": variables, "target": target, "feature_ranges": [[-1.0, 1.0]]},
-        {},
-    )
-    replay = load_model(bundle).predict(pd.DataFrame({"x": x[:, 0]}))
+    bundle = save_prediction(tmp_path / "model.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, {"variables": variables, "target": target, "feature_ranges": [[-1.0, 1.0]]}, {}))
+    replay = load_prediction(bundle).predict(pd.DataFrame({"x": x[:, 0]}))
     np.testing.assert_array_equal(replay, prediction)
 
 
@@ -192,7 +187,6 @@ def test_derivative_bound_uses_same_scale_as_value_fit(scale):
 
 @pytest.mark.parametrize("scale", [1e-19, 1e9])
 def test_shared_fixed_affine_hard_response_native_and_reload(tmp_path, scale):
-    from copy import deepcopy
 
     from ml_platform_symbolic.engines.torchsisso import discover
     from ml_platform_symbolic.equation_templates import validate_template
@@ -242,10 +236,5 @@ def test_shared_fixed_affine_hard_response_native_and_reload(tmp_path, scale):
     response = json.loads((tmp_path / "torchsisso_response.json").read_text())
     assert response["models"][0]["optimizer_converged"]
     assert result.candidates[0].native_check["finite_point_feasible"]
-    bundle = save_model(
-        tmp_path / "model.zip",
-        equation,
-        {"variables": variables, "target": target, "feature_ranges": [[-1.0, 1.0]]},
-        {},
-    )
-    np.testing.assert_array_equal(load_model(bundle).predict(pd.DataFrame({"x": x[:, 0]})), prediction)
+    bundle = save_prediction(tmp_path / "model.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, {"variables": variables, "target": target, "feature_ranges": [[-1.0, 1.0]]}, {}))
+    np.testing.assert_array_equal(load_prediction(bundle).predict(pd.DataFrame({"x": x[:, 0]})), prediction)

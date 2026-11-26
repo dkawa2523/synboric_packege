@@ -263,9 +263,10 @@ def check(
                 raise _Unknown("invalid_parameter_schema")
             arithmetic.scalar(parameter.get("value"))
         stats = inspect_equation(equation, variables)
-        if stats["n_nodes"] > max_nodes:
+        if stats["n_nodes"] + stats.get("n_guard_nodes", 0) > max_nodes:
             raise _Unknown("expanded_AST_node_budget")
-        tree = expanded_equation(equation)["ast"]
+        expanded = expanded_equation(equation)
+        tree = expanded["ast"]
         one = (Fraction(1),)
 
         def divisor(polynomial, path, operation):
@@ -312,6 +313,32 @@ def check(
             return arithmetic.power(p, abs(exponent)), arithmetic.power(q, abs(exponent))
 
         p, q = visit(tree, [])
+        for index, guard in enumerate(expanded.get("guards", [])):
+            if guard["relation"] == "quantity":
+                # A retained unit-expression is not an execution/domain predicate.
+                continue
+            gp, gq = visit(guard["expression"], ["guard", index])
+            relation = guard["relation"]
+            if relation == "nonzero":
+                shifted = arithmetic.sum(gp, tuple(arithmetic.multiply(arithmetic.scalar(guard.get("lower", 0)), x)
+                                                     for x in gq), -1)
+                divisor(shifted, ["guard", index], "additional_nonzero_guard")
+            elif relation in {"closed", "open"}:
+                for side in ("lower", "upper"):
+                    bound = guard.get(side)
+                    if bound is None:
+                        continue
+                    bq = tuple(arithmetic.multiply(arithmetic.scalar(bound), x) for x in gq)
+                    difference = arithmetic.sum(gp, bq, -1) if side == "lower" else arithmetic.sum(bq, gp, -1)
+                    signed = arithmetic.product(difference, gq)
+                    if relation == "open":
+                        divisor(signed, ["guard", index, side], "additional_open_guard")
+                    witness = arithmetic.nonnegative(signed, low, high)
+                    if witness is not None:
+                        raise _Unsafe({"path": ["guard", index, side], "relation": relation, "witness": witness})
+            elif relation != "finite":
+                raise _Outside("unsupported_additional_guard")
+        result["additional_guards_checked"] = len(expanded.get("guards", []))
         result.update(status="safe", reason="every_intermediate_divisor_proved_nonzero")
         if monotonicity is not None:
             certificate = {"direction": monotonicity, "method": "exact derivative numerator interval enclosure"}
@@ -336,7 +363,9 @@ def check(
             except _Unknown as error:
                 certificate.update(status="unknown", reason=str(error))
     except _Unsafe as error:
-        result.update(status="unsafe", reason="proved_intermediate_divisor_zero", witness=error.evidence)
+        additional = error.evidence.get("path", [])[:1] == ["guard"]
+        result.update(status="unsafe", reason="proved_additional_guard_violation" if additional else "proved_intermediate_divisor_zero",
+                      witness=error.evidence)
     except _Outside as error:
         result.update(status="out_of_scope", reason=str(error))
     except _Unknown as error:

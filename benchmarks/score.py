@@ -214,7 +214,7 @@ def main(study, output, *, evaluations=(), comparison=None, saved_audit=None, ex
         writer.writeheader()
         writer.writerows(summary["attempts"])
     export_outputs(comparison, output_dir=output / "output", audit_dir=audit_dir,
-                   supplemental_comparison=supplement, representatives_only=True)
+                   supplemental_comparison=supplement)
     print(f"Test results: {output}; {summary['role']}")
 
 

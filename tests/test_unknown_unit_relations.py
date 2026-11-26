@@ -1,12 +1,11 @@
 """Known unit contradictions survive unknown subtrees without guessing units."""
-from problem_fixtures import public_study_input
 from copy import deepcopy
 
 import numpy as np
 import pandas as pd
 import pytest
 from ml_platform_symbolic import create_study
-from ml_platform_symbolic.config import _resolve_config as resolve_config
+from ml_platform_symbolic.config import resolve_config as resolve_public_config
 from ml_platform_symbolic.constraints import check_constraints, dimensions, equation_unit
 from ml_platform_symbolic.data import prepare
 from ml_platform_symbolic.equation_evaluation.api import open_study_evidence
@@ -171,14 +170,11 @@ def test_new_optional_unit_study_rejects_every_inconsistent_parenthesization(tmp
     table, split = tmp_path / "table.csv", tmp_path / "split.csv"
     frame.to_csv(table, index=False)
     frame[["sample_id"]].assign(partition=["train"]*3+["selection"]*3+["final"]*3).to_csv(split, index=False)
-    config = resolve_config({"data": {"local_path": str(table), "feature_columns": ["length", "other", "unknown"],
-                                      "target_column": "response", "units": {"length": "m", "other": "s", "unknown": None, "response": "m"}},
-                             "split": {"file": str(split)}, "search": {"engines": ["linear"]},
-                             "constraints": {"max_nodes": 30, "require_units": False}})
+    config = resolve_public_config({'data': {'local_path': str(table), 'feature_columns': ['length', 'other', 'unknown'], 'target_column': 'response', 'units': {'length': 'm', 'other': 's', 'unknown': None, 'response': 'm'}}, 'split': {'file': str(split)}, 'search': {'engines': ['linear']}, 'requirements': {'max_nodes': 30, 'require_units': False}})
     refs = prepare(config, tmp_path / "prepare")
     sources = [{"manual": {"id": f"shape{i}", "expression": text}} for i, text in enumerate((
         "length+(other+unknown)", "(length+other)+unknown", "unknown+(length+other)"))]
-    study = create_study(public_study_input({"prepared_run": refs["run"], "sources": sources}), run_dir=tmp_path / "study")
+    study = create_study({"prepared_run": refs["run"], "sources": sources}, run_dir=tmp_path / "study")
     with open_study_evidence(study) as (_, _, rows, arrays):
         assert [row["requirements_eligible"] for row in rows] == [False, False, False]
         assert all(row["metrics"]["selection"]["rmse"] == 0 for row in rows)

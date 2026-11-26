@@ -15,7 +15,15 @@ from ..data import write_json
 from ..domains import region_points
 from ..expressions import inspect_equation, parse_expression
 from ..units import DIMENSION_NAMES, require_canonical, unit_dimensions
-from .base import DiscoveryResult, checked_candidate, native_input_indices, validate_options
+from .base import (
+    DiscoveryResult,
+    checked_candidate,
+    native_input_context,
+    native_input_indices,
+    native_output,
+    rejected_export,
+    validate_options,
+)
 
 NATIVE_NAMES = {
     "add": "+",
@@ -44,6 +52,7 @@ SUPPORTED_OPTIONS = {
 
 def capabilities():
     return {
+        "role": '記述子展開・screening・疎回帰。少数記述子の説明を探す。',
         "input_projection": True,
         "unit_search": {'defaults': {'dimensional': True}, 'choices': {'dimensional': [True]}, 'templates': True},
         "equation_template": True,
@@ -89,7 +98,7 @@ def _equation(names, coefficients, intercept, variables, target_unit=None):
             "unit": "1" if target_unit is not None else None,
         }
         root = {"op": "add", "args": [root, {"op": "mul", "args": [{"param": key}, descriptor["ast"]]}]}
-    equation = {"schema_version": 1, "ast": root, "parameters": parameters}
+    equation = {"schema_version": 3, "ast": root, "parameters": parameters}
     inspect_equation(equation, variables)
     return equation
 
@@ -330,7 +339,7 @@ def discover(request, context):
     if version("TorchSisso") != "0.1.8" or (
         not dimensional and getattr(Regressor, "symbolic_handoff_precision_version", None) != 1
     ):
-        raise ValueError("Requires TorchSisso 0.1.8 with scripts/patch_torchsisso_precision.py instrumentation")
+        raise ValueError("Requires instrumented TorchSisso 0.1.8; rebuild the classic profile")
     if (getattr(Regressor, "symbolic_handoff_budget_version", None) != 1
             or getattr(Regressor, "symbolic_handoff_batches_version", None) != 1):
         raise ValueError("Rebuild classic runtime with the pinned TorchSISSO source budget and batched solve extension")
@@ -426,10 +435,19 @@ def discover(request, context):
     # Dimensional selection stays in the native builder. Replay only retained
     # descriptors on new points so one invalid row cannot remove a descriptor.
     extra = region_points(request.X, request.variables, request.seed, request.domain, request.limits.get("probes", []))
-    candidates, rejected = [], []
+    write_json(context.work_dir / "torchsisso_native.json", {
+        "stage": "native_return_before_export", "models": models, "descriptor_names": names,
+        "input_context": native_input_context(request, native_variables, native_target),
+    })
+    candidates, rejected, native_outputs = [], [], []
     for index, model in enumerate(models):
+        equation = None
+        stage = "native_model_export"
+        native_model = deepcopy(model)
         try:
             columns = [int(i) for i in model["indices"]]
+            native_model["descriptors"] = [names[i] for i in columns]
+            stage = "equation_construction"
             equation = _equation(
                 [names[i] for i in columns],
                 model["coefficients"],
@@ -440,9 +458,10 @@ def discover(request, context):
             if template:
                 equation = template.export(equation)
             else:
-                equation["schema_version"] = 2
+                equation["schema_version"] = 3
                 equation["arithmetic"] = "numpy_ieee"
             selected_names = [names[i] for i in columns]
+            stage = "native_descriptor_replay"
             replayed = descriptor_values(selected_names, native_X, native_variables, device=context.device)
             design = template.design(replayed) if template else replayed
             if not torch.allclose(design, expanded[:, columns], rtol=1e-12, atol=1e-12):
@@ -470,11 +489,14 @@ def discover(request, context):
                     prediction = tuple(np.split(prediction, 2))
                 return template.restore(prediction, X) if template else prediction
 
+            stage = "source_coordinate_export"
             public_equation, public_variables = source_equation(equation, coordinate_context)
             if inspect_equation(public_equation, public_variables)["n_nodes"] > request.limits["max_nodes"]:
                 raise RuntimeError("TorchSISSO affine fit violated source-coordinate search budget")
+            stage = "common_candidate_validation"
             candidate = checked_candidate("torchsisso", index, deepcopy(equation), request, native_predict)
             if response is not None:
+                stage = "portable_response_postcheck"
                 from ..expressions import evaluate
                 from ..response_search import response_feasible
                 if not response_feasible(evaluate(equation, np.asarray(compiled["points"]), request.variables), compiled):
@@ -482,8 +504,20 @@ def discover(request, context):
                 candidate.native_check.update(finite_point_feasible=True, solver_converged=model["optimizer_converged"],
                     response_stage="constrained-SIS subset coefficient optimization", solver=model["solver"])
             candidates.append(candidate)
+            native_outputs.append(native_output("torchsisso", index, request, native_model, candidate=candidate,
+                semantics={"basis": "pinned native descriptor replay and affine full-precision weights"}))
         except (ValueError, TypeError) as exc:
-            rejected.append({"index": index, "reason": str(exc)})
+            output = native_output("torchsisso", index, request, native_model, error=exc, equation=equation,
+                stage=stage, semantics={"basis": "pinned native descriptor operator mapping and whole-template export"})
+            native_outputs.append(output)
+            rejected.append({"index": index, "reason": str(exc),
+                "stage": output["admission"]["stage"], "native_output_id": output["native_output_id"],
+                "native_model": native_model,
+                "inputs": [{key: variable.get(key) for key in ("id", "column", "unit", "coordinate_role")} for variable in native_variables],
+                "target": deepcopy(native_target), "coordinates": "native working inputs and target",
+                "dimensional": dimensional,
+                "coefficient_semantics": "Original native affine descriptor weights and intercept; no rounding, refit or portable equation implied",
+                "scope": "Rejected native export evidence only; cannot be used as a Prediction"})
     raw = write_json(
         context.work_dir / "torchsisso_native.json",
         {
@@ -550,7 +584,10 @@ def discover(request, context):
             "native_check_scope": "native selected descriptors on Train and declared-domain validation points; raw IEEE masks retained, common real validity separate",
             "validation_probe_count": len(extra),
             "validation_probe_scope": "declared input geometry; observed geometry reuses Train rows, not independent data",
-            "rejected_exports": rejected,
+            "rejected_exports": [rejected_export(output, index=i) for i, output in enumerate(native_outputs) if output["admission"]["status"] == "rejected"],
+            "native_outputs": native_outputs,
+            "native_output_context": native_input_context(request, native_variables, native_target),
+            "native_probe_tables": getattr(request, "_native_probe_tables", {}),
             "constraint_support": capabilities()["constraints"],
         },
         {"native_models": str(raw), **({"response_search": str(context.work_dir / "torchsisso_response.json")} if response is not None else {})},

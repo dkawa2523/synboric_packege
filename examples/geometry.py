@@ -9,9 +9,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from ml_platform_symbolic import export_outputs
-from ml_platform_symbolic.config import resolve_config
-from ml_platform_symbolic.data import prepare, write_json
+from ml_platform_symbolic import export_outputs, prepare_problem
+from ml_platform_symbolic.data import write_json
 from ml_platform_symbolic.engines.runner import run_discovery
 from ml_platform_symbolic.equation_comparison import compare_equations
 from ml_platform_symbolic.equation_evaluation import create_study
@@ -73,7 +72,7 @@ def run_example(directory):
         },
         "input_map": mapping,
     }
-    refs = prepare(resolve_config(config), directory / "prepared")
+    refs = prepare_problem(config, run_dir=directory / "prepared")
     search = run_discovery(refs, "linear", 0, directory / "discover")
     study = create_study(
         {
@@ -88,7 +87,7 @@ def run_example(directory):
     _, _, rows, _ = load_study(study)
     eligible = [r for r in rows if r["eligible"]]
     selected = min(eligible, key=lambda row: row["metrics"]["selection"]["rmse"])["id"]
-    comparison = compare_equations(study, run_dir=directory / "comparison")
+    comparison = compare_equations(study, run_dir=directory / "comparison", by_method=True)
     decision = choose_hypothesis(
         comparison,
         run_dir=directory / "decision",

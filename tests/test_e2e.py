@@ -1,5 +1,4 @@
 """E2E boundary/export checks; only the explicit native test loads official weights."""
-
 from pathlib import Path
 
 import numpy as np
@@ -9,7 +8,7 @@ from ml_platform_symbolic.engines.base import DiscoveryContext, DiscoveryRequest
 from ml_platform_symbolic.engines.e2e import discover, export_candidate
 from ml_platform_symbolic.expressions import evaluate
 from ml_platform_symbolic.fitting import fit_coefficients
-from ml_platform_symbolic.model import load_model, save_model
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 
 
 def variables(width=1):
@@ -71,8 +70,8 @@ def test_full_precision_constants_fixed_integer_exponents_and_normalization_surv
     for name in ("x0_mean", "x0_scale"):
         assert fitted["parameters"][name] == equation["parameters"][name]
     schema = {"variables": v, "target": {"unit": "1"}, "feature_ranges": [[-2, 2]]}
-    path = save_model(tmp_path / "model.zip", equation, schema, {"engine": "e2e"})
-    np.testing.assert_array_equal(load_model(path).predict(pd.DataFrame({"x0": X[:, 0]})), evaluate(equation, X, v))
+    path = save_prediction(tmp_path / "model.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, schema, {"engine": "e2e"}))
+    np.testing.assert_array_equal(load_prediction(path).predict(pd.DataFrame({"x0": X[:, 0]})), evaluate(equation, X, v))
 
 
 @pytest.mark.parametrize("prefix", ["add,x_0", "x_0,1", "x_1", "pow,x_0,2.5", "nan", "CONSTANT_0", "pi"])
@@ -171,9 +170,9 @@ def test_real_e2e_native_export_and_shape_correct_refinement(tmp_path):
     assert min(errors) < np.std(truth) * 0.15
     best = result.candidates[int(np.argmin(errors))]
     schema = {"variables": v, "target": {"unit": "1"}, "feature_ranges": [[-3, 3], [-3, 3]]}
-    saved = save_model(tmp_path / "e2e.zip", best.equation, schema, {"native_check": best.native_check})
+    saved = save_prediction(tmp_path / "e2e.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": best.equation}, schema, {"native_check": best.native_check}))
     np.testing.assert_array_equal(
-        load_model(saved).predict(pd.DataFrame(Z, columns=["x0", "x1"])), evaluate(best.equation, Z, v)
+        load_prediction(saved).predict(pd.DataFrame(Z, columns=["x0", "x1"])), evaluate(best.equation, Z, v)
     )
 
 
@@ -355,7 +354,8 @@ def test_variable_mask_uses_original_ids_and_padding(allowed, forbidden):
     assert all(torch.isneginf(scores[:,tokens[t]]).all() for t in forbidden)
     assert torch.isfinite(scores[:,4:]).all()
     if allowed == ['x2']:
-        dead = torch.full((1,6), -float('inf'));dead[0,0] = 10
+        dead = torch.full((1,6), -float('inf'))
+        dead[0,0] = 10
         with pytest.raises(ValueError, match='no finite'):
             mask(None, dead)
 
@@ -386,8 +386,8 @@ def test_e2e_normalization_operator_conflict_rejects_before_native(mask, tmp_pat
 @pytest.mark.native
 def test_pinned_timedfun_keeps_finite_best_and_restores_after_exception():
     pytest.importorskip("symbolicregression")
-    from symbolicregression.model import utils_wrapper as module
     from ml_platform_symbolic.engines.e2e import refinement_best_tracking
+    from symbolicregression.model import utils_wrapper as module
     original = module.TimedFun
     with pytest.raises(RuntimeError, match="scope probe"):
         with refinement_best_tracking(module) as calls:
@@ -410,3 +410,28 @@ def test_pinned_timedfun_keeps_finite_best_and_restores_after_exception():
             assert len(calls) == 2
             raise RuntimeError("scope probe")
     assert module.TimedFun is original
+
+
+@pytest.mark.native
+def test_native_tree_capture_retains_node_list_output_axis_and_exact_literals():
+    from types import SimpleNamespace
+
+    from ml_platform_symbolic.engines.e2e import _native_tree_record
+    from symbolicregression.envs.generators import Node, NodeList
+
+    params = SimpleNamespace(use_abs=False)
+    literal = "1.234567891234567"
+    scalar = Node("add", params, [Node(literal, params), Node("x_0", params)])
+    grouped = NodeList([scalar])
+    captured = _native_tree_record(grouped)
+    assert captured["native_type"] == "NodeList" and captured["n_outputs"] == 1
+    assert captured["outputs"][0]["native_type"] == "Node"
+    assert captured["outputs"][0]["children"][0]["value"] == literal
+    assert _native_tree_record(scalar) == captured["outputs"][0]
+    multi = NodeList([scalar, Node("x_0", params)])
+    record = _native_tree_record(multi)
+    assert record["n_outputs"] == 2 and len(record["outputs"]) == 2
+    X = np.array([[0.], [2.]])
+    np.testing.assert_array_equal(multi.val(X), np.column_stack([float(literal) + X[:, 0], X[:, 0]]))
+    with pytest.raises(ValueError):
+        export_candidate(multi.prefix(), variables(), [0.], [1.])

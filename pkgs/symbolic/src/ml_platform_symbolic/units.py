@@ -20,7 +20,7 @@ DIMENSION_NAMES = ("length", "mass", "time", "temperature", "amount", "current",
 SI_BASE_UNITS = ("m", "kg", "s", "K", "mol", "A", "cd")
 ZERO = ()
 UNIT_RESOLVER = "astropy/7.2.3+quantity-kinds/v1"
-_POLICY = ContextVar("unit_policy", default={})
+_POLICY = ContextVar("unit_policy", default=None)
 EVIDENCE_COORDINATE_POLICY = "model_output_coordinates_and_quantity_roles/v3"
 
 
@@ -128,7 +128,7 @@ def unit_spec(label):
         return label
     if not isinstance(label, str) or len(label) > 128:
         return None
-    frozen = _POLICY.get()
+    frozen = _POLICY.get() or {}
     if label in frozen:
         record = frozen[label]
         return None if record is None else _from_record(record)
@@ -398,6 +398,34 @@ def convert_width(values, source, target):
     """Widths/sigma/error magnitudes use absolute scale; never an offset."""
     scale, _ = conversion(source, target)
     return apply_coordinate(values, abs(scale))
+
+
+def _output_increment(values, schema, output_unit, *, absolute):
+    target = schema.get("target", {})
+    wanted = output_unit if output_unit is not None else public_unit(schema, target)
+    record = frozen_coordinate(schema, target)
+    if record and wanted == record["source_unit"] and target.get("unit") == record["problem_unit"]:
+        scale = abs(record["scale"]) if absolute else record["scale"]
+        return apply_coordinate(values, scale, inverse=True)
+    with unit_policy(schema):
+        scale, _ = conversion(target.get("unit"), wanted, role="difference")
+    return apply_coordinate(values, abs(scale) if absolute else scale)
+
+
+def output_difference(values, schema, output_unit=None, *, squared=False):
+    """Map signed working-target contrasts, never affine origins or widths.
+
+    Squared-error contrasts use the scale twice without first squaring it: a
+    finite contrast can remain representable when the scale squared is not.
+    A reversed public coordinate reverses a signed difference, not a loss.
+    """
+    result = _output_increment(values, schema, output_unit, absolute=False)
+    return _output_increment(result, schema, output_unit, absolute=False) if squared else result
+
+
+def output_width(values, schema, output_unit=None):
+    """Map working-target error magnitudes with absolute scale and no origin."""
+    return _output_increment(values, schema, output_unit, absolute=True)
 
 
 def convert_derivative(values, input_source, input_target, output_source, output_target, *, order=1):

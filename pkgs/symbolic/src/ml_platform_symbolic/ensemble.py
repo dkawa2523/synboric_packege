@@ -6,9 +6,8 @@ from pathlib import Path
 import numpy as np
 
 from .constraints import artifact_size_coordinate, check_constraints
-from .data import model_matrix, model_output, read_json
-from .domains import validate_input_domain, within_bounds
-from .expressions import evaluate, inspect_equation
+from .data import model_output, read_json
+from .expressions import inspect_equation
 from .model import _frozen_units
 from .units import unit_policy
 
@@ -23,25 +22,47 @@ class FormulaEnsemble:
     def weights(self):
         return np.asarray([member["weight"] for member in self.members], dtype=float)
 
+    def _prediction(self):
+        from .hypotheses import Prediction
+
+        return Prediction.bind(
+            {"id": "formula_ensemble", "kind": "ensemble", "members": self.members,
+             "target": self.schema["target"]}, self.schema, self.metadata,
+        )
+
+    def _working_members(self, frame, units):
+        from .hypotheses import ensemble_member_values
+
+        prediction = self._prediction()
+        X = prediction.input_matrix(frame, units)
+        with unit_policy(prediction.schema):
+            values, valid = ensemble_member_values(prediction.record, X, prediction.schema["variables"])
+        if not valid.all():
+            raise ValueError("Ensemble member undefined/outside declared domain; no rows or particles were removed")
+        return values
+
     def predict_members(self, frame, *, units=None, output_unit=None):
         """Rows × original particles; duplicates and their native mass are retained."""
-        variables = self.schema["variables"]
-        X = model_matrix(frame, self.schema, units)
-        validate_input_domain(X, variables)
-        with unit_policy(self.schema):
-            predictions = np.column_stack([evaluate(m["equation"], X, variables) for m in self.members])
-        if not np.isfinite(predictions).all():
-            raise ValueError("Ensemble member undefined; no rows/particles were dropped or reweighted")
-        if not within_bounds(predictions, self.schema["target"].get("domain")).all():
-            raise ValueError("Ensemble member outside declared target domain; no particles were dropped")
-        return model_output(predictions, self.schema, output_unit)
+        return model_output(self._working_members(frame, units), self.schema, output_unit)
 
     def predict(self, frame, *, units=None, output_unit=None):
         """Native-weighted mean conditional on the saved fitted coefficients."""
-        return self.predict_members(frame, units=units, output_unit=output_unit) @ self.weights
+        return self._prediction().predict(frame, units=units, output_unit=output_unit)
+
+    def evaluate(self, frame, *, units=None, output_unit=None):
+        """Evaluate the original weighted view without removing invalid members."""
+        return self._prediction().evaluate(frame, units=units, output_unit=output_unit)
+
+    def evaluate_rows(self, frame, *, units=None, output_unit=None):
+        return self._prediction().evaluate_rows(frame, units=units, output_unit=output_unit)
 
     def structural_quantiles(self, frame, probabilities, *, units=None, output_unit=None):
-        """Weighted empirical formula-point quantiles, not observation coverage intervals."""
+        """Inverse CDF of public member values, not a transformed working-q view.
+
+        Reversed coordinates reorder this distribution. Native working quantiles
+        instead select their working value before the public coordinate map.
+        Neither is an observation coverage interval.
+        """
         probabilities = np.asarray(probabilities, dtype=float)
         if (
             probabilities.ndim != 1
@@ -107,53 +128,3 @@ def load_ensemble(path):
                 raise ValueError("A native ensemble member violates/has unknown required constraints; no mass was filtered")
     metadata = dict(payload["metadata"])
     return FormulaEnsemble(schema, members, metadata)
-
-
-def evaluate_prepared_ensemble(path, refs, provenance, directory):
-    """Score an already frozen native ensemble on the same prepared target/rows."""
-    import pandas as pd
-
-    from .coordinates import source_input_values
-    from .data import digest, input_variables, load_prepared, write_json
-    from .metrics import prediction_metrics
-
-    model = load_ensemble(path)
-    if model.metadata["provenance"]["prepared_sha256"] != digest(refs["run"]):
-        raise ValueError("Ensemble prepared run identity mismatch")
-    directory = Path(directory)
-    directory.mkdir(parents=True)
-    metrics, tables = {}, {}
-    for partition in ("selection", "final"):
-        if partition not in refs:
-            continue
-        X, y, ids = load_prepared(refs, provenance, partition)
-        source = source_input_values(X, model.schema.get("input_geometry"))
-        variables = input_variables(model.schema)
-        frame = pd.DataFrame(source, columns=[v["column"] for v in variables])
-        units = {v["column"]: v.get("unit") for v in variables}
-        prediction = model.predict(frame, units=units, output_unit=model.schema["target"].get("unit"))
-        quantiles = model.structural_quantiles(
-            frame, [0.1, 0.9], units=units, output_unit=model.schema["target"].get("unit")
-        )
-        metrics.update({f"{partition}_{key}": value for key, value in prediction_metrics(y, prediction).items()})
-        table = directory / f"{partition}_predictions.csv"
-        pd.DataFrame(
-            {
-                "sample_id": ids,
-                "observed": y,
-                "prediction": prediction,
-                "structural_q10": quantiles[:, 0],
-                "structural_q90": quantiles[:, 1],
-            }
-        ).to_csv(table, index=False)
-        tables[partition] = table
-        write_json(
-            directory / "metrics.json",
-            {
-                "metrics": metrics,
-                "members": len(model.members),
-                "uncertainty_scope": model.metadata["uncertainty_scope"],
-                "observation_interval_coverage_claimed": False,
-            },
-        )
-    return metrics, tables, len(model.members)

@@ -1,11 +1,10 @@
-from problem_fixtures import public_study_input
 import csv
 import runpy
 from pathlib import Path
 
 import pytest
 from ml_platform_symbolic import compare_equations, create_study, score_representatives
-from ml_platform_symbolic.config import _resolve_config as resolve_config
+from ml_platform_symbolic.config import resolve_config as resolve_public_config
 from ml_platform_symbolic.data import prepare, read_json, write_json
 from ml_platform_symbolic.engines.runner import _finalize_discovery, discovery_job, run_discovery
 
@@ -17,10 +16,10 @@ def collect(monkeypatch):
     return runpy.run_path(str(directory / "collect.py"))["collect"]
 
 
-def test_collection_preserves_plan_and_only_reads_saved_evidence(collect, synthetic_config, tmp_path):
+def test_collection_preserves_plan_and_only_reads_saved_evidence(collect, synthetic_problem, tmp_path):
     run = tmp_path / "calculation"
-    synthetic_config["search"].update(engines=["mean", "e2e", "linear"], seeds=[42])
-    refs = prepare(resolve_config(synthetic_config), run / "prepare")
+    synthetic_problem["search"].update(engines=["mean", "e2e", "linear"], seeds=[42])
+    refs = prepare(resolve_public_config(synthetic_problem), run / "prepare")
     provenance = read_json(refs["run"])
     completed = run_discovery(refs, "mean", 42, run / "discover/mean/42")
     blocked_job = discovery_job(refs, provenance, "e2e", 42)
@@ -34,11 +33,11 @@ def test_collection_preserves_plan_and_only_reads_saved_evidence(collect, synthe
         "results": [{**read_json(completed["summary"]), "summary_path": "old mount"},
                     read_json(blocked), {"engine": "linear", "seed": 42, "status": "not_run"}],
     })
-    study = create_study(public_study_input({
+    study = create_study({
         "prepared_run": refs["run"], "sources": [{"discovery": str(completed["summary"])}, {"discovery": str(blocked)}],
         "purpose": "local_prediction", "final_history": "known_exposed",
         "regions": {"first": {"x": [2.5, 2.8]}, "overlap": {"x": [2.6, 3.0]}, "empty": {"x": [8, 9]}},
-    }), run_dir=run / "study")
+    }, run_dir=run / "study")
     comparison = compare_equations(study, run_dir=run / "comparison", by_method=True)
     score_representatives(study, run_dir=tmp_path / "audit", comparison_dir=comparison)
 

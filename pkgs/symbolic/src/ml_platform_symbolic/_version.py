@@ -23,6 +23,17 @@ def package_identity(package=None):
     return {"version": installed, "mode": "installed", "installed_metadata_version": installed}
 
 
+def runtime_files(package):
+    """One payload inventory, including the bounded offline math renderer assets."""
+    package = Path(package)
+    return sorted(
+        path for path in package.rglob("*")
+        if path.is_file()
+        and not {"__pycache__", "build", "dist"} & set(path.relative_to(package).parts)
+        and (path.suffix in {".py", ".jl", ".html", ".js", ".mjs"} or path.relative_to(package).parts[0] == "math_render")
+    )
+
+
 def runtime_identity(package=None):
     """Identify common executable payload, independently of native dependencies.
 
@@ -34,9 +45,7 @@ def runtime_identity(package=None):
     package = Path(__file__).resolve().parent if package is None else Path(package)
     files = {
         path.relative_to(package).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in sorted(package.rglob("*"))
-        if path.is_file() and path.suffix in {".py", ".jl", ".html"}
-        and not {"__pycache__", "build", "dist"} & set(path.relative_to(package).parts)
+        for path in runtime_files(package)
     }
     if "__init__.py" not in files:
         raise ValueError("Runtime package has no executable payload")

@@ -1,11 +1,14 @@
+from .data import read_observations
 from .engines.runner import run_discovery, summarize_discoveries
 from .ensemble import load_ensemble
 from .equation_comparison import compare_discoveries, compare_equations
 from .equation_evaluation import create_study, evaluate_equations
 from .estimation import fit_hypotheses
+from .formula import analyze_formula, bind_formula, read_formula_analysis, read_formula_request
 from .hypotheses import Prediction, evaluate_prediction, load_prediction
-from .implicit import load_relation
-from .model import load_model
+from .implicit import ImplicitRelation, load_relation
+from .measurement_design import read_measurement_plan, save_measurement_plan
+from .model import predict_csv
 from .portable_results import export_result, load_result
 from .prediction_intervals import audit_prediction_interval, calibrate_prediction, load_prediction_interval
 from .problem import load_problem
@@ -20,14 +23,19 @@ from .selection import (
     score_representatives,
     select_representatives,
 )
+from .stability import compare_stability, prepare_stability
 from .stage import prepare_problem, run_task
 
 __all__ = [
+    "analyze_formula", "bind_formula", "read_formula_analysis", "read_formula_request", "prepare_stability", "compare_stability",
+    "save_measurement_plan", "read_measurement_plan",
     "Prediction",
+    "ImplicitRelation",
     "evaluate_prediction",
     "export_result",
     "export_outputs",
     "load_result",
+    "read_observations",
     "load_problem",
     "assess_audit_support",
     "assess_prediction_use",
@@ -46,7 +54,7 @@ __all__ = [
     "score_representatives",
     "fit_hypotheses",
     "load_ensemble",
-    "load_model",
+    "predict_csv",
     "load_relation",
     "render_report",
     "run_task",

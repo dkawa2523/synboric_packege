@@ -1,6 +1,4 @@
 """Exact post-export dimensions, independent of native search and numerical fit."""
-from problem_fixtures import public_study_input
-
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -13,7 +11,7 @@ from ml_platform_symbolic.engines.e2e import export_candidate
 from ml_platform_symbolic.engines.parfam import _export
 from ml_platform_symbolic.engines.torchsisso import _equation
 from ml_platform_symbolic.expressions import evaluate, parse_expression
-from ml_platform_symbolic.model import load_model, save_model
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 from ml_platform_symbolic.parameters import infer_coefficient_units, infer_quantity_unit
 from ml_platform_symbolic.units import UNIT_RESOLVER, unit_spec
 
@@ -59,8 +57,8 @@ def test_physical_native_exports_share_exact_dimensions_and_portable_reload(tmp_
         candidate.equation, VARIABLES, TARGET, request.operators, request.limits,
     ) if item["required"])
     schema = {"variables": VARIABLES, "target": TARGET, "feature_ranges": [[0, 3]]}
-    path = save_model(tmp_path / "model.zip", candidate.equation, schema, {"engine": engine})
-    saved = load_model(path)
+    path = save_prediction(tmp_path / "model.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation}, schema, {"engine": engine}))
+    saved = load_prediction(path)
     np.testing.assert_array_equal(saved.predict(pd.DataFrame({"voltage": X[:, 0]})), evaluate(before, X, VARIABLES))
     assert saved.equation == candidate.equation
 
@@ -142,8 +140,7 @@ def test_partial_native_export_metadata_is_visible_and_roundtrips_without_unit_a
         for field in ("value", "trainable", "bounds", "origin"):
             assert candidate.equation["parameters"][name][field] == parameter[field]
     schema = {"variables": VARIABLES, "target": TARGET, "feature_ranges": [[0, 3]]}
-    saved = load_model(save_model(tmp_path / "partial.zip", candidate.equation, schema,
-                                  {"selected_native_check": candidate.native_check}))
+    saved = load_prediction(save_prediction(tmp_path / "partial.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation}, schema, {"selected_native_check": candidate.native_check})))
     assert saved.equation == candidate.equation
     assert saved.metadata["selected_native_check"]["coefficient_unit_inference"] == evidence
     np.testing.assert_array_equal(saved.predict(pd.DataFrame({"voltage": X[:, 0]})), request.y)
@@ -208,10 +205,10 @@ def test_physical_shared_template_metadata_and_refitted_values_roundtrip(tmp_pat
     assert all(item["status"] == "pass" for item in template_checks(candidate.equation, VARIABLES, TARGET, template)
                if item["required"])
     assert unit_spec(candidate.equation["template"]["slots"]["h"]["parameters"]["a"]["unit"]) == unit_spec("A/V")
-    path = save_model(tmp_path / "template.zip", candidate.equation, {
+    path = save_prediction(tmp_path / "template.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation}, {
         "variables": VARIABLES, "target": TARGET, "feature_ranges": [[0, 3]],
-    }, {})
-    np.testing.assert_array_equal(load_model(path).predict(pd.DataFrame({"voltage": X[:, 0]})), request.y)
+    }, {}))
+    np.testing.assert_array_equal(load_prediction(path).predict(pd.DataFrame({"voltage": X[:, 0]})), request.y)
 
 
 def test_common_completion_does_not_rewrite_authoritative_outer_unit_declaration():
@@ -225,7 +222,7 @@ def test_common_completion_does_not_rewrite_authoritative_outer_unit_declaration
         "slots": {"h": {"arguments": [{"name": "u", "unit": "V"}], "unit": "V",
                          "allowed_operators": [], "max_nodes": 1}},
     }
-    slot = {"schema_version": 2, "ast": {"var": "u"}, "parameters": {}}
+    slot = {"schema_version": 3, "ast": {"var": "u"}, "parameters": {}}
     equation, _ = instantiate_template(template, {"h": slot}, variables=VARIABLES, target=TARGET)
     X = np.array([[0.2], [0.8], [1.3], [2.0]])
     request = DiscoveryRequest(X, 2 * X[:, 0], np.arange(len(X)), VARIABLES, TARGET,
@@ -275,9 +272,9 @@ def test_partial_dimensions_in_shared_template_keep_fitted_values_and_slot_ident
     assert flat["__slot_h_b"]["value"] == 1.43
     validate_template_binding(candidate.equation, VARIABLES)
     assert dimensions(candidate.equation, VARIABLES, TARGET)[0] == "unknown"
-    saved = load_model(save_model(tmp_path / "partial-template.zip", candidate.equation, {
+    saved = load_prediction(save_prediction(tmp_path / "partial-template.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation}, {
         "variables": VARIABLES, "target": TARGET, "feature_ranges": [[0, 3]],
-    }, {"selected_native_check": candidate.native_check}))
+    }, {"selected_native_check": candidate.native_check})))
     np.testing.assert_array_equal(saved.predict(pd.DataFrame({"voltage": X[:, 0]})), prediction)
     assert saved.equation == candidate.equation
 
@@ -361,19 +358,19 @@ def test_all_portable_operators_have_one_shared_dimension_rule():
     assert set(ARITY) == set(DIMENSION_RULES)
 
 
-def test_common_study_freezes_partial_manual_units_and_retains_product_evidence(synthetic_config, tmp_path):
+def test_common_study_freezes_partial_manual_units_and_retains_product_evidence(synthetic_problem, tmp_path):
     import csv
 
     from ml_platform_symbolic import compare_equations, create_study, export_outputs
     from ml_platform_symbolic.equation_evaluation import load_study
     from ml_platform_symbolic.report_data import build_report_view
 
-    config = deepcopy(synthetic_config)
+    config = deepcopy(synthetic_problem)
     config["data"]["units"] = {"x": "1", "y": "m"}
     parameters = {name: {"value": 1.0, "unit": None, "trainable": True} for name in ("a", "b", "c")}
-    study = create_study(public_study_input({"problem": config, "sources": [{"manual": {
+    study = create_study({"problem": config, "sources": [{"manual": {
         "id": "product", "expression": "a+b*c*x", "parameters": parameters,
-    }}]}), run_dir=tmp_path / "study")
+    }}]}, run_dir=tmp_path / "study")
     _, records, rows, _ = load_study(study)
     inference = rows[0]["coefficient_unit_inference"]
     assert inference["status"] == "underdetermined" and inference["units"] == {"a": "m"}
@@ -384,7 +381,7 @@ def test_common_study_freezes_partial_manual_units_and_retains_product_evidence(
     assert records[0]["coefficient_unit_inference"] == inference
     assert "coefficient_unit_inference" not in records[0]["native_check"]
     comparison = compare_equations(study, run_dir=tmp_path / "comparison")
-    assert build_report_view(comparison)["candidates"][0]["coefficient_unit_inference"] == inference
+    assert build_report_view(comparison)["subjects"][0]["coefficient_unit_inference"] == inference
     output = export_outputs(comparison, output_dir=tmp_path / "output", figures=False)
     with (output / "tables/parameters.csv").open(encoding="utf-8", newline="") as stream:
         exported = {item["name"]: item for item in csv.DictReader(stream)}
@@ -400,7 +397,7 @@ def test_common_metadata_keeps_domain_holes_and_coefficient_bits():
         "a": {"value": 2.0, "unit": None, "trainable": True},
         "b": {"value": -0.0, "unit": None, "trainable": True},
     }, trainable=False)
-    equation.update(schema_version=2, arithmetic="numpy_ieee")
+    equation.update(schema_version=3, arithmetic="numpy_ieee")
     X = np.array([[-1.0], [-0.5], [0.5], [1.0]])
     request = DiscoveryRequest(X, 2.0 / X[:, 0], np.arange(len(X)), variables, TARGET,
                                ["add", "div"], {"max_nodes": 10}, 17, {})
@@ -420,10 +417,10 @@ def test_no_inference_is_applied_when_a_saved_model_is_loaded_or_resaved(tmp_pat
     }, trainable=False)
     schema = {"variables": VARIABLES, "target": TARGET, "feature_ranges": [[0, 3]],
               "unit_coordinates": {"unit_resolver": UNIT_RESOLVER}}
-    original = save_model(tmp_path / "current.zip", equation, schema, {})
-    restored = load_model(original)
-    again = save_model(tmp_path / "again.zip", restored.equation, restored.schema, restored.metadata)
-    assert load_model(again).equation == restored.equation == equation
+    original = save_prediction(tmp_path / "current.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, schema, {}))
+    restored = load_prediction(original)
+    again = save_prediction(tmp_path / "again.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": restored.equation}, restored.schema, restored.metadata))
+    assert load_prediction(again).equation == restored.equation == equation
     assert restored.equation["parameters"]["a"]["unit"] is None
 
 
@@ -448,9 +445,9 @@ def test_real_parfam_physical_affine_candidate_infers_units_and_reloads(tmp_path
         assert dimensions(candidate.equation, VARIABLES, TARGET)[0] == "pass"
         prediction = evaluate(candidate.equation, X, VARIABLES)
         np.testing.assert_allclose(prediction, y, rtol=1e-8, atol=1e-10)
-        path = save_model(tmp_path / f"model-{index}.zip", candidate.equation, {
+        path = save_prediction(tmp_path / f"model-{index}.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation}, {
             "variables": VARIABLES, "target": TARGET, "feature_ranges": [[0.2, 2.0]],
-        }, {"scope": "real native dimension transport; not general identification quality"})
+        }, {"scope": "real native dimension transport; not general identification quality"}))
         np.testing.assert_array_equal(
-            load_model(path).predict(pd.DataFrame({"voltage": X[:, 0]})), prediction,
+            load_prediction(path).predict(pd.DataFrame({"voltage": X[:, 0]})), prediction,
         )

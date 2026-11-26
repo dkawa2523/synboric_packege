@@ -50,7 +50,11 @@ def test_unknown_options_fail_in_review_and_discover_before_native_import(name, 
 def test_valid_preflight_requires_no_native_import_assets_or_search(name, discovery_request, tmp_path, no_native_imports):
     module = get_engine(name)
     if name == "known_form":
-        discovery_request.options = {"equation": {"schema_version": 1, "ast": {"var": "x0"}, "parameters": {}}}
+        discovery_request.equation_template = {
+            "coordinate_space": "working", "ast": {"var": "x0"}, "parameters": {},
+            "components": {}, "slots": {},
+            "knowledge": {"kind": "hypothesis", "statement": "Supplied identity relation"},
+        }
     elif name == "template_enumeration":
         from test_template_enumeration import request_for
         discovery_request = request_for(discovery_request.X, discovery_request.y)

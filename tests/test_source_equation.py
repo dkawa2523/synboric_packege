@@ -106,7 +106,7 @@ def test_source_ast_preserves_large_valid_shared_graph():
     definitions = {"a0": {"var": "x0"}}
     for i in range(1, 13):
         definitions[f"a{i}"] = {"op": "add", "args": [{"ref": f"a{i - 1}"}, {"ref": f"a{i - 1}"}]}
-    e = {"schema_version": 2, "ast": {"ref": "a12"}, "definitions": definitions, "parameters": {}}
+    e = {"schema_version": 3, "ast": {"ref": "a12"}, "definitions": definitions, "parameters": {}}
     assert inspect_equation(e, c["variables"])["n_nodes"] == 8191
     p, v = source_equation(e, c)
     assert len(p["definitions"]) == 13 and inspect_equation(p, v)["n_nodes"] == 8191

@@ -1,8 +1,6 @@
 """Preserve declared quantities and information across input and prediction formats."""
-import hashlib
-import json
-import zipfile
 from copy import deepcopy
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -12,11 +10,10 @@ from ml_platform_symbolic.config import _resolve_config as resolve_config
 from ml_platform_symbolic.coordinates import freeze_input_geometry, map_input_values, source_input_values
 from ml_platform_symbolic.data import prepare, read_json, read_observations, write_json
 from ml_platform_symbolic.domains import region_mask
-from ml_platform_symbolic.expressions import evaluate, parse_expression
-from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 from ml_platform_symbolic.execution_views import bind_view
-from ml_platform_symbolic.model import EQUATION_CHECK_POLICY, _frozen_units, load_model, save_model
-from problem_fixtures import public_study_input
+from ml_platform_symbolic.expressions import parse_expression
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
+from ml_platform_symbolic.model import EQUATION_CHECK_POLICY, _frozen_units
 
 
 def _geometry(*, tolerance=0., full=False):
@@ -39,16 +36,11 @@ def _geometry(*, tolerance=0., full=False):
     return cfg, variables
 
 
-def _bundle(path, equation, schema):
-    schema = _frozen_units(schema, equation)
-    payloads = {name + ".json": json.dumps(value).encode() for name, value in
-                {"equation": equation, "schema": schema, "metadata": {"history": "exposed"}}.items()}
-    with zipfile.ZipFile(path, "w") as archive:
-        for name, value in payloads.items():
-            archive.writestr(name, value)
-        archive.writestr("manifest.json", json.dumps({"schema_version": 2,
-                          "files": {name: hashlib.sha256(value).hexdigest() for name, value in payloads.items()}}))
-    return path
+def _stored_prediction(path, equation, schema):
+    record = bind_view({"id": "declared", "kind": "explicit", "equation": equation,
+                        "applicable_schema": _frozen_units(schema, equation)})
+    return write_json(path, {"schema_version": 3, "kind": "evaluated_prediction",
+                             "record": record, "metadata": {}})
 
 
 @pytest.mark.parametrize("units,source,roles", [
@@ -73,19 +65,19 @@ def test_source_difference_unit_cannot_override_a_declared_absolute_quantity(syn
         resolve_config(synthetic_config)
 
 
-def test_tolerance_band_is_not_a_lower_dimensional_manifold(synthetic_config, tmp_path):
+def test_tolerance_band_is_not_a_lower_dimensional_manifold(synthetic_problem, tmp_path):
     cfg, variables = _geometry(tolerance=.1)
     with pytest.raises(ValueError, match="not a chart"):
         freeze_input_geometry(cfg, variables)
-    frame = pd.read_csv(synthetic_config["data"]["local_path"])
+    frame = pd.read_csv(synthetic_problem["data"]["local_path"])
     frame["a"], frame["b"] = .2, .3
     frame["c"] = np.resize([.45, .55], len(frame))
     frame["y"] = frame.c
-    frame.to_csv(synthetic_config["data"]["local_path"], index=False)
-    synthetic_config.update(domain=cfg["domain"], input_map=cfg["input_map"])
-    synthetic_config["data"].update(feature_columns=["a", "b", "c"], units=dict.fromkeys(["a", "b", "c", "y"], "1"))
+    frame.to_csv(synthetic_problem["data"]["local_path"], index=False)
+    synthetic_problem.update(domain=cfg["domain"], input_map=cfg["input_map"])
+    synthetic_problem["data"].update(feature_columns=["a", "b", "c"], units=dict.fromkeys(["a", "b", "c", "y"], "1"))
     with pytest.raises(ValueError, match="not a chart"):
-        create_study(public_study_input({"problem": synthetic_config, "sources": [{"manual": {"id": "c", "expression": "1-u-v"}}]}),
+        create_study({"problem": synthetic_problem, "sources": [{"manual": {"id": "c", "expression": "1-u-v"}}]},
                      run_dir=tmp_path / "study")
 
 
@@ -149,7 +141,7 @@ def _difference_geometry(rhs=0., *, scale=1.):
     (1e16, [1., -1e16], "cannot preserve"),
 ])
 def test_dimension_reduction_rejects_observation_loss_before_study_and_after_reload(
-    synthetic_config, tmp_path, rhs, point, reason,
+    synthetic_problem, tmp_path, rhs, point, reason,
 ):
     cfg, geometry, variables = _difference_geometry(rhs)
     X = np.asarray([point])
@@ -159,19 +151,19 @@ def test_dimension_reduction_rejects_observation_loss_before_study_and_after_rel
         map_input_values(X, geometry)
     assert np.isnan(map_input_values(X, geometry, allow_invalid=True)).all()
 
-    frame = pd.read_csv(synthetic_config["data"]["local_path"])
+    frame = pd.read_csv(synthetic_problem["data"]["local_path"])
     frame["x"], frame["z"] = point
-    frame.to_csv(synthetic_config["data"]["local_path"], index=False)
-    synthetic_config["data"].update(feature_columns=["x", "z"], units=dict.fromkeys(["x", "z", "y"], "1"))
-    synthetic_config.update(domain=cfg["domain"], input_map=cfg["input_map"])
+    frame.to_csv(synthetic_problem["data"]["local_path"], index=False)
+    synthetic_problem["data"].update(feature_columns=["x", "z"], units=dict.fromkeys(["x", "z", "y"], "1"))
+    synthetic_problem.update(domain=cfg["domain"], input_map=cfg["input_map"])
     with pytest.raises(ValueError, match=reason):
-        create_study(public_study_input({"problem": synthetic_config, "sources": [{"manual": {"id": "fixed", "expression": "0"}}]}),
+        create_study({"problem": synthetic_problem, "sources": [{"manual": {"id": "fixed", "expression": "0"}}]},
                      run_dir=tmp_path / "study")
 
     equation = parse_expression("0", variables, trainable=False)
     schema = {"variables": variables, "target": {"column": "y", "unit": "1"}, "input_geometry": geometry,
               "feature_ranges": [[-1e16, 1e16]]}
-    model = load_model(save_model(tmp_path / "model.zip", equation, schema, {"purpose": "geometry boundary regression"}))
+    model = load_prediction(save_prediction(tmp_path / "model.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, schema, {"purpose": "geometry boundary regression"})))
     with pytest.raises(ValueError, match=reason):
         model.predict(pd.DataFrame(X, columns=["x", "z"]))
 
@@ -220,9 +212,9 @@ def test_current_scalar_writer_and_reader_share_frozen_geometry_checks(tmp_path,
     else:
         schema["input_geometry"]["map"]["source_columns"] = ["b", "a", "c"]
     with pytest.raises(ValueError):
-        save_model(tmp_path / "new.zip", equation, schema, {})
+        save_prediction(tmp_path / "new.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, schema, {}))
     with pytest.raises(ValueError):
-        load_model(_bundle(tmp_path / "stored.zip", equation, schema))
+        load_prediction(_stored_prediction(tmp_path / "stored.json", equation, schema))
 
 
 def _record(kind, equation, variables, target):
@@ -293,7 +285,7 @@ def test_prediction_execution_schema_cannot_reinterpret_a_bound_column_order(tmp
         save_prediction(tmp_path / "reinterpreted.json", Prediction.bind(record, schema, {}))
 
 
-@pytest.mark.parametrize("restriction", ["input", "target", "geometry"])
+@pytest.mark.parametrize("restriction", ["input", "target", "geometry", "execution"])
 def test_bound_prediction_keeps_source_applicability_through_direct_save(tmp_path, restriction):
     variables = [{"id": "x0", "column": "x", "unit": "1", "domain": [0., 1.] if restriction == "input" else None}]
     target = {"column": "y", "unit": "1", "domain": [0., 1.] if restriction == "target" else None}
@@ -304,6 +296,9 @@ def test_bound_prediction_keeps_source_applicability_through_direct_save(tmp_pat
         declaration["variables"][0]["domain"] = [0., 2.]
     elif restriction == "target":
         declaration["target"]["domain"] = [0., 2.]
+    elif restriction == "execution":
+        record["execution_domain"] = {"kind": "box", "columns": ["x"], "bounds": [[0., 1.]]}
+        declaration["execution_domain"] = {"kind": "box", "columns": ["x"], "bounds": [[0., 2.]]}
     else:
         cfg = {"data": {"source_units": {"x": "1"}, "units": {"x": "1"}, "coordinate_roles": {}},
                "domain": {"kind": "box", "bounds": [[0., 1.]]}, "input_map": None}
@@ -349,11 +344,27 @@ def test_current_prediction_reader_rejects_two_execution_schemas(tmp_path):
         load_prediction(path)
 
 
-def test_saved_prediction_reimports_without_reinterpreting_its_coordinates(synthetic_config, tmp_path):
-    from ml_platform_symbolic.equation_evaluation import create_study, load_study
-    from problem_fixtures import public_input
+@pytest.mark.parametrize("domain", [
+    [], 1, {"kind": "intersection", "columns": ["x"]},
+    {"kind": "intersection", "columns": ["x"], "regions": []},
+    {"kind": "intersection", "columns": ["x"], "regions": [None]},
+    {"kind": "box", "columns": ["different"], "bounds": [[0, 1]]},
+    {"kind": "pullback", "columns": ["x"]},
+])
+def test_prediction_rejects_malformed_independent_execution_domain(domain):
+    variables = [{"id": "x0", "column": "x", "unit": "1"}]
+    equation = parse_expression("x0", variables, trainable=False)
+    with pytest.raises(ValueError, match="Execution.domain"):
+        Prediction.bind({"id": "law", "kind": "explicit", "equation": equation},
+                        {"variables": variables, "target": {"column": "y", "unit": "1"},
+                         "execution_domain": domain})
 
-    cfg = public_input(synthetic_config)
+
+def test_saved_prediction_reimports_without_reinterpreting_its_coordinates(synthetic_problem, tmp_path):
+    from ml_platform_symbolic.equation_evaluation import create_study, load_study
+
+
+    cfg = deepcopy(synthetic_problem)
     study = create_study({"problem": cfg, "sources": [{"manual": {"id": "law", "expression": "x"}}]},
                          run_dir=tmp_path / "original")
     context, records, rows, arrays = load_study(study)
@@ -372,3 +383,128 @@ def test_saved_prediction_reimports_without_reinterpreting_its_coordinates(synth
             assert replay[key].tobytes() == arrays[key].tobytes()
     assert saved.read_bytes() == before
     assert not list(tmp_path.rglob("final_access.json"))
+
+
+def test_independent_execution_domain_survives_study_import_and_detached_resave(synthetic_problem, tmp_path):
+    from ml_platform_symbolic.equation_evaluation import load_study
+
+    variables = [{"id": "x0", "column": "x", "unit": "1"}]
+    target = {"column": "y", "unit": "1"}
+    equation = parse_expression("x0", variables, trainable=False)
+    restriction = {"kind": "box", "columns": ["x"], "bounds": [[.9, 2.2]]}
+    point = Prediction.bind({"id": "restricted", "kind": "explicit", "equation": equation,
+                            "source_constraints": {}},
+                           {"variables": variables, "target": target, "execution_domain": restriction})
+    assert point.schema["input_geometry"] is None
+    source_path = save_prediction(tmp_path / "source.json", point)
+    source_bytes = source_path.read_bytes()
+    study = create_study({"problem": synthetic_problem, "sources": [{"bundle": str(source_path)}]},
+                         run_dir=tmp_path / "study")
+    _, records, _, arrays = load_study(study)
+    assert records[0]["equation"] == equation
+    # The identity's raw values and the explicitly declared interval provide
+    # the oracle independently of the source/imported executor's own masks.
+    for partition in ("train", "selection"):
+        x = arrays[partition + "_X"][:, 0]
+        np.testing.assert_array_equal(arrays[f"c0_{partition}_prediction"], x)
+        np.testing.assert_array_equal(arrays[f"c0_{partition}_valid"], (x >= .9) & (x <= 2.2))
+    received = tmp_path / "received"
+    received.mkdir()
+    resaved = save_prediction(received / "prediction.json", Prediction(records[0], {}))
+    assert source_path.read_bytes() == source_bytes
+    source_path.rename(tmp_path / "source-hidden.json")
+    study.rename(tmp_path / "study-hidden")
+    Path(synthetic_problem["data"]["local_path"]).rename(tmp_path / "observations-hidden.csv")
+    Path(synthetic_problem["split"]["file"]).rename(tmp_path / "split-hidden.csv")
+    detached = load_prediction(resaved)
+    x = np.array([.5, .9, 1.5, 2.2, 2.5])
+    expected = np.array([False, True, True, True, False])
+    working, valid = detached.evaluate_working(x[:, None])
+    np.testing.assert_array_equal(working, x)
+    np.testing.assert_array_equal(valid, expected)
+    public, valid = detached.evaluate(pd.DataFrame({"x": x}))
+    np.testing.assert_array_equal(valid, expected)
+    np.testing.assert_array_equal(public[valid], x[valid])
+    assert np.isnan(public[~valid]).all()
+    with pytest.raises(ValueError):
+        detached.predict(pd.DataFrame({"x": x}))
+    widened = detached.schema
+    widened["execution_domain"] = None
+    with pytest.raises(ValueError, match="cannot be redeclared"):
+        Prediction.bind(detached.record, widened)
+    assert not list(tmp_path.rglob("final_access.json"))
+
+
+@pytest.mark.parametrize("column,scale,offset", [("x", 2., 0.), ("x", 1., .5), ("y", 2., 0.), ("y", 1., .5)])
+def test_saved_bundle_rejects_reassigned_bare_numeric_calibration_before_evaluation(
+    synthetic_problem, tmp_path, monkeypatch, column, scale, offset,
+):
+    from ml_platform_symbolic.equation_evaluation import api
+
+    variables = [{"id": "x0", "column": "x", "unit": "1", "coordinate_role": "value"}]
+    target = {"column": "y", "unit": "1", "coordinate_role": "value"}
+    equation = parse_expression("x0", variables, trainable=False)
+    maps = {name: {"source_unit": "1", "problem_unit": "1", "scale": 1., "offset": 0.} for name in ("x", "y")}
+    maps[column].update(scale=scale, offset=offset)
+    schema = {"variables": variables, "target": target, "unit_coordinates": {"columns": maps}}
+    bundle = save_prediction(tmp_path / "calibrated.json", Prediction.bind(
+        {"id": "calibrated", "kind": "explicit", "equation": equation}, schema))
+    saved = bundle.read_bytes()
+    original = load_prediction(bundle)
+    expected = (2 * maps["x"]["scale"] + maps["x"]["offset"] - maps["y"]["offset"]) / maps["y"]["scale"]
+    assert original.predict(pd.DataFrame({"x": [2.]}))[0] == expected
+    assert expected != 2.  # The uncalibrated Study would change this prediction.
+    synthetic_problem["data"]["coordinate_roles"] = {"x": "value", "y": "value"}
+    monkeypatch.setattr(api, "_numerical", lambda *args: pytest.fail("A changed frozen calibration reached evaluation"))
+    with pytest.raises(ValueError, match="Frozen source numeric coordinate map differs"):
+        create_study({"problem": synthetic_problem, "sources": [{"bundle": str(bundle)}]},
+                     run_dir=tmp_path / "reinterpreted")
+    assert bundle.read_bytes() == saved
+
+
+@pytest.mark.parametrize("new_unit", ["cm", "m"])
+def test_saved_prediction_allows_new_directory_and_ordinary_public_unit_conversion_with_domain_intersection(
+    synthetic_problem, tmp_path, new_unit,
+):
+    from ml_platform_symbolic.equation_evaluation import load_study
+
+    config = deepcopy(synthetic_problem)
+    config["data"].update(units={"x": "cm", "y": "cm"}, domain={"x": [.5, 3.]})
+    study = create_study({"problem": config, "sources": [
+        {"manual": {"id": "identity", "expression": "x"}},
+    ]}, run_dir=tmp_path / "original")
+    _, original, _, arrays = load_study(study)
+    bundle = save_prediction(tmp_path / "physical.json", Prediction(original[0], {}))
+    before = bundle.read_bytes()
+    relocated = tmp_path / "relocated"
+    relocated.mkdir()
+    table, split = relocated / "observations.csv", relocated / "split.csv"
+    if new_unit == "cm":
+        table.write_bytes(Path(config["data"]["local_path"]).read_bytes())
+    else:
+        frame = read_observations(config["data"]["local_path"])
+        frame[["x", "y"]] /= 100.
+        frame.to_csv(table, index=False)
+    split.write_bytes(Path(config["split"]["file"]).read_bytes())
+    config["data"].update(local_path=str(table), units={"x": new_unit, "y": new_unit},
+                          domain={"x": [0., 4. if new_unit == "cm" else .04]})
+    config["split"]["file"] = str(split)
+    replayed = create_study({"problem": config, "sources": [{"bundle": str(bundle)}]},
+                            run_dir=relocated / "study")
+    context, records, _, replay = load_study(replayed)
+    expected = load_prediction(bundle)
+    for partition in ("train", "selection"):
+        frame = pd.DataFrame({"x": replay[partition + "_X"][:, 0]})
+        values, valid = expected.evaluate(frame, units={"x": "m"}, output_unit="m")
+        np.testing.assert_array_equal(replay[f"c0_{partition}_prediction"], values)
+        np.testing.assert_array_equal(replay[f"c0_{partition}_valid"], valid)
+        if new_unit == "cm":
+            np.testing.assert_array_equal(replay[f"c0_{partition}_prediction"], arrays[f"c0_{partition}_prediction"])
+    geometry = records[0]["applicable_schema"]["input_geometry"]
+    assert geometry["domain"]["kind"] == "intersection"
+    assert original[0]["applicable_schema"]["input_geometry"]["domain"] in geometry["domain"]["regions"]
+    imported = Prediction(records[0], {})
+    outside = .035 if new_unit == "m" else 3.5
+    assert imported.evaluate(pd.DataFrame({"x": [outside]}))[1].tolist() == [False]
+    assert Path(context["prepared"]["run"]).is_relative_to(relocated)
+    assert bundle.read_bytes() == before

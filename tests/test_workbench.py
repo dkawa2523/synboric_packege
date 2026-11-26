@@ -9,17 +9,16 @@ from ml_platform_symbolic.equation_comparison import compare_equations
 from ml_platform_symbolic.equation_evaluation import create_study, load_study
 from ml_platform_symbolic.expressions import evaluate, inspect_equation, parse_expression
 from ml_platform_symbolic.fitting import fit_coefficients
-from ml_platform_symbolic.hypotheses import load_prediction
-from ml_platform_symbolic.model import save_model
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 from ml_platform_symbolic.selection import choose_hypothesis, finalize_hypothesis
-from problem_fixtures import public_study_input
+from ml_platform_symbolic.units import canonical_unit
 
 
 def plan(config):
     return {
         "problem": config,
         "purpose": "local_prediction",
-        "engineering_tolerance": 0.01,
+        "engineering_tolerance": {"value": 0.01, "unit": canonical_unit(config["data"]["units"][config["data"]["target_column"]])},
         "sources": [
             {
                 "manual": {
@@ -36,12 +35,12 @@ def plan(config):
     }
 
 
-def test_manual_study_compare_choose_finalize(synthetic_config, tmp_path):
-    native_input = plan(synthetic_config)
+def test_manual_study_compare_choose_finalize(synthetic_problem, tmp_path):
+    native_input = plan(synthetic_problem)
     original = deepcopy(native_input)
-    study = create_study(public_study_input(native_input), run_dir=tmp_path / "study")
+    study = create_study(native_input, run_dir=tmp_path / "study")
     assert native_input == original
-    comparison = compare_equations(study, run_dir=tmp_path / "comparison")
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=["quadratic@manual", "linear@manual"])
     info = read_json(comparison / "comparison.json")
     assert len(info["pairs"]) == 1
     assert info["pairs"][0]["prediction_rms_difference"] > 1
@@ -54,15 +53,15 @@ def test_manual_study_compare_choose_finalize(synthetic_config, tmp_path):
     )
     result = finalize_hypothesis(study, choice, run_dir=tmp_path / "final")
     model = load_prediction(result.artifacts["model_bundle"])
-    frame = pd.read_csv(synthetic_config["data"]["local_path"])
+    frame = pd.read_csv(synthetic_problem["data"]["local_path"])
     np.testing.assert_allclose(model.predict(frame), frame.y)
 
 
-def test_missing_support_defers_valid_equation(synthetic_config, tmp_path):
-    config = plan(synthetic_config)
-    config["required_analyses"] = ["likelihood_profiler"]
-    study = create_study(public_study_input(config), run_dir=tmp_path / "study")
-    comparison = compare_equations(study, run_dir=tmp_path / "comparison")
+def test_missing_support_defers_valid_equation(synthetic_problem, tmp_path):
+    config = plan(synthetic_problem)
+    config["required_analyses"] = ["interval"]
+    study = create_study(config, run_dir=tmp_path / "study")
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=["quadratic@manual", "linear@manual"])
     choice = choose_hypothesis(
         comparison,
         run_dir=tmp_path / "choice",
@@ -76,26 +75,26 @@ def test_missing_support_defers_valid_equation(synthetic_config, tmp_path):
         finalize_hypothesis(study, choice, run_dir=tmp_path / "final")
 
 
-def test_final_exposure_is_shared_by_studies_of_one_prepared_context(synthetic_config, tmp_path):
-    config = plan(synthetic_config)
+def test_final_exposure_is_shared_by_studies_of_one_prepared_context(synthetic_problem, tmp_path):
+    config = plan(synthetic_problem)
     config["final_history"] = "declared_unseen"
-    first = create_study(public_study_input(config), run_dir=tmp_path / "first")
+    first = create_study(config, run_dir=tmp_path / "first")
     context = load_study(first)[0]
     prepared = context["prepared"]["run"]
     # Both studies exist before the first Final access, so finalization must re-read
     # the common authority, rather than trust either study's frozen history alone.
     second = create_study(
-        public_study_input({
+        {
             "prepared_run": prepared,
             "sources": config["sources"],
-            "engineering_tolerance": 0.01,
+            "engineering_tolerance": {"value": 0.01, "unit": "1"},
             "final_history": "declared_unseen",
-        }),
+        },
         run_dir=tmp_path / "second",
     )
     choices = []
     for index, study in enumerate((first, second)):
-        comparison = compare_equations(study, run_dir=tmp_path / f"comparison{index}")
+        comparison = compare_equations(study, run_dir=tmp_path / f"comparison{index}", pair_ids=["quadratic@manual", "linear@manual"])
         choices.append(choose_hypothesis(
             comparison,
             run_dir=tmp_path / f"choice{index}",
@@ -107,28 +106,28 @@ def test_final_exposure_is_shared_by_studies_of_one_prepared_context(synthetic_c
         role = load_prediction(result.artifacts["model_bundle"]).metadata["final_evidence_role"]
         assert role.startswith("holdout" if index == 0 else "post-selection audit")
     third = create_study(
-        public_study_input({"prepared_run": prepared, "sources": config["sources"], "final_history": "declared_unseen"}),
+        {"prepared_run": prepared, "sources": config["sources"], "final_history": "declared_unseen"},
         run_dir=tmp_path / "third",
     )
     assert load_study(third)[0]["final_exposure"]["same_data_exposed"]
 
 
-def test_domain_hole_is_not_simplified_or_dropped(synthetic_config, tmp_path):
-    config = plan(synthetic_config)
+def test_domain_hole_is_not_simplified_or_dropped(synthetic_problem, tmp_path):
+    config = plan(synthetic_problem)
     config["problem"]["data"]["domain"] = {"x": [0.2, 3]}
     config["sources"] = [
         {"manual": {"id": "hole", "expression": "(x*x-1)/(x-1)"}},
         {"manual": {"id": "line", "expression": "x+1"}},
     ]
-    study = create_study(public_study_input(config), run_dir=tmp_path / "study")
-    comparison = compare_equations(study, run_dir=tmp_path / "comparison")
+    study = create_study(config, run_dir=tmp_path / "study")
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=["hole@manual", "line@manual"])
     result = read_json(comparison / "comparison.json")
     assert result["pairs"][0]["equivalence"] == "domain counterexample"
     assert result["pairs"][0]["counterexample_X"] == [1.0]
     assert not result["candidates"][0]["eligible"]
 
 
-def test_post_final_choice_defers_until_new_independent_calibration_and_keeps_its_history(synthetic_config, tmp_path):
+def test_post_final_choice_defers_until_new_independent_calibration_and_keeps_its_history(synthetic_problem, tmp_path):
     from pathlib import Path
 
     from ml_platform_symbolic import (
@@ -140,19 +139,19 @@ def test_post_final_choice_defers_until_new_independent_calibration_and_keeps_it
     )
     from ml_platform_symbolic.reporting import load_report_view
 
-    cfg = deepcopy(synthetic_config)
+    cfg = deepcopy(synthetic_problem)
     frame = pd.read_csv(cfg["data"]["local_path"])
     frame.loc[48:, "y"] += 1  # A changed Final condition, invisible to Selection.
     frame.to_csv(cfg["data"]["local_path"], index=False)
-    study = create_study(public_study_input({
+    study = create_study({
         "problem": cfg, "purpose": "local_prediction", "final_history": "declared_unseen",
-        "engineering_tolerance": 2,
+        "engineering_tolerance": {"value": 2, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])},
         "sources": [{"manual": {"id": "a", "expression": "2*x*x+1"}},
                     {"manual": {"id": "b", "expression": "2*x*x+2"}}],
-    }), run_dir=tmp_path / "study")
+    }, run_dir=tmp_path / "study")
     context = load_study(study)[0]
     original_study = (study / "study.json").read_bytes()
-    comparison = compare_equations(study, run_dir=tmp_path / "comparison")
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=["a@manual", "b@manual"])
     first = choose_hypothesis(
         comparison, run_dir=tmp_path / "first", candidate_id="a@manual",
         reason="A is exact on Selection; freeze before Final", audit_ids=["a@manual", "b@manual"],
@@ -217,27 +216,27 @@ def test_post_final_choice_defers_until_new_independent_calibration_and_keeps_it
     assert view["exposure"]["current_access_record"]
     package = export_result(
         comparison, run_dir=tmp_path / "handoff", decision_dir=use, audit_dir=final_dir,
-        prediction=result.artifacts["model_bundle"], prediction_interval=interval,
+        subjects={"chosen": "b@manual"}, prediction_interval=interval,
     )
     detached = load_result(package)
     assert detached["view"]["decision"] == decision
-    assert detached["prediction"].metadata["decision"]["final_exposure_at_choice"]["same_data_exposed"]
-    np.testing.assert_array_equal(detached["prediction"].predict(probes), model.predict(probes))
+    assert detached["predictions"]["chosen"].metadata["decision"]["final_exposure_at_choice"]["same_data_exposed"]
+    np.testing.assert_array_equal(detached["predictions"]["chosen"].predict(probes), model.predict(probes))
 
 
 @pytest.mark.parametrize("evaluation_mode", ["holdout", "exploratory"])
-def test_declared_prior_exposure_keeps_scoped_use_without_a_blanket_adoption_ban(synthetic_config, tmp_path, evaluation_mode):
-    cfg = deepcopy(synthetic_config)
+def test_declared_prior_exposure_keeps_scoped_use_without_a_blanket_adoption_ban(synthetic_problem, tmp_path, evaluation_mode):
+    cfg = deepcopy(synthetic_problem)
     cfg["evaluation"] = {"mode": evaluation_mode}
     if evaluation_mode == "exploratory":
         split = pd.read_csv(cfg["split"]["file"])
         split.loc[split.partition == "final", "partition"] = "selection"
         split.to_csv(cfg["split"]["file"], index=False)
-    study = create_study(public_study_input({
+    study = create_study({
         "problem": cfg, "purpose": "local_prediction", "final_history": "known_exposed",
-        "engineering_tolerance": .01,
+        "engineering_tolerance": {"value": .01, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])},
         "sources": [{"manual": {"id": "given", "expression": "2*x*x+1"}}],
-    }), run_dir=tmp_path / "study")
+    }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison")
     choice = choose_hypothesis(comparison, run_dir=tmp_path / "choice", candidate_id="given@manual",
                                reason="Declared development judgment on already exposed observations")
@@ -248,60 +247,53 @@ def test_declared_prior_exposure_keeps_scoped_use_without_a_blanket_adoption_ban
     assert not list(tmp_path.rglob("final_access.json"))
 
 
-def test_study_detects_changed_evidence(synthetic_config, tmp_path):
-    study = create_study(public_study_input(plan(synthetic_config)), run_dir=tmp_path / "study")
+def test_study_detects_changed_evidence(synthetic_problem, tmp_path):
+    study = create_study(plan(synthetic_problem), run_dir=tmp_path / "study")
     with (study / "hypotheses.json").open("a") as stream:
         stream.write("\n")
     with pytest.raises(ValueError, match="evidence changed"):
-        compare_equations(study, run_dir=tmp_path / "comparison")
+        compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=["quadratic@manual", "linear@manual"])
 
 
-def test_added_axis_is_retained_but_new_context_cannot_reuse_it(synthetic_config, tmp_path):
-    from ml_platform_symbolic.data import digest, write_json
+def test_added_axis_is_retained_but_new_context_cannot_reuse_it(synthetic_problem, tmp_path):
+    from ml_platform_symbolic import evaluate_equations
+    from ml_platform_symbolic.equation_evaluation.api import register_evaluator
 
-    first = create_study(public_study_input(plan(synthetic_config)), run_dir=tmp_path / "first")
-    # A fixture for an extension's unavailable result, not a real backend claim.
-    result = write_json(
-        tmp_path / "axis.json",
-        {
-            "method": "future_axis",
-            "result_kind": "future.axis/v1",
-            "outcome": "unavailable",
-            "results": [],
-            "reason": "fixture, not computed",
-            "study_sha256": digest(first / "study.json"),
-        },
-    )
-    comparison = compare_equations(first, run_dir=tmp_path / "comparison", evaluations=[result])
+    first = create_study(plan(synthetic_problem), run_dir=tmp_path / "first")
+    # An explicitly missing extension produces an unavailable saved job; this
+    # tests stale-context rejection without pretending a backend computed values.
+    register_evaluator("future_axis", axis="future_axis", module="missing_future_axis_fixture", options=set())
+    result = evaluate_equations(first, {"kind": "future_axis"}, run_dir=tmp_path / "axis")
+    comparison = compare_equations(first, run_dir=tmp_path / "comparison", evaluations=[result], pair_ids=["quadratic@manual", "linear@manual"])
     assert read_json(comparison / "comparison.json")["analyses"][0]["result"]["outcome"] == "unavailable"
-    changed = plan(synthetic_config)
+    changed = plan(synthetic_problem)
     changed["slices"] = {"different": {"feature": "x", "at": {}, "grid": [1, 2]}}
-    second = create_study(public_study_input(changed), run_dir=tmp_path / "second")
+    second = create_study(changed, run_dir=tmp_path / "second")
     with pytest.raises(ValueError, match="context/pool changed"):
-        compare_equations(second, run_dir=tmp_path / "stale", evaluations=[result])
+        compare_equations(second, run_dir=tmp_path / "stale", evaluations=[result], pair_ids=["quadratic@manual", "linear@manual"])
 
 
-def test_named_fit_and_readout_preserve_original_evidence(synthetic_config, tmp_path):
-    config = plan(synthetic_config)
+def test_named_fit_and_readout_preserve_original_evidence(synthetic_problem, tmp_path):
+    config = plan(synthetic_problem)
     config["question"] = "Local prediction <script>unsafe</script>"
     config["sources"][0]["manual"]["parameters"]["a"]["value"] = 0.5
     config["slices"] = {"operating": {"feature": "x", "at": {}, "grid": [0.5, 1, 2]}}
-    original = create_study(public_study_input(config), run_dir=tmp_path / "source")
+    original = create_study(config, run_dir=tmp_path / "source")
     records_before = read_json(original / "hypotheses.json")
     fits = fit_hypotheses(original, run_dir=tmp_path / "fit", ids=["quadratic@manual"])
     artifact = read_json(fits / "fits.json")["artifacts"][0]
     context = load_study(original)[0]
     new = create_study(
-        public_study_input({
+        {
             "prepared_run": context["prepared"]["run"],
             "sources": [{"derived": artifact}],
             "question": config["question"],
-        }),
+        },
         run_dir=tmp_path / "new",
     )
     assert load_study(new)[2][0]["metrics"]["selection"]["rmse"] < 1e-7
     assert read_json(original / "hypotheses.json") == records_before
-    comparison = compare_equations(original, run_dir=tmp_path / "comparison")
+    comparison = compare_equations(original, run_dir=tmp_path / "comparison", pair_ids=["quadratic@manual", "linear@manual"])
     before = (comparison / "comparison.json").read_bytes()
     report = render_report(comparison, output=tmp_path / "report.html")
     assert "&lt;script&gt;unsafe&lt;/script&gt;" in report.read_text(encoding="utf-8")
@@ -337,10 +329,10 @@ def test_tied_alias_bounds_restrict_the_fitted_coordinate():
     assert fitted["parameters"]["b"]["value"] <= 1
 
 
-def test_bundle_restrictions_exposure_and_unknown_parity_are_preserved(synthetic_config, tmp_path):
-    config = plan(synthetic_config)
+def test_bundle_restrictions_exposure_and_unknown_parity_are_preserved(synthetic_problem, tmp_path):
+    config = plan(synthetic_problem)
     config["problem"]["data"]["domain"] = {"x": [0.5, 3], "y": [0, 100]}
-    first = create_study(public_study_input(config), run_dir=tmp_path / "first")
+    first = create_study(config, run_dir=tmp_path / "first")
     context, records, _, _ = load_study(first)
     provenance = read_json(context["prepared"]["run"])
     schema = {
@@ -348,20 +340,15 @@ def test_bundle_restrictions_exposure_and_unknown_parity_are_preserved(synthetic
         "target": {"column": "y", "unit": "1", "domain": [0, 25]},
         "feature_ranges": context["feature_ranges"],
     }
-    bundle = save_model(
-        tmp_path / "prior.zip",
-        records[0]["equation"],
-        schema,
-        {"provenance": provenance, "final_metrics": {"rmse": 0.0}},
-    )
+    bundle = save_prediction(tmp_path / "prior.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": records[0]["equation"]}, schema, {"provenance": provenance, "final_metrics": {"rmse": 0.0}}))
     study = create_study(
-        public_study_input({
+        {
             "prepared_run": context["prepared"]["run"],
             "sources": [{"bundle": str(bundle)}],
-            "engineering_tolerance": 0.01,
+            "engineering_tolerance": {"value": 0.01, "unit": "1"},
             "final_history": "declared_unseen",
             "slices": {"test": {"feature": "x", "at": {}, "grid": [4.0]}},
-        }),
+        },
         run_dir=tmp_path / "reanalysis",
     )
     ctx, imported, rows, arrays = load_study(study)
@@ -411,22 +398,21 @@ def test_basic_example_is_selection_only_and_exports_graphs(tmp_path):
     assert result["partition"] == "Selection" and not result["final_accessed"]
     assert {row["method"] for row in result["representatives"]} == {"mean", "linear", "dictionary"}
     assert (output / "equations.txt").is_file() and list((output / "figures").rglob("*.png"))
-    assert (output / "tables/candidates.csv").is_file()
+    assert (output / "tables/subjects.csv").is_file()
     assert not list(output.rglob("final_access.json")) and not (output / "calculation/final").exists()
 
 
 @pytest.mark.parametrize("history", ["unknown", "known_exposed", "declared_unseen"])
-def test_representative_test_scoring_preserves_indices_and_never_refits(synthetic_config, tmp_path, monkeypatch, history):
+def test_representative_test_scoring_preserves_indices_and_never_refits(synthetic_problem, tmp_path, monkeypatch, history):
     import runpy
     from pathlib import Path
 
-    from ml_platform_symbolic import score_representatives
-    from ml_platform_symbolic import hypotheses
+    from ml_platform_symbolic import hypotheses, score_representatives
 
-    config = plan(synthetic_config)
+    config = plan(synthetic_problem)
     config["sources"].reverse()  # Winner has original index 1, not zero.
     config["final_history"] = history
-    study = create_study(public_study_input(config), run_dir=tmp_path / "study")
+    study = create_study(config, run_dir=tmp_path / "study")
     _, records, _, _ = load_study(study)
     before = (study / "study.json").read_bytes()
     calls = []
@@ -455,7 +441,7 @@ def test_representative_test_scoring_preserves_indices_and_never_refits(syntheti
         from ml_platform_symbolic.reporting import load_report_view
         view = load_report_view(output / "output")
         assert set(view["audit"]["rows"]) == {records[1]["id"]}
-        assert [card["id"] for card in view["candidates"]] == [records[1]["id"]]
+        assert [card["id"] for card in view["subjects"] if card["id"] in view["display_ids"]] == [records[1]["id"]]
         scatter = view["audit"]["rows"][records[1]["id"]]["prediction_scatter"]
         np.testing.assert_array_equal(scatter["predicted"], arrays["c1_prediction"])
         np.testing.assert_array_equal(scatter["observed"], arrays["observed"])
@@ -479,13 +465,13 @@ def test_representative_scoring_refuses_selection_as_test(tmp_path, monkeypatch)
     assert not (tmp_path / "score").exists()
 
 
-def test_all_ineligible_benchmark_keeps_attempts_without_test_access(synthetic_config, tmp_path):
+def test_all_ineligible_benchmark_keeps_attempts_without_test_access(synthetic_problem, tmp_path):
     import runpy
     from pathlib import Path
 
-    config = plan(synthetic_config)
+    config = plan(synthetic_problem)
     config["sources"] = [{"manual": {"id": "undefined", "expression": "x/(x-x)"}}]
-    study = create_study(public_study_input(config), run_dir=tmp_path / "study")
+    study = create_study(config, run_dir=tmp_path / "study")
     score = runpy.run_path(str(Path(__file__).resolve().parents[1] / "benchmarks/score.py"))["main"]
     output = tmp_path / "score"
     score(study, output)
@@ -497,11 +483,11 @@ def test_all_ineligible_benchmark_keeps_attempts_without_test_access(synthetic_c
     assert not (output / "test").exists()
 
 
-def test_benchmark_audit_summary_survives_render_failure(synthetic_config, tmp_path, monkeypatch):
+def test_benchmark_audit_summary_survives_render_failure(synthetic_problem, tmp_path, monkeypatch):
     import runpy
     from pathlib import Path
 
-    study = create_study(public_study_input(plan(synthetic_config)), run_dir=tmp_path / "study")
+    study = create_study(plan(synthetic_problem), run_dir=tmp_path / "study")
     score = runpy.run_path(str(Path(__file__).resolve().parents[1] / "benchmarks/score.py"))["main"]
     output = tmp_path / "score"
 
@@ -539,20 +525,20 @@ def test_benchmark_audit_summary_survives_render_failure(synthetic_config, tmp_p
         score(None, tmp_path / "invalid", comparison=comparison, saved_audit=audit)
 
 
-def test_external_audit_converts_units_retains_invalid_rows_and_reuses_saved_results(synthetic_config, tmp_path, monkeypatch):
+def test_external_audit_converts_units_retains_invalid_rows_and_reuses_saved_results(synthetic_problem, tmp_path, monkeypatch):
     import runpy
     from pathlib import Path
 
     from ml_platform_symbolic import data
 
-    cfg = synthetic_config
+    cfg = synthetic_problem
     cfg["data"].update(units={"x": "m", "y": "m"}, domain={"x": [0, 3]})
     table = Path(cfg["data"]["local_path"])
     pd.read_csv(table).assign(regime="routine").to_csv(table, index=False)
-    study = create_study(public_study_input({
+    study = create_study({
         "problem": cfg, "sources": [{"manual": {"id": "f", "expression": "x"}}],
         "engineering_tolerance": {"value": 5, "unit": "cm"}, "strata_column": "regime",
-    }), run_dir=tmp_path / "study")
+    }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
     observations = tmp_path / "new.csv"
     pd.DataFrame({
@@ -592,7 +578,11 @@ def test_external_audit_converts_units_retains_invalid_rows_and_reuses_saved_res
         np.testing.assert_array_equal(saved["c0_valid"], [True, True, False])
         np.testing.assert_array_equal(saved["observed"], [1, 3, 4])
         np.testing.assert_array_equal(saved["train_range"], ["in_range", "out_of_range", "invalid_inputs"])
-    [points] = (output / "output" / "tables").glob("*_external_predictions.csv")
+    readout = read_json(output / "output" / "metadata/report.json")
+    [figure] = [figure for figure in readout["plots"]["figures"]
+                if figure["kind"] == "observed_prediction" and figure.get("partition") == "External"]
+    figure_entry = read_json(output / "output/metadata/output_index.json")["figures"][figure["id"]]
+    points = output / "output" / figure_entry["files"]["csv"]
     assert list(pd.read_csv(points)["train_range"]) == ["in_range", "out_of_range", "invalid_inputs"]
     observations.unlink()
     external.unlink()
@@ -601,18 +591,18 @@ def test_external_audit_converts_units_retains_invalid_rows_and_reuses_saved_res
     assert read_json(replay / "summary.json") == {**summary, "external_read_in_this_run": False}
 
 
-def test_external_audit_rejects_observed_target_outside_working_domain(synthetic_config, tmp_path, monkeypatch):
+def test_external_audit_rejects_observed_target_outside_working_domain(synthetic_problem, tmp_path, monkeypatch):
     from ml_platform_symbolic import score_representatives
     from ml_platform_symbolic.data import write_json
 
-    synthetic_config["data"].update(units={"x": "1", "y": "m"}, domain={"y": [0, 20]})
-    study = create_study(public_study_input({
-        "problem": synthetic_config,
+    synthetic_problem["data"].update(units={"x": "1", "y": "m"}, domain={"y": [0, 20]})
+    study = create_study({
+        "problem": synthetic_problem,
         "sources": [{"manual": {"id": "f", "expression": "a", "parameters": {
             "a": {"value": 10, "trainable": False, "unit": "m"},
         }}}],
-        "engineering_tolerance": 15,
-    }), run_dir=tmp_path / "study")
+        "engineering_tolerance": {"value": 15, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
+    }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
     observations = tmp_path / "external.csv"
     pd.DataFrame({
@@ -635,16 +625,16 @@ def test_external_audit_rejects_observed_target_outside_working_domain(synthetic
     assert not (audit / "predictions.npz").exists()
 
 
-def test_external_audit_readout_keeps_working_validity_when_public_values_overflow(synthetic_config, tmp_path):
+def test_external_audit_readout_keeps_working_validity_when_public_values_overflow(synthetic_problem, tmp_path):
     from ml_platform_symbolic import export_outputs, score_representatives
     from ml_platform_symbolic.data import digest, write_json
 
-    synthetic_config["data"].update(units={"x": "m", "y": "mm"})
-    study = create_study(public_study_input({
-        "problem": synthetic_config,
+    synthetic_problem["data"].update(units={"x": "m", "y": "mm"})
+    study = create_study({
+        "problem": synthetic_problem,
         "sources": [{"manual": {"id": "f", "expression": "x"}}],
-        "engineering_tolerance": 1e306,
-    }), run_dir=tmp_path / "study")
+        "engineering_tolerance": {"value": 1e306, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
+    }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
     observations = tmp_path / "external.csv"
     pd.DataFrame({
@@ -669,11 +659,14 @@ def test_external_audit_readout_keeps_working_validity_when_public_values_overfl
     assert row["coverage"] == 1 and row["prediction_scatter"]["valid"] == [True, True]
     assert row["prediction_scatter"]["predicted"] == [1000.0, None]
     assert "cannot be represented" in row["prediction_scatter"]["display_reason"]
-    [path] = (output / "tables").glob("*_external_predictions.csv")
+    [figure] = [figure for figure in view["plots"]["figures"]
+                if figure["kind"] == "observed_prediction" and figure.get("partition") == "External"]
+    figure_entry = read_json(output / "metadata/output_index.json")["figures"][figure["id"]]
+    path = output / figure_entry["files"]["csv"]
     points = pd.read_csv(path, keep_default_na=False)
     assert points.sample_id.tolist() == ["small", "large"]
     assert points.valid.tolist() == [True, True] and points.plotted.tolist() == [True, False]
-    assert list((output / "figures").rglob("*_external_predictions.png"))
+    assert (output / figure_entry["files"]["png"]).is_file()
     assert {path: digest(path) for path in before} == before
 
 
@@ -682,13 +675,13 @@ def test_external_audit_readout_keeps_working_validity_when_public_values_overfl
     ("group", "External group IDs overlap"),
     ("units", "Incompatible unit"),
 ])
-def test_external_audit_rejects_overlap_and_incompatible_units(synthetic_config, tmp_path, case, match):
+def test_external_audit_rejects_overlap_and_incompatible_units(synthetic_problem, tmp_path, case, match):
     from ml_platform_symbolic import score_representatives
     from ml_platform_symbolic.data import write_json
 
-    study = create_study(public_study_input({
-        "problem": synthetic_config, "sources": [{"manual": {"id": "f", "expression": "2*x*x+1"}}],
-    }), run_dir=tmp_path / "study")
+    study = create_study({
+        "problem": synthetic_problem, "sources": [{"manual": {"id": "f", "expression": "2*x*x+1"}}],
+    }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
     observations = tmp_path / "new.csv"
     pd.DataFrame({
@@ -704,18 +697,18 @@ def test_external_audit_rejects_overlap_and_incompatible_units(synthetic_config,
     assert not (tmp_path / "audit").exists()
 
 
-def test_benchmark_twenty_candidates_compares_all_five_frozen_representatives(synthetic_config, tmp_path, monkeypatch):
+def test_benchmark_twenty_candidates_compares_all_five_frozen_representatives(synthetic_problem, tmp_path, monkeypatch):
     import runpy
     from pathlib import Path
 
     from ml_platform_symbolic import equation_comparison, selection
 
-    config = plan(synthetic_config)
+    config = plan(synthetic_problem)
     config["sources"] = [
         {"manual": {"id": f"m{method}_c{candidate}", "expression": f"2*x*x+{1 + candidate + method / 10}"}}
         for method in range(5) for candidate in range(4)
     ]
-    study = create_study(public_study_input(config), run_dir=tmp_path / "study")
+    study = create_study(config, run_dir=tmp_path / "study")
     real_load = load_study
 
     def method_origins(path):
@@ -776,10 +769,10 @@ def test_multiple_prepared_sources_keep_common_identity_gate(synthetic_config, t
     output = tmp_path / "study"
     if different_data:
         with pytest.raises(ValueError, match="Discovery data/split/units/domain/fixed information differs"):
-            create_study(public_study_input(request), run_dir=output)
+            create_study(request, run_dir=output)
         assert not (output / "study.json").exists()
     else:
-        study = create_study(public_study_input(request), run_dir=output)
+        study = create_study(request, run_dir=output)
         context, records, rows, _ = load_study(study)
         assert set(select_representatives(records, rows)) == {("mean", 17), ("linear", 17)}
         assert "final" not in context["prepared"]

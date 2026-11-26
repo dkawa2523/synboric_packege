@@ -105,12 +105,7 @@ def main():
     fit_records = json.loads((fitted / "fits.json").read_text())
     plan["sources"] = [*sources, *[{"derived": str(p)} for p in fit_records["artifacts"]]]
     study = create_study(plan, run_dir=root / "study")
-    interpretation = evaluate_equations(
-        study,
-        "interpretation",
-        run_dir=root / "interpretation",
-        options={
-            "paths": [
+    interpretation = evaluate_equations(study, {'kind': 'interpretation', 'paths': [
                 {
                     "id": "length_response",
                     "at": {"length_cm": 15.0},
@@ -119,10 +114,8 @@ def main():
                     "path_unit": "cm",
                     "scope": "Declared1D operating range3..30cm, fixed source-domain path; model response, not a causal/physical mechanism claim",
                 }
-            ]
-        },
-    )
-    comparison = compare_equations(study, run_dir=root / "comparison", evaluations=[interpretation])
+            ]}, run_dir=root / "interpretation")
+    comparison = compare_equations(study, run_dir=root / "comparison", evaluations=[interpretation], by_method=True)
     calibration_plan = dict(
         alpha=0.1,
         exchangeability="exchangeable_groups",
@@ -155,7 +148,9 @@ def main():
     final = finalize_hypothesis(study, use, run_dir=root / "final")
     audit_frame = observations("audit", 40)
     audit_frame.to_csv(root / "audit.csv", index=False)
-    audit_path = audit_prediction_interval(interval_dir, root / "audit.csv", output=root / "interval_audit.json")
+    audit_path = audit_prediction_interval(interval_dir, root / "audit.csv", output=root / "interval_audit.json",
+        conditions={"regions": {"short_length": {"length_cm": [3, 15]},
+                                "long_length": {"length_cm": [15, 30]}}})
     model = load_prediction(final.artifacts["model_bundle"])
     prediction = model.predict(audit_frame)
     interval = load_prediction_interval(interval_dir)

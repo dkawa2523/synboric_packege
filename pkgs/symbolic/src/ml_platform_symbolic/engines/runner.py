@@ -29,7 +29,7 @@ from ..profile_evidence import search_application
 from ..response_search import requested_response_constraints, response_enforcement
 from ..units import unit_policy
 from ..worker_process import stop_worker, worker_process
-from .base import DiscoveryContext, DiscoveryRequest, effective_input_variables
+from .base import DiscoveryContext, DiscoveryRequest, effective_input_variables, archive_native_outputs
 from .progress import load_progress, save_progress
 from .registry import get_engine
 
@@ -238,6 +238,13 @@ def _worker(job_path, *, recover=False):
 
 def _persist_result(result, job_path, job, request, context, asset_info, requested_operators):
     X, y = request.X, request.y
+    if result.summary.get("native_outputs"):
+        native_context = result.summary.get("native_output_context")
+        if not isinstance(native_context, dict):
+            raise ValueError("Returned native records require their actual native input context")
+        identity = value_digest(native_context)
+        for output in result.summary["native_outputs"]:
+            output["native_context_sha256"] = identity
     module = get_engine(job["engine"])
     records = [asdict(c) for c in result.candidates]
     policy = job["candidate_pool_policy"]
@@ -280,7 +287,13 @@ def _persist_result(result, job_path, job, request, context, asset_info, request
     if policy != "all":
         for record in records:
             rank(record)
+    all_records = {record["candidate_id"]: record for record in records}
     records = allocate_candidates(records, qualities, job["max_export_candidates"], policy)
+    retained_ids = {record["candidate_id"] for record in records}
+    archive_native_outputs(result.summary.get("native_outputs", []),
+        {identifier: record["equation"] for identifier, record in all_records.items()}, retained_ids,
+        stage="comparison_pool_allocation",
+        reason="Accepted native output archived outside the allocated comparison pool; not selected for execution")
     write_jsonl(path, records)
     summary = {
         **result.summary,

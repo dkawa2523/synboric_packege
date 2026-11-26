@@ -10,7 +10,7 @@ import numpy as np
 from ..coordinates import source_complexity_costs, source_equation
 from ..data import write_json
 from ..expressions import inspect_equation, parse_expression
-from .base import DiscoveryResult, _require_parity, checked_candidate, validate_options
+from .base import ExportError, _evidence_data, _number_evidence, native_input_context, native_output, rejected_export, DiscoveryResult, _require_parity, checked_candidate, validate_options
 
 OPERATORS = {
     "add": "+",
@@ -66,20 +66,26 @@ def _nested_reciprocal_evaluator():
     def predict(expression, X, valid, scale, public_predict):
         output, complete = evaluate(expression, jl_array(X.T), True)
         if not complete:
-            raise ValueError("PySR Julia nested reciprocal raw evaluation was incomplete")
+            raise ExportError("PySR Julia nested reciprocal raw evaluation was incomplete",
+                              stage="native_oracle_evaluation", details={"native": _number_evidence(output)})
         raw = np.asarray(output, dtype=float)
         if valid.any():
             X_valid = X[valid]
             default, complete = evaluate(expression, jl_array(X_valid.T), False)
             if not complete:
-                raise ValueError("PySR default Julia evaluation was incomplete on common-valid probes")
+                raise ExportError("PySR default Julia evaluation was incomplete on common-valid probes",
+                    stage="native_oracle_evaluation", details={"native": _number_evidence(default),
+                    "comparison_row_indices": np.flatnonzero(valid).tolist()})
             public = np.broadcast_to(np.asarray(public_predict(X_valid), dtype=float), (len(X_valid),))
             for label, expected in (("default Julia evaluation", np.asarray(default, dtype=float)),
                                     ("PySR predict", public)):
                 try:
                     _require_parity(expected, raw[valid], scale, signed_zero=True)
                 except ValueError as exc:
-                    raise ValueError(f"{label} disagrees on common-valid probes: {exc}") from exc
+                    raise ExportError(f"{label} disagrees on common-valid probes: {exc}",
+                        stage="native_raw_context_parity", details={**getattr(exc, "details", {}),
+                            "native_oracle": label, "comparison_row_indices": np.flatnonzero(valid).tolist(),
+                            "native": _number_evidence(expected), "raw_diagnostic": _number_evidence(raw[valid])}) from exc
         return raw
 
     return predict
@@ -123,6 +129,23 @@ def export_expression(text, variables):
     tree = NativeConstants().visit(ast.parse(text.replace("^", "**"), mode="eval"))
     tree = IntegerPowers().visit(tree)  # Structural exponents are inserted AFTER fitted leaves.
     return parse_expression(ast.unparse(ast.fix_missing_locations(tree)), variables, parameters=parameters)
+
+
+def _native_node(node, depth=0):
+    """Capture actual Julia Node fields without formatting or operator rewriting."""
+    if depth > 128:
+        raise ValueError("Native PySR tree exceeds capture depth")
+    degree = int(node.degree)
+    if degree == 0:
+        if bool(node.constant):
+            value = float(node.val)
+            return {"degree": 0, "constant": True, "value": value if math.isfinite(value) else str(value),
+                    "float64_hex": value.hex()}
+        return {"degree": 0, "constant": False, "feature": int(node.feature)}
+    if degree not in {1, 2}:
+        raise ValueError("Unsupported native PySR node arity")
+    return {"degree": degree, "operator_index": int(node.op),
+            "children": [_native_node(child, depth + 1) for child in ([node.l] if degree == 1 else [node.l, node.r])]}
 
 
 def native_constraints(options, requested):
@@ -285,6 +308,7 @@ def unit_profile(request):
 
 def capabilities():
     return {
+        "role": '式木の進化探索と係数最適化。演算構成と精度・式サイズの異なる候補を探す。',
         "input_projection": True,
         "unit_search": {'defaults': {'unit_mode': 'hard'}, 'choices': {'unit_mode': ['soft', 'hard']}, 'templates': True},
         "response_enforcement": {"default": "soft", "supported": ['soft', 'hard'], "stage": "native structure fitness and constant optimization"},
@@ -471,9 +495,50 @@ def _discover(request, context, *, recovering):
                   variable_names=[request.variables[i]["id"] for i in feature_indices],
                   complexity_of_variables=variable_costs if template is None else [1] * len(feature_indices))
     fit_finished = time.monotonic()
+    native_states, original_trees = {}, {}
+    capture_hof, capture_reason = None, None
+    if template is None and not recovering:
+        try:
+            state = model.julia_state_
+            if state is not None:
+                capture_hof = state[1]
+            else:
+                capture_reason = "Original Julia Hall of Fame unavailable"
+        except Exception as error:
+            # A read-only native-state capture must not change the established
+            # numerical export path. Its missing evidence remains explicit.
+            capture_reason = f"{type(error).__name__}: {error}"
+    for index, row in model.equations_.iterrows():
+        original = {"index": int(index), "equation": row["equation"],
+                    "loss": float(row["loss"]) if math.isfinite(float(row["loss"])) else str(float(row["loss"])),
+                    "complexity": int(row["complexity"]), "template": template is not None}
+        try:
+            if template is not None:
+                from pysr.julia_import import jl
+                original["slots"] = {name: _native_node(jl.SymbolicRegression.get_tree(
+                    getattr(row["julia_expression"].trees, native_name)))
+                    for name, native_name in template_mapping["slots"].items()}
+                original["outer_parameters"] = {name: float(list(getattr(
+                    row["julia_expression"].metadata.parameters, native_name))[0])
+                    for name, native_name in template_mapping["parameters"].items()}
+            elif capture_hof is not None:
+                from pysr.julia_import import jl
+
+                tree = jl.SymbolicRegression.get_tree(capture_hof.members[int(row["complexity"]) - 1].tree)
+                original["tree"] = _native_node(tree)
+                original_trees[int(index)] = tree
+            else:
+                if recovering:
+                    original["capture_scope"] = "Recovered native CSV literal state"
+                else:
+                    original["capture_unavailable_reason"] = capture_reason or "Original Julia Hall of Fame unavailable"
+        except Exception as error:
+            original["capture_unavailable_reason"] = f"{type(error).__name__}: {error}"
+        native_states[int(index)] = _evidence_data(original)
     raw = write_json(
         context.work_dir / "pysr_native.json",
         {
+            "native_states": list(native_states.values()),
             "equations": [
                 {
                     "index": int(index),
@@ -486,9 +551,10 @@ def _discover(request, context, *, recovering):
             ],
             "operator_constraints": arguments,
             "nested_constraints": nested,
+            "input_context": native_input_context(request, [request.variables[i] for i in feature_indices], request.target),
         },
     )
-    candidates, rejected, template_evidence = [], [], {}
+    candidates, rejected, template_evidence, native_outputs = [], [], {}, []
     coefficient_unit_evidence = {}
     nested_evaluate = native_hof = None
 
@@ -504,9 +570,27 @@ def _discover(request, context, *, recovering):
         return nested_evaluate(native_hof.members[complexity - 1].tree, X, valid, scale, predict)
 
     for index, row in model.equations_.iterrows():
-        if not math.isfinite(float(row["loss"])):
-            rejected.append({"index": int(index), "reason": "Native objective is nonfinite; infeasible or invalid candidate", "native_loss": str(float(row["loss"]))})
-            continue
+        original = native_states[int(index)]
+        equation, formal_equation, stage = None, None, "equation_construction"
+        semantics = {"basis": "pinned PySR ordinary operator mapping and whole-template export",
+                     "native_arithmetic": "Julia/PySR native; real interpretation is not a numerical admission"}
+        if template is None and int(index) in original_trees:
+            from .pysr_template import export_slot_tree
+            try:
+                formal_equation = export_slot_tree(original_trees[int(index)],
+                    [{"name": request.variables[i]["id"], "unit": request.variables[i].get("unit")}
+                     for i in feature_indices], {1: unary, 2: binary})
+                for parameter in formal_equation["parameters"].values():
+                    parameter["origin"] = "pysr_native_constant_node"
+                if unit_evidence.get("dimensionless_constants_only"):
+                    for parameter in formal_equation["parameters"].values():
+                        parameter["unit"] = "1"
+            except Exception as error:
+                semantics = None
+                original["formal_unavailable_reason"] = f"{type(error).__name__}: {error}"
+        elif not recovering and template is None:
+            semantics = None
+        nonfinite_objective = not math.isfinite(float(row["loss"]))
         try:
             if template is None:
                 equation = export_expression(row["equation"], request.variables)
@@ -531,6 +615,11 @@ def _discover(request, context, *, recovering):
                 ]
                 if failures:
                     raise ValueError("Template candidate does not satisfy required checks: " + ", ".join(failures))
+            if nonfinite_objective:
+                raise ExportError("Native objective is nonfinite; infeasible or invalid candidate",
+                                  stage="native_objective", equation=equation,
+                                  details={"native_loss": str(float(row["loss"]))})
+            stage = "source_coordinate_export"
             public_equation, public_variables = source_equation(equation, coordinate_context)
             source_nodes = inspect_equation(public_equation, public_variables)["n_nodes"]
             if source_nodes > request.limits["max_nodes"]:
@@ -559,8 +648,12 @@ def _discover(request, context, *, recovering):
                     "Original Julia Hall of Fame expression with early exit and fusion disabled for raw diagnostics."
                 )
             candidates.append(candidate)
+            native_outputs.append(native_output("pysr", index, request, original, candidate=candidate, semantics=semantics))
         except (ValueError, TypeError) as exc:
-            rejected.append({"index": int(index), "reason": str(exc)})
+            output = native_output("pysr", index, request, original, error=exc, equation=equation,
+                                   stage=stage, semantics=semantics, formal_equation=formal_equation)
+            native_outputs.append(output)
+            rejected.append(rejected_export(output, index=int(index)))
     return DiscoveryResult(
         candidates,
         ("partial" if recovering else "ok") if candidates else "failed",
@@ -589,6 +682,9 @@ def _discover(request, context, *, recovering):
             "native_export_seconds": time.monotonic() - fit_finished,
             "native_candidates": len(model.equations_),
             "rejected_exports": rejected,
+            "native_outputs": native_outputs,
+            "native_output_context": native_input_context(request, [request.variables[i] for i in feature_indices], request.target),
+            "native_probe_tables": getattr(request, "_native_probe_tables", {}),
             "template_evidence": template_evidence,
             "template_native_support": {
                 "outer_structure": "enforced during native search",

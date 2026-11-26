@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -51,6 +52,130 @@ class DiscoveryResult:
     status: str
     summary: dict
     native_artifacts: dict = field(default_factory=dict)
+
+
+def _evidence_data(value):
+    """Keep failed IEEE quantities data-only without silently losing their class."""
+    if isinstance(value, np.ndarray):
+        return _evidence_data(value.tolist())
+    if isinstance(value, np.generic):
+        return _evidence_data(value.item())
+    if isinstance(value, float) and not np.isfinite(value):
+        return {"value": None, "ieee_class": "nan" if np.isnan(value) else "+inf" if value > 0 else "-inf"}
+    if isinstance(value, dict):
+        return {key: _evidence_data(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_evidence_data(item) for item in value]
+    return value
+
+
+class ExportError(ValueError):
+    """A rejected export, retaining the check that failed and its exact subject."""
+
+    def __init__(self, reason, *, stage, equation=None, details=None):
+        super().__init__(reason)
+        self.stage = stage
+        self.equation = deepcopy(equation)
+        self.details = _evidence_data(details or {})
+
+
+def native_output(engine, index, request, native, *, candidate=None, error=None,
+                  equation=None, stage="equation_construction", semantics=None, formal_equation=None):
+    """Freeze one returned native object independently of numerical admission."""
+    output_id = f"{engine}/{request.seed}/{index}"
+    from ..data import value_digest
+
+    native = _evidence_data(native)
+    item = {"native_output_id": output_id, "candidate_id": output_id,
+            "native_snapshot_sha256": value_digest(native),
+            "native": deepcopy(native)}
+    if candidate is not None:
+        item["candidate_id"] = candidate.candidate_id
+        item["admission"] = {"status": "accepted", "stage": "common_candidate_validation",
+                             "check": deepcopy(candidate.native_check)}
+    else:
+        item["admission"] = {"status": "rejected", "stage": getattr(error, "stage", stage),
+                             "reason": str(error), "details": deepcopy(getattr(error, "details", {}))}
+        item["numerical_availability"] = {"status": "unavailable", "stage": item["admission"]["stage"],
+                                          "reason": str(error)}
+        formal = formal_equation or getattr(error, "equation", None) or equation
+        if formal is not None and semantics is not None:
+            item["formal_equation"] = deepcopy(formal)
+            checked = getattr(error, "equation", None) or equation
+            if checked is not None and checked != formal:
+                item["admission"]["checked_equation"] = deepcopy(checked)
+    if semantics is not None:
+        item["formal_semantics"] = {"interpretation": "formal real interpretation; not native Float equivalence",
+                                    **deepcopy(semantics)}
+    if candidate is None and "formal_equation" not in item:
+        item["formal_unavailable_reason"] = (
+            native.get("formal_unavailable_reason") or native.get("capture_unavailable_reason")
+            or ("Native operator/wrapper/input-map semantics have not been reviewed" if semantics is None else
+                "No complete mathematical syntax was exported: " + str(error)))
+    return item
+
+
+def rejected_export(output, **position):
+    admission = output["admission"]
+    return {**position, "native_output_id": output["native_output_id"],
+            "stage": admission["stage"], "reason": admission["reason"]}
+
+
+def archive_native_outputs(outputs, points, executable_ids, *, stage, reason):
+    """Retain accepted original formulas when an explicit pool/policy omits them."""
+    for output in outputs:
+        identifier = output["candidate_id"]
+        if output["admission"]["status"] != "accepted" or identifier in executable_ids:
+            continue
+        if identifier in points:
+            output["formal_equation"] = deepcopy(points[identifier])
+            output.setdefault("formal_semantics", {
+                "interpretation": "formal real interpretation of the checked portable expression",
+                "basis": "Saved accepted expression; finite native parity is not native real equivalence"})
+            output["numerical_availability"] = {"status": "unavailable", "stage": stage, "reason": reason}
+        elif "numerical_availability" not in output:
+            output["numerical_availability"] = {"status": "unavailable", "stage": "native_output_archive",
+                "reason": "Original native output is not among the returned execution candidates"}
+
+
+def native_input_context(request, variables, target, **details):
+    """One run-scoped map of actual native coordinates to the common problem."""
+    return {"inputs": deepcopy(variables), "target": deepcopy(target),
+            "coordinates": "native working inputs/target; explicit maps are retained below",
+            "working_inputs": deepcopy(request.variables), "working_target": deepcopy(request.target),
+            "working_check_domain": deepcopy(getattr(request, "domain", None)),
+            "working_check_domain_coordinates": "common working inputs before native projection/normalization/slot maps",
+            "working_check_stage": "structural IEEE eligibility and numerical admission, only when the recorded output stage reaches them",
+            "configured_check_probes": deepcopy(request.limits.get("probes", [])),
+            "template": deepcopy(getattr(request, "equation_template", None)),
+            "fixed_constants": deepcopy(getattr(request, "fixed_constants", {})),
+            **deepcopy(details)}
+
+
+def _number_evidence(values):
+    values = np.asarray(values, dtype=float).reshape(-1)
+    return {"values": [float(value) if np.isfinite(value) else None for value in values],
+            "classes": ["nan" if np.isnan(value) else "-inf" if np.isneginf(value) else
+                        "+inf" if np.isposinf(value) else "-zero" if value == 0 and np.signbit(value)
+                        else "finite" for value in values]}
+
+
+def _probe_table(request, X, points):
+    from ..data import value_digest
+
+    row_ids = getattr(request, "row_ids", None)
+    table = {"X": np.asarray(X, dtype=float).tolist(),
+             "variables": [variable["id"] for variable in request.variables],
+             "train_row_ids": [str(row_ids[i]) for i in points] if row_ids is not None else None,
+             "train_row_positions": list(map(int, points)),
+             "generated_start": len(points), "seed": request.seed,
+             "generated_policy": "region_points: declared domain/interior/boundary/configured probes",
+             "domain": deepcopy(getattr(request, "domain", None)), "configured_probes": deepcopy(request.limits.get("probes", []))}
+    identity = value_digest(table)
+    if not hasattr(request, "_native_probe_tables"):
+        request._native_probe_tables = {}
+    request._native_probe_tables.setdefault(identity, table)
+    return identity
 
 
 def _check_ieee_compositions(equation, variables, *, nested_ieee_powers=None):
@@ -115,20 +240,23 @@ def _require_parity(native, portable, scale, *, signed_zero=False):
     check = compare_predictions(native, portable, scale=scale)
     if not check["passed"]:
         if check["resolution_limited"]:
-            raise ValueError("Float64 precision cannot resolve the requested native/export signal tolerance")
-        raise ValueError("Native/export predictions do not agree on signal-scaled numerical/IEEE boundaries")
+            raise ExportError("Float64 precision cannot resolve the requested native/export signal tolerance",
+                              stage="native_portable_parity", details={"check": check})
+        raise ExportError("Native/export predictions do not agree on signal-scaled numerical/IEEE boundaries",
+                          stage="native_portable_parity", details={"check": check})
     if signed_zero:
         zero_signs_match = all(np.array_equal(
             (native == 0) & (np.signbit(native) == negative),
             (portable == 0) & (np.signbit(portable) == negative),
         ) for negative in (False, True))
         if not zero_signs_match:
-            raise ValueError("Native/export raw predictions do not agree on signed-zero masks")
+            raise ExportError("Native/export raw predictions do not agree on signed-zero masks",
+                              stage="native_portable_parity", details={"check": check})
         check["signed_zero_masks_match"] = True
     return check
 
 
-def checked_candidate(
+def _checked_candidate(
     engine, index, equation, request, native_predict, *, native_ieee=True, parity_scale=None,
     nested_ieee_predict=None, nested_ieee_powers=(),
 ):
@@ -136,17 +264,22 @@ def checked_candidate(
     if native_ieee and equation.get("arithmetic", "strict_real") == "strict_real":
         from ..domains import domain_variables
 
-        use_raw = _check_ieee_compositions(
-            equation, domain_variables(request.variables, getattr(request, "domain", None)),
-            nested_ieee_powers=nested_ieee_powers if nested_ieee_predict is not None else None,
-        )
+        try:
+            use_raw = _check_ieee_compositions(
+                equation, domain_variables(request.variables, getattr(request, "domain", None)),
+                nested_ieee_powers=nested_ieee_powers if nested_ieee_predict is not None else None,
+            )
+        except ValueError as error:
+            raise ExportError(str(error), stage="ieee_composition_eligibility", equation=equation,
+                              details={"scope": "Conservative structural numerical admission check; not a real-algebraic refutation"}) from error
     if use_raw:
-        equation = {**equation, "schema_version": 2, "arithmetic": "numpy_ieee"}
+        equation = {**equation, "schema_version": 3, "arithmetic": "numpy_ieee"}
     points = np.random.default_rng(request.seed).permutation(len(request.X))[:64]
     X = request.X[points]
     domain = getattr(request, "domain", None)
     extra = region_points(request.X, request.variables, request.seed, domain, request.limits.get("probes", []))
     X = np.vstack([X, extra])
+    probe_table_id = _probe_table(request, X, points)
     scale = signal_scale(request.y) if parity_scale is None else float(parity_scale)
     if not np.isfinite(scale) or scale < 0:
         raise ValueError("Native/export numerical comparison scale must be nonnegative and finite")
@@ -156,24 +289,39 @@ def checked_candidate(
         raise ValueError("Nested reciprocal export has no common-valid parity probe")
     predict = nested_ieee_predict if use_raw else lambda rows, _valid, _scale: native_predict(rows)
 
-    def prediction(rows, mask):
-        return np.broadcast_to(np.asarray(predict(rows, mask, scale), dtype=float), (len(rows),))
+    def prediction(rows, mask, indices):
+        try:
+            return np.broadcast_to(np.asarray(predict(rows, mask, scale), dtype=float), (len(rows),))
+        except ExportError as error:
+            error.details.update(probe_table_id=probe_table_id, batch_row_indices=list(map(int, indices)))
+            raise
 
-    native = prediction(X, valid)
+    native = prediction(X, valid, range(len(X)))
     portable = evaluate_native(equation, X, request.variables)
-    check = _require_parity(native, portable, scale, signed_zero=use_raw)
+
+    def parity(left, right, indices, *, signed_zero=False):
+        try:
+            return _require_parity(left, right, scale, signed_zero=signed_zero)
+        except ExportError as error:
+            error.details.update(probe_table_id=probe_table_id, row_indices=list(map(int, indices)),
+                                 native=_number_evidence(left), portable=_number_evidence(right),
+                                 strict_valid=valid[np.asarray(indices, dtype=int)].tolist())
+            raise
+
+    check = parity(native, portable, range(len(X)), signed_zero=use_raw)
     if use_raw:
-        _require_parity(prediction(X[::-1], valid[::-1])[::-1], portable, scale, signed_zero=True)
+        parity(prediction(X[::-1], valid[::-1], range(len(X) - 1, -1, -1))[::-1], portable, range(len(X)), signed_zero=True)
         # Separate every probed invalid row and one valid control row. The raw
         # path is only used for pointwise operators, and these checks catch a
         # batch-wide invalidity policy or finite revival that depends on neighbors.
         singleton = [*np.flatnonzero(~valid), np.flatnonzero(valid)[0]]
-        solo = np.asarray([prediction(X[i:i + 1], valid[i:i + 1])[0] for i in singleton])
-        _require_parity(solo, portable[singleton], scale, signed_zero=True)
+        solo = np.asarray([prediction(X[i:i + 1], valid[i:i + 1], [i])[0] for i in singleton])
+        parity(solo, portable[singleton], singleton, signed_zero=True)
         check.update(raw_reversed_batch_checked=True, raw_singleton_points=len(singleton),
                      raw_finite_common_invalid_points=int((np.isfinite(native) & ~valid).sum()))
     check.update(
         {
+            "probe_table_id": probe_table_id,
             "train_points": len(points),
             "boundary_and_configured_points": len(extra),
             "scope": "train plus independent declared-domain/interior/boundary/configured probes; no global equivalence proof",
@@ -199,8 +347,21 @@ def checked_candidate(
         equation, evidence = complete_coefficient_units(equation, request.variables, request.target)
         check["coefficient_unit_inference"] = evidence
         if evidence["status"] == "inconsistent":
-            raise ValueError("Exported equation has inconsistent structural coefficient dimensions")
+            raise ExportError("Exported equation has inconsistent structural coefficient dimensions",
+                              stage="common_coefficient_unit_validation", equation=equation,
+                              details={"coefficient_unit_inference": evidence, "check": check})
     return Candidate(f"{engine}/{request.seed}/{index}", engine, request.seed, equation, check)
+
+
+def checked_candidate(engine, index, equation, request, native_predict, **options):
+    try:
+        return _checked_candidate(engine, index, equation, request, native_predict, **options)
+    except ExportError as error:
+        if error.equation is None:
+            error.equation = deepcopy(equation)
+        raise
+    except (ValueError, TypeError, OverflowError) as error:
+        raise ExportError(str(error), stage="common_candidate_validation", equation=equation) from error
 
 
 def validate_options(options, allowed):

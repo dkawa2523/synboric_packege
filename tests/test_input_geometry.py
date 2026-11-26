@@ -1,6 +1,4 @@
 """Strong geometry counterexamples; not a second configuration/contract suite."""
-from problem_fixtures import public_study_input
-
 from copy import deepcopy
 
 import numpy as np
@@ -12,29 +10,30 @@ from ml_platform_symbolic.coordinates import (
     source_input_values,
 )
 from ml_platform_symbolic.domains import region_mask, region_points, register_region
+from ml_platform_symbolic.hypotheses import Prediction, save_prediction
 
 
 @pytest.mark.parametrize("mapped", [False, True])
-def test_study_uses_public_units_for_slice_region_and_derivative(synthetic_config, tmp_path, mapped):
+def test_study_uses_public_units_for_slice_region_and_derivative(synthetic_problem, tmp_path, mapped):
     from ml_platform_symbolic.equation_evaluation.api import create_study, load_study
 
-    synthetic_config["data"].update(units={"x": "cm", "y": "m"})
+    synthetic_problem["data"].update(units={"x": "cm", "y": "m"})
     expression = "x"
     if mapped:
-        synthetic_config["input_map"] = {
+        synthetic_problem["input_map"] = {
             "kind": "affine_chart", "source_units": {"x": "m"}, "target_columns": ["u"], "target_units": {"u": "m"},
             "forward": {"matrix": [[2.]], "offset": [0.]}, "inverse": {"matrix": [[0.5]], "offset": [0.]},
         }
         expression = "u"
-    study = create_study(public_study_input({
-        "problem": synthetic_config,
+    study = create_study({
+        "problem": synthetic_problem,
         "sources": [{"manual": {"id": "test", "expression": expression}}],
         "regions": {"band": {"x": [2.3, 2.6]}},
         "slices": {"axis": {"feature": "x", "at": {}, "grid": [150.]}},
         "derivatives": True,
         "derivative_steps": {"x": 0.01},
-    }), run_dir=tmp_path / "study")
-    context, _, rows, arrays = load_study(study)
+    }, run_dir=tmp_path / "study")
+    context, records, rows, arrays = load_study(study)
     source = arrays.get("selection_source_X", arrays["selection_X"])[:, 0]
     expected_rows = ((source >= 0.023) & (source <= 0.026)).sum()
     assert expected_rows > 0 and rows[0]["regions"]["band"]["n_rows"] == expected_rows
@@ -43,6 +42,18 @@ def test_study_uses_public_units_for_slice_region_and_derivative(synthetic_confi
     assert context["derivative_variables"][0]["unit"] == "cm"
     np.testing.assert_allclose(arrays["c0_slice_axis_prediction"], [3. if mapped else 1.5])
     np.testing.assert_allclose(arrays["c0_selection_jacobian"], 0.02 if mapped else 0.01)
+    from ml_platform_symbolic.coordinates import prediction_schema
+    from ml_platform_symbolic.report_data import _saved_subject_card, project_report_view
+
+    schema = prediction_schema(records[0])
+    card = _saved_subject_card(records[0]["id"], records[0], schema, method="manual", origin="Saved affine-coordinate input")
+    view = project_report_view({"artifact_kind": "equation_evaluation", "question": "Input coordinates of the saved formula",
+        "context": schema, "candidates": [card], "display_ids": [card["id"]]})
+    [model] = view["plots"]["models"]
+    assert model["formula_input_coordinates"] == "public source inputs"
+    assert model["formula_inputs"] == [{"column": "x", "unit": "cm", "coordinate_role": schema["input_geometry"]["source_variables"][0].get("coordinate_role")}]
+    assert "公開入力" in model["formula_input_summary"] and "変換前" in model["formula_input_summary"] and "x [cm]" in model["formula_input_summary"]
+    assert schema["variables"][0]["unit"] == "m", "Public formula input units are not the canonical execution unit"
 
 
 def problem(columns, bounds):
@@ -62,7 +73,7 @@ def problem(columns, bounds):
     return cfg, variables
 
 
-def test_original_simplex_membership_precedes_two_coordinate_execution():
+def test_original_simplex_membership_precedes_two_coordinate_execution(tmp_path):
     cfg, variables = problem(["a", "b", "c"], [[0, 1]] * 3)
     cfg["domain"] = {"kind": "affine", "columns": ["a", "b", "c"], "equalities": {"matrix": [[1, 1, 1]], "rhs": [1]}}
     cfg["input_map"] = {
@@ -84,6 +95,45 @@ def test_original_simplex_membership_precedes_two_coordinate_execution():
     assert region_mask(region_points(Z, execution, 12, region), region).all()
     with pytest.raises(ValueError, match="original-coordinate"):
         map_input_values(np.array([[0.6, 0.6, 0.6]]), geometry)
+    from ml_platform_symbolic.report_data import project_report_view
+
+    schema = {"variables": execution, "target": {"column": "response", "unit": "1"},
+              "input_geometry": geometry, "execution_domain": region}
+    # The transport must preserve all three original inputs and the original
+    # simplex guard; checking only the two working columns accepts the last row.
+    import pandas as pd
+    from ml_platform_symbolic import predict_csv, run_task
+    from ml_platform_symbolic.data import read_json
+    from ml_platform_symbolic.expressions import parse_expression
+
+
+    artifact = save_prediction(tmp_path / "simplex.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": parse_expression("x0+x1", execution, trainable=False)}, schema, {}))
+    data = tmp_path / "simplex-input.csv"
+    frame = pd.DataFrame(np.vstack((X, [.6, .6, .6])), columns=["a", "b", "c"])
+    frame.insert(0, "specimen", ["0001", "0002", "0003"])
+    frame.to_csv(data, index=False)
+    direct = predict_csv(artifact, data, run_dir=tmp_path / "direct", id_columns=["specimen"])
+    transported = run_task({"task": "symbolic_infer", "data": {"local_path": str(data), "id_columns": ["specimen"]},
+                            "model": {"local_model_path": str(artifact)}}, run_dir=tmp_path / "transport")
+    direct_rows = pd.read_csv(direct / "predictions.csv", dtype={"specimen": str})
+    pd.testing.assert_frame_equal(pd.read_csv(transported.tables["predictions"], dtype={"specimen": str}), direct_rows)
+    np.testing.assert_allclose(direct_rows.prediction, [.5, .875, np.nan], equal_nan=True)
+    assert direct_rows.valid.tolist() == [True, True, False]
+    assert direct_rows.invalid_reason.iloc[2] == "input_outside_frozen_domain_or_coordinate_mapping_unavailable"
+    pd.testing.assert_frame_equal(pd.read_csv(transported.tables["inputs"], dtype={"specimen": str}), frame)
+    info = read_json(transported.artifacts["prediction_info"])
+    assert info["consumed_inputs"]["feature_columns"] == ["a", "b", "c"]
+    assert info["consumed_inputs"]["input_units"] == {"a": "1", "b": "1", "c": "1"}
+    assert info["schema"]["input_geometry"]["domain"] == geometry["domain"]
+    view = project_report_view({"question": "Saved three-input geometry", "artifact_kind": "equation_evaluation",
+        "context": schema, "geometry": geometry, "candidates": [], "display_ids": [],
+        "observations": {"available": True, "sets": [{"role": "Train", "sample_id": ["one", "two"],
+            "source_points": X.tolist(), "columns": ["a", "b", "c"], "input_units": dict.fromkeys(["a", "b", "c"], "1")}]}})
+    [observations] = view["observations"]["sets"]
+    assert observations["role"] == "Train" and observations["sample_id"] == ["one", "two"]
+    assert observations["columns"] == ["a", "b", "c"] and observations["input_units"] == dict.fromkeys(["a", "b", "c"], "1")
+    assert view["context"]["input_geometry"]["domain"] == geometry["domain"]
+    np.testing.assert_array_equal(observations["source_points"], X)
 
 
 def test_mixed_affine_coordinates_preserve_nonbox_domain():

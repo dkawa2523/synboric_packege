@@ -52,6 +52,36 @@ def condition_text(condition, *, source=False):
     return "Condition not recorded for " + value
 
 
+def _domain_condition_rows(equation, variables, coordinates):
+    """Typeset the original operator/explicit guards in one declared coordinate."""
+    from .data import value_digest
+
+    equation = expanded_equation(equation)
+    fingerprint = value_digest(equation)
+    rows, stack = [], [(equation["ast"], [])]
+    while stack:
+        node, path = stack.pop()
+        args = node.get("args", [])
+        stack.extend(reversed([(arg, [*path, index]) for index, arg in enumerate(args)]))
+        guard = operand_guard(node)
+        if guard is not None:
+            index, relation, lower, upper = guard
+            operand = node if index is None else args[index]
+            rows.append({"kind": "operator_guard", "formula": _format_tree({**equation, "ast": operand}, variables, "display"),
+                         "relation": relation, "lower": lower, "upper": upper, "coordinates": coordinates,
+                         "operand_ast": deepcopy(operand), "ast_path": path if index is None else [*path, index],
+                         "equation_sha256": fingerprint})
+    for index, guard in enumerate(equation.get("guards", [])):
+        if guard["relation"] != "quantity":
+            rows.append({**deepcopy(guard), "kind": "declared_guard", "coordinates": coordinates,
+                         "operand_ast": deepcopy(guard["expression"]), "ast_path": ["guards", index, "expression"],
+                         "equation_sha256": fingerprint,
+                         "formula": _format_tree({**equation, "ast": guard["expression"]}, variables, "display")})
+    for row in rows:
+        row["text"] = condition_text(row)
+    return rows
+
+
 def format_equation(equation, variables, *, format="text", parameter_names=True, variable_expressions=None):
     """Render a validated AST without algebraic changes; do not parse display text."""
     if format not in {"text", "latex", "display"}:
@@ -72,9 +102,10 @@ def _format_tree(equation, variables, format, parameter_names=True, variable_exp
         if "const" in node:
             return repr(node["const"]), 100 if node["const"] >= 0 else 25
         if "param" in node:
+            if parameter_names:
+                return "\u03b8[" + node["param"] + "]", 100
             value = equation["parameters"][node["param"]]["value"]
-            return (("\u03b8[" + node["param"] + "]", 100) if parameter_names else
-                    (repr(value), 100 if value >= 0 else 25))
+            return repr(value), 100 if value >= 0 else 25
         op = node["op"]
         args = [display(child) for child in node["args"]]
         signs = {"add": ("+", 10), "sub": ("-", 10), "mul": ("*", 20), "div": ("/", 20),
@@ -137,9 +168,6 @@ def original_equation(equation, context, *, residual=False, format="text", param
 
     if equation is None:
         return None
-    mapping = (context.get("input_geometry") or {}).get("map")
-    if mapping and mapping.get("kind") != "affine_chart":
-        return None
     public, variables = source_equation(equation, context, residual=residual)
     expression = format_equation(public, variables, format=format, parameter_names=parameter_names)
     return _label_source(expression, context, residual, format)
@@ -187,47 +215,120 @@ def _fixed_normalizations(equation, variables):
     return list(found.values())
 
 
-def equation_outputs(equation, context, *, residual=False, n_nodes=None):
-    """Data-only renderings plus the original AST and coefficient identities."""
-    from .coordinates import source_complexity, source_equation
+def _readable_equation(equation, variables, context, *, coordinates, residual=False, output_symbol="y"):
+    """Display aliases and bounded subexpression lines; never alter the saved AST."""
+    symbols = []
+    names = {}
+    for variable in variables:
+        target = variable["id"] in {"target", "source_target"}
+        symbol = latex_name(variable["column"])
+        names[variable["id"]] = symbol
+        symbols.append(dict(symbol=variable["column"], symbol_latex=symbol,
+                            kind="target" if target else "input", id=variable["id"],
+                            name=variable["column"], unit=variable.get("unit")))
+    if not residual and output_symbol == "y":
+        target = context["target"]
+        symbols.append(dict(symbol=target["column"], symbol_latex=latex_name(target["column"]), kind="target", id="target", name=target["column"],
+                            unit=public_unit(context, target) if coordinates == "public" else target.get("unit")))
+    parameters = parameter_table(equation)
+    used_parameters = set()
+    pending = [equation["ast"], *(guard["expression"] for guard in equation.get("guards", []) if guard["relation"] != "quantity")]
+    while pending:
+        node = pending.pop()
+        if "param" in node:
+            used_parameters.add(node["param"])
+        pending.extend(node.get("args", []))
+    numeric = all(equation["parameters"][name].get("value") is not None for name in used_parameters)
+    aliases = {parameter["name"]: latex_name(parameter["name"]) for parameter in parameters}
+    symbols.extend(dict(symbol=parameter["name"], symbol_latex=aliases[parameter["name"]],
+                        kind="parameter", id=parameter["name"], **parameter)
+                   for index, parameter in enumerate(parameters, 1))
 
+    definitions = []
+
+    def number(value, approximate):
+        shown = format(value, ".6g") if approximate else repr(value)
+        if "e" in shown.lower():
+            mantissa, exponent = shown.lower().split("e")
+            return mantissa + r"\times 10^{" + str(int(exponent)) + "}"
+        return shown
+
+    def operation(op, args):
+        if op in {"add", "sub", "mul"}:
+            sign = {"add": "+", "sub": "-", "mul": r"\cdot"}[op]
+            return r"\left(" + args[0] + " " + sign + " " + args[1] + r"\right)"
+        if op == "div":
+            return r"\frac{" + args[0] + "}{" + args[1] + "}"
+        if op == "pow_int":
+            return r"\left(" + args[0] + r"\right)^{" + args[1] + "}"
+        if op == "neg":
+            return r"-\left(" + args[0] + r"\right)"
+        if op == "abs":
+            return r"\left|" + args[0] + r"\right|"
+        if op == "sqrt":
+            return r"\sqrt{" + args[0] + "}"
+        return r"\operatorname{" + op + r"}\left(" + ", ".join(args) + r"\right)"
+
+    def visit(node):
+        if "var" in node:
+            return names[node["var"]], names[node["var"]]
+        if "const" in node:
+            return number(node["const"], False), number(node["const"], True)
+        if "param" in node:
+            return aliases[node["param"]], (number(equation["parameters"][node["param"]]["value"], True)
+                                               if equation["parameters"][node["param"]].get("value") is not None
+                                               else aliases[node["param"]])
+        children = [visit(child) for child in node["args"]]
+        texts = tuple(operation(node["op"], [child[index] for child in children]) for index in (0, 1))
+        # Both views use exactly the same display subtrees and names. No
+        # repeated subtree is merged and no operation or domain hole cancels.
+        if max(map(len, texts)) > 180:
+            alias = rf"s_{{{len(definitions) + 1}}}"
+            definitions.append(tuple(alias + " = " + text for text in texts))
+            return alias, alias
+        return texts
+
+    expressions = visit(equation["ast"])
+    symbolic, approximate = (
+        [(expressions[index] + relation + "0") if residual else ((latex_name(context["target"]["column"]) if output_symbol == "y" else output_symbol) + relation + expressions[index]),
+         *(definition[index] for definition in definitions)]
+        for index, relation in ((0, " = "), (1, r" \simeq "))
+    )
+    return dict(coordinates=coordinates, symbolic_latex=symbolic[0], approximate_latex=approximate[0] if numeric else None,
+                symbolic_lines=symbolic, approximate_lines=approximate if numeric else [], symbols=symbols, precision=6,
+                numeric_status="available" if numeric else "missing coefficient values",
+                notes=["Display symbols map one-to-one to the saved names and units; tied coefficients remain tied.",
+                       "Numeric view is rounded to six significant digits for reading only; never use it for prediction.",
+                       "s_i names are display-only subtrees; A_i component identities are separately bound to the original AST."])
+
+
+def equation_outputs(equation, context, *, residual=False, n_nodes=None, declaration=False, include_parts=True):
+    """Data-only renderings plus the original AST and coefficient identities."""
+    from .coordinates import source_equation, source_formula
+    from .expressions import inspect_formula
+
+    inspect = inspect_formula if declaration else inspect_equation
+    source = source_formula if declaration else source_equation
     if equation is None:
         return None
     variables = [{**v, "column": v["column"] + "_work"} for v in context["variables"]]
     if residual:
         variables.append({**context["target"], "id": "target", "column": context["target"]["column"] + "_work"})
-    stats = inspect_equation(equation, variables)
+    stats = inspect(equation, variables)
     working = expanded_equation(equation)
-    mapping = (context.get("input_geometry") or {}).get("map")
-    if mapping and mapping.get("kind") != "affine_chart":
-        public_formats = dict.fromkeys(("text", "latex", "display"))
-        if n_nodes is None:
-            n_nodes = source_complexity(equation, context, residual=residual)
-        active = [v["column"] for v in variables if v["id"] in stats["variables"]]
-    else:
-        public, public_variables = source_equation(equation, context, residual=residual)
-        public_stats = inspect_equation(public, public_variables)
-        public = expanded_equation(public)
-        public_formats = {
-            key: _label_source(_format_tree(public, public_variables, key), context, residual, key)
-            for key in ("text", "latex", "display")
-        }
-        if n_nodes is None:
-            n_nodes = public_stats["n_nodes"]
-        active = [v["column"] for v in public_variables if v["id"] in public_stats["variables"]]
-    conditions, stack = [], [working["ast"]]
-    while stack:
-        node = stack.pop()
-        args = node.get("args", [])
-        stack.extend(reversed(args))
-        guard = operand_guard(node)
-        if guard is not None:
-            index, relation, lower, upper = guard
-            operand = node if index is None else args[index]
-            conditions.append(condition_text(dict(
-                formula=_format_tree({**working, "ast": operand}, variables, "display"),
-                relation=relation, lower=lower, upper=upper,
-            )))
+    public, public_variables = source(equation, context, residual=residual)
+    public_stats = inspect(public, public_variables)
+    public = expanded_equation(public)
+    public_formats = {
+        key: _label_source(_format_tree(public, public_variables, key), context, residual, key)
+        for key in ("text", "latex", "display")
+    }
+    if n_nodes is None:
+        n_nodes = public_stats["n_nodes"]
+    active = [v["column"] for v in public_variables if v["id"] in public_stats["variables"]]
+    readable = _readable_equation(public, public_variables, context, coordinates="public", residual=residual)
+    working_conditions = _domain_condition_rows(working, variables, "working")
+    public_conditions = _domain_condition_rows(public, public_variables, "public")
     parameters = parameter_table(equation)
     suffix = " = 0" if residual else ""
     notes = [
@@ -240,6 +341,32 @@ def equation_outputs(equation, context, *, residual=False, n_nodes=None):
         notes.append("rootn(x,n): sign(x)*abs(x)**(1/n) for odd integer n; x**(1/n) for even n. n is fixed and nonzero.")
     if stats["operators"] & {"pow", "pow_int"}:
         notes.append("pow uses real numpy.power; pow_int retains its fixed integer exponent. No cancellation of domain holes.")
+    from .equation_evaluation.backends.interpretation import describe_parts
+
+    parts = []
+    for index, part in enumerate(describe_parts(equation, variables, context["target"]) if include_parts else (), 1):
+        # Parts keep working-output quantities. Only their INPUT coordinates are
+        # substituted; a public target origin must never be assigned per part.
+        part_public, part_variables = source_formula(part["equation"], context, residual=True)
+        plain_symbol = {"numerator": "N", "denominator": "D"}.get(part["role"], f"A{index}")
+        symbol = plain_symbol if plain_symbol in {"N", "D"} else rf"A_{{{index}}}"
+        used = inspect_formula(part_public, part_variables)["variables"]
+        part_variables = [v for v in part_variables if v["id"] not in {"target", "source_target"} or v["id"] in used]
+        display = _readable_equation(part_public, part_variables, context, coordinates="working", output_symbol=symbol)
+        display["symbols"].append({"symbol": plain_symbol, "symbol_latex": symbol, "kind": "part_quantity",
+                                   "id": part["id"], "name": "working part quantity", "unit": part.get("unit")})
+        display["symbolic_lines"][0] = display["symbolic_lines"][0].replace("y = ", symbol + " = ", 1)
+        if display["approximate_lines"]:
+            display["approximate_lines"][0] = display["approximate_lines"][0].replace(r"y \simeq ", symbol + r" \simeq ", 1)
+        display["exact_text"] = _format_tree(part_public, part_variables, "text")
+        parts.append({**part, "symbol": plain_symbol, "symbol_latex": symbol,
+                      "public_formula": _format_tree(part_public, part_variables, "display"),
+                      "display_coordinates": "public inputs; working part quantity", "readable": display})
+    readable["parts"] = parts
+    if parts and all(part["role"] == "additive_term" for part in parts):
+        readable["part_assembly_latex"] = r"F_{\mathrm{work}} = " + " + ".join(part["symbol_latex"] for part in parts)
+    elif [part["role"] for part in parts] == ["numerator", "denominator"]:
+        readable["part_assembly_latex"] = r"F_{\mathrm{work}} = \frac{N}{D}"
     return dict(
         equation=deepcopy(equation),
         n_nodes=n_nodes,
@@ -254,20 +381,28 @@ def equation_outputs(equation, context, *, residual=False, n_nodes=None):
         parameters=parameters,
         fixed_normalizations=_fixed_normalizations(working, variables),
         active_inputs=active,
-        domain_conditions=list(dict.fromkeys(conditions)),
+        domain_conditions=list(dict.fromkeys(row["text"] for row in working_conditions)),
+        public_domain_conditions=list(dict.fromkeys(row["text"] for row in public_conditions)),
+        domain_condition_rows=[*working_conditions, *public_conditions],
         arithmetic=stats["arithmetic"],
         operators=sorted(stats["operators"]),
         semantic_notes=notes,
+        readable={**readable, "exact_text": public_formats["text"]},
     )
 
 
-def equation_rows(view):
+def equation_rows(view, *, report_reference=None):
     """All stored AST components, including zero-mass and residual views."""
     rows = []
+    records = None
+    conditions = [row for section in view.get("sections", []) for table in section.get("tables", [])
+                  if table["id"] == "subject_conditions" for row in table["rows"]]
 
-    def add(card, component, item, *, member=None):
+    def add(card, component, item, *, member=None, item_path=()):
+        nonlocal records
         output = item.get("equation_output")
         row = dict(candidate_id=card["id"], method=card.get("method"), kind=card["kind"],
+                   state_role=card.get("state_role"), prediction_available=card.get("prediction_available"),
                    component=component, member_index=member, member_id=item.get("id") if member is not None else None,
                    weight=item.get("weight") if member is not None else None,
                    coefficient_unit_inference=deepcopy(item.get("coefficient_unit_inference", card.get(
@@ -275,18 +410,56 @@ def equation_rows(view):
                    eligible=card.get("eligible"), reason=card.get("reason"), variant=card.get("variant"),
                    subject=deepcopy(card.get("subject")), execution_view=deepcopy(card.get("execution_view")),
                    uncertainty_scope=deepcopy(card.get("uncertainty_scope")),
+                   subject_conditions=deepcopy([row for row in conditions if row["subject_id"] == card["id"]]),
                    branch=deepcopy((card.get("residual") or {}).get("branch")),
                    prediction_unavailable_reason=(card.get("residual") or {}).get("prediction_unavailable_reason"),
                    native_result=deepcopy(card.get("native_result")))
+        for key in ("native_admission", "numerical_availability", "native_state", "mathematical_state"):
+            if key in card:
+                row[key] = deepcopy(card[key])
+        if card.get("native_result") and view.get("hypotheses") is not None:
+            from .hypothesis_storage import unpack_hypotheses
+            from .profile_evidence import native_output_evidence
+
+            if records is None:
+                records = unpack_hypotheses(view["hypotheses"])
+            index = card.get("record_index")
+            if type(index) is not int or not 0 <= index < len(records):
+                raise ValueError("Native equation output requires its saved hypothesis record")
+            # A failed call can have a run record without any returned model.
+            # Its retained payload is already projected above; only an actual
+            # returned output has an individual original/check closure.
+            if records[index].get("native_output_id"):
+                evidence = native_output_evidence(records[index])
+                if report_reference is None:
+                    row["native_result"] = {**row["native_result"], **evidence}
+                else:
+                    from .data import value_digest
+
+                    row["native_result"]["original_evidence_ref"] = {**report_reference,
+                        "reader": "native_output_evidence(unpack_hypotheses(report.hypotheses)[record_index])",
+                        "record_index": index, "record_sha256": view["hypotheses"]["records"][index]["sha256"],
+                        "value_sha256": value_digest(evidence)}
+                    if output is None:
+                        # A record without a mathematical equation still needs
+                        # its actual native formula/coefficients in plain text.
+                        row["native_result"]["original_model"] = deepcopy(evidence["output"]["native"])
         if output is not None:
-            row.update(deepcopy(output), display_status="stored AST")
+            row.update(deepcopy({key: value for key, value in output.items()
+                                if report_reference is None or key != "readable"}), display_status="stored AST")
+            if report_reference is not None and "readable" in output:
+                from .data import value_digest
+
+                row["readable_ref"] = {**report_reference, "reader": "load_report_view",
+                    "view_path": ["subjects", card_positions[card["id"]], *item_path, "equation_output", "readable"],
+                    "subject_id": card["id"], "value_sha256": value_digest(output["readable"])}
         else:
             if component in {"prediction", "ensemble_member", "implicit_residual"}:
                 raise ValueError("Saved equation component is missing its AST output")
             row.update(text=None, public_text=None, latex=None,
                        public_latex=None, parameters=[], equation=None,
                        arithmetic=None, operators=None,
-                       display_status="portable equation unavailable",
+                       display_status="nonportable native execution record; no executable equation" if card["kind"] == "native_result" else "portable equation unavailable",
                        semantic_notes=["No portable equation is available for this native output view."])
         if card["kind"] == "ensemble":
             row["semantic_notes"].append(
@@ -295,14 +468,15 @@ def equation_rows(view):
             )
         rows.append(row)
 
-    for card in view["candidates"]:
+    card_positions = {card["id"]: index for index, card in enumerate(view["subjects"])}
+    for card in view["subjects"]:
         if card["kind"] == "ensemble":
             for index, member in enumerate(card.get("members", [])):
-                add(card, "ensemble_member", member, member=member.get("index", index))
+                add(card, "ensemble_member", member, member=member.get("index", index), item_path=("members", index))
             if not card.get("members"):
                 add(card, "ensemble", card)
         elif card["kind"] == "implicit":
-            add(card, "implicit_residual", card.get("residual") or {})
+            add(card, "implicit_residual", card.get("residual") or {}, item_path=("residual",))
             # Residual parameters do not describe the predictor's coefficients.
             add(card, "implicit_predictor", {**card, "parameters": []})
         else:
@@ -329,8 +503,8 @@ def template_rows(template):
     return rows
 
 
-def template_lines(template, *, concise=False):
-    """Readable rendering shared by text exports and separate equation sheets."""
+def template_lines(template):
+    """Readable full-precision structure for the equation text export."""
     rows = template_rows(template)
     if not rows:
         return []
@@ -339,30 +513,21 @@ def template_lines(template, *, concise=False):
                 "Reason: " + str(template.get("reason") or "not recorded")]
     lines = ["Declared structure and fitted slots", "Coordinates: " + str(template.get("coordinates") or "not recorded")]
     for row in rows:
-        if concise and row["section"] == "sharing":
-            lines.append("Shared slot name = shared function and coefficients")
-            continue
         label = row["section"].replace("_", " ") + ": " + str(row.get("name", ""))
         if row.get("arguments") is not None:
             label += "(" + ", ".join(f"{a['name']} [{a.get('unit') or 'unit unknown'}]" for a in row["arguments"]) + ")"
         lines.append(label + (" = " + str(row["formula"]) if row.get("formula") is not None else ""))
-        if row.get("declared_formula") and (not concise or row["declared_formula"] != row.get("formula")):
+        if row.get("declared_formula"):
             lines.append("  Declared: " + row["declared_formula"])
         if row.get("unit") is not None:
             lines.append("  Unit: " + str(row["unit"]))
         if "value" in row:
             lines.append("  Saved value: " + repr(row["value"]))
         for parameter in row.get("parameters", []):
-            if concise:
-                value = parameter.get("value")
-                shown = f"{value:.8g}" if isinstance(value, (int, float)) else repr(value)
-                tied = f"; tied to {parameter['tied_to']}" if parameter.get("tied_to") else ""
-                lines.append(f"  {parameter['name']} = {shown}; {parameter.get('role', 'role unknown')}; [{parameter.get('unit') or 'unit unknown'}]{tied}")
-                continue
             lines.append(f"  {parameter['name']} = {parameter.get('value')!r}; role={parameter.get('role', 'not recorded')}; "
                          f"unit={parameter.get('unit') or 'unknown'}; tied_to={parameter.get('tied_to')}")
-        if row.get("knowledge") is not None and not concise:
+        if row.get("knowledge") is not None:
             lines.append("  Declared knowledge: " + str(row["knowledge"]))
-        if row.get("description") and not concise:
+        if row.get("description"):
             lines.append("  " + str(row["description"]))
     return lines

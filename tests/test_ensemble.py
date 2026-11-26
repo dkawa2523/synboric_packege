@@ -6,8 +6,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-from ml_platform_symbolic.ensemble import evaluate_prepared_ensemble, load_ensemble
+from ml_platform_symbolic.ensemble import FormulaEnsemble, load_ensemble
 from ml_platform_symbolic.expressions import parse_expression
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 from ml_platform_symbolic.model import _frozen_units
 
 
@@ -58,17 +59,74 @@ def test_required_invalid_member_is_not_removed_from_posterior(tmp_path):
         load_ensemble(path)
 
 
-def test_cross_prepared_ensemble_is_rejected_before_partition_access(tmp_path):
-    path = save_ensemble(tmp_path, [0.2, 0.6, 0.2])
-    payload = json.loads(path.read_text())
-    payload["metadata"]["provenance"] = {"prepared_sha256": "another run"}
-    path.write_text(json.dumps(payload))
-    prepared = tmp_path / "run.json"
-    prepared.write_text("{}")
-    with pytest.raises(ValueError, match="prepared run identity"):
-        evaluate_prepared_ensemble(
-            path, {"run": prepared, "final": tmp_path / "absent_final.npz"}, {}, tmp_path / "score"
-        )
+def calibrated_ensemble(expressions, weights, *, scale=1.0, offset=0.0):
+    variables = [{"id": "x0", "column": "x", "unit": "1"}]
+    members = [{"equation": parse_expression(expression, variables, trainable=False), "weight": weight}
+               for expression, weight in zip(expressions, weights, strict=True)]
+    schema = _frozen_units({
+        "variables": variables, "target": {"column": "y", "unit": "1"},
+        "unit_coordinates": {"columns": {"y": {
+            "source_unit": "1", "problem_unit": "1", "scale": scale, "offset": offset,
+        }}},
+    }, members)
+    return FormulaEnsemble(schema, members, {})
+
+
+def test_member_public_overflow_does_not_invalidate_working_aggregate(tmp_path):
+    model = calibrated_ensemble(["x0", "-x0"], [.5, .5], scale=1e-200)
+    frame = pd.DataFrame({"x": [1e200]})
+    np.testing.assert_array_equal(model.predict(frame), [0.0])
+    with pytest.raises(ValueError, match="nonfinite"):
+        model.predict_members(frame)
+    with pytest.raises(ValueError, match="nonfinite"):
+        model.structural_quantiles(frame, [.25, .75])
+    path = save_prediction(tmp_path / "prediction.json", model._prediction())
+    values, valid = load_prediction(path).evaluate(frame)
+    np.testing.assert_array_equal(values, [0.0])
+    np.testing.assert_array_equal(valid, [True])
+
+
+def test_affine_origin_is_applied_once_without_normalizing_native_mass(tmp_path):
+    weights = [.4, .59999999999]
+    model = calibrated_ensemble(["0", "2"], weights, offset=1e12)
+    frame = pd.DataFrame({"x": [0.0]})
+    expected = float(np.array([0., 2.]) @ weights) - 1e12
+    assert model.predict(frame)[0] == expected
+    assert model.weights.tolist() == weights
+    saved = save_prediction(tmp_path / "prediction.json", model._prediction())
+    assert load_prediction(saved).predict(frame)[0] == expected
+
+
+def test_public_inverse_cdf_and_native_working_quantile_keep_distinct_negative_scale_meaning(tmp_path):
+    model = calibrated_ensemble(["0", "10"], [.25, .75], scale=-2, offset=10)
+    frame = pd.DataFrame({"x": [1.0]})
+    np.testing.assert_array_equal(model.predict_members(frame), [[5., 0.]])
+    np.testing.assert_array_equal(model.structural_quantiles(frame, [.25, .9]), [[0., 5.]])
+    assert model.predict(frame)[0] == 1.25
+    from ml_platform_symbolic.execution_views import bind_view
+
+    record = bind_view({"id": "native_quantile", "kind": "ensemble", "members": model.members,
+                        "target": model.schema["target"]},
+                       {"name": "weighted_quantile", "settings": {"q": .25}})
+    native = Prediction.bind(record, model.schema)
+    assert native.predict(frame)[0] == 5.0
+    saved = save_prediction(tmp_path / "native_quantile.json", native)
+    assert load_prediction(saved).predict(frame)[0] == 5.0
+
+
+def test_zero_mass_undefined_member_keeps_invalid_row_in_every_execution(tmp_path):
+    model = calibrated_ensemble(["1", "1/x0"], [1., 0.])
+    frame = pd.DataFrame({"x": [1., 0.]})
+    for method in (model.predict, model.predict_members):
+        with pytest.raises(ValueError, match="undefined"):
+            method(frame)
+    with pytest.raises(ValueError, match="undefined"):
+        model.structural_quantiles(frame, [.5])
+    saved = save_prediction(tmp_path / "prediction.json", model._prediction())
+    values, valid = load_prediction(saved).evaluate(frame)
+    np.testing.assert_array_equal(valid, [True, False])
+    assert values[0] == 1.0 and np.isnan(values[1])
+    assert model.weights.tolist() == [1., 0.]
 
 
 @pytest.mark.native
@@ -90,25 +148,7 @@ def test_actual_sampling_state_mean_survives_native_point_refit(tmp_path):
     frame.to_csv(table, index=False)
     frame[["sample_id"]].assign(partition=["train"] * 24 + ["selection"] * 12).to_csv(split, index=False)
     _, discoveries = prepare_discover(
-        {
-            "data": {
-                "local_path": str(table),
-                "feature_columns": ["x"],
-                "target_column": "y",
-                "units": {"x": "1", "y": "1"},
-                "domain": {"x": [0.1, 2.1]},
-            },
-            "split": {"method": "fixed", "file": str(split)},
-            "search": {
-                "engines": ["pysips"],
-                "operators": ["add", "mul"],
-                "seeds": [42],
-                "max_wall_seconds": 90,
-                "engine_options": {"pysips": {"particles": 20, "mcmc_samples": 2, "max_complexity": 8, "seconds": 3}},
-            },
-            "constraints": {"max_nodes": 100, "require_units": False},
-            "evaluation": {"mode": "exploratory"},
-        },
+        {'data': {'local_path': str(table), 'feature_columns': ['x'], 'target_column': 'y', 'units': {'x': '1', 'y': '1'}, 'domain': {'x': [0.1, 2.1]}}, 'split': {'method': 'fixed', 'file': str(split)}, 'search': {'engines': ['pysips'], 'seeds': [42], 'max_wall_seconds': 90, 'engine_options': {'pysips': {'particles': 20, 'mcmc_samples': 2, 'max_complexity': 8, 'seconds': 3}}}, 'evaluation': {'mode': 'exploratory'}, 'requirements': {'max_nodes': 100, 'require_units': False, 'allowed_operators': ['add', 'mul']}},
         root=tmp_path / "run",
     )
     summary = json.loads(Path(discoveries[0]["summary"]).read_text())

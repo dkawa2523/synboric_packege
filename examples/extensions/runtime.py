@@ -12,9 +12,9 @@ from ml_platform_symbolic import (
     evaluate_equations,
     finalize_hypothesis,
     load_prediction,
+    prepare_problem,
 )
-from ml_platform_symbolic.config import resolve_config
-from ml_platform_symbolic.data import digest, prepare, read_json, write_json
+from ml_platform_symbolic.data import digest, read_json, write_json
 from ml_platform_symbolic.domains import register_runtime_extension
 from ml_platform_symbolic.engines.runner import run_discovery
 
@@ -55,7 +55,7 @@ def main():
             settings={"intervals": [[0.2, 0.9], [1.3, 2.7]]},
         ),
     )
-    refs = prepare(resolve_config(config), root / "prepared")
+    refs = prepare_problem(config, run_dir=root / "prepared")
     job = run_discovery(refs, "numpy_polynomial_demo", 0, root / "discovery")
     summary = read_json(job["summary"])
     assert summary["status"] == "ok", summary
@@ -68,10 +68,10 @@ def main():
         ),
         run_dir=root / "study",
     )
-    evaluation = evaluate_equations(study, "region_membership_demo", run_dir=root / "analysis")
+    evaluation = evaluate_equations(study, {'kind': 'region_membership_demo'}, run_dir=root / "analysis")
     result = read_json(evaluation / "result.json")
     assert result["outcome"] == "ok" and all(r["all_feasible"] for r in result["results"]), result
-    comparison = compare_equations(study, run_dir=root / "comparison", evaluations=[evaluation])
+    comparison = compare_equations(study, run_dir=root / "comparison", evaluations=[evaluation], by_method=True)
     candidate = read_json(comparison / "comparison.json")["candidates"][0]["id"]
     choice = choose_hypothesis(
         comparison,

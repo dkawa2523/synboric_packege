@@ -2,25 +2,22 @@
 from copy import deepcopy
 
 import numpy as np
-import pandas as pd
 import pytest
-
 from ml_platform_symbolic import create_study
 from ml_platform_symbolic.equation_evaluation import load_study
-from problem_fixtures import public_input
 
 
-def test_additional_conditions_share_public_coordinates_and_frozen_conversion(synthetic_config, tmp_path, monkeypatch):
+def test_additional_conditions_share_public_coordinates_and_frozen_conversion(synthetic_problem, tmp_path, monkeypatch):
     from ml_platform_symbolic.equation_evaluation import api
 
-    source = deepcopy(synthetic_config)
+    source = deepcopy(synthetic_problem)
     source["data"].update(units={"x": "ms", "y": "cm"}, domain={"x": [0, 5000]})
-    source["constraints"].update(require_units=True)
+    source['requirements'].update(require_units=True)
     formula = {"manual": {"id": "line", "expression": "a*x", "parameters": {
         "a": {"value": 2., "unit": "m/s", "trainable": False}}}}
     additional = {"probes": [{"x": 2000.}], "response_bounds": [300., 500.], "response_checks": [{
         "feature": "x", "order": 1, "sign": 1, "step": 10., "tolerance": .01, "points": [{"x": 2000.}]}]}
-    first = create_study({"problem": public_input(source), "sources": [formula], "additional_constraints": additional},
+    first = create_study({"problem": deepcopy(source), "sources": [formula], "additional_constraints": additional},
                          run_dir=tmp_path / "public")
     context, _, rows, _ = load_study(first)
     values = context["response_point_origin"]["additional_value_checks"]
@@ -42,7 +39,7 @@ def test_additional_conditions_share_public_coordinates_and_frozen_conversion(sy
     np.testing.assert_array_equal(arrays["c0_train_prediction"], load_study(first)[3]["c0_train_prediction"])
 
 
-def test_new_study_rejects_naked_working_unit_tolerance(synthetic_config, tmp_path):
+def test_new_study_rejects_naked_working_unit_tolerance(synthetic_problem, tmp_path):
     with pytest.raises(ValueError, match="value and unit"):
-        create_study({"problem": public_input(synthetic_config), "sources": [], "engineering_tolerance": .1},
+        create_study({"problem": deepcopy(synthetic_problem), "sources": [], "engineering_tolerance": .1},
                      run_dir=tmp_path / "naked")

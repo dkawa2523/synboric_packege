@@ -3,17 +3,16 @@ from copy import deepcopy
 
 import numpy as np
 import pytest
-from ml_platform_symbolic.config import _resolve_config as resolve_config
+from ml_platform_symbolic.config import resolve_config as resolve_public_config
 from ml_platform_symbolic.data import digest, prepare, read_json, write_json
 from ml_platform_symbolic.engines import e2e
 from ml_platform_symbolic.engines.base import DiscoveryContext, DiscoveryResult
 from ml_platform_symbolic.engines.runner import _worker, discovery_job, discovery_request
 from ml_platform_symbolic.input_review import review_inputs
-from problem_fixtures import public_input
 
 
-def test_mapped_public_preflight_matches_worker_coordinates(synthetic_config, tmp_path, monkeypatch):
-    cfg = deepcopy(synthetic_config)
+def test_mapped_public_preflight_matches_worker_coordinates(synthetic_problem, tmp_path, monkeypatch):
+    cfg = deepcopy(synthetic_problem)
     cfg["data"]["domain"] = {"x": [0.1, 4.0]}
     cfg["input_map"] = {
         "kind": "affine_chart",
@@ -24,7 +23,6 @@ def test_mapped_public_preflight_matches_worker_coordinates(synthetic_config, tm
     }
     cfg["search"].update(
         engines=["e2e"],
-        operators=["add", "sub", "mul", "div", "rootn"],
         response_mode="search",
         engine_options={
             "e2e": {
@@ -37,7 +35,8 @@ def test_mapped_public_preflight_matches_worker_coordinates(synthetic_config, tm
             }
         },
     )
-    cfg["constraints"].update(probes=[{"x": 1.0}], response_bounds=[-100.0, 100.0], response_enforcement="hard")
+    cfg["requirements"]["allowed_operators"] = ["add", "sub", "mul", "div", "rootn"]
+    cfg['requirements']['required_responses'].update(points=[{'x': 1.0}], bounds=[-100.0, 100.0], enforcement='hard')
     assets = tmp_path / "assets"
     assets.mkdir()
     weights = assets / "dummy.pt"
@@ -62,11 +61,11 @@ def test_mapped_public_preflight_matches_worker_coordinates(synthetic_config, tm
         return original(request, context)
 
     monkeypatch.setattr(e2e, "validate_request", validate)
-    review = review_inputs(public_input(cfg))
+    review = review_inputs(deepcopy(cfg))
     assert review["status"] == "inputs_valid" and review["engines"]["e2e"]["adapter_validation"] == "passed"
     assert cfg == before
     preflight_request, preflight = seen[-1]
-    refs = prepare(resolve_config(cfg), tmp_path / "prepare")
+    refs = prepare(resolve_public_config(cfg), tmp_path / "prepare")
     job = discovery_job(refs, read_json(refs["run"]), "e2e", 42)
     request = discovery_request(job)
     assert request.variables[0]["column"] == "u"

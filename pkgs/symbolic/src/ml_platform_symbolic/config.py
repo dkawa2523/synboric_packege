@@ -8,10 +8,62 @@ from .coordinates import canonical_problem
 from .domains import validate_bounds
 from .expression_graph import MAX_STORED_NODES
 from .expressions import ARITY
-from .manifest import DEFAULTS
 from .problem import unpack_requirements
 from .response_sampling import materialize_response_sampling
 from .units import require_canonical, unit_spec, validate_unit_mapping
+
+DEFAULTS = {
+    "_sampling_provenance": [],
+    "domain": None,
+    "input_map": None,
+    "observation_model": None,
+    "data": {
+        "local_path": None,
+        "target_column": None,
+        "feature_columns": [],
+        "id_columns": ["sample_id"],
+        "units": {},
+        "source_units": {},
+        "display_units": {},
+        "coordinate_roles": {},
+        "domain": {},
+        "fixed_constants": {},
+    },
+    "split": {
+        "method": "fixed",
+        "file": None,
+        "group_column": None,
+        "seed": 42,
+        "valid_size": 0.2,
+        "selection_size": 0.2,
+    },
+    "search": {
+        "engines": ["dictionary"],
+        "operators": ["add", "sub", "mul", "div"],
+        "seeds": [42],
+        "max_wall_seconds": 300,
+        "max_export_candidates": 100,
+        "candidate_pool_policy": "all",
+        "allow_partial_engines": False,
+        "response_mode": "search",
+        "engine_options": {},
+        "runtimes": {},
+    },
+    "constraints": {
+        "equation_template": None,
+        "max_nodes": 30,
+        "max_free_parameters": None,
+        "require_units": False,
+        "unit_search": False,
+        "allowed_variables": None,
+        "probes": [],
+        "response_bounds": [None, None],
+        "response_checks": [],
+        "response_enforcement": None,
+    },
+    "evaluation": {"mode": "holdout"},
+    "model_assets": {},
+}
 
 
 def load_config(path):
@@ -110,7 +162,7 @@ def _validate_search(search):
 
     from .engines.registry import ENGINES
 
-    _string_list(search["engines"], "search.engines")
+    _string_list(search["engines"], "search.engines", nonempty=False)
     unknown = set(search["engines"]) - set(ENGINES)
     if unknown:
         raise ValueError(f"Unsupported engines {sorted(unknown)}; available: {sorted(ENGINES)}")
@@ -237,6 +289,12 @@ def _resolve_config(config):
                 "Declare whether the target is an observed response, latent-state label or latent-relation response"
             )
         errors = observation.get("errors")
+        if errors is not None:
+            if isinstance(errors, dict) and errors.get("kind") == "gaussian_eiv":
+                from .eiv import validate_errors
+
+                validate_errors(errors, cfg["data"]["feature_columns"], cfg["data"]["target_column"])
+                errors = None
         if errors is not None:
             if (
                 not isinstance(errors, dict)

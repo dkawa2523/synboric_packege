@@ -1,13 +1,10 @@
 """Raw pointwise parity and strict-real replay of native reciprocal compositions."""
-
 import numpy as np
 import pandas as pd
 import pytest
-
 from ml_platform_symbolic.engines.base import DiscoveryRequest, checked_candidate
 from ml_platform_symbolic.expressions import evaluate, evaluate_native, parse_expression
-from ml_platform_symbolic.model import load_model, save_model
-
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 
 VARIABLES = [{"id": "x0", "column": "x", "unit": "1"}, {"id": "x1", "column": "u", "unit": "1"}]
 TARGET = {"column": "y", "unit": "1"}
@@ -35,8 +32,8 @@ def assert_roundtrip(candidate, tmp_path):
     assert check["raw_reversed_batch_checked"] and check["raw_singleton_points"] > 1
     assert check["raw_finite_common_invalid_points"] >= 2
     schema = {"variables": VARIABLES, "target": TARGET, "feature_ranges": [[-1, 4], [-1, 4]]}
-    bundle = save_model(tmp_path / "equation.zip", candidate.equation, schema, check)
-    saved = load_model(bundle)
+    bundle = save_prediction(tmp_path / "equation.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation}, schema, check))
+    saved = load_prediction(bundle)
     assert saved.equation == candidate.equation and saved.metadata == check
     assert saved.equation["arithmetic"] == "numpy_ieee"
     raw = evaluate_native(saved.equation, PROBES, VARIABLES)
@@ -44,7 +41,7 @@ def assert_roundtrip(candidate, tmp_path):
     np.testing.assert_array_equal(np.signbit(raw[:4]), [True, False, True, False])
     np.testing.assert_array_equal(evaluate(saved.equation, PROBES, VARIABLES), [np.nan] * 5 + [1.5])
     np.testing.assert_array_equal(saved.predict(pd.DataFrame(PROBES[-1:], columns=["x", "u"])), [1.5])
-    with pytest.raises(ValueError, match="Equation undefined at row 0"):
+    with pytest.raises(ValueError, match="undefined"):
         saved.predict(pd.DataFrame(PROBES, columns=["x", "u"]))
 
 
@@ -74,10 +71,9 @@ def test_nested_reciprocal_rejects_unknown_arithmetic_and_batch_or_sign_mismatch
 @pytest.mark.native
 def test_physo_actual_unprotected_program_replay(tmp_path):
     import torch
+    from ml_platform_symbolic.engines.physo import _export, _has_reviewed_nested_arithmetic
     from physo.physym.library import Library
     from physo.physym.program import Program
-
-    from ml_platform_symbolic.engines.physo import _export, _has_reviewed_nested_arithmetic
 
     def program(protected):
         library = Library(args_make_tokens={
@@ -102,11 +98,10 @@ def test_physo_actual_unprotected_program_replay(tmp_path):
 
 @pytest.mark.native
 def test_pysr_julia_raw_context_and_default_valid_rows(tmp_path):
+    from ml_platform_symbolic.engines.pysr import _nested_reciprocal_evaluator, export_expression
     from pysr import PySRRegressor
     from pysr.julia_helpers import jl_array
     from pysr.julia_import import jl
-
-    from ml_platform_symbolic.engines.pysr import _nested_reciprocal_evaluator, export_expression
 
     expression = jl.seval("""
         let

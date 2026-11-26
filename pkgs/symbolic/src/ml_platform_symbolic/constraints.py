@@ -206,6 +206,17 @@ def _equation_quantity(equation, variables, *, target=None):
             return result(None)
 
     result, role = visit(equation["ast"])
+    for guard in equation.get("guards", []):
+        guard_unit, guard_role = visit(guard["expression"])
+        if guard.get("relation") == "quantity":
+            expected = unit_spec(target.get("unit")) if target is not None else result
+            if guard_unit is not None and expected is not None and not _same_numeric_units(guard_unit, expected):
+                errors.append("Retained original expression output unit conflicts with the target quantity")
+            expected_role = quantity_role(target) if target is not None else role
+            if guard_role is not None and expected_role is not None and guard_role != expected_role:
+                errors.append("Retained original expression value/difference meaning conflicts with the target quantity")
+        if guard_unit is None:
+            result = None
     if result is None and not errors:
         errors.extend(_unknown_unit_errors(equation, variables, target))
     return result, role, errors

@@ -3,34 +3,42 @@
 import os
 import shutil
 import subprocess
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 import scipy
 from scipy.stats import chi2
 
-from ...constraints import check_constraints, equation_unit
+from ...constraints import check_constraints
 from ...coordinates import execution_constraints, prediction_schema
-from ...data import digest, model_matrix, read_json, write_json
+from ...data import digest, read_json, write_json
 from ...data import value_digest as identity
-from ...domains import region_mask, validation_constraints, within_bounds
-from ...estimation import _linear_deming, compile_fit_response, fit_binding, write_fit
+from ...domains import validation_constraints, within_bounds
+from ...estimation import _linear_deming, compile_fit_response, fit_binding, fit_prediction_record, write_fit
+from ...execution_views import bind_view
 from ...expression_graph import expanded_equation
-from ...expressions import evaluate, parse_expression
+from ...expressions import evaluate
+from ...hypotheses import Prediction
+from ...metrics import prediction_metrics
 from ...numerical_fidelity import compare_predictions, signal_scale
 from ...parameters import (
-    expression_coordinate_role,
     free_parameter_bounds,
     free_parameter_names,
-    infer_quantity_unit,
+    normalization_groups,
+    validate_coefficient_values,
     with_parameters,
 )
-from ...question_results import QUESTION_SCHEMA_VERSION, conditional_request, profile_questions, resolve_quantities
+from ...question_results import (
+    QUESTION_SCHEMA_VERSION,
+    compile_question,
+    conditional_request,
+    profile_questions,
+    quantity_function,
+    resolve_questions,
+)
 from ...units import (
     EVIDENCE_COORDINATE_POLICY,
-    quantity_conversion,
-    quantity_role,
     unit_spec,
 )
 from ..numerical import prerequisite_failure
@@ -38,24 +46,6 @@ from ..numerical import prerequisite_failure
 PROFILE_SCIPY_VERSION = "1.14.1"
 
 
-def quantity_binding(record, context, definition):
-    """Bind coefficient meanings to their declared structure, excluding fitted values."""
-    equation = record["equation"]
-    if "prediction_at" in definition:
-        return {"kind": "common_target_prediction", "sha256": identity({"variables": context["variables"], "target": context["target"]})}
-    ast_node = definition.get("ast") or parse_expression(definition["expression"], [], trainable=False, parameters=equation["parameters"])["ast"]
-    def names(node):
-        return ({node["param"]} if "param" in node else set()).union(*(names(child) for child in node.get("args", [])))
-    specification = (equation.get("template") or {}).get("specification")
-    if specification and names(ast_node) <= set(specification["parameters"]):
-        source, kind = {**specification}, "declared_template_parameter"
-    else:
-        source, kind = {"ast": expanded_equation(equation)["ast"], "parameters": equation["parameters"]}, "structure_coefficient"
-    source["parameters"] = {name: {key: value for key, value in item.items() if key not in {"origin", "description"}
-        and not (key == "value" and (item.get("trainable") or item.get("tied_to")))}
-        for name, item in source["parameters"].items()}
-    return {"kind": kind, "sha256": identity({"source": source, "quantity_ast": ast_node,
-        "variables": context["variables"], "target": context["target"]})}
 
 
 def _likelihood(record, context, request):
@@ -95,9 +85,8 @@ def _likelihood(record, context, request):
                 "sigma_x": sigma_x, "sigma_y": sigma_y, "unit": target_unit,
                 "input_unit": context["variables"][index].get("unit"), "estimand": "latent_relation"}
         if saved.get("family") == model["family"]:
-            definition = {"expression": mapping["slope"]}
-            if conditional_request(definition, confidence_level=.95, observation_model=saved) != conditional_request(
-                    definition, confidence_level=.95, observation_model=model):
+            if conditional_request("saved_relation", confidence_level=.95, observation_model=saved) != conditional_request(
+                    "saved_relation", confidence_level=.95, observation_model=model):
                 raise ValueError("Saved latent family must preserve the same known measurement errors and mapping")
         elif (saved.get("family") != "linear_deming_known_error_ratio"
               or not np.isclose(saved.get("sigma_x_working", np.nan), sigma_x, rtol=1e-14, atol=0)
@@ -113,8 +102,9 @@ def _likelihood(record, context, request):
                  "estimand": "conditional_model"}
     else:
         raise ValueError("Unsupported frozen observation likelihood")
-    actual = conditional_request(request["definition"], confidence_level=request["confidence_level"],
+    actual = conditional_request(request["quantity"], confidence_level=request["confidence_level"],
         observation_model={k: v for k, v in model.items() if k not in {"estimand", "feature_index"}}, scope=request["scope"])
+    actual["definition"] = request["definition"]
     if actual != request:
         raise ValueError("Question observation coordinates conflict with the frozen Study schema")
     return model
@@ -142,6 +132,7 @@ def _nll(equation, context, arrays, likelihood):
 
 def _verify_fit(record, names, values, context, arrays, likelihood):
     equation = with_parameters(record["equation"], names, values)
+    validate_coefficient_values(equation)
     schema = prediction_schema(record)
     variables, target = schema["variables"], schema["target"]
     limits = execution_constraints(context["config"]["constraints"], schema.get("input_geometry"), variables)
@@ -177,17 +168,12 @@ def _verify_endpoints(profile, record, names, context, arrays, likelihood, basel
     def quantity_value(equation):
         if quantity is None:
             return equation["parameters"][profile["name"]]["value"]
-        point = quantity["X"]
-        variables = context["variables"] if point else []
-        values = np.asarray([point], dtype=float) if point else np.empty((1, 0))
-        operand = evaluate({**equation, "ast": quantity["ast"]}, values, variables)[0]
-        conversion = quantity["coordinate_conversion"]
-        return operand * conversion["scale"] + conversion["offset"]
+        trial = bind_view({**record, "equation": equation}, record.get("execution_view"))
+        return quantity_function(quantity, context)(trial)
 
     center = quantity_value(with_parameters(record["equation"], names, optimum)) if optimum is not None else None
-    parameter_names = (free_parameter_names({**record["equation"], "ast": quantity["ast"]})
-                       if quantity is not None and set(quantity["ast"]) == {"param"} else [])
-    parameter = parameter_names[0] if parameter_names else profile["name"] if quantity is None and profile["name"] in names else None
+    profile["optimum_value"] = center
+    parameter = quantity.get("parameter_name") if quantity is not None else profile["name"] if profile["name"] in names else None
     parameter_bounds = dict(zip(names, free_parameter_bounds(record["equation"], names), strict=True))
     for side in ("left", "right"):
         endpoint = source.get("native_endpoints", {}).get(side)
@@ -351,118 +337,15 @@ def _require_scipy():
     return scipy.__version__
 
 
-def _compile_quantity(record, context, quantity, likelihood, confidence):
-    """Compile one resolved quantity once in its declared coordinates."""
-    parameters = record["equation"]["parameters"]
-    low, high = quantity["range"]
-    scan_tolerance = quantity.get("scan_tolerance", (high - low) * 1e-10)
-    if not np.isfinite(scan_tolerance) or not 0 < scan_tolerance < high - low:
-        raise ValueError(
-            "Functional scan_tolerance is positive in quantity units and smaller than its range"
-        )
-    if "prediction_at" in quantity:
-        from ...coordinates import input_variables
-        source = input_variables(context)
-        columns = [v["column"] for v in source]
-        if set(quantity["prediction_at"]) != set(columns):
-            raise ValueError("Question prediction_at must name all public input columns")
-        point = model_matrix(pd.DataFrame([quantity["prediction_at"]], columns=columns), context)[0].tolist()
-        schema = prediction_schema(record)
-        variables = schema["variables"]
-        if (
-            not np.isfinite(point).all()
-            or not region_mask(np.asarray([point]), schema["execution_domain"])[0]
-            or any(
-                not within_bounds(np.asarray([x]), v.get("domain"))[0]
-                for x, v in zip(point, variables, strict=True)
-            )
-        ):
-            raise ValueError("Functional prediction point is outside the common/source input domain")
-        ast_node = record["equation"]["ast"]
-    else:
-        point = []
-        ast_node = ({"param": quantity["_parameter_profile"]} if quantity.get("_parameter_profile") else
-                    parse_expression(quantity["expression"], [], trainable=False, parameters=parameters)["ast"])
-    source_unit, errors = equation_unit(
-        {"schema_version": 1, "ast": ast_node, "parameters": parameters},
-        context["variables"] if point else [],
-    )
-    unit_inference = None
-    if source_unit is None and not errors and not point:
-        unit_inference = infer_quantity_unit(record["equation"], context["variables"], context["target"], ast_node)
-        if unit_inference["status"] == "unique":
-            source_unit = unit_spec(unit_inference["unit"])
-    if point:
-        # A prediction is in its declared saved target coordinates.
-        # Arithmetic dimension inference is not a second quantity
-        # authority (e.g. coherent angular factors need not infer
-        # a unique physical output kind). Eligibility already owns
-        # unit constraints; do not relabel an arbitrary functional AST.
-        source_unit = unit_spec(context["target"].get("unit"))
-    inferred_role = (
-        quantity_role(context["target"])
-        or expression_coordinate_role(record["equation"], context["variables"])
-        if point
-        else expression_coordinate_role({"ast": ast_node, "parameters": parameters}, [])
-    )
-    requested_role = quantity.get("coordinate_role")
-    if requested_role is not None and requested_role not in {"value", "difference"}:
-        raise ValueError("Functional coordinate_role must be value or difference")
-    if requested_role is not None and inferred_role is not None and requested_role != inferred_role:
-        raise ValueError("Functional role conflicts with known point/difference arithmetic")
-    effective_role = requested_role if requested_role is not None else inferred_role
-    wanted = unit_spec(quantity.get("unit"))
-    if effective_role is None and wanted is not None and wanted.role is not None:
-        effective_role = wanted.role
-    if errors:
-        raise ValueError("Functional quantity has invalid unit coordinates: " + "; ".join(errors))
-    status = "unknown" if source_unit is None or wanted is None else "pass"
-    if status == "unknown":
-        # No conversion can be established. Numerical result is explicitly untyped.
-        if quantity.get("unit") is not None:
-            raise ValueError("Functional quantity unit conversion is unknown; no relabeling allowed")
-        transform = (1.0, 0.0)
-    else:
-        transform = quantity_conversion(source_unit, wanted, effective_role)
-    definition = (
-        {
-            "id": quantity["id"],
-            "request": conditional_request(
-                quantity["_required_request"]["definition"],
-                confidence_level=confidence,
-                observation_model={k: v for k, v in likelihood.items() if k not in {"estimand", "feature_index"}},
-                scope=quantity["scope"],
-            ),
-            "ast": ast_node,
-            "X": point,
-            "range": quantity["range"],
-            "scan_tolerance": scan_tolerance,
-            "unit": quantity.get("unit"),
-            "unit_status": status,
-            "unit_inference": unit_inference,
-            "coordinate_role": effective_role,
-            "coordinate_conversion": {
-                "scale": transform[0],
-                "offset": transform[1],
-                "meaning": "requested quantity = source AST quantity * scale + role-dependent offset; range and endpoints in requested unit",
-            },
-            "definition": quantity.get("definition", "user-defined functional; no physical characteristic certified"),
-            "label": quantity.get("label", quantity.get("description", quantity.get("definition"))),
-            "quantity_binding": quantity_binding(record, context, {**quantity, "ast": ast_node}),
-        }
-    )
-    if quantity.get("_required_request") and definition["request"] != quantity["_required_request"]:
-        raise ValueError("Profile quantity must preserve the predeclared definition, confidence and observation model")
-    return definition
 
 
 def _profile_job(context, record, arrays, options):
     """Compile fixed questions and numeric scans into one native likelihood job."""
-    if set(options) - {"ids", "quantities", "maxiters", "max_wall_seconds"}:
+    if set(options) - {"ids", "questions", "maxiters", "max_wall_seconds"}:
         raise ValueError("Likelihood options select Study question IDs and numerical budgets only")
     source_record = record
-    record = {**record, "equation": expanded_equation(record["equation"])}
-    resolved_quantities = resolve_quantities(context, options, parameters=record["equation"]["parameters"])
+    record = bind_view({**record, "equation": expanded_equation(record["equation"])}, record.get("execution_view"))
+    resolved_quantities = resolve_questions(context, options, parameters=record["equation"]["parameters"], record=record)
     parameter_requests = {q["_parameter_profile"]: q for q in resolved_quantities if q.get("_parameter_profile")}
     if len(parameter_requests) != sum("_parameter_profile" in q for q in resolved_quantities):
         raise ValueError("One native job cannot repeat a parameter profile; dispatch each fixed question separately")
@@ -485,7 +368,7 @@ def _profile_job(context, record, arrays, options):
     if not names or not set(requested_ranges) <= set(names):
         raise ValueError("Profiles require audited free parameters and explicit compatible scan ranges")
     bounds = dict(zip(names, free_parameter_bounds(record["equation"], names), strict=True))
-    parameter_definitions = {name: _compile_quantity(record, context, q, likelihood, confidence)
+    parameter_definitions = {name: compile_question(record, context, q)
                              for name, q in parameter_requests.items()}
     transforms = {
         name: tuple(definition["coordinate_conversion"][key] for key in ("scale", "offset"))
@@ -507,12 +390,18 @@ def _profile_job(context, record, arrays, options):
             and limits[1] > high
         ):
             raise ValueError("Profile scan must be finite, ordered and within physical parameter bounds")
-    quantities = [_compile_quantity(record, context, q, likelihood, confidence)
+    quantities = [compile_question(record, context, q)
                   for q in resolved_quantities if not q.get("_parameter_profile")]
+    for name, definition in parameter_definitions.items():
+        definition["curve_sampling"] = {"kind": "scan", "range": list(parameter_requests[name]["range"]),
+                                        "step": parameter_requests[name]["step"]}
+    for definition in quantities:
+        definition["curve_sampling"] = {"kind": "endpoints", "range": list(definition["range"]), "step": None}
     if not ranges and not quantities:
         raise ValueError("Request named parameter ranges or functional quantities explicitly")
     job = {
         "equation": record["equation"],
+        "prediction": record,
         "free_names": names,
         "variable_ids": [v["id"] for v in context["variables"]],
         "X": arrays["train_X"].tolist(),
@@ -531,6 +420,7 @@ def _profile_job(context, record, arrays, options):
         "data_scale": float(compiled["data_scale"]) if compiled else float(signal_scale(arrays["train_y"])) or 1.0,
         "likelihood": likelihood,
         "compiled_constraints": compiled if enforcement == "hard" and compiled and compiled["terms"] else None,
+        "normalization_groups": normalization_groups(record["equation"], free_only=True),
     }
     binding = identity({"fit_binding": fit_binding(context), "equation": source_record["equation"],
                         "likelihood": likelihood, "constraints": compiled, "enforcement": enforcement})
@@ -546,7 +436,8 @@ def _execute_profile(job, directory, index):
     project = os.getenv("SYMBOLIC_LIKELIHOOD_PROJECT")
     job_path = write_json(directory / f"job_{index}.json", job)
     raw_path = directory / f"native_{index}.json"
-    constrained = job["compiled_constraints"] is not None or job["target_support"] is not None or job["likelihood"]["estimand"] == "latent_relation"
+    constrained = (job["compiled_constraints"] is not None or job["target_support"] is not None
+                   or job["likelihood"]["estimand"] == "latent_relation" or bool(job["normalization_groups"]))
     if constrained:
         from .likelihood import profile_likelihood
 
@@ -569,6 +460,60 @@ def _execute_profile(job, directory, index):
     if not verified_version:
         raise ValueError("Unverified coefficient profile solver version")
     return native, raw_path
+
+
+def _fit_diagnostics(record, context, arrays, likelihood, nll, binding):
+    """Save observations of the same frozen fit, without refitting or dropping rows."""
+    schema = prediction_schema(record) if record is not None else context
+    target = schema["target"]
+    X, y = np.asarray(arrays["train_X"], dtype=float), np.asarray(arrays["train_y"], dtype=float)
+    available = context["observation_context"]["available_rows"]["train"]
+    sample_ids = arrays["train_ids"].tolist() if "train_ids" in arrays else deepcopy(available["sample_ids"])
+    groups = arrays["train_groups"].tolist() if "train_groups" in arrays else deepcopy(available["groups"])
+    result = {
+        "status": "unavailable", "reason": None, "fit_subject_id": record["id"] if record is not None else None,
+        "fit_subject": deepcopy(record["subject"]) if record is not None else None,
+        "data_role": "train", "fit_role": "train", "n_rows": len(y), "sample_ids": sample_ids, "groups": groups,
+        "X": [[float(value) if np.isfinite(value) else None for value in row] for row in X],
+        "input_columns": [variable["column"] for variable in schema["variables"]],
+        "input_units": {variable["column"]: variable.get("unit") for variable in schema["variables"]},
+        "observed_y": [float(value) if np.isfinite(value) else None for value in y],
+        "prediction": [None] * len(y), "residual": [None] * len(y), "valid": [False] * len(y),
+        "invalid_reason": ["fit_execution_unavailable"] * len(y),
+        "observed_prediction_metrics": None,
+        "target_unit": target.get("unit"), "target_coordinate_role": target.get("coordinate_role"),
+        "residual_coordinate_role": "difference", "observation_model": deepcopy(likelihood), "nll": float(nll),
+        "nll_meaning": "Same-fit observation NLL including the declared model's normalizing terms; do not interpret it as half chi-square, an automatic goodness-of-fit test or a cross-unit/cross-model score",
+        "inference_binding_sha256": binding, "data_sha256": context["data_sha256"], "split_sha256": context["split_sha256"],
+        "coordinates": "Frozen working inputs and target; residual is observed_y minus fitted prediction, without an output-origin offset",
+        "scope": ("Observed-X descriptive discrepancy for the same Train Deming fit; not a latent measurement residual or a whitened EIV diagnostic"
+                  if likelihood["family"] == "linear_deming_known_sigma" else
+                  "Same Train fit conditional on fixed observed X and declared noise; descriptive fit evidence, not support for the model/noise law, independence or future accuracy"),
+    }
+    if record is None:
+        result["reason"] = "The baseline fit lacks a verified frozen subject binding"
+        return result
+    if len(sample_ids) != len(y) or (groups is not None and len(groups) != len(y)):
+        result["reason"] = "Train row identities do not align with the fitted observations"
+        return result
+    try:
+        values, mask = Prediction(record, {}).evaluate_working(X)
+        with np.errstate(over="ignore", invalid="ignore"):
+            residual = y - values
+        valid = np.asarray(mask, dtype=bool) & np.isfinite(y) & np.isfinite(residual)
+    except (ValueError, FloatingPointError, OverflowError) as error:
+        result["reason"] = "Frozen baseline fit observation execution unavailable: " + str(error)
+        return result
+    result.update(
+        status="computed" if valid.all() else "unavailable",
+        reason=None if valid.all() else "Invalid same-fit Train rows retained; none removed",
+        prediction=[float(value) if keep and np.isfinite(value) else None for value, keep in zip(values, mask, strict=True)],
+        residual=[float(value) if keep else None for value, keep in zip(residual, valid, strict=True)],
+        valid=valid.tolist(),
+        invalid_reason=[None if keep else "frozen_fit_invalid_or_residual_unrepresentable" for keep in valid],
+        observed_prediction_metrics=prediction_metrics(y, values, valid=valid),
+    )
+    return result
 
 
 def _save_evidence(context, source_record, arrays, job, native, raw_path, directory, index, *, source_index=None):
@@ -612,13 +557,20 @@ def _save_evidence(context, source_record, arrays, job, native, raw_path, direct
     profiles = ([(p, job["parameter_profiles"][p["name"]]) for p in native["profiles"]]
                 + list(zip(native["quantities"], quantities, strict=True)))
     for profile, definition in profiles:
+        profile.update(parameter_names=names, confidence_level=confidence, threshold_increment=increment,
+                       fit_parameters=dict(zip(names, native["optimum"], strict=True)))
+        profile["compiled_definition"] = deepcopy(definition)
+        profile["curve_sampling"] = deepcopy(definition["curve_sampling"])
         for key in ("unit_status", "coordinate_role", "unit", "definition", "label", "quantity_binding",
-                    "request", "coordinate_conversion", "unit_inference"):
+                    "request", "coordinate_conversion", "unit_inference", "question_id", "quantity_id", "definition_sha256"):
             profile[key] = definition[key]
+        for key in ("response_quantity", "coefficient_family"):
+            if key in definition:
+                profile[key] = deepcopy(definition[key])
         profile["numerical_scope"] = {"extent": "local_numerical",
             "parameter_domain": list(zip(names, job["lower"], job["upper"], strict=True)),
             "meaning": "Local numerical solves; scan bounds and initial state do not prove all components or extrema"}
-    if verified:
+    if verified and not job["normalization_groups"]:
         from .likelihood import affine_intervals
 
         named_fit = (list(native["optimum"]), native["objective_min"])
@@ -645,6 +597,9 @@ def _save_evidence(context, source_record, arrays, job, native, raw_path, direct
         "likelihood": likelihood, "observation_model": likelihood,
         "inference_validation": validation,
     })
+    fit_record = (fit_prediction_record(source_record, fit_path)
+                  if validation["status"] == "verified" and validation.get("fit_feasible") is True else None)
+    diagnostics = _fit_diagnostics(fit_record, context, arrays, likelihood, native["objective_min"], binding)
     return (
         {
             "id": record["id"],
@@ -655,6 +610,8 @@ def _save_evidence(context, source_record, arrays, job, native, raw_path, direct
             if any("objective" in p or "affine_interval" in p for p in native["profiles"] + native["quantities"])
             else "Native fit completed, but requested profiles/endpoints are unavailable",
             "native": native,
+            **({"prediction_record": fit_record, "parent_id": source_record["id"]} if fit_record is not None else {}),
+            "fit_diagnostics": diagnostics,
             "fit_artifact": str(fit_path),
             "fit_sha256": digest(fit_path),
             "confidence_level": confidence,
@@ -669,6 +626,10 @@ def _save_evidence(context, source_record, arrays, job, native, raw_path, direct
 
 
 def run(context, records, rows, arrays, directory, options):
+    if ((context.get("observation_model") or {}).get("errors") or {}).get("kind") == "gaussian_eiv":
+        from .eiv_profiles import run as run_eiv
+
+        return run_eiv(context, records, rows, arrays, directory, options)
     scipy_version = _require_scipy()
     project = os.getenv("SYMBOLIC_LIKELIHOOD_PROJECT")
     results, directory = [], Path(directory)
@@ -682,7 +643,7 @@ def run(context, records, rows, arrays, directory, options):
             results.append({"id": record["id"], "outcome": "unavailable", "reason": reason})
             continue
         try:
-            resolved = resolve_quantities(context, options, parameters=record["equation"]["parameters"])
+            resolved = resolve_questions(context, options, parameters=record["equation"]["parameters"], record=record)
             groups = []
             for quantity in resolved:
                 request = quantity["_required_request"]
@@ -697,7 +658,7 @@ def run(context, records, rows, arrays, directory, options):
                 group["quantities"].append({k: quantity[k] for k in ("id", "range", "scan_tolerance", "step") if k in quantity})
             for group in groups:
                 try:
-                    job = _profile_job(context, record, arrays, {**options, "quantities": group["quantities"]})
+                    job = _profile_job(context, record, arrays, {**options, "questions": group["quantities"]})
                     native, raw_path = _execute_profile(job, directory, job_index)
                     results.append(_save_evidence(context, record, arrays, job, native, raw_path, directory, job_index, source_index=index))
                 except subprocess.CalledProcessError as exc:

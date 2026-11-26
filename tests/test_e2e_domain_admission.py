@@ -1,5 +1,4 @@
 """Opt-in iterate admission: no native/checkpoint or benchmark data used."""
-
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -13,7 +12,7 @@ from ml_platform_symbolic.engines.e2e_domain import prepare_admission
 from ml_platform_symbolic.engines.e2e_response import fit_responses, prepare_response_fit
 from ml_platform_symbolic.engines.e2e_template import fit_known_affine_candidate, prepare_known_affine
 from ml_platform_symbolic.expressions import evaluate
-from ml_platform_symbolic.model import load_model, save_model
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 
 
 def request():
@@ -124,13 +123,8 @@ def test_fixed_safe_checked_and_saved_metadata_roundtrip(tmp_path):
     fitted = solve(r, eq, g)
     cert = g.certificate()
     assert cert["proof"]["stage"] == "fixed"
-    path = save_model(
-        tmp_path / "model.zip",
-        fitted,
-        {"variables": r.variables, "target": r.target, "feature_ranges": [[2.1, 4.0]]},
-        {"native_check": {"rational_domain_admission": cert}, "options": r.options},
-    )
-    loaded = load_model(path)
+    path = save_prediction(tmp_path / "model.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": fitted}, {"variables": r.variables, "target": r.target, "feature_ranges": [[2.1, 4.0]]}, {"native_check": {"rational_domain_admission": cert}, "options": r.options}))
+    loaded = load_prediction(path)
     np.testing.assert_array_equal(loaded.predict(pd.DataFrame({"x": r.X[:, 0]})), evaluate(fitted, r.X, r.variables))
     assert loaded.metadata["native_check"]["rational_domain_admission"] == cert
     assert loaded.metadata["options"] == r.options

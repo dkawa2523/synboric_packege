@@ -1,4 +1,5 @@
 """Small real-library oracles. Run only in the named local Docker evaluator image."""
+import csv
 import importlib.util
 import os
 import subprocess
@@ -15,8 +16,9 @@ from ml_platform_symbolic.equation_evaluation import (
     evaluate_equations,
     load_study,
 )
+from ml_platform_symbolic.units import canonical_unit
 from ml_platform_symbolic.worker_process import worker_process
-from problem_fixtures import gaussian_question, public_study_input
+from problem_fixtures import gaussian_quantity, gaussian_question, interval_request
 
 pytestmark = pytest.mark.native
 
@@ -62,10 +64,10 @@ def test_official_installed_cico_scope_and_saved_fit_roundtrip(tmp_path):
 
 def offset_plan(config):
     config = deepcopy(config)
-    config["search"]["operators"] = ["add", "mul", "neg", "sin", "exp"]
+    config["requirements"]["allowed_operators"] = ["add", "mul", "neg", "sin", "exp"]
     return {
         "problem": config,
-        "engineering_tolerance": 0.1,
+        "engineering_tolerance": {"value": 0.1, "unit": canonical_unit(config["data"]["units"][config["data"]["target_column"]])},
         "sources": [
             {"manual": {"id": "first", "expression": "x"}},
             {"manual": {"id": "offset", "expression": "x+10"}},
@@ -78,15 +80,11 @@ def offset_plan(config):
 )
 @pytest.mark.parametrize("kind", ["ale", "rhale"])
 def test_real_effector_center_does_not_remove_prediction_offset(
-    synthetic_config, tmp_path, kind
+    synthetic_problem, tmp_path, kind
 ):
-    study = create_study(public_study_input(offset_plan(synthetic_config)), run_dir=tmp_path / "study")
-    result = evaluate_equations(
-        study,
-        "effector",
-        run_dir=tmp_path / "effects",
-        options={"bins": 4, "kind": kind},
-    )
+    study = create_study(offset_plan(synthetic_problem), run_dir=tmp_path / "study")
+    centering = False if kind == "ale" else "zero_start"
+    result = evaluate_equations(study, {'kind': 'effects', 'bins': 4, 'method': kind, 'centering': centering}, run_dir=tmp_path / "effects")
     data = read_json(result / "result.json")
     assert data["outcome"] == "ok", data
     first, second = data["results"]
@@ -96,14 +94,34 @@ def test_real_effector_center_does_not_remove_prediction_offset(
     assert second["mean_prediction"] - first["mean_prediction"] == pytest.approx(10)
     assert first["curves"][0]["points_per_bin"] == second["curves"][0]["points_per_bin"]
     assert "not coefficient CI" in first["curves"][0]["heterogeneity_meaning"]
+    from ml_platform_symbolic.reporting import load_report_view
+    view = load_report_view(result)
+    effects = [table for section in view["sections"] for table in section["tables"]
+               if table["id"].endswith("_effects")]
+    assert len(effects) == 2 and all(curve["centering"] == centering for item in data["results"] for curve in item["curves"])
+    owners = {item["id"]: item["curves"][0] for item in data["results"]}
+    for table in effects:
+        rows = table["rows"]
+        curve = owners[rows[0]["subject_id"]]
+        assert table["role"] == "evidence" and {row["unit"] for row in rows} == {"1"}
+        assert [row["x"] for row in rows] == curve["x"]
+        assert [row["value"] for row in rows] == curve["effect"]
+        assert all(row["centering"] == centering and row["reference_role"] == "train"
+                   and row["n_reference_rows"] == 36 and row["method_variant"] == kind for row in rows)
+        condition = rows[0]["condition_summary"]
+        assert ("効果の中心化=なし" if centering is False else "効果の中心化=zero_start") in condition
+        if centering == "zero_start":
+            assert "対象範囲の下端で効果を0へ調整" in condition
+        assert "Train" in condition and "n=36" in condition
+    assert read_json(result / "result.json") == data
 
 
 @pytest.mark.skipif(
     importlib.util.find_spec("reggression") is None,
     reason="equation-analysis Docker only",
 )
-def test_real_reggression_preserves_frozen_sources(synthetic_config, tmp_path):
-    config = offset_plan(synthetic_config)
+def test_real_reggression_preserves_frozen_sources(synthetic_problem, tmp_path):
+    config = offset_plan(synthetic_problem)
     config["sources"] = [
         {"manual": {"id": "sine", "expression": "sin(x)"}},
         {"manual": {"id": "exponential", "expression": "exp(x)"}},
@@ -122,9 +140,9 @@ def test_real_reggression_preserves_frozen_sources(synthetic_config, tmp_path):
             }
         },
     ]
-    study = create_study(public_study_input(config), run_dir=tmp_path / "study")
+    study = create_study(config, run_dir=tmp_path / "study")
     before = read_json(study / "hypotheses.json")
-    result = evaluate_equations(study, "reggression", run_dir=tmp_path / "structure")
+    result = evaluate_equations(study, {'kind': 'structure'}, run_dir=tmp_path / "structure")
     data = read_json(result / "result.json")
     assert data["outcome"] == "ok", data
     assert (
@@ -148,33 +166,20 @@ def test_real_effector_interaction_regions_and_centering(tmp_path):
         partition=np.tile(["train", "selection", "final"], 30)
     ).to_csv(tmp_path / "split.csv", index=False)
     study = create_study(
-        public_study_input({
-            "problem": {
-                "data": {
-                    "local_path": str(tmp_path / "data.csv"),
-                    "feature_columns": ["x", "z"],
-                    "target_column": "y",
-                    "units": {"x": "1", "z": "1", "y": "1"},
-                },
-                "split": {"file": str(tmp_path / "split.csv")},
-                "search": {"engines": ["mean"], "operators": ["add", "mul"]},
-            },
+        {
+            "problem": {'data': {'local_path': str(tmp_path / 'data.csv'), 'feature_columns': ['x', 'z'], 'target_column': 'y', 'units': {'x': '1', 'z': '1', 'y': '1'}}, 'split': {'file': str(tmp_path / 'split.csv')}, 'search': {'engines': ['mean']}, 'requirements': {'allowed_operators': ['add', 'mul']}},
             "sources": [
                 {"manual": {"id": "interaction", "expression": "x*z"}},
                 {"manual": {"id": "offset", "expression": "x*z+10"}},
             ],
             "regions": {"all": {}, "low": {"x": [0.2, 1.1]}},
-        }),
+        },
         run_dir=tmp_path / "study",
     )
-    result = evaluate_equations(
-        study,
-        "effector",
-        run_dir=tmp_path / "effects",
-        options={"bins": 4, "centering": "zero_integral"},
-    )
+    result = evaluate_equations(study, {'kind': 'effects', 'bins': 4, 'centering': "zero_integral"}, run_dir=tmp_path / "effects")
     data = read_json(result / "result.json")
     assert data["outcome"] == "ok", data
+    assert data["method_variant"] == "ale" and data["request"]["method"] == "ale"
     first, second = data["results"]
     assert len(first["curves"]) == 4
     assert any(np.max(c["heterogeneity"]) > 1e-5 for c in first["curves"])
@@ -183,6 +188,77 @@ def test_real_effector_interaction_regions_and_centering(tmp_path):
         np.testing.assert_allclose(left["effect"], right["effect"], atol=1e-7)
         assert sum(left["points_per_bin"]) == left["n_reference_rows"]
     assert second["mean_prediction"] - first["mean_prediction"] == pytest.approx(10)
+    # Ordinary evidence preserves the real curves, including their reference conditions and masks.
+    from ml_platform_symbolic.reporting import export_output_data, load_report_view
+    view = load_report_view(result)
+    tables = [table for section in view["sections"] for table in section["tables"]]
+    curves = [table for table in tables if table["id"].endswith(("_effects", "_heterogeneity", "_support"))]
+    owners = {(item["id"], curve["feature"], curve["region"]): curve for item in data["results"] for curve in item["curves"]}
+    assert len(curves) == 3 * len(owners)
+    figures = {figure["source_table"]: figure for figure in view["plots"]["figures"] if figure.get("detail_kind")}
+    assert set(figures) == {table["id"] for table in curves}
+    assert {figure["detail_kind"] for figure in figures.values()} == {"effect", "effect_variance", "effect_support"}
+    for table in curves:
+        figure = figures[table["id"]]
+        assert figure["geometry"] == "line"
+        if figure["detail_kind"] == "effect_support":
+            assert [(row["x"], row["x_end"], row["y"]) for row in figure["rows"]] == [
+                (row["left"], row["right"], row["count"]) for row in table["rows"]]
+        else:
+            assert [row["plotted"] for row in figure["rows"]] == [
+                row["valid"] and row["supported"] for row in table["rows"]]
+    conditions = [table for table in tables
+                  if table["id"].endswith("_conditions") and any("mean_prediction" in row for row in table["rows"])]
+    assert len(conditions) == len(owners)
+    for table in conditions:
+        [condition] = table["rows"]
+        owner = next(item for item in data["results"] if item["id"] == condition["subject_id"])
+        assert condition["mean_prediction"] == owner["mean_prediction"]
+        assert "元参照区画全体" in table["scope"] and "各regionの平均ではありません" in table["scope"]
+        assert next(column["label"] for column in table["columns"] if column["key"] == "mean_prediction") == "元参照区画全体の予測平均（region別ではない）"
+    output = export_output_data(view, output_dir=tmp_path / "output", figures=False, include_html=False)
+    for table in curves:
+        rows = table["rows"]
+        row = rows[0]
+        curve = owners[row["subject_id"], row["feature"], row["region"]]
+        expected_n = 30 if row["region"] == "all" else int(((x[::3] >= .2) & (x[::3] <= 1.1)).sum())
+        assert curve["n_reference_rows"] == expected_n
+        assert table["role"] == "evidence"
+        assert all(point["feature"] == curve["feature"] and point["reference_role"] == "train"
+                   and point["region"] == curve["region"] and point["n_reference_rows"] == expected_n
+                   and point["input_unit"] == curve["input_unit"]
+                   and point["centering"] == "zero_integral" for point in rows)
+        summary = row["condition_summary"]
+        assert all(text in summary for text in ("ALE", "Train", "入力=" + curve["feature"], "region=" + curve["region"],
+                                                "n=" + str(expected_n), "zero_integral", "因果/全域物理保証なし", "重み条件は未記録"))
+        assert "unweighted" not in summary
+        assert "対象範囲内の等間隔点での効果平均を0へ調整" in summary
+        assert "標本平均" not in summary
+        if table["id"].endswith("_support"):
+            assert [point["left"] for point in rows] == curve["native_bin_limits"][:-1]
+            assert [point["right"] for point in rows] == curve["native_bin_limits"][1:]
+            assert [point["count"] for point in rows] == curve["points_per_bin"]
+        else:
+            field, validity = ("effect", "valid") if table["id"].endswith("_effects") else ("heterogeneity", "heterogeneity_valid")
+            assert [point["x"] for point in rows] == curve["x"]
+            assert [point["value"] for point in rows] == curve[field]
+            assert [point["valid"] for point in rows] == curve[validity]
+            assert [point["supported"] for point in rows] == curve["supported"]
+            assert {point["unit"] for point in rows} == {curve[field + "_unit"]}
+            if field == "heterogeneity":
+                assert "条件付き傾きの分散・係数CI/予測不確かさではない" in summary
+        with (output / "tables" / (table["id"] + ".csv")).open(encoding="utf-8", newline="") as stream:
+            exported = list(csv.DictReader(stream))
+        assert len(exported) == len(rows)
+        assert all(point["feature"] == curve["feature"] and point["reference_role"] == "train"
+                   and point["n_reference_rows"] == str(expected_n) and point["condition_summary"] == summary for point in exported)
+        if table["id"].endswith("_support"):
+            assert [int(point["count"]) for point in exported] == curve["points_per_bin"]
+        else:
+            assert [point["valid"] for point in exported] == [str(point["valid"]) for point in rows]
+            assert [point["supported"] for point in exported] == [str(point["supported"]) for point in rows]
+        assert summary in (output / "metadata" / (table["id"] + ".txt")).read_text(encoding="utf-8")
+    assert read_json(result / "result.json") == data
 
 
 @pytest.mark.skipif(
@@ -205,20 +281,10 @@ def test_real_likelihood_parameter_and_functional_oracle(tmp_path):
         k: {"value": v, "trainable": True, "bounds": [-20, 20], "unit": "1"}
         for k, v in {"a": 3.0, "b": 4.0}.items()
     }
-    config = {
-        "questions": {"a": gaussian_question({"expression": "a"}), "sum": gaussian_question({"expression": "a+b"})},
-        "problem": {
-            "data": {
-                "local_path": str(table),
-                "feature_columns": ["x"],
-                "target_column": "y",
-                "units": {"x": "1", "y": "1"},
-            },
-            "split": {"file": str(split)},
-            "constraints": {"max_nodes": 40},
-            "search": {"engines": ["mean"], "operators": ["add", "sub", "mul"]},
-        },
-        "sources": [
+    analysis_1_quantities = {"a": gaussian_quantity({"expression": "a"}), "sum": gaussian_quantity({"expression": "a+b"})}
+    analysis_1_inference = {"a": gaussian_question("a"), "sum": gaussian_question("sum")}
+
+    config = {"problem": {'data': {'local_path': str(table), 'feature_columns': ['x'], 'target_column': 'y', 'units': {'x': '1', 'y': '1'}}, 'split': {'file': str(split)}, 'search': {'engines': ['mean']}, 'requirements': {'max_nodes': 40, 'allowed_operators': ['add', 'sub', 'mul']}}, "sources": [
             {
                 "manual": {
                     "id": "linear_system",
@@ -226,22 +292,12 @@ def test_real_likelihood_parameter_and_functional_oracle(tmp_path):
                     "parameters": params,
                 }
             }
-        ],
-    }
-    study = create_study(public_study_input(config), run_dir=tmp_path / "study")
+        ]}
+    study = create_study(config, run_dir=tmp_path / "study")
     before = load_study(study)[1]
-    result = evaluate_equations(
-        study,
-        "likelihood_profiler",
-        run_dir=tmp_path / "profiles",
-        options={
-            "maxiters": 500,
-            "quantities": [
+    result = evaluate_equations(study, interval_request(analysis_1_quantities, analysis_1_inference, [
                 {"id": "a", "range": [-1, 7], "step": .2}, {"id": "sum", "range": [-1, 15]}
-            ],
-            "max_wall_seconds": 180,
-        },
-    )
+            ], maxiters=500, max_wall_seconds=180), run_dir=tmp_path / "profiles")
     data = read_json(result / "result.json")
     assert data["outcome"] == "ok", data
     native = data["results"][0]["native"]
@@ -284,7 +340,7 @@ def test_real_likelihood_parameter_and_functional_oracle(tmp_path):
 @pytest.mark.skipif(
     not os.getenv("SYMBOLIC_LIKELIHOOD_PROJECT"), reason="equation-evidence Docker only"
 )
-def test_real_likelihood_tied_bound_and_failed_optimization(synthetic_config, tmp_path):
+def test_real_likelihood_tied_bound_and_failed_optimization(synthetic_problem, tmp_path):
     tied = {
         "a": {"value": 0.5, "trainable": True, "bounds": [0, 10], "unit": "1"},
         "b": {
@@ -295,29 +351,21 @@ def test_real_likelihood_tied_bound_and_failed_optimization(synthetic_config, tm
             "tied_to": "a",
         },
     }
+    analysis_2_quantities = {"response": gaussian_quantity({"prediction_at": {"x": 1}})}
+    analysis_2_inference = {"response": gaussian_question("response")}
+
     study = create_study(
-        public_study_input({
-            "problem": synthetic_config,
-            "questions": {"response": gaussian_question({"prediction_at": {"x": 1}})},
-            "sources": [
+        {"problem": synthetic_problem, "sources": [
                 {"manual": {"id": "tied", "expression": "a*x+b", "parameters": tied}}
-            ],
-        }),
+            ]},
         run_dir=tmp_path / "tied",
     )
-    result = evaluate_equations(
-        study,
-        "likelihood_profiler",
-        run_dir=tmp_path / "bound",
-        options={
-            "quantities": [
+    result = evaluate_equations(study, interval_request(analysis_2_quantities, analysis_2_inference, [
                 {
                     "id": "response",
                     "range": [0, 30],
                 }
-            ],
-        },
-    )
+            ]), run_dir=tmp_path / "bound")
     data = read_json(result / "result.json")
     assert data["outcome"] == "ok", data
     item = data["results"][0]
@@ -354,11 +402,11 @@ def test_real_likelihood_tied_bound_and_failed_optimization(synthetic_config, tm
         k: {"value": v, "trainable": True, "bounds": [-10, 10], "unit": "1"}
         for k, v in {"a": 0.01, "b": -4.0}.items()
     }
+    analysis_3_quantities = {"a": gaussian_quantity({"expression": "a"})}
+    analysis_3_inference = {"a": gaussian_question("a")}
+
     failed = create_study(
-        public_study_input({
-            "prepared_run": load_study(study)[0]["prepared"]["run"],
-            "questions": {"a": gaussian_question({"expression": "a"})},
-            "sources": [
+        {"prepared_run": load_study(study)[0]["prepared"]["run"], "sources": [
                 {
                     "manual": {
                         "id": "early",
@@ -366,16 +414,10 @@ def test_real_likelihood_tied_bound_and_failed_optimization(synthetic_config, tm
                         "parameters": parameters,
                     }
                 }
-            ],
-        }),
+            ]},
         run_dir=tmp_path / "unconverged",
     )
-    result = evaluate_equations(
-        failed,
-        "likelihood_profiler",
-        run_dir=tmp_path / "failure",
-        options={"quantities": [{"id": "a", "range": [-5, 5]}], "maxiters": 1},
-    )
+    result = evaluate_equations(failed, interval_request(analysis_3_quantities, analysis_3_inference, [{"id": "a", "range": [-5, 5]}], maxiters=1), run_dir=tmp_path / "failure")
     data = read_json(result / "result.json")
     assert data["outcome"] == "failed", data
     assert data["results"][0]["native"]["outcome"] == "failed"
@@ -386,17 +428,17 @@ def test_real_likelihood_tied_bound_and_failed_optimization(synthetic_config, tm
     not os.getenv("SYMBOLIC_LIKELIHOOD_PROJECT"), reason="equation-evidence Docker only"
 )
 def test_real_redundant_coefficients_do_not_gain_evidence_from_prediction_fit(
-    synthetic_config, tmp_path
+    synthetic_problem, tmp_path
 ):
     params = {
         name: {"value": value, "trainable": True, "bounds": [0.1, 10], "unit": "1"}
         for name, value in {"a": 1.0, "b": 2.0}.items()
     }
+    analysis_4_quantities = {"a": gaussian_quantity({"expression": "a"})}
+    analysis_4_inference = {"a": gaussian_question("a")}
+
     study = create_study(
-        public_study_input({
-            "problem": synthetic_config,
-            "questions": {"a": gaussian_question({"expression": "a"})},
-            "sources": [
+        {"problem": synthetic_problem, "sources": [
                 {
                     "manual": {
                         "id": "product",
@@ -404,17 +446,11 @@ def test_real_redundant_coefficients_do_not_gain_evidence_from_prediction_fit(
                         "parameters": params,
                     }
                 }
-            ],
-        }),
+            ]},
         run_dir=tmp_path / "study",
     )
     assert load_study(study)[2][0]["metrics"]["selection"]["rmse"] < 1e-10
-    result = evaluate_equations(
-        study,
-        "likelihood_profiler",
-        run_dir=tmp_path / "profile",
-        options={"quantities": [{"id": "a", "range": [0.5, 4.0], "step": .25}]},
-    )
+    result = evaluate_equations(study, interval_request(analysis_4_quantities, analysis_4_inference, [{"id": "a", "range": [0.5, 4.0], "step": .25}]), run_dir=tmp_path / "profile")
     data = read_json(result / "result.json")
     assert data["outcome"] == "ok", data
     profile = data["results"][0]["native"]["profiles"][0]

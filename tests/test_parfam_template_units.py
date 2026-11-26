@@ -26,11 +26,12 @@ def declaration(argument='1', output='1'):
 
 
 def exported(coefficients, unit=None, origin='native_coefficient_block'):
-    return {'schema_version': 2, 'ast': {'op': 'add', 'args': [
+    norm = np.linalg.norm(coefficients)
+    return {'schema_version': 3, 'ast': {'op': 'add', 'args': [
         {'op': 'mul', 'args': [{'param': 'c0'}, {'var': 'u'}]}, {'param': 'c1'}]},
-        'parameters': {f'c{i}': {'value': float(v), 'trainable': True, 'bounds': [None, None],
+        'parameters': {f'c{i}': {'value': float(v / norm), 'trainable': True, 'bounds': [None, None],
             'unit': unit, 'origin': origin, 'native_value': float(v),
-            'normalization_group': 'denominator_0', 'normalization_norm': 5.0}
+            'normalization_group': 'denominator_0', 'normalization_norm': float(norm), 'normalization_target': 1.0}
             for i, v in enumerate(coefficients)}}
 
 
@@ -57,7 +58,7 @@ def test_explicit_dimensionless_preserves_numbers_ast_metadata_and_sharing(origi
     assert dimensions(slot, [{'id': 'u', 'unit': '1'}], {'unit': '1'})[0] == 'pass'
     full = model.equation(c)
     assert len(full['parameters']) == 2  # Repeated calls remain one shared function.
-    np.testing.assert_array_equal(evaluate(full, np.array([[1.0], [2.0]]), model.variables), [14., 20.])
+    np.testing.assert_array_equal(evaluate(full, np.array([[1.0], [2.0]]), model.variables), [2.8, 4.])
     assert raw == exported(c, origin=origin)  # Exporter-owned source was not mutated.
 
 

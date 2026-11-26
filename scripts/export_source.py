@@ -5,6 +5,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -13,6 +14,8 @@ TOP = (
     "pkgs/symbolic/pyproject.toml", "pkgs/symbolic/README.md",
     "pkgs/spdml_layer/src/ml_platform_spdml/symbolic.py", "tests/README.md", "data/README.md",
     "docs/figures/workflow.svg", "docs/figures/architecture.svg", "docs/figures/constraints.svg",
+    "docs/figures/graph_detail_behavior.png", "docs/figures/graph_detail_structure_effects.png",
+    "docs/figures/graph_detail_evidence.png",
 )
 # Only named public observations, origin records and maintained mechanism fixtures travel.
 DATA_FILES = (
@@ -70,11 +73,28 @@ MECHANISM_CASES = ("multiplicative", "positive_domain", "wrong_prior", "zero_fac
 
 # Explicit source roots only. Never walk results, build, runtime, weights, or private data.
 ROOTS = ("docs", "examples", "benchmarks", "scripts", "pkgs/symbolic/src", "containers", "tests")
-SUFFIXES = {".py", ".jl", ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".csv", ".html", ".cjs", ".sh", ".ps1"}
+SUFFIXES = {".py", ".jl", ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".csv", ".html", ".js", ".mjs", ".cjs", ".sh", ".ps1"}
+
+
+def _runtime_module(package):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("symbolic_payload", package / "_version.py")
+    payload = importlib.util.module_from_spec(spec)
+    write_bytecode = sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        spec.loader.exec_module(payload)
+    finally:
+        sys.dont_write_bytecode = write_bytecode
+    return payload
 
 
 def source_paths(project):
     paths = {project / name for name in (*TOP, *DATA_FILES)}
+    package = project / "pkgs/symbolic/src/ml_platform_symbolic"
+    payload = _runtime_module(package)
+    paths.update(payload.runtime_files(package))
     for directory in ROOTS:
         paths.update(
             p for p in (project / directory).rglob("*")
@@ -129,11 +149,14 @@ def main():
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, dst)
         hashes[rel.as_posix()] = hashlib.sha256(dst.read_bytes()).hexdigest()
+    exported_package = output / "pkgs/symbolic/src/ml_platform_symbolic"
+    runtime = _runtime_module(exported_package).runtime_identity(exported_package)
     (output / "SOURCE_MANIFEST.json").write_text(
         json.dumps({
             "scope": "Current internal source; no Git history, commit, publication or remote created",
             "rights": "Internal use/copy/handoff authority requires confirmation before distribution",
             "source_identity": source_identity(project, paths),
+            "runtime": runtime,
             "files": hashes,
             "excluded": ["results", "build outputs", "runtime", "private data", "weights/indexes", "wheelhouse", "venv/cache", "secrets"],
         }, indent=2), encoding="utf-8",

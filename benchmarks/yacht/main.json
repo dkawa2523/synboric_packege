@@ -26,6 +26,8 @@
   },
   "search": {
     "engines": [
+      "mean",
+      "linear",
       "pysr",
       "physo",
       "torchsisso",

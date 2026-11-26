@@ -13,7 +13,7 @@ from ..equation_templates import instantiate_template, slot_schema, validate_tem
 from ..expressions import evaluate, inspect_equation
 from ..fitting import fit_coefficients
 from ..response_search import response_bounds, response_feasible, response_values
-from .base import DiscoveryResult, checked_candidate
+from .base import DiscoveryResult, checked_candidate, rejected_export
 from .e2e_response import prepare_response_fit
 
 
@@ -92,7 +92,7 @@ def prepare_known_affine(request, context):
                 )
 
             value = evaluate(
-                {"schema_version": 2, "ast": expand_known(known), "parameters": template["parameters"]},
+                {"schema_version": 3, "ast": expand_known(known), "parameters": template["parameters"]},
                 request.X[:1],
                 request.variables,
             )[0]
@@ -104,7 +104,7 @@ def prepare_known_affine(request, context):
     slope, _ = coefficient(template["ast"])
     if not np.isfinite(slope) or slope == 0 or not calls:
         raise ValueError("Known aggregate slope must be finite and nonzero; unknown is otherwise unidentified")
-    zero = {"schema_version": 2, "ast": {"const": 0.0}, "parameters": {}}
+    zero = {"schema_version": 3, "ast": {"const": 0.0}, "parameters": {}}
     baseline, _ = instantiate_template(template, {name: zero}, variables=request.variables, target=request.target)
     bounded_variables = domain_variables(request.variables, request.domain)
 
@@ -139,7 +139,7 @@ def prepare_known_affine(request, context):
         return {**node, "args": [observed_outer(a) for a in node["args"]]} if "args" in node else deepcopy(node)
 
     restored = evaluate(
-        {"schema_version": 2, "ast": observed_outer(template["ast"]), "parameters": template["parameters"]},
+        {"schema_version": 3, "ast": observed_outer(template["ast"]), "parameters": template["parameters"]},
         np.column_stack([request.X, target]),
         [*request.variables, {"id": observed_id, "unit": "1"}],
     )
@@ -203,8 +203,8 @@ def prepare_known_affine(request, context):
     }
 
 
-def fit_known_affine_candidate(native_equation, request, plan, *, max_nfev=1000, diagnostics=None):
-    """New common strict-real variant, preserving original native equation separately."""
+def _whole_equation(native_equation, request, plan, *, fit_coordinates=False):
+    """Compose the declared outer structure without fitting or admitting it."""
     body = deepcopy(native_equation)
     body["arithmetic"] = "strict_real"
     formal = {
@@ -219,11 +219,17 @@ def fit_known_affine_candidate(native_equation, request, plan, *, max_nfev=1000,
 
     body["ast"] = rename(body["ast"])
     for parameter in body["parameters"].values():
-        if parameter.get("unit") is None and parameter.get("origin") == "native_decimal_coefficient":
+        if fit_coordinates and parameter.get("unit") is None and parameter.get("origin") == "native_decimal_coefficient":
             parameter["unit"] = "1"
     equation, evidence = instantiate_template(
         plan["template"], {plan["slot"]: body}, variables=request.variables, target=request.target
     )
+    return equation, evidence
+
+
+def fit_known_affine_candidate(native_equation, request, plan, *, max_nfev=1000, diagnostics=None):
+    """New common strict-real variant, preserving original native equation separately."""
+    equation, evidence = _whole_equation(native_equation, request, plan, fit_coordinates=True)
     if any(c["required"] and c["status"] != "pass" for c in evidence["checks"]):
         raise ValueError("Declared slot structure, grammar, complexity or units failed")
     if (
@@ -266,6 +272,26 @@ def discover_known_affine(request, context):
     directory.mkdir(parents=True, exist_ok=True)
     native = e2e._run(proposed, replace(context, work_dir=directory, checkpoint=None),
                       slot_max_nodes=plan["slot_working_node_budget"])
+    native_outputs = deepcopy(native.summary.get("native_outputs", []))
+    slot_equations = {candidate.candidate_id: candidate.equation for candidate in native.candidates}
+    for output in native_outputs:
+        slot_equation = output.pop("formal_equation", None) or slot_equations.get(output["candidate_id"])
+        # The original snapshot remains the slot's native state; the explicit
+        # outer declaration is retained separately as interpretation context.
+        output["template_interpretation"] = {"template": deepcopy(plan["template"]),
+                                              "slot": plan["slot"], "loss_identity": plan["loss_identity"]}
+        if output["admission"]["status"] == "accepted":
+            output["admission"]["checked_equation"] = deepcopy(slot_equation)
+            output["numerical_availability"] = {"status": "unavailable", "stage": "whole_template_interpretation",
+                "reason": "Native slot is admitted separately; assembled whole response is not a native numerical admission"}
+        if slot_equation is not None and output.get("formal_semantics") is not None:
+            try:
+                whole, _ = _whole_equation(slot_equation, request, plan)
+            except (ValueError, TypeError, KeyError) as error:
+                output["formal_unavailable_reason"] = str(error)
+            else:
+                output["formal_equation"] = whole
+                output["formal_semantics"]["outer_structure"] = "Exact declared affine outer AST and shared slot calls; original native slot arithmetic retained separately"
     archive = write_json(directory / "candidates.json", [asdict(c) for c in native.candidates])
     write_json(directory / "summary.json", native.summary)
     # Observation evidence is Train-only and never substitutes true slot structure.
@@ -278,6 +304,13 @@ def discover_known_affine(request, context):
     )
     candidates, attempts = [], []
     summary = {
+        "native_outputs": native_outputs,
+        "native_output_context": {**deepcopy(native.summary.get("native_output_context", {})),
+                                  "whole_target": deepcopy(request.target),
+                                  "template": deepcopy(plan["template"]), "loss_identity": plan["loss_identity"]},
+        "native_probe_tables": deepcopy(native.summary.get("native_probe_tables", {})),
+        "rejected_exports": [rejected_export(output) for output in native_outputs
+                             if output["admission"]["status"] == "rejected"],
         "method_kind": "e2e_exact_affine_observation_reduction",
         "known_formula": {
             "slot": plan["slot"],
@@ -312,7 +345,7 @@ def discover_known_affine(request, context):
             summary["rational_domain_admission"] = plan["domain_admission"].summary()
         summary.update(
             termination=termination,
-            native_candidates=len(native.candidates),
+            native_candidates=len(native_outputs) if native_outputs else len(native.candidates),
             exported_candidates=len(candidates),
             attempted_candidates=len(attempts),
             unattempted_candidates=len(native.candidates) - len(attempts),

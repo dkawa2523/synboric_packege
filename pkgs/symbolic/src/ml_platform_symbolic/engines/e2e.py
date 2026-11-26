@@ -6,6 +6,7 @@ import random
 import re
 import time
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import asdict, replace
 from importlib.metadata import version
 
@@ -13,7 +14,17 @@ import numpy as np
 
 from ..data import digest, write_json
 from ..expressions import inspect_equation
-from .base import DiscoveryResult, checked_candidate, native_input_indices, validate_options
+from .base import (
+    DiscoveryResult,
+    ExportError,
+    archive_native_outputs,
+    checked_candidate,
+    native_input_context,
+    native_input_indices,
+    native_output,
+    rejected_export,
+    validate_options,
+)
 from .torch_runtime import thread_count, torch_thread_scope
 
 SOURCE_REVISION = "c4144c99d078dd611795338e24fb3da49a32b9d8"
@@ -51,6 +62,7 @@ SUPPORTED_OPTIONS = {
 
 def capabilities():
     return {
+        "role": '固定事前学習モデルの式提案と係数refinement。提案分布と資産に依存する。',
         "supported_options": sorted(SUPPORTED_OPTIONS),
         "input_projection": True,
         "rational_domain_admission": "opt-in source-interval divisor proof at SLSQP best-iterate retention and return; requires finite-point response search; not decoder conditioning",
@@ -61,7 +73,7 @@ def capabilities():
         "fixed_constants": "template_only",
         "search_constraints": ["probes", "response_bounds", "response_checks"],
         "constraints": {
-            "operators": "operator_mask defaults true and restricts decoder operator tokens; explicit false is post-check-only compatibility; portable full expression including normalization still post-filtered",
+            "operators": "operator_mask defaults true and restricts decoder operator tokens; explicit false is a post-check-only control; portable full expression including normalization still post-filtered",
             "units": "native unit guidance unsupported; train normalization units preserved, coefficient units unknown",
             "max_nodes": "native prefix completion budget includes frozen source coordinates and fixed E2E normalization; export verification retained",
             "variables": "1..10 selected Train columns; original column IDs retained on export",
@@ -74,6 +86,22 @@ def capabilities():
             "equation_template": "limited exact affine observed slot h(X); separate working-slot and full source-AST generation caps; original outer-AST coefficient fit afterwards; no template-conditioned decoder",
         },
     }
+
+
+def _native_tree_record(node):
+    from symbolicregression.envs.generators import Node, NodeList
+
+    if isinstance(node, NodeList):
+        return {"native_type": "NodeList", "n_outputs": len(node.nodes),
+                "outputs": [_native_tree_record(output) for output in node.nodes]}
+    if not isinstance(node, Node):
+        raise TypeError(f"Unsupported E2E native tree type: {type(node).__module__}.{type(node).__name__}")
+    value = node.value.item() if isinstance(node.value, np.generic) else node.value
+    if isinstance(value, float) and not np.isfinite(value):
+        value = str(value)
+    return {"native_type": "Node", "value": value,
+            "node_evaluation_options": {"use_abs": getattr(node.params, "use_abs", None)},
+            "children": [_native_tree_record(child) for child in node.children]}
 
 
 def export_candidate(prefix, variables, mean, scale):
@@ -146,7 +174,7 @@ def export_candidate(prefix, variables, mean, scale):
     # NumExpr uses IEEE arithmetic, including exp(-inf)==0. Preserve its raw
     # semantics for parity; the common evaluator still rejects invalid real
     # intermediates and keeps those rows in the shared constraint/score checks.
-    equation = {"schema_version": 2, "ast": parse(), "parameters": parameters, "arithmetic": "numpy_ieee"}
+    equation = {"schema_version": 3, "ast": parse(), "parameters": parameters, "arithmetic": "numpy_ieee"}
     if cursor != len(tokens):
         raise ValueError("Trailing E2E prefix tokens")
     inspect_equation(equation, variables)
@@ -438,8 +466,6 @@ def _discover(request, context, prepared):
                              output_cost=output_cost, supported_operators=BINARY | set(UNARY) | {"inv", "pow2", "pow3"})
     operator_mask = None
     if request.options.get("operator_mask", True):
-        if not getattr(model.decoder, "symbolic_operator_mask_supported", False):
-            raise ValueError("E2E runtime lacks the reviewed operator-mask hook; rebuild the pinned profile")
         mapping = {**{op: op for op in BINARY}, **UNARY, "inv": "div", "pow2": "pow_int", "pow3": "pow_int"}
         operator_mask = OperatorMask(
             model.env.equation_word2id,
@@ -492,6 +518,7 @@ def _discover(request, context, prepared):
     native_refine = fitted.refine
 
     def export_native(tree, prefix, refinement_type):
+        equation = None
         try:
             equation = export_candidate(prefix, native_variables, scaler.mean_, scaler.scale_)
             public_nodes = source_complexity(equation, coordinate_context, residual=slot_max_nodes is not None)
@@ -509,13 +536,16 @@ def _discover(request, context, prepared):
                 candidate.native_check["response_fit_applied"] = False
             return candidate
         except (ValueError, TypeError, OverflowError) as exc:
-            return str(exc)
+            return exc if isinstance(exc, ExportError) else ExportError(str(exc), stage="equation_construction", equation=equation)
 
     checkpoint_error = None
 
     def save_checkpoint(candidates, summary):
         nonlocal checkpoint_error
         saved, error = save_e2e_checkpoint(context, DiscoveryResult(candidates, "partial", {
+            "native_output_context": native_input_context(request, native_variables, request.target,
+                normalization={"X_mean": scaler.mean_.tolist(), "X_scale": scaler.scale_.tolist(), "fit_role": "Train only"}),
+            "native_probe_tables": getattr(request, "_native_probe_tables", {}),
             "source_revision": SOURCE_REVISION, "native_execution_status": "running",
             "constraint_support": capabilities()["constraints"], **summary,
         }))
@@ -523,9 +553,9 @@ def _discover(request, context, prepared):
             checkpoint_error = error
         return saved
 
-    progress_candidates, export_cache = [], {}
+    progress_candidates, progress_outputs, export_cache = [], [], {}
     counts = {"NoRef": 0, "BFGS": 0}
-    last_native_save, saved_count, native_checkpoint_seconds = -math.inf, 0, 0.0
+    last_native_save, saved_count, saved_output_count, native_checkpoint_seconds = -math.inf, 0, 0, 0.0
     saved_bfgs = progress_disabled = False
     observe_native = context.checkpoint is not None and request.options.get("rational_domain_admission") is None
     if observe_native:
@@ -538,7 +568,7 @@ def _discover(request, context, prepared):
             checkpoint_error = "Unreviewed E2E refinement source; intermediate native snapshots unavailable"
 
     def checkpoint_native(completed, kind):
-        nonlocal last_native_save, saved_count, saved_bfgs, progress_disabled
+        nonlocal last_native_save, saved_count, saved_output_count, saved_bfgs, progress_disabled
         if progress_disabled:
             return
         for tree in completed:
@@ -546,21 +576,33 @@ def _discover(request, context, prepared):
             prefix = tree.prefix()
             exported = export_native(tree, prefix, kind)
             export_cache[id(tree), prefix, kind] = exported
-            if not isinstance(exported, str):
-                progress_candidates.append(replace(exported, candidate_id=f"e2e/{request.seed}/completed/{len(progress_candidates)}"))
+            original = {"native_rank": len(progress_outputs), "prefix": prefix,
+                        "tree": _native_tree_record(tree), "refinement_type": kind}
+            semantics = {"basis": "pinned E2E prefix operator mapping with frozen Train scaler",
+                         "normalization_ref": "native_output_context.normalization"}
+            if not isinstance(exported, Exception):
+                candidate = replace(exported, candidate_id=f"e2e/{request.seed}/completed/{len(progress_candidates)}")
+                progress_candidates.append(candidate)
+                output = native_output("e2e", len(progress_outputs), request, original, candidate=candidate, semantics=semantics)
+            else:
+                output = native_output("e2e", len(progress_outputs), request, original, error=exported, semantics=semantics)
+            progress_outputs.append(output)
         now = time.monotonic()
         has_bfgs = kind == "BFGS" and len(progress_candidates) > saved_count
-        if (len(progress_candidates) == saved_count
+        if ((len(progress_candidates) == saved_count and len(progress_outputs) == saved_output_count)
                 or (now - last_native_save < 5 and (saved_bfgs or not has_bfgs))):
             return
         saved = save_checkpoint(list(progress_candidates), {
             "checkpoint_stage": "native_refinement",
+            "native_outputs": progress_outputs,
             "native_candidates": sum(counts.values()),
             "native_refinement_counts": dict(counts),
             "refinement_attempts_completed": len(optimizer_calls),
             "candidate_order": "completion order; final native R2 ranking pending",
             "native_effective_rows": len(request.X),
         })
+        if saved is True:
+            saved_output_count = len(progress_outputs)
         last_native_save = now
         if saved is False:
             progress_disabled = True
@@ -612,19 +654,35 @@ def _discover(request, context, prepared):
     fit_seconds = time.monotonic() - start
     if fitted.top_k_features != [list(range(len(feature_indices)))]:
         raise ValueError("E2E unexpectedly selected/reordered input features")
-    candidates, rejected, records = [], [], []
+    returned_states = [{"native_rank": rank, "prefix": item["predicted_tree"].prefix(),
+                        "tree": _native_tree_record(item["predicted_tree"]), "refinement_type": item["refinement_type"]}
+                       for rank, item in enumerate(fitted.tree.get(0) or [])]
+    write_json(context.work_dir / "e2e_native.json", {
+        "stage": "native_return_before_export", "candidates": returned_states,
+        "X_mean": scaler.mean_.tolist(), "X_scale": scaler.scale_.tolist(),
+        "X_variables": [v["id"] for v in native_variables],
+    })
+    candidates, rejected, records, native_outputs = [], [], [], []
     for rank, native in enumerate(fitted.tree.get(0) or []):
         tree = native["predicted_tree"]
         kind = native["refinement_type"]
         prefix = tree.prefix()
-        records.append({"native_rank": rank, "prefix": prefix, "refinement_type": kind})
+        original = {"native_rank": rank, "prefix": prefix, "tree": _native_tree_record(tree), "refinement_type": kind}
+        records.append(original)
         exported = export_cache.get((id(tree), prefix, kind))
         if exported is None:
             exported = export_native(tree, prefix, kind)
-        if isinstance(exported, str):
-            rejected.append({"native_rank": rank, "reason": exported})
+        semantics = {"basis": "pinned E2E prefix operator mapping with frozen Train scaler",
+                     "normalization_ref": "native_output_context.normalization"}
+        if isinstance(exported, Exception):
+            output = native_output("e2e", rank, request, original, error=exported, semantics=semantics)
+            rejected.append(rejected_export(output, native_rank=rank))
         else:
-            candidates.append(replace(exported, candidate_id=f"e2e/{request.seed}/{rank}"))
+            candidate = replace(exported, candidate_id=f"e2e/{request.seed}/{rank}")
+            candidates.append(candidate)
+            output = native_output("e2e", rank, request, original, candidate=candidate, semantics=semantics)
+        native_outputs.append(output)
+    native_points = {candidate.candidate_id: deepcopy(candidate.equation) for candidate in candidates}
     native_portable = None
     from .e2e_response import fit_responses
     response = None
@@ -641,7 +699,7 @@ def _discover(request, context, prepared):
             if not (originals or accepted) or (now - last_snapshot < 5 and (saved_variant or not accepted)):
                 return
             summary = {
-                "native_candidates": len(records),
+                "native_candidates": len(records), "native_outputs": native_outputs,
                 "checkpoint_stage": "response_fit" if accepted else "native_export",
                 "response_fit": {"supplied": len(candidates), "accepted": len(accepted), "complete": False},
             }
@@ -655,6 +713,10 @@ def _discover(request, context, prepared):
             on_accepted([])
         derived, response = fit_responses(candidates, request, context, compiled, on_accepted=on_accepted)
         candidates = originals + derived
+    executable_ids = {candidate.candidate_id for candidate in candidates}
+    archive_native_outputs(native_outputs, native_points, executable_ids,
+        stage="explicit_response_admission_policy",
+        reason="Original native point retained as mathematical evidence; explicit response/domain policy admits derived fits only")
     ledger = write_json(
         context.work_dir / "e2e_native.json",
         {
@@ -703,6 +765,9 @@ def _discover(request, context, prepared):
                 "Native NoRef candidates are retained independently."
             ),
             "rejected_exports": rejected,
+            "native_outputs": native_outputs,
+            "native_output_context": native_input_context(request, native_variables, request.target, normalization={"X_mean": scaler.mean_.tolist(), "X_scale": scaler.scale_.tolist(), "fit_role": "Train only"}),
+            "native_probe_tables": getattr(request, "_native_probe_tables", {}),
             "input_rows": len(request.X),
             "native_effective_rows": len(request.X),
             "native_input_variables": [v["id"] for v in native_variables],

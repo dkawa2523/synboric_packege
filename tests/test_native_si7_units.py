@@ -1,5 +1,4 @@
 """SI7 adapter boundaries and native arithmetic, not benchmark quality claims."""
-
 import json
 from copy import deepcopy
 from fractions import Fraction
@@ -10,7 +9,7 @@ import pytest
 from ml_platform_symbolic.constraints import dimensions
 from ml_platform_symbolic.engines.base import DiscoveryContext, DiscoveryRequest
 from ml_platform_symbolic.expressions import evaluate
-from ml_platform_symbolic.model import load_model, save_model
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 from ml_platform_symbolic.units import DIMENSION_NAMES, SI_BASE_UNITS, unit_dimensions
 
 CASES = [
@@ -39,8 +38,8 @@ def roundtrip(tmp_path, equation, search, X, expected):
         "variables": search.variables, "target": search.target,
         "feature_ranges": np.column_stack([search.X.min(axis=0), search.X.max(axis=0)]).tolist(),
     }
-    path = save_model(tmp_path / "model.zip", equation, schema, {"scope": "native SI7 mechanism"})
-    saved = load_model(path)
+    path = save_prediction(tmp_path / "model.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, schema, {"scope": "native SI7 mechanism"}))
+    saved = load_prediction(path)
     assert saved.equation == equation
     np.testing.assert_allclose(evaluate(equation, X, search.variables), expected, rtol=1e-11, atol=1e-12)
     np.testing.assert_allclose(saved.predict(pd.DataFrame(X, columns=[v["column"] for v in search.variables])),
@@ -101,7 +100,7 @@ def test_enumeration_coefficient_units_retain_current_amount_and_cycle():
     from ml_platform_symbolic.engines._enumeration_units import assign_coefficient_units
 
     slot = {"arguments": [{"name": "u", "unit": "A"}], "unit": "mol/kg*Hz*s"}
-    equation = {"schema_version": 1, "ast": {"op": "mul", "args": [{"param": "a"}, {"var": "u"}]},
+    equation = {"schema_version": 3, "ast": {"op": "mul", "args": [{"param": "a"}, {"var": "u"}]},
                 "parameters": {"a": {"value": 2.0, "unit": None, "trainable": True}}}
     assign_coefficient_units(equation, slot)
     label = equation["parameters"]["a"]["unit"]
@@ -117,7 +116,7 @@ def test_enumeration_uses_local_named_basis_beyond_native_si7():
 
     slot = {"arguments": [{"name": "u", "unit": "pix/s"}], "unit": "mol"}
     equation = {
-        "schema_version": 1,
+        "schema_version": 3,
         "ast": {"op": "add", "args": [
             {"op": "mul", "args": [{"param": "a"}, {"var": "u"}]}, {"param": "b"},
         ]},

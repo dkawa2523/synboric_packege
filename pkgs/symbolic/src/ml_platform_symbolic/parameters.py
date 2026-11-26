@@ -135,6 +135,11 @@ def _infer_units(equation, variables, target, *, quantity_ast=None):
             if spec.get("tied_to") is not None:
                 equal(parameter(name), parameter(spec["tied_to"]))
         equal(visit(equation["ast"]), known(target.get("unit")))
+        for guard in equation.get("guards", []):
+            if guard["relation"] == "quantity":
+                equal(visit(guard["expression"]), known(target.get("unit")))
+            else:
+                visit(guard["expression"])
         matrix = sp.Matrix.vstack(*(row[0] for row in rows))
         rhs = sp.Matrix.vstack(*(row[1] for row in rows))
         rank = matrix.rank()
@@ -253,27 +258,35 @@ def expression_coordinate_role(equation, variables):
     return _equation_quantity(equation, variables)[1]
 
 
-def free_parameter_names(equation, *, require_origin=False):
+def parameter_references(equation):
+    """Separate numeric value/domain uses from retained quantity-only uses."""
     if "ast" in equation:
         equation = expanded_equation(equation)
-    used = set()
+    references = {"value": set(), "domain": set(), "quantity": set()}
 
-    def visit(node):
+    def visit(node, used):
         if "param" in node:
             used.add(node["param"])
         for child in node.get("args", []):
-            visit(child)
+            visit(child, used)
 
     if "ast" in equation:
-        visit(equation["ast"])
+        visit(equation["ast"], references["value"])
+        for guard in equation.get("guards", []):
+            visit(guard["expression"], references["quantity" if guard["relation"] == "quantity" else "domain"])
     else:
-        used.update(equation["parameters"])
-    for _ in range(len(equation["parameters"])):
-        used.update(
-            equation["parameters"][name]["tied_to"]
-            for name in list(used)
-            if name in equation["parameters"] and equation["parameters"][name].get("tied_to")
-        )
+        references["value"].update(equation["parameters"])
+    for used in references.values():
+        for _ in range(len(equation["parameters"])):
+            used.update(equation["parameters"][name]["tied_to"] for name in list(used)
+                        if name in equation["parameters"] and equation["parameters"][name].get("tied_to"))
+    return references
+
+
+def free_parameter_names(equation, *, require_origin=False):
+    references = parameter_references(equation)
+    used = references["value"] | references["domain"]
+    used |= _feasible_references(equation, used)
     names = []
     for name, parameter in equation["parameters"].items():
         if name not in used:
@@ -286,6 +299,207 @@ def free_parameter_names(equation, *, require_origin=False):
                 raise ValueError(f"Parameter mutability provenance is unverified: {name}")
             names.append(name)
     return names
+
+
+def normalization_groups(equation, *, free_only=False):
+    """Declared coefficient spheres, separately from an export's raw source norm.
+
+    ``normalization_target`` is the radius in the saved coefficient coordinates.
+    When no coordinate rescaling is declared, ``normalization_norm`` is that
+    radius too. Descriptive origin strings never change the feasible set.
+    """
+    groups = {}
+    for name, parameter in equation["parameters"].items():
+        group = parameter.get("normalization_group")
+        if group is None:
+            continue
+        norm = parameter.get("normalization_norm")
+        if not isinstance(group, str) or not group or type(norm) not in (int, float) or not np.isfinite(norm) or norm <= 0:
+            raise ValueError("Declared native normalization needs a named group and positive finite norm")
+        target = parameter.get("normalization_target", norm)
+        if type(target) not in (int, float) or not np.isfinite(target) or target <= 0:
+            raise ValueError("Native normalization feasible norm must be positive and finite")
+        entry = groups.setdefault(group, {"names": [], "norm": target, "native_norm": norm})
+        if entry["norm"] != target or entry["native_norm"] != norm:
+            raise ValueError("Native normalization group has inconsistent norms")
+        entry["names"].append(name)
+    if free_only:
+        names = set(free_parameter_names(equation))
+        return {name: group for name, group in groups.items()
+                if any(_parameter_root(equation["parameters"], key) in names for key in group["names"])}
+    return groups
+
+
+def coefficient_conditions(equation):
+    """Readable declarations in saved coefficient coordinates, never a proof."""
+    rows = []
+    parameters = equation["parameters"]
+
+    def number(value):
+        return str(int(value)) if Fraction(value).denominator == 1 else repr(value)
+
+    for name, parameter in parameters.items():
+        common = {"scope": "declared_family", "coordinate_scope": "Frozen working coefficient coordinates",
+                  "parameter_names": [name], "units": {name: parameter.get("unit")},
+                  "coordinate_role": parameter_coordinate_role(parameters, name)}
+        tied = parameter.get("tied_to")
+        if tied:
+            rows.append({**common, "kind": "shared_parameter", "text": name + " = " + tied, "tied_to": tied})
+        elif parameter.get("trainable"):
+            rows.append({**common, "kind": "free_parameter", "text": name + " is free",
+                         "point_value": parameter.get("value"), "value_status": "specified" if "value" in parameter else "unspecified",
+                         "meaning": "A stored trainable value is a coefficient point, not a fixed family equality"})
+        else:
+            value = parameter.get("value")
+            rows.append({**common, "kind": "fixed_parameter", "value": value,
+                         "value_exact": str(Fraction(value)) if value is not None else None,
+                         "text": name + " = " + number(value) if value is not None else name + " is fixed; value unspecified"})
+        low, high = parameter.get("bounds") or [None, None]
+        if low is not None or high is not None:
+            rows.append({**common, "kind": "coefficient_bounds", "bounds": [low, high],
+                         "text": ((number(low) + " <= ") if low is not None else "") + name
+                                 + ((" <= " + number(high)) if high is not None else "")})
+    for name, group in normalization_groups(equation).items():
+        norm = group["norm"]
+        right = str(Fraction(norm) ** 2) if Fraction(norm).denominator == 1 else "(" + number(norm) + ")^2"
+        rows.append({"kind": "normalization_equality", "text": " + ".join(key + "^2" for key in group["names"]) + " = " + right,
+                     "scope": "declared_family", "coordinate_scope": "Frozen working coefficient coordinates",
+                     "group_id": name, "parameter_names": deepcopy(group["names"]),
+                     "units": {key: parameters[key].get("unit") for key in group["names"]},
+                     "norm": norm, "norm_exact": str(Fraction(norm)), "squared_norm_exact": str(Fraction(norm) ** 2),
+                     "native_norm": group["native_norm"],
+                     "meaning": "Equality of numerical coefficient coordinates; norm is the saved radius. Native norm is provenance, not a second radius or a physical dimensional sum"})
+    return rows
+
+
+def _parameter_root(parameters, name):
+    seen = set()
+    while parameters[name].get("tied_to"):
+        if name in seen:
+            raise ValueError("Cyclic parameter alias")
+        seen.add(name)
+        name = parameters[name]["tied_to"]
+        if name not in parameters:
+            raise ValueError("Missing tied parameter")
+    return name
+
+
+def _feasible_references(equation, used):
+    """A normalization can couple an unused coordinate to the numeric equation."""
+    parameters, groups = equation["parameters"], normalization_groups(equation)
+    active, used = set(), set(used)
+    while True:
+        previous = set(used)
+        for group in groups.values():
+            names = set(group["names"])
+            roots = {_parameter_root(parameters, name) for name in names}
+            if (names | roots) & used:
+                active.update(names | roots)
+                used.update(names | roots)
+        if used == previous:
+            return active
+
+
+def normalization_residuals(equation, *, groups=None):
+    """Dimensionless equality residuals; trials may leave the coefficient spheres."""
+    residuals = []
+    declared = normalization_groups(equation)
+    if groups is not None and not set(groups) <= declared.keys():
+        raise ValueError("Normalization residuals must refer to declared group IDs")
+    for name, group in declared.items():
+        if groups is not None and name not in groups:
+            continue
+        with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+            values = np.asarray([equation["parameters"][name]["value"] for name in group["names"]]) / group["norm"]
+            relative = float(np.hypot.reduce(values))
+            residual = (relative - 1.) * (relative + 1.)
+        if not np.isfinite(residual):
+            raise ValueError("Coefficient normalization residual is unrepresentable")
+        residuals.append(residual)
+    return np.asarray(residuals, dtype=float)
+
+
+def validate_coefficient_values(equation):
+    """Accept numeric coefficients without repairing aliases, bounds or normalization.
+
+    Construction of optimizer trials stays with ``with_parameters``. This is an
+    independent acceptance check for fitted/saved states, not a trial barrier.
+    """
+    restored = with_parameters(equation, [], [])
+    for name, parameter in equation["parameters"].items():
+        if parameter["value"] != restored["parameters"][name]["value"]:
+            raise ValueError(f"Stored shared coefficient disagrees with its root: {name}")
+    evidence = {}
+    for name, group in normalization_groups(equation).items():
+        with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+            relative = float(np.hypot.reduce(
+                [equation["parameters"][key]["value"] / group["norm"] for key in group["names"]]
+            ))
+        if not np.isfinite(relative) or not np.isclose(relative, 1., rtol=1e-10, atol=0):
+            raise ValueError(f"Coefficient normalization fails the declared feasible norm: {name}")
+        evidence[name] = dict(relative_norm=relative, relative_tolerance=1e-10, independently_verified=True)
+    return evidence
+
+
+def parameter_tangent(equation, names, scales):
+    """Nullspace of regular normalization equalities in scaled free coordinates.
+
+    Active box bounds need a tangent cone, not this two-sided linear space.
+    No confidence or global-identifiability statement follows from this basis.
+    """
+    validation = validate_coefficient_values(equation)
+    scales = np.asarray(scales, dtype=float)
+    if (len(set(names)) != len(names) or not set(names) <= set(free_parameter_names(equation))
+            or scales.shape != (len(names),) or not np.isfinite(scales).all() or (scales <= 0).any()):
+        raise ValueError("Tangent coordinates need independent free names and finite positive scales")
+    parameters = equation["parameters"]
+    rows, group_ids, fixed = [], [], []
+    for group_id, group in normalization_groups(equation).items():
+        row = np.zeros(len(names))
+        variable = False
+        for name in group["names"]:
+            root = _parameter_root(parameters, name)
+            if root in names:
+                variable = True
+                index = names.index(root)
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    row[index] += 2 * (parameters[name]["value"] / group["norm"]) * (scales[index] / group["norm"])
+        if variable:
+            rows.append(row)
+            group_ids.append(group_id)
+        else:
+            fixed.append(group_id)
+    matrix = np.asarray(rows, dtype=float).reshape(len(rows), len(names))
+    bounds = free_parameter_bounds(equation, names)
+    active = [{"name": name, "side": side, "value": parameters[name]["value"]}
+              for name, (lo, hi) in zip(names, bounds, strict=True)
+              for side, bound in (("lower", lo), ("upper", hi))
+              if bound is not None and parameters[name]["value"] == bound]
+    result = dict(status="unavailable", parameter_names=list(names), parameter_scales=scales.tolist(),
+                  equality_groups=group_ids, fixed_normalization_groups=fixed,
+                  equality_jacobian=matrix.tolist(), normalization_validation=validation, active_bounds=active,
+                  basis_coordinates="Columns in delta(parameter)/parameter_scale coordinates",
+                  scope="Regular declared coefficient-normalization equalities only; response/guard inequality cones, CI and global identification are not established")
+    if not np.isfinite(matrix).all():
+        return {**result, "reason": "Normalization Jacobian is unrepresentable"}
+    if len(rows):
+        norms = np.hypot.reduce(matrix, axis=1)
+        if (norms == 0).any() or not np.isfinite(norms).all():
+            return {**result, "reason": "Nonregular normalization equality at the saved coefficient point"}
+        _, singular, directions = np.linalg.svd(matrix / norms[:, None], full_matrices=True)
+        tolerance = float(np.finfo(float).eps * max(matrix.shape) * singular[0] * 64)
+        rank = int(np.sum(singular > tolerance))
+        result.update(equality_singular_values=singular.tolist(), equality_rank=rank, equality_rank_tolerance=tolerance)
+        if rank != len(rows):
+            return {**result, "reason": "Independent regular normalization equations are not established"}
+        basis = directions[rank:].T
+    else:
+        basis = np.eye(len(names))
+        result.update(equality_singular_values=[], equality_rank=0, equality_rank_tolerance=0.)
+    result.update(basis=basis.tolist(), dimension=basis.shape[1])
+    if active:
+        return {**result, "reason": "Active coefficient bounds require one-sided tangent-cone analysis"}
+    return {**result, "status": "computed", "reason": None}
 
 
 def with_parameters(equation, names, values):
@@ -336,7 +550,7 @@ def fixed_scalar(node, parameters, active=frozenset()):
             return None
         if p.get("tied_to"):
             return fixed_scalar({"param": p["tied_to"]}, parameters, active | {name})
-        return None if p["trainable"] else Fraction(str(p["value"]))
+        return None if p["trainable"] or "value" not in p else Fraction(str(p["value"]))
     args = [fixed_scalar(a, parameters, active) for a in node.get("args", [])]
     if any(a is None for a in args):
         return None
@@ -358,18 +572,24 @@ def fixed_scalar(node, parameters, active=frozenset()):
 
 
 def free_parameter_bounds(equation, names):
-    """Intersect each independent coordinate with all simple tied-alias bounds."""
+    """Intersect free bounds and reject contradictory known fixed aliases.
+
+    A stored value of a trainable root is a trial/initial point, not a fixed
+    family constraint. Neither that value nor normalization is checked here.
+    """
     bounds = {name: [None, None] for name in names}
     parameters = equation["parameters"]
     for name, parameter in parameters.items():
-        root, seen = name, set()
-        while parameters[root].get("tied_to"):
-            if root in seen:
-                raise ValueError("Cyclic parameter alias")
-            seen.add(root)
-            root = parameters[root]["tied_to"]
+        root = _parameter_root(parameters, name)
+        low, high = parameter.get("bounds", [None, None])
+        fixed = parameters[root]
+        if fixed.get("trainable") is False and "value" in fixed:
+            value = fixed["value"]
+            if (low is not None and value < low) or (high is not None and value > high):
+                raise ValueError(
+                    f"Known fixed coefficient {root}={value!r} violates declared bounds for {name}: {[low, high]}"
+                )
         if root in bounds:
-            low, high = parameter.get("bounds", [None, None])
             old_low, old_high = bounds[root]
             bounds[root] = [
                 max(v for v in (old_low, low) if v is not None) if old_low is not None or low is not None else None,
@@ -382,10 +602,14 @@ def free_parameter_bounds(equation, names):
 
 
 def parameter_table(equation):
+    references = parameter_references(equation)
+    numeric_free = set(free_parameter_names(equation))
+    feasible = _feasible_references(equation, references["value"] | references["domain"])
     return [
         {
             "name": name,
-            "value": parameter["value"],
+            "value": parameter.get("value"),
+            "value_status": "specified" if "value" in parameter else "unspecified",
             "unit": parameter.get("unit"),
             "unit_origin": parameter.get("unit_origin", "unit provenance not separately recorded"),
             "role": "tied" if parameter.get("tied_to") else "free" if parameter["trainable"] else "fixed",
@@ -393,7 +617,12 @@ def parameter_table(equation):
             "bounds": parameter.get("bounds", [None, None]),
             "origin": parameter.get("origin", "unverified provenance"),
             "coordinate_role": parameter_coordinate_role(equation["parameters"], name),
-            **{key: parameter[key] for key in ("native_value", "normalization_group", "normalization_norm")
+            "referenced_in_value": name in references["value"],
+            "referenced_in_domain": name in references["domain"],
+            "referenced_in_quantity": name in references["quantity"],
+            "referenced_in_feasible_set": name in feasible,
+            "numeric_free": name in numeric_free,
+            **{key: parameter[key] for key in ("native_value", "normalization_group", "normalization_norm", "normalization_target")
                if key in parameter},
         }
         for name, parameter in equation["parameters"].items()

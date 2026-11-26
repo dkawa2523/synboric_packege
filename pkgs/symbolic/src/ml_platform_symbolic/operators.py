@@ -44,6 +44,35 @@ def operand_guard(node):
         return None, "finite", None, None
     return None
 
+
+def guard_mask(values, relation, lower=None, upper=None):
+    """One finite real operand rule for stored guards and sampled conditions."""
+    values = np.asarray(values)
+    valid = np.isfinite(values)
+    if relation == "quantity":
+        if lower is not None or upper is not None:
+            raise ValueError("A quantity-only clause has no numerical bounds")
+        return np.ones(values.shape, dtype=bool)
+    if relation == "finite":
+        if lower is not None or upper is not None:
+            raise ValueError("A finite guard has no bounds")
+    elif relation == "nonzero":
+        if lower != 0 or upper is not None:
+            raise ValueError("A nonzero guard compares with zero")
+        valid &= values != 0
+    elif relation in {"open", "closed"}:
+        if lower is None and upper is None:
+            raise ValueError("An interval guard needs a bound")
+        if lower is not None and upper is not None and (lower > upper or (relation == "open" and lower == upper)):
+            raise ValueError("An interval guard needs ordered nonempty bounds")
+        if lower is not None:
+            valid &= values > lower if relation == "open" else values >= lower
+        if upper is not None:
+            valid &= values < upper if relation == "open" else values <= upper
+    else:
+        raise ValueError("Unknown stored operand guard")
+    return valid
+
 ARITY = {"add": 2, "sub": 2, "mul": 2, "div": 2, "neg": 1, "pow_int": 2, "sqrt": 1, "log": 1, "exp": 1, "abs": 1}
 ARITY.update(sin=1, cos=1, tanh=1, sinh=1, cosh=1)
 UNARY_FUNCTIONS = {

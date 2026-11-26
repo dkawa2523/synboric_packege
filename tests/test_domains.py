@@ -1,15 +1,17 @@
 """Observed scientific failures: outside-domain probes and real-power parameter identity."""
+from copy import deepcopy
 
 import numpy as np
 import pandas as pd
 import pytest
-from ml_platform_symbolic import load_model
+from ml_platform_symbolic import load_prediction
 from ml_platform_symbolic.config import _resolve_config as resolve_config
 from ml_platform_symbolic.constraints import check_constraints
 from ml_platform_symbolic.domains import domain_variables, intersect_bounds, validation_constraints
 from ml_platform_symbolic.engines.base import DiscoveryRequest, checked_candidate
 from ml_platform_symbolic.expressions import equation_text, evaluate, parse_expression
 from ml_platform_symbolic.fitting import fit_coefficients
+from ml_platform_symbolic.hypotheses import Prediction, save_prediction
 
 
 def test_arrhenius_parity_uses_independent_points_in_declared_temperature_domain():
@@ -39,16 +41,16 @@ def test_real_power_preserves_free_exponent():
     np.testing.assert_allclose(evaluate(equation, np.array([[0.2], [2.0]]), variables), np.array([0.2, 2.0]) ** 1.37)
 
 
-def test_domain_roundtrip_and_outside_input_rejected(synthetic_config, tmp_path):
-    synthetic_config["data"]["domain"] = {"x": [0.1, 10], "y": [0, 300]}
+def test_domain_roundtrip_and_outside_input_rejected(synthetic_problem, tmp_path):
+    synthetic_problem["data"]["domain"] = {"x": [0.1, 10], "y": [0, 300]}
     from current_flow import study_flow
     from ml_platform_symbolic.equation_evaluation import load_study
-    from ml_platform_symbolic.model import save_model
-    refs, discoveries, study = study_flow(synthetic_config, tmp_path / 'run')
+
+    refs, discoveries, study = study_flow(synthetic_problem, tmp_path / 'run')
     context, records, rows, _ = load_study(study)
     schema = {key: context[key] for key in ('variables', 'target', 'unit_coordinates', 'input_geometry', 'feature_ranges') if key in context}
-    bundle = save_model(tmp_path / 'model.zip', records[0]['equation'], schema, {})
-    model = load_model(bundle)
+    bundle = save_prediction(tmp_path / 'model.json', Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": records[0]['equation']}, schema, {}))
+    model = load_prediction(bundle)
     assert model.schema["variables"][0]["domain"] == [0.1, 10]
     assert model.schema["target"]["domain"] == [0, 300]
     with pytest.raises(ValueError, match="outside declared domain"):
@@ -84,7 +86,7 @@ def test_literal_fractional_exponent_stays_fixed_during_refit_and_display():
     np.testing.assert_allclose(evaluate(fitted, X, variables), 4 * X[:, 0] ** (1 / 3), rtol=1e-7)
     assert fitted["ast"]["args"][1] == equation["ast"]["args"][1]
     assert "**" in equation_text(equation, variables) and "1 / 3" in equation_text(equation, variables)
-    root = {"schema_version": 1, "ast": {"op": "rootn", "args": [{"var": "x0"}, {"const": -3}]}, "parameters": {}}
+    root = {"schema_version": 3, "ast": {"op": "rootn", "args": [{"var": "x0"}, {"const": -3}]}, "parameters": {}}
     assert equation_text(root, variables) == "rootn(x, -3)"
 
 
@@ -97,11 +99,11 @@ def test_dimensioned_exponent_fails_even_with_unknown_base_units():
     assert any(c["name"] == "units" and c["status"] == "fail" and c["required"] for c in checks)
 
 
-def test_unsupported_required_fixed_constant_prevents_execution(synthetic_config, tmp_path):
-    synthetic_config["data"]["fixed_constants"] = {"physical_constant": {"value": 1.23, "unit": "1"}}
+def test_unsupported_required_fixed_constant_prevents_execution(synthetic_problem, tmp_path):
+    synthetic_problem['requirements']['fixed_constants'] = {"physical_constant": {"value": 1.23, "unit": "1"}}
     with pytest.raises(RuntimeError, match="fixed constants are unsupported"):
         from current_flow import prepare_discover
-        prepare_discover(synthetic_config, tmp_path / "unsupported")
+        prepare_discover(synthetic_problem, tmp_path / "unsupported")
     import json
 
     summary = json.loads((tmp_path / "unsupported/discover/dictionary/42/engine_summary.json").read_text())
@@ -111,7 +113,7 @@ def test_unsupported_required_fixed_constant_prevents_execution(synthetic_config
 
 def test_display_of_negative_fitted_power_base_keeps_precedence():
     equation = {
-        "schema_version": 1,
+        "schema_version": 3,
         "ast": {"op": "pow_int", "args": [{"param": "c0"}, {"const": 4}]},
         "parameters": {"c0": {"value": -0.84, "trainable": True, "unit": "1", "bounds": [None, None]}},
     }
@@ -121,7 +123,6 @@ def test_display_of_negative_fitted_power_base_keeps_precedence():
 
 
 def test_same_coordinate_bounds_are_shared_by_geometry_hints_and_export():
-    from copy import deepcopy
 
     from ml_platform_symbolic.coordinates import freeze_input_geometry, resolve_prediction_schema
 

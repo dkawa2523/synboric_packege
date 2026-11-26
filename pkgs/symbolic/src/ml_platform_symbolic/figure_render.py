@@ -1,0 +1,89 @@
+"""I/O adapter for the one Node/browser saved-value geometry implementation."""
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+from .math_render import figure_glyph_atlas, validate_math_svg
+
+DIRECTORY = Path(__file__).parent
+
+
+def renderer_source():
+    return "\n".join((DIRECTORY / name).read_text(encoding="utf-8") for name in ("figure_detail.js", "figure_render.js"))
+
+
+def glyph_atlas(figures):
+    characters = call_renderer({"operation": "glyphs", "figures": list(figures)})
+    return figure_glyph_atlas([characters])
+
+
+def call_renderer(payload):
+    node = shutil.which("node")
+    if node is None:
+        raise RuntimeError("Figures/HTML require the existing Node 24.18.0 profile; text/CSV remain available")
+    environment = {key: value for key, value in os.environ.items() if key not in {"NODE_PATH", "NODE_OPTIONS"}}
+    completed = subprocess.run([node, "--max-old-space-size=512", str(DIRECTORY / "figure_render.mjs")],
+        input=json.dumps(payload, ensure_ascii=True, allow_nan=False) + "\n", capture_output=True,
+        text=True, encoding="utf-8", env=environment, timeout=120, check=False)
+    if completed.returncode:
+        raise RuntimeError("Saved figure rendering failed: " + completed.stderr[-6000:])
+    result = json.loads(completed.stdout)
+    if "error" in result:
+        error = ValueError if result["error"]["kind"] == "Error" else RuntimeError
+        raise error("Saved figure rendering failed: " + result["error"]["message"])
+    return result["result"]
+
+
+def _axis_notation(figure, target):
+    from .equation_output import latex_name
+
+    observed = "{" + target + r"}_{\mathrm{obs}}"
+    predicted = r"\widehat{" + target + "}"
+    partition = latex_name(figure.get("partition") or "Selection")
+    quantities = {
+        "expression_size": r"N_{\mathrm{AST}}",
+        "rmse": r"\mathrm{RMSE}_{" + partition + "}",
+        "observed": observed,
+        "predicted": predicted,
+        "residual": observed + "-" + predicted,
+        "observed_change": r"\Delta " + observed,
+        "predicted_change": r"\Delta " + predicted,
+        "prediction_difference": predicted + r"_{\mathrm{left}}-" + predicted + r"_{\mathrm{right}}",
+    }
+    labels = {}
+    for axis in ("x", "y"):
+        specification = (figure.get("axes") or {}).get(axis, {})
+        symbol = quantities.get(specification.get("quantity"))
+        if symbol:
+            unit = specification.get("label") or specification.get("unit")
+            labels[axis] = symbol + (r"\;[" + latex_name(unit) + "]" if unit else "")
+    return labels | figure.get("axis_latex", {})
+
+
+def prepare_axes(figures, view):
+    """Typeset plot quantities once with the same formatter as the saved equations."""
+    from .equation_output import latex_name
+    from .math_render import render_math_equations, svg_dimensions
+
+    name = ((view.get("context") or {}).get("target") or {}).get("column")
+    target = name if isinstance(name, str) and len(name) == 1 and name.isascii() and name.isalpha() else latex_name(name or "y")
+    specifications = {figure["id"]: _axis_notation(figure, target) for figure in figures}
+    keys = {tex: f"quantity-{index}" for index, tex in enumerate(dict.fromkeys(
+        tex for axes in specifications.values() for tex in axes.values()))}
+    images = render_math_equations([{"id": key, "latex": tex} for tex, key in keys.items()], width_px=960)
+    assets = {}
+    for tex, key in keys.items():
+        svg = images[key]["svg"]
+        width, height = svg_dimensions(svg)
+        assets[tex] = {"svg": svg, "width": width, "height": height}
+    return {identifier: {axis: assets[tex] for axis, tex in axes.items()}
+            for identifier, axes in specifications.items() if axes}
+
+
+def render_figure(figure, csv_name, csv_sha256, *, width=1000, axes=None, equation_ids=()):
+    svg = call_renderer({"figure": figure, "font": glyph_atlas([figure]),
+        "options": {"width": width, "csv": csv_name, "sha": csv_sha256, "axisMath": axes, "equationIds": equation_ids}})
+    return validate_math_svg(svg, "figure-" + figure["id"])

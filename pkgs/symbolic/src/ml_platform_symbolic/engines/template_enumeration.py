@@ -369,7 +369,7 @@ def _slot_equation(shape, start, bounds, slot):
             return {"const": node[1]}
         return {"op": node[0], "args": [ast(child) for child in node[1:]]}
 
-    result = {"schema_version": 2, "ast": ast(shape), "parameters": parameters}
+    result = {"schema_version": 3, "ast": ast(shape), "parameters": parameters}
     assign_coefficient_units(result, slot)
     return result
 

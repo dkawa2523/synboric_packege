@@ -1,10 +1,10 @@
 """A hard timeout must stop the task's native descendants as well as its worker."""
-
 import os
 import signal
 import subprocess
 import sys
 import time
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -42,15 +42,15 @@ def test_initialization_failure_preserves_unstarted_native_stage(tmp_path, monke
 
 
 @pytest.mark.parametrize("allow_partial", [False, True])
-def test_public_static_block_matches_launcher_without_starting_worker(synthetic_config, tmp_path, monkeypatch, allow_partial):
+def test_public_static_block_matches_launcher_without_starting_worker(synthetic_problem, tmp_path, monkeypatch, allow_partial):
     from ml_platform_symbolic import prepare_problem
-    from problem_fixtures import public_input
 
-    synthetic_config["search"].update(
+
+    synthetic_problem["search"].update(
         engines=["physo"], engine_options={"physo": {"not_an_option": True}},
         allow_partial_engines=allow_partial,
     )
-    refs = prepare_problem(public_input(synthetic_config), run_dir=tmp_path / "prepared")
+    refs = prepare_problem(deepcopy(synthetic_problem), run_dir=tmp_path / "prepared")
     state = runner.discovery_state(refs)
     assert state["preflight"]["physo"]["adapter_validation"] == "blocked"
     monkeypatch.setattr(runner, "worker_process", lambda *a, **k: pytest.fail("Static blocker started a worker"))
@@ -122,7 +122,7 @@ def test_optional_adapter_recovery_uses_common_worker_and_completed_snapshot(
     def recover(request, context):
         observed.append(context.provenance["engine"])
         candidate = checked_candidate(
-            "dictionary", 0, {"schema_version": 1, "ast": {"var": "x0"}, "parameters": {}},
+            "dictionary", 0, {"schema_version": 3, "ast": {"var": "x0"}, "parameters": {}},
             request, lambda X: X[:, 0], native_ieee=False,
         )
         return DiscoveryResult([candidate], "partial", {"native_execution_status": "interrupted"})

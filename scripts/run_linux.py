@@ -8,6 +8,7 @@ import os
 import re
 import runpy
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -128,15 +129,25 @@ def host_storage(path):
 
 def tree_bytes(directory):
     """File lengths only, including neither external links nor target values."""
+    def ordinary_entry(path):
+        status = path.lstat()
+        # Linux-created links on a Windows bind mount are LX reparse points,
+        # which Path.is_symlink() does not recognize. Never follow them or
+        # junctions while measuring files owned by this output directory.
+        if (stat.S_ISLNK(status.st_mode)
+                or getattr(status, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            return None
+        return status
+
     total = 0
     for base, directories, files in os.walk(directory, followlinks=False):
         directories[:] = [
-            name for name in directories if not (Path(base) / name).is_symlink()
+            name for name in directories if ordinary_entry(Path(base) / name) is not None
         ]
         for name in files:
-            path = Path(base) / name
-            if not path.is_symlink():
-                total += path.stat().st_size
+            status = ordinary_entry(Path(base) / name)
+            if status is not None:
+                total += status.st_size
     return total
 
 
@@ -858,19 +869,10 @@ def run_task(runtime, config, plan_argument, container_dir, extension_arguments)
     common = ["python", "scripts/container_stage.py"]
     with execution_scope(runtime, "prepare"):
         try:
-            invoke(runtime,
-                "core",
-                [
-                    *common,
-                    "prepare",
-                    "--config",
-                    "/work/" + config.relative_to(project).as_posix(),
-                    "--run-dir",
-                    container_dir,
-                    *extension_arguments,
-                    *plan_argument,
-                ],
-            )
+            preparing = (["prepared", "--prepared", "/work/" + config.relative_to(project).as_posix()]
+                         if getattr(args, "prepared", None) else ["prepare", "--config", "/work/" + config.relative_to(project).as_posix(),
+                                                *plan_argument])
+            invoke(runtime, "core", [*common, *preparing, "--run-dir", container_dir, *extension_arguments])
             state = json.loads((directory / "state.json").read_text(encoding="utf-8"))
             search = state["search"]
             continue_on_failure = search.get("allow_partial_engines", False)
@@ -1080,6 +1082,7 @@ def main():
         "--config",
         help="Run all configured engines using their runtime families and shared stages",
     )
+    parser.add_argument("--prepared", help="Run the same stages from an existing frozen preparation without preparing again")
     parser.add_argument(
         "--run-dir",
         help="New task or command-record directory; project-relative normally, output-root-relative externally; command cwd is unchanged",
@@ -1107,12 +1110,18 @@ def main():
         help="Command following --, e.g. python -m pytest -q",
     )
     args = parser.parse_args()
+    if args.config and args.prepared:
+        parser.error("Choose --config or --prepared")
+    if args.prepared:
+        args.config = args.prepared
+        if args.study_plan:
+            parser.error("--prepared uses its frozen study plan")
     if args.compare and not args.config:
-        parser.error("--compare requires --config")
+        parser.error("--compare requires --config or --prepared")
     if args.study_plan and not args.compare:
         parser.error("--study-plan requires --compare")
     if args.runtime_extensions and not args.config:
-        parser.error("--runtime-extensions requires --config; command mode forwards its own CLI arguments")
+        parser.error("--runtime-extensions requires --config or --prepared; command mode forwards its own CLI arguments")
     args.memory = args.memory.lower()
     if re.fullmatch(r"[1-9][0-9]*[kmg]?", args.memory) is None:
         parser.error("--memory requires positive bytes or an integer with k/m/g suffix")

@@ -12,7 +12,7 @@ LIMITATION = "Named components describe this declared representation, not unique
 
 
 def _equation(ast, parameters):
-    return {"schema_version": 2, "ast": ast, "parameters": deepcopy(parameters)}
+    return {"schema_version": 3, "ast": ast, "parameters": deepcopy(parameters)}
 
 
 def _unit(record):
@@ -78,6 +78,8 @@ def _compile(template, slot_equations, parameter_values=None, *, placeholders=Fa
         if "template" in raw:
             raise ValueError("Nested template metadata in slot equations is unsupported")
         clean = deepcopy(raw)
+        if clean.get("guards"):
+            raise NotImplementedError("Explicit guards on slot equations are unsupported; no guard may be discarded")
         _names(clean["parameters"])
         stats = inspect_equation(clean, formal)
         if clean.get("arithmetic", "strict_real") != "strict_real":
@@ -186,6 +188,8 @@ def _compile(template, slot_equations, parameter_values=None, *, placeholders=Fa
         raise ValueError("Unsupported template AST node")
 
     ast = expand(template["ast"])
+    guards = [{**deepcopy(guard), "expression": expand(guard["expression"])}
+              for guard in template.get("guards", [])]
     if any(set(template[k]) != used[k] for k in used):
         raise ValueError("All template components, parameters and slots must be used")
     components = {name: _equation(expand(c["ast"]), base) for name, c in template["components"].items()}
@@ -194,13 +198,16 @@ def _compile(template, slot_equations, parameter_values=None, *, placeholders=Fa
         for name, p in parameters.items()
         if "derived_from" in p
     }
-    return _equation(ast, base), components, dependencies, calls, checks
+    equation = _equation(ast, base)
+    if guards:
+        equation["guards"] = guards
+    return equation, components, dependencies, calls, checks
 
 
 def validate_template(template, variables, target, operators, fixed_constants):
     """Validate declarations once in canonical working coordinates; no soft claims."""
     result = deepcopy(template)
-    allowed = {"coordinate_space", "ast", "components", "parameters", "slots", "knowledge"}
+    allowed = {"coordinate_space", "ast", "components", "parameters", "slots", "knowledge", "guards"}
     if (
         not isinstance(result, dict)
         or set(result) - allowed
@@ -211,6 +218,11 @@ def validate_template(template, variables, target, operators, fixed_constants):
     for key in ("components", "parameters", "slots"):
         result.setdefault(key, {})
         _names(result[key])
+    guards = result.setdefault("guards", [])
+    if not isinstance(guards, list) or any(not isinstance(guard, dict) or "expression" not in guard for guard in guards):
+        raise ValueError("Template guards require explicit guard records")
+    if guards and result["slots"]:
+        raise NotImplementedError("Root guards on templates with unknown slots are unsupported; no native-search fallback")
     referenced = set()
 
     def collect(node):
@@ -222,6 +234,8 @@ def validate_template(template, variables, target, operators, fixed_constants):
             collect(child)
 
     collect(result["ast"])
+    for guard in guards:
+        collect(guard["expression"])
     for component in result["components"].values():
         collect(component.get("ast"))
     for parameter in result["parameters"].values():
@@ -273,6 +287,11 @@ def validate_template(template, variables, target, operators, fixed_constants):
             fixed = fixed_constants[name]
             if "derived_from" in p or p["trainable"] or p["value"] != fixed["value"] or p["unit"] != fixed["unit"]:
                 raise ValueError("Template cannot change a declared fixed constant")
+            role, declared_role = quantity_role(p), quantity_role(fixed)
+            if role is not None and declared_role is not None and role != declared_role:
+                raise ValueError("Template cannot change a declared fixed constant's value/difference meaning")
+            if declared_role is not None:
+                p["coordinate_role"] = declared_role
         if "derived_from" not in p:
             p.setdefault("origin", "user_declared_template")
     for slot in result["slots"].values():
@@ -331,7 +350,9 @@ def instantiate_template(template, slot_equations, parameter_values=None, *, var
     if set(slot_equations) != set(template["slots"]):
         raise ValueError("Supply exactly one equation for every declared slot")
     equation, components, dependencies, calls, checks = _compile(template, slot_equations, parameter_values)
-    variables = variables if variables is not None else _variables(equation["ast"])
+    if variables is None:
+        nodes = [equation["ast"], *[guard["expression"] for guard in equation.get("guards", [])]]
+        variables = list({v["id"]: v for node in nodes for v in _variables(node)}.values())
     inspect_equation(equation, variables)
     for index, (ast, formal) in enumerate(calls):
         status, reasons = dimensions(_equation(ast, equation["parameters"]), variables, formal)
@@ -383,7 +404,9 @@ def _reconstruct(equation, variables, target=None):
             raise ValueError("Template parameter declarations or fixed values changed")
     clean = {k: deepcopy(v) for k, v in equation.items() if k != "template"}
     inspect_equation(clean, variables)
-    if expanded_equation(clean)["ast"] != initial["ast"] or clean.get("arithmetic", "strict_real") != "strict_real":
+    if (expanded_equation(clean)["ast"] != initial["ast"]
+            or clean.get("guards", []) != initial.get("guards", [])
+            or clean.get("arithmetic", "strict_real") != "strict_real"):
         raise ValueError("Equation no longer matches declared template structure")
     occupied = {n for n, p in spec["parameters"].items() if "derived_from" not in p}
     for name, p in spec["parameters"].items():

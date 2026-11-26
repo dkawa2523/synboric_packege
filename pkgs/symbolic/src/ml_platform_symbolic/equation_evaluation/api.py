@@ -14,10 +14,9 @@ from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 
 from ..config import _validate_constraints, resolve_config
-from ..coordinates import resolve_prediction_schema, response_coordinates, source_input_values
+from ..coordinates import response_coordinates, source_input_values
 from ..data import (
     column_to_working,
     digest,
@@ -25,54 +24,77 @@ from ..data import (
     input_variables,
     load_prepared,
     load_prepared_run,
-    model_matrix,
     observation_index,
     prepare,
     public_unit,
     read_json,
+    value_digest,
+    verify_inventory,
     write_json,
 )
 from ..domains import region_mask, validate_bounds, validate_input_domain
-from ..execution_views import bind_view
+from ..execution_views import bind_view, verify_subject
+from ..expression_graph import validate_structure_patterns
 from ..expressions import inspect_equation, parse_expression
 from ..hypotheses import (
-    artifact_record,
+    ensemble_record,
     load_prediction,
     prediction_equations,
 )
-from ..hypothesis_storage import read_hypotheses, share_contexts, write_hypotheses
-from ..model import EQUATION_CHECK_POLICY, _frozen_units, load_model
+from ..hypothesis_storage import (
+    bundle_subject_id,
+    pack_hypotheses,
+    read_hypotheses,
+    relation_subject_id,
+    share_contexts,
+    unpack_hypotheses,
+    write_hypotheses,
+)
+from ..metrics import comparison_weights
+from ..model import EQUATION_CHECK_POLICY, _bound_schema, _frozen_units
 from ..problem import problem_config, problem_document, requirement_reference
 from ..profile_evidence import profile_evidence
-from ..question_results import declared_questions
+from ..question_results import declared_questions, prepare_quantities
 from ..relation_origin import canonical_origin
 from ..units import frozen_coordinate, quantity_conversion, unit_policy, unit_spec
 from ..worker_process import stop_worker, worker_process
-from .numerical import _numerical, default_derivative_step
+from .numerical import _numerical, default_derivative_step, public_points
 
 EVALUATION_AXES = {
     "reggression": "structure",
     "effector": "behavior",
     "likelihood_profiler": "evidence",
     "interpretation": "interpretation",
+    "measurement_design": "measurement_design",
+    "quantities": "quantities",
+    "replicate_uncertainty": "evidence",
 }
 METHODS = {name: f"{__package__}.backends.{axis}" for name, axis in EVALUATION_AXES.items()}
+METHODS["measurement_design"] = "ml_platform_symbolic.measurement_design"
+METHODS["quantities"] = "ml_platform_symbolic.question_results"
+METHODS["replicate_uncertainty"] = f"{__package__}.backends.replicate_uncertainty"
 OPTIONS = {
-    "interpretation": {"ids", "max_wall_seconds", "paths", "reference", "conditions_only", "rational_interval"},
+    "interpretation": {"ids", "max_wall_seconds", "paths", "reference", "rational_interval", "math",
+                       "structure_patterns", "candidate_band", "surfaces"},
     "reggression": {"ids", "max_wall_seconds", "patterns"},
     "effector": {"ids", "max_wall_seconds", "kind", "features", "bins", "centering", "grid_points"},
     "likelihood_profiler": {
         "ids",
         "max_wall_seconds",
-        "quantities",
+        "questions",
         "maxiters",
+        "max_evaluations", "tolerance",
     },
+    "quantities": {"ids", "quantity_ids", "max_wall_seconds"},
+    "measurement_design": {"ids", "requests", "max_evaluations", "max_wall_seconds", "tolerance"},
+    "replicate_uncertainty": {"ids", "questions", "draws", "seed", "max_evaluations", "max_wall_seconds", "tolerance"},
 }
 
 
 def register_evaluator(name, *, axis, module, options):
     """Explicit installed evaluator hook; no artifact imports or plugin discovery."""
-    if not name.isidentifier() or name in METHODS or not isinstance(axis, str) or not axis.isidentifier():
+    if (not name.isidentifier() or name in METHODS or name in {"quantity", "interval", "measurement", "effects", "structure"}
+            or not isinstance(axis, str) or not axis.isidentifier()):
         raise ValueError("New evaluator needs a unique name and a declared analysis axis")
     if not isinstance(module, str) or not module or not all(part.isidentifier() for part in module.split(".")):
         raise ValueError("Evaluator module must be an explicitly installed Python module name")
@@ -116,16 +138,20 @@ def _manual(definition, variables):
         "variant": "manual",
         "kind": "explicit",
         "equation": equation,
+        "source_constraints": {},
         "origin": {"engine": "manual", "knowledge": definition.get("knowledge", "user supplied hypothesis")},
         "native_check": {"kind": "manual declaration; no native engine execution", "passed": True},
     }
 
 
 def _check_source_units(schema, equations, provenance):
+    from ..coordinates import check_source_coordinates
+
     actual = _frozen_units(schema, {"equations": equations}, reading=True)["unit_coordinates"]["unit_definitions"]
     expected = _frozen_units(provenance, {}, reading=True)["unit_coordinates"]["unit_definitions"]
     if any(actual[label] != expected[label] for label in actual.keys() & expected.keys()):
         raise ValueError("Source unit meanings differ from the prepared study; explicit reinterpretation required")
+    check_source_coordinates(schema, provenance)
 
 
 def _collect(sources, base, refs, provenance):
@@ -173,47 +199,79 @@ def _collect(sources, base, refs, provenance):
                 }}
             bindings[str(source_run)] = digest(source_run)
             candidate_path = path.with_name("candidates.jsonl")
-            if (
-                summary["status"] not in {"ok", "partial"}
-                or summary["portable_status"] != "candidates"
-            ):
-                records.append(
-                    {
-                        "id": f"{summary['engine']}/{summary['seed']}@native_result",
-                        "kind": "native_result",
-                        "origin": {**summary, **native_origin},
-                        "native_payload": deepcopy(summary),
-                        "unavailable_reason": summary.get("reason", "No portable point equation"),
-                    }
-                )
-                continue
-            if digest(candidate_path) != summary["candidates_sha256"]:
-                raise ValueError("Discovery candidates checksum mismatch")
-            bindings[str(candidate_path)] = digest(candidate_path)
-            for line in candidate_path.read_text(encoding="utf-8").splitlines():
-                item = json.loads(line)
-                records.append(
-                    {
-                        "id": item["candidate_id"] + "@native",
-                        "candidate_id": item["candidate_id"],
-                        "variant": "native",
-                        "kind": "explicit",
-                        "equation": item["equation"],
-                        "origin": {
-                            "engine": item["engine"],
-                            "seed": item["seed"],
-                            **native_origin,
-                        },
+            outputs = summary.get("native_outputs", [])
+            retained_native_ids = set()
+            portable = summary["status"] in {"ok", "partial"} and summary["portable_status"] == "candidates"
+            if not portable and not outputs:
+                records.append({
+                    "id": f"{summary['engine']}/{summary['seed']}@native_result", "kind": "native_result",
+                    "origin": {**summary, **native_origin}, "native_payload": deepcopy(summary),
+                    "unavailable_reason": summary.get("reason", "No portable point equation"),
+                })
+            if portable:
+                if digest(candidate_path) != summary["candidates_sha256"]:
+                    raise ValueError("Discovery candidates checksum mismatch")
+                bindings[str(candidate_path)] = digest(candidate_path)
+                for line in candidate_path.read_text(encoding="utf-8").splitlines():
+                    item = json.loads(line)
+                    retained_native_ids.add(item["candidate_id"])
+                    records.append({
+                        "id": item["candidate_id"] + "@native", "candidate_id": item["candidate_id"],
+                        "variant": "native", "kind": "explicit", "equation": item["equation"],
+                        "origin": {"engine": item["engine"], "seed": item["seed"], **native_origin},
                         "native_check": item["native_check"],
-                    }
-                )
+                    })
+            from ..formula import native_declaration
+
+            schema = {key: deepcopy(native_context[key]) for key in (
+                "variables", "target", "unit_coordinates", "public_units", "input_geometry", "execution_domain", "unit_definitions"
+            ) if key in native_context}
+            seen_outputs = set()
+            for output in outputs:
+                output_id = output["native_output_id"]
+                if output_id in seen_outputs:
+                    raise ValueError("Duplicate returned native output identity")
+                seen_outputs.add(output_id)
+                if output["admission"]["status"] == "accepted" and output["candidate_id"] in retained_native_ids:
+                    continue  # Existing numeric subject is the one returned formula.
+                identifier = output_id + "@native_output"
+                admission = output["admission"]
+                availability = deepcopy(output.get("numerical_availability") or {
+                    "status": "unavailable", "stage": admission["stage"],
+                    "reason": admission.get("reason", "No numerical execution subject is supplied for this native output")})
+                check = admission.get("check") or admission.get("details", {}).get("check", {})
+                record = {"id": identifier, "kind": "native_result", "native_output_id": output_id,
+                          "origin": {"engine": summary["engine"], "seed": summary["seed"], **native_origin},
+                          "native_check": {"passed": check.get("passed"), "kind": "original native check; separate execution availability",
+                                           "native_output_id": output_id, "stage": admission["stage"]},
+                          "native_admission": {key: deepcopy(admission[key]) for key in ("status", "stage", "reason") if key in admission},
+                          "numerical_availability": availability, "unavailable_reason": availability["reason"]}
+                try:
+                    record["formal_declaration"] = native_declaration(output, schema, identifier=identifier,
+                        source_constraints=native_config["constraints"], summary_sha256=bindings[str(path)])
+                except (ValueError, TypeError, KeyError) as error:
+                    record["formal_unavailable_reason"] = str(error)
+                records.append(record)
             continue
         if set(source) in ({"ensemble"}, {"relation", "candidate_id"}):
             key = "ensemble" if "ensemble" in source else "relation"
             path = (base / source[key]).resolve()
             if path.stat().st_size > 20_000_000:
                 raise ValueError("Native artifact exceeds import size limit")
-            record = artifact_record(read_json(path), candidate_id=source.get("candidate_id"))
+            if key == "relation":
+                from ..implicit import read_relation_evidence
+
+                record, schema, _ = read_relation_evidence(path, source["candidate_id"])
+                record = deepcopy(record)
+                record.update(source_schema=schema, variables=schema["variables"], target=schema["target"])
+                if record.get("native_check") is not None and not isinstance(record["native_check"], dict):
+                    raise ValueError("Saved relation native_check must be a mapping or null")
+                if not record.get("native_check"):
+                    record["native_check"] = {
+                        "passed": None, "kind": "declared relation; no independent native comparison",
+                    }
+            else:
+                record = ensemble_record(read_json(path))
             _check_source_units(record["source_schema"], prediction_equations(record), provenance)
             from ..units import quantity_role
 
@@ -230,13 +288,15 @@ def _collect(sources, base, refs, provenance):
             ) != quantity_role(provenance["target"]):
                 raise ValueError("Native artifact target coordinates/roles differ")
             bindings[str(path)] = digest(path)
+            source_origin = canonical_origin(record.get("origin"), record.get("native_metadata"))
             record.update(
-                id=path.stem + "/" + (source.get("candidate_id") or digest(path)[:12]),
+                id=relation_subject_id(path, source["candidate_id"]) if key == "relation" else path.stem + "/" + digest(path)[:12],
                 origin={
+                    **source_origin,
                     "artifact": str(path),
                     "artifact_sha256": digest(path),
-                    "engine": record["native_metadata"].get("engine", "imported_native"),
-                    "seed": record["native_metadata"].get("seed"),
+                    "engine": source_origin.get("engine", "imported_relation" if key == "relation" else "imported_native"),
+                    "seed": source_origin.get("seed"),
                 },
             )
             for equation in prediction_equations(record):
@@ -244,9 +304,11 @@ def _collect(sources, base, refs, provenance):
             records.append(record)
             continue
         if set(source) == {"bundle"}:
+            from ..formula import coefficient_condition_metadata
+
             path = (base / source["bundle"]).resolve()
-            model = load_model(path) if path.suffix == ".zip" else load_prediction(path)
-            imported = deepcopy(model.record) if hasattr(model, "record") else {"kind": "explicit", "equation": model.equation}
+            model = load_prediction(path)
+            imported = deepcopy(model.record)
             schema = model.schema
             _check_source_units(schema, prediction_equations(imported), provenance)
             wanted = [(v["column"], v["unit"]) for v in provenance["variables"]]
@@ -264,16 +326,24 @@ def _collect(sources, base, refs, provenance):
             if schema["target"]["unit"] != provenance["target"]["unit"]:
                 raise ValueError("Bundle target units differ")
             bindings[str(path)] = digest(path)
+            source_origin = imported.get("origin", {})
             records.append(
                 {
                     **imported,
-                    "id": path.stem + "/" + digest(path)[:12] + "@bundle",
+                    "id": bundle_subject_id(path),
                     "candidate_id": path.stem,
                     "variant": "bundle",
                     "variables": schema["variables"],
                     "input_geometry": schema.get("input_geometry"),
                     "target": schema["target"],
-                    "origin": {"bundle": str(path), "metadata": model.metadata},
+                    # Frozen discovery identity belongs to the record; metadata describes this handoff.
+                    "origin": {
+                        **source_origin,
+                        "bundle": str(path),
+                        "metadata": coefficient_condition_metadata(
+                            imported, {**source_origin.get("metadata", {}), **model.metadata}
+                        ),
+                    },
                     "native_check": imported.get("native_check") or model.metadata.get("selected_native_check")
                     or {"passed": None, "kind": "native parity unverified; checksum is not numerical parity"},
                 }
@@ -392,6 +462,7 @@ def validate_study_plan(plan):
         "purpose",
         "engineering_tolerance",
         "prediction_comparison",
+        "comparison_risk",
         "regions",
         "slices",
         "derivative_steps",
@@ -403,7 +474,6 @@ def validate_study_plan(plan):
         "final_history",
         "data_kind",
         "quantity_tolerances",
-        "questions",
         "parameter_target",
         "additional_constraints",
         "hypothesis_groups",
@@ -416,7 +486,7 @@ def validate_study_plan(plan):
         raise ValueError("Study plan must be an object")
     if set(plan) - allowed:
         raise ValueError(f"Unknown study settings: {set(plan) - allowed}")
-    for name in ("data", "regions", "slices", "derivative_steps", "quantity_tolerances", "questions", "additional_constraints",
+    for name in ("data", "regions", "slices", "derivative_steps", "quantity_tolerances", "additional_constraints", "comparison_risk",
                  "hypothesis_groups", "execution_views", "prediction_comparison"):
         if name in plan and not isinstance(plan[name], Mapping):
             raise ValueError(f"Study {name} must be an object")
@@ -515,20 +585,32 @@ def _resolve_study_inputs(plan, refs, provenance):
         raise ValueError("Comparison uses Selection; Final is unavailable before an explicit frozen choice")
     arrays = {}
     geometry = provenance.get("input_geometry")
-    mapped = bool(geometry and geometry.get("map"))
+    gaussian_eiv = ((provenance["config"].get("observation_model") or {}).get("errors") or {}).get("kind") == "gaussian_eiv"
     for partition in ("train", "selection"):
-        X, y, ids, *original = load_prepared(refs, provenance, partition, include_source=mapped)
+        X, y, ids, *original = load_prepared(refs, provenance, partition, include_source=True,
+                                            include_observation_valid=gaussian_eiv)
         arrays.update(
             {partition + "_X": X, partition + "_y": y, partition + "_ids": ids, partition + "_weights": np.ones(len(y))}
         )
-        if mapped:
-            arrays[partition + "_source_X"] = original[0] if original[0] is not None else source_input_values(X, geometry)
+        arrays[partition + "_source_X"] = original[0] if original[0] is not None else source_input_values(X, geometry)
+        if gaussian_eiv:
+            arrays[partition + "_input_observation_valid"] = original[1].copy()
     identities = observation_index(provenance)
     group_column = provenance["config"]["split"].get("group_column")
     if group_column:
         groups = dict(zip(identities["sample_id"], identities["group"], strict=True))
         for partition in ("train", "selection"):
             arrays[partition + "_groups"] = np.asarray([groups[key] for key in arrays[partition + "_ids"]], dtype=str)
+    error_model = (provenance["config"].get("observation_model") or {}).get("errors", {})
+    covariance = error_model.get("covariance", {})
+    if error_model.get("kind") == "gaussian_eiv":
+        for field, array_name in (("replicate_site_column", "train_replicate_site"),
+                                  ("error_group_column", "train_error_group")):
+            if field not in covariance:
+                continue
+            labels = frozen_labels(provenance, covariance[field])
+            lookup = dict(zip(labels["sample_id"], labels["label"], strict=True))
+            arrays[array_name] = np.asarray([lookup[key] for key in arrays["train_ids"]], dtype=str)
     strata_column = plan.get("strata_column")
     if strata_column:
         if strata_column == provenance["target"]["column"]:
@@ -538,6 +620,24 @@ def _resolve_study_inputs(plan, refs, provenance):
         lookup = dict(zip(labels["sample_id"], labels["label"], strict=True))
         for partition in ("train", "selection"):
             arrays[partition + "_strata"] = np.asarray([lookup[key] for key in arrays[partition + "_ids"]], dtype=str)
+    risk = {"loss": "squared_error", "aggregation": "rows", **plan.get("comparison_risk", {})}
+    if (set(risk) - {"loss", "aggregation", "group_column"} or risk["loss"] != "squared_error"
+            or risk["aggregation"] not in {"rows", "equal_groups"}):
+        raise ValueError("comparison_risk supports squared_error and rows/equal_groups only")
+    if risk["aggregation"] == "equal_groups":
+        column = risk.get("group_column")
+        if not isinstance(column, str) or not column or column == provenance["target"]["column"]:
+            raise ValueError("Equal-group comparison_risk needs an explicit target-free group_column")
+        labels = frozen_labels(provenance, column)
+        arrays["risk_label_ids"], arrays["frozen_risk_labels"] = labels["sample_id"], labels["label"]
+        lookup = dict(zip(labels["sample_id"], labels["label"], strict=True))
+        for partition in ("train", "selection"):
+            arrays[partition + "_risk_groups"] = np.asarray([lookup[key] for key in arrays[partition + "_ids"]], dtype=str)
+    elif "group_column" in risk:
+        raise ValueError("Row comparison_risk does not use group_column; no setting is silently ignored")
+    for partition in ("train", "selection"):
+        arrays[partition + "_weights"] = comparison_weights(risk, arrays.get(partition + "_risk_groups"),
+                                                            len(arrays[partition + "_y"]))
     variables = provenance["variables"]
     source_variables = input_variables(provenance)
     columns = {v["column"] for v in source_variables}
@@ -681,37 +781,8 @@ def _resolve_study_inputs(plan, refs, provenance):
             data_role="selection",
             direction="second observation minus first",
         )
-    questions = declared_questions(plan.get("questions", {}))
-    for question in questions.values():
-        definition = question["request"]["definition"]
-        if "prediction_at" in definition:
-            point = definition["prediction_at"]
-            if set(point) != columns:
-                raise ValueError("Question prediction_at must name all public input columns")
-            for value in point.values():
-                validate_bounds([value, value])
-                if value is None:
-                    raise ValueError("Question prediction_at needs finite public coordinates")
-            expected = {v["column"]: public_unit(provenance, v) for v in source_variables}
-            if "input_units" in definition and definition["input_units"] != expected:
-                raise ValueError("Question input_units must match the frozen public column units")
-            definition["input_units"] = expected
-    quantity_tolerances = deepcopy(plan.get("quantity_tolerances", {}))
-    for name, requirement in quantity_tolerances.items():
-        if (
-            name not in questions
-            or not isinstance(requirement, dict) or set(requirement) != {"max_width", "unit"}
-            or not requirement["unit"]
-            or type(requirement["max_width"]) not in (int, float)
-            or not np.isfinite(requirement["max_width"])
-            or requirement["max_width"] <= 0
-        ):
-            raise ValueError("Each quantity tolerance needs a declared question, positive max_width and explicit unit")
-        from ..units import convert_width
-        unit = questions[name]["unit"]
-        requirement["max_width"] = float(convert_width(requirement["max_width"], requirement["unit"], unit))
-        requirement["unit"] = unit
-    if not set(plan.get("required_analyses", [])) <= METHODS.keys():
+    quantity_tolerances = _precision_requirements(plan.get("quantity_tolerances", {}), provenance)
+    if not set(plan.get("required_analyses", [])) <= {"quantity", "interval", "measurement", "interpretation", "effects", "structure", *(set(METHODS) - {"quantities", "likelihood_profiler", "replicate_uncertainty", "measurement_design", "effector", "reggression"})}:
         raise ValueError("Unknown required evidence method")
     required_interval = None
     if "required_rational_interval" in plan:
@@ -720,6 +791,12 @@ def _resolve_study_inputs(plan, refs, provenance):
         required_interval = _rational_request({"rational_interval": plan["required_rational_interval"]}, provenance)
     slices = {}
     for name, definition in plan.get("slices", {}).items():
+        if not isinstance(definition, Mapping) or set(definition) - {"feature", "at", "grid", "derivative_step"}:
+            raise ValueError("Slice declares feature, all other inputs in at, grid and optional derivative_step")
+        if "derivative_step" in definition:
+            h = definition["derivative_step"]
+            if type(h) not in (int, float) or not np.isfinite(h) or h <= 0 or h / 2 == 0:
+                raise ValueError("Slice derivative_step must be a positive finite representable public-coordinate increment")
         if not name.isidentifier() or definition["feature"] not in columns:
             raise ValueError("Slice name must be an identifier and feature an original column")
         at = definition.get("at", {})
@@ -729,11 +806,10 @@ def _resolve_study_inputs(plan, refs, provenance):
         points = [[x if c == definition["feature"] else at[c] for c in inputs] for x in definition["grid"]]
         if not points or not np.isfinite(points).all():
             raise ValueError("Slice needs finite points")
-        X = model_matrix(pd.DataFrame(points, columns=inputs), provenance, allow_invalid=True)
+        X, point_evidence = public_points(points, provenance)
         slices[name] = {
-            **definition, "X": [row.tolist() if np.isfinite(row).all() else [None] * X.shape[1] for row in X],
-            "input_coordinates": "source public units", "source_points": points,
-            "input_units": {v["column"]: public_unit(provenance, v) for v in source_variables},
+            **definition, **point_evidence,
+            "X": [row.tolist() if np.isfinite(row).all() else [None] * X.shape[1] for row in X],
             "support": "user requested slice; joint support not established",
         }
     history = plan.get("final_history", "unknown")
@@ -756,6 +832,11 @@ def _resolve_study_inputs(plan, refs, provenance):
         },
         "constraint_application": {
             "kind": "postcheck only; no claim these additions were enforced in native search",
+            "condition_coordinates": {
+                "coordinates": "canonical problem source inputs before input geometry; response in canonical target units",
+                "input_units": {variable["column"]: variable.get("unit") for variable in input_variables(provenance)},
+                "response_unit": provenance["target"].get("unit"),
+            },
             "discovery_constraints": problem_config(provenance)["constraints"],
             "discovery_requirements_ref": requirement_reference(provenance),
             "additional": additional,
@@ -791,12 +872,12 @@ def _resolve_study_inputs(plan, refs, provenance):
         "purpose": plan.get("purpose", "local_prediction"),
         "parameter_target": parameter_target or "conditional_model",
         "engineering_tolerance": tolerance,
+        "comparison_risk": risk,
         **({"prediction_comparison": prediction_comparison} if prediction_comparison is not None else {}),
         "response_validation": response_validation,
         "parameter_evidence_ids": plan.get("parameter_evidence_ids", []),
         "required_analyses": plan.get("required_analyses", []),
         **({"required_rational_interval": required_interval} if required_interval is not None else {}),
-        "questions": questions,
         "quantity_tolerances": quantity_tolerances,
         "data_kind": plan.get("data_kind", "unspecified; not asserted to be equipment measurements"),
         "final_history": history,
@@ -826,13 +907,13 @@ def create_study(plan, *, run_dir):
         refs, provenance = load_prepared_run(path)
     with unit_policy(provenance):
         context, arrays = resolve_study_inputs(plan, refs, provenance)
-        records, bindings = _collect(plan["sources"], base, refs, provenance)
+        records, source_bindings = _collect(plan["sources"], base, refs, provenance)
         from ..parameters import complete_coefficient_units
 
         for record in records:
-            schema = resolve_prediction_schema(record, context)
-            variables, target = schema["variables"], schema["target"]
             equations = prediction_equations(record)
+            schema = _bound_schema(record, context, equations)
+            variables, target = schema["variables"], schema["target"]
             previous = record.get("component_coefficient_units")
             if previous is None and record["kind"] == "ensemble":
                 previous = [member.get("native_check", {}).get("coefficient_unit_inference")
@@ -858,18 +939,36 @@ def create_study(plan, *, run_dir):
                 record["component_coefficient_units"] = completed
     if set(context["parameter_evidence_ids"]) - {record["id"] for record in records}:
         raise ValueError("parameter_evidence_ids must refer to immutable record IDs in this study")
+    subject_ids = {record["id"] for record in records}
+    for criterion in context["quantity_tolerances"].values():
+        if set(criterion["quantity"].get("definitions", {})) - subject_ids:
+            raise ValueError("Precision quantity definitions refer to immutable record IDs in this Study")
     equations = [equation for record in records for equation in prediction_equations(record)]
     context = _frozen_units(context, {"equations": equations})
     context["equation_check_policy"] = EQUATION_CHECK_POLICY
     for record in records:
-        schema = resolve_prediction_schema(record, context)
-        schema["equation_check_policy"] = EQUATION_CHECK_POLICY
-        record["applicable_schema"] = schema
+        record["applicable_schema"] = _bound_schema(record, context, prediction_equations(record))
         record.pop("execution_domain", None)
     views = plan.get("execution_views", {})
     if set(views) - {r["id"] for r in records}:
         raise ValueError("Execution views refer to explicit immutable relation IDs")
     records = [bind_view(record, views.get(record["id"], record.get("execution_view"))) for record in records]
+    # Prior criteria retain the exact per-subject quantity meaning before any later request.
+    from ..question_results import compile_quantity, get_quantity
+    with unit_policy(context):
+        for criterion in context["quantity_tolerances"].values():
+            quantity_id = criterion["request"]["quantity"]
+            declarations = {"quantities": {quantity_id: criterion["quantity"]}}
+            quantity_bindings = {}
+            for record in records:
+                try:
+                    selected = get_quantity(declarations, quantity_id, subject_id=record["id"])
+                    definition = compile_quantity(record, context, selected)
+                    quantity_bindings[record["id"]] = {"status": "compiled", **{key: definition[key] for key in
+                        ("definition", "quantity_binding", "coordinate_role")}}
+                except (ValueError, KeyError, TypeError, OverflowError) as error:
+                    quantity_bindings[record["id"]] = {"status": "unavailable", "reason": str(error)}
+            criterion["subject_bindings"] = quantity_bindings
     groups = plan.get("hypothesis_groups", {})
     if not set(groups) <= {r["id"] for r in records}:
         raise ValueError("Hypothesis annotations use explicit record IDs")
@@ -879,7 +978,7 @@ def create_study(plan, *, run_dir):
     context.update({
         "hypothesis_groups": groups,
         "final_exposure": final_exposure(refs, provenance, records, history=context["final_history"]),
-        "source_bindings": bindings,
+        "source_bindings": source_bindings,
         "runtime": {
             "python": platform.python_version(),
             "image": os.getenv("SYMBOLIC_CONTAINER_IMAGE_ID"),
@@ -927,7 +1026,7 @@ def create_study(plan, *, run_dir):
     write_json(
         directory / "study.json",
         {
-            "schema_version": 6,
+            "schema_version": 8,
             "files": {
                 name: digest(directory / name)
                 for name in ("resolved.json", "hypotheses.json", "numerical.json", "numerical.npz")
@@ -942,7 +1041,7 @@ def open_study_evidence(directory):
     """Verify the complete study and open its numerical arrays for selective reading."""
     directory = Path(directory).resolve()
     manifest = read_json(directory / "study.json")
-    if manifest.get("schema_version") != 6 or set(manifest["files"]) != {
+    if manifest.get("schema_version") != 8 or set(manifest["files"]) != {
         "resolved.json",
         "hypotheses.json",
         "numerical.json",
@@ -988,39 +1087,657 @@ def load_study(directory):
     return context, records, rows, arrays
 
 
-def evaluate_equations(study_dir, method, *, run_dir, options=None):
-    """Explicit optional analysis; imports no search libraries and never chooses/refits source candidates."""
-    context, records, _, _ = load_study(study_dir)
-    if method not in METHODS:
-        raise ValueError(f"Unknown evaluation method: {method}")
-    options = deepcopy(options or {})
+def _precision_requirements(requirements, schema):
+    """Freeze complete prior quantity/inference criteria, without analysis declarations."""
+    if not isinstance(requirements, dict):
+        raise ValueError("quantity_tolerances maps inference IDs to complete precision criteria")
+    result = deepcopy(requirements)
+    for name, criterion in result.items():
+        if (not isinstance(name, str) or not name.strip() or not isinstance(criterion, dict)
+                or set(criterion) != {"quantity", "request", "max_width", "unit"}
+                or not isinstance(criterion["request"], dict)
+                or type(criterion["max_width"]) not in (int, float)
+                or not np.isfinite(criterion["max_width"]) or criterion["max_width"] <= 0):
+            raise ValueError("Each precision criterion freezes quantity, request, positive max_width and unit")
+        quantity_id = criterion["request"].get("quantity")
+        quantities = prepare_quantities({quantity_id: criterion["quantity"]}, schema)
+        questions = declared_questions({name: criterion["request"]}, quantities)
+        from ..units import convert_width
+        quantity = quantities[quantity_id]
+        criterion.update(quantity=quantity, request=questions[name],
+                         max_width=float(convert_width(criterion["max_width"], criterion["unit"], quantity["unit"])),
+                         unit=quantity["unit"])
+    return result
+
+
+def resolve_evaluation_request(context, records, request):
+    """Resolve each additional declaration using the Study's frozen unit definitions."""
+    with unit_policy(context):
+        return _resolve_evaluation_request(context, records, request)
+
+
+def _resolve_evaluation_request(context, records, request):
+    """Resolve one purpose-specific request against an unchanged frozen Study."""
+    if not isinstance(request, dict):
+        raise ValueError("Evaluation request must be an object with an explicit kind")
+    request = deepcopy(request)
+    kind = request.get("kind")
+    builtins = {"quantity": "quantities", "measurement": "measurement_design",
+                "interpretation": "interpretation", "effects": "effector", "structure": "reggression"}
+    if kind == "interval":
+        selected_method = request.get("method")
+        method = {"profile": "likelihood_profiler", "bootstrap": "replicate_uncertainty"}.get(selected_method) if isinstance(selected_method, str) else None
+        if method is None:
+            raise ValueError("An interval request chooses method profile or bootstrap")
+    elif kind in builtins:
+        method = builtins[kind]
+    elif (isinstance(kind, str) and kind in METHODS
+          and kind not in {"quantities", "measurement_design", "effector", "reggression",
+                           "likelihood_profiler", "replicate_uncertainty"}):
+        method = kind
+    else:
+        raise ValueError("Unknown evaluation purpose; use quantity, interval, measurement, interpretation, effects or structure")
+    options = {key: deepcopy(value) for key, value in request.items() if key != "kind"}
+    declarations = {"quantities": {}, "questions": {}, "measurement_requests": {}}
+    if kind in {"quantity", "interval", "measurement"}:
+        declarations["quantities"] = prepare_quantities(options.pop("quantities", {}), context)
+        known = {record["id"] for record in records}
+        for quantity in declarations["quantities"].values():
+            if set(quantity.get("definitions", {})) - known:
+                raise ValueError("Quantity subject definitions must reference frozen Study IDs")
+    if kind == "quantity":
+        if "quantity_ids" in options:
+            raise ValueError("Declare exactly the requested quantities; quantity_ids is not a request field")
+        if not declarations["quantities"]:
+            raise ValueError("A quantity request needs explicit quantity definitions")
+        options["quantity_ids"] = list(declarations["quantities"])
+    elif kind == "interval":
+        options.pop("method")
+        questions = options.pop("questions", None)
+        if not isinstance(questions, dict) or not questions:
+            raise ValueError("An interval request needs full named questions and finite scan settings")
+        scans, definitions = [], {}
+        for name, value in questions.items():
+            if not isinstance(value, dict):
+                raise ValueError("Each interval question freezes inference conditions and scan settings")
+            scans.append({"id": name, **{key: deepcopy(value[key]) for key in ("range", "scan_tolerance", "step") if key in value}})
+            definitions[name] = {key: deepcopy(value) for key, value in value.items() if key not in {"range", "scan_tolerance", "step"}}
+        declarations["questions"] = declared_questions(definitions, declarations["quantities"])
+        options["questions"] = scans
+    elif kind == "measurement":
+        from ..measurement_design import validate_measurement_requests
+        declarations["measurement_requests"] = validate_measurement_requests(options.pop("requests", {}))
+        options["requests"] = list(declarations["measurement_requests"])
+    elif kind == "effects":
+        options["kind"] = options.pop("method", "ale")
+    if set(options) - OPTIONS[method]:
+        raise ValueError(f"Unknown {kind} request fields: {set(options) - OPTIONS[method]}")
     if "ids" in options:
         ids = options["ids"]
         if (not isinstance(ids, list) or not ids or any(not isinstance(item, str) for item in ids)
-                or not set(ids) <= {r["id"] for r in records}):
-            raise ValueError("Evaluation IDs must be a nonempty list from the frozen hypothesis pool; omit ids for all")
-    if set(options) - OPTIONS[method]:
-        raise ValueError(f"Unknown {method} options: {set(options) - OPTIONS[method]}")
-    if method == "likelihood_profiler":
-        from ..question_results import resolve_quantities
+                or len(set(ids)) != len(ids) or not set(ids) <= {r["id"] for r in records}):
+            raise ValueError("Request IDs must be unique nonempty IDs from the frozen hypothesis pool")
+    if kind == "interpretation":
+        if "surfaces" in options:
+            from ..formula import _surface_inputs
 
-        resolve_quantities(context, options)
-    if method == "interpretation" and "conditions_only" in options:
-        if type(options["conditions_only"]) is not bool:
-            raise ValueError("conditions_only must be boolean")
-        if options["conditions_only"] and {"paths", "reference"} & options.keys():
-            raise ValueError("conditions_only uses frozen observation rows; omit paths and reference")
+            schema = {key: context[key] for key in ("variables", "target", "unit_coordinates", "input_geometry", "public_units")
+                      if key in context}
+            _surface_inputs(schema, options["surfaces"])
+        if "structure_patterns" in options:
+            validate_structure_patterns(options["structure_patterns"], {v["column"] for v in input_variables(context)})
+        if "candidate_band" in options and (
+                type(options["candidate_band"]) is not bool or options["candidate_band"] and (
+                    len(options.get("ids", [])) < 2 or not isinstance(options.get("paths"), list) or not options["paths"])):
+            raise ValueError("candidate_band requires true or false; true needs at least two explicit IDs and a nonempty paths list")
+    if kind == "interpretation" and "math" in options:
+        mathematics = options["math"]
+        if not isinstance(mathematics, dict):
+            raise ValueError("Mathematical analysis options must be an object")
+        references = mathematics.get("compare", [])
+        known = {record["id"]: record for record in records}
+        if not isinstance(references, list):
+            raise ValueError("Study mathematical comparisons list explicit subject references")
+        for reference in references:
+            if (not isinstance(reference, dict) or set(reference) - {"subject", "tolerance", "domain"}
+                    or not isinstance(reference.get("subject"), str) or reference["subject"] not in known):
+                raise ValueError("Study math.compare needs {subject, tolerance?, domain?}; register external equations as Study sources first")
+            from ..formula import mathematical_declaration
+            mathematical_declaration(known[reference["subject"]], context)
+            if "domain" in reference:
+                from ..formula import _validate_comparison_domain
+
+                _validate_comparison_domain(reference["domain"], mathematical_declaration(
+                    known[reference["subject"]], context)["schema"])
+            if "tolerance" in reference:
+                tolerance = reference["tolerance"]
+                if (not isinstance(tolerance, dict) or set(tolerance) != {"absolute", "relative", "unit"}
+                        or any(type(tolerance[key]) not in (int, float) or not np.isfinite(tolerance[key]) or tolerance[key] < 0
+                               for key in ("absolute", "relative"))):
+                    raise ValueError("Numerical agreement tolerance needs finite nonnegative absolute/relative values and a unit")
+    local = {**context, **declarations}
+    if kind == "interval":
+        from ..question_results import resolve_questions
+        resolve_questions(local, options)
+    # Canonical declarations are the saved request; backend selections are not a second public input.
+    frozen = deepcopy(request)
+    if kind in {"quantity", "interval", "measurement"} and declarations["quantities"]:
+        frozen["quantities"] = declarations["quantities"]
+    if kind == "interval":
+        frozen["questions"] = {name: {**declarations["questions"][name], **{key: value for key, value in scan.items() if key != "id"}}
+                               for name, scan in zip(declarations["questions"], options["questions"], strict=True)}
+    elif kind == "measurement":
+        frozen["requests"] = declarations["measurement_requests"]
+    elif kind == "effects":
+        frozen["method"] = options["kind"]
+    return method, options, declarations, frozen
+
+
+
+def _evaluation_targets(records, options, declarations, method):
+    ids = options.get("ids")
+    if ids is None and method == "measurement_design":
+        ids = {identifier for request in declarations["measurement_requests"].values() for identifier in request["ids"]}
+    if ids is not None and method == "interpretation":
+        ids = set(ids) | {reference["subject"] for reference in options.get("math", {}).get("compare", [])}
+    return [record for record in records if ids is None or record["id"] in ids]
+
+
+_OBSERVATION_CONTEXT_FIELDS = ("data_kind", "source_metadata", "prepared_sha256", "data_sha256", "split_sha256",
+                               "data_roles", "partitions", "group_column", "strata_column", "observation_model",
+                               "comparison_risk", "final_history", "final_exposure")
+
+
+def _observation_context(context, arrays):
+    """Freeze available observation meaning once; each answer owns its used roles."""
+    saved = {name: deepcopy(context.get(name)) for name in _OBSERVATION_CONTEXT_FIELDS}
+    saved["split_definition"] = {key: deepcopy(value) for key, value in context["config"]["split"].items()
+                                 if key != "file"}
+    saved["available_rows"] = {
+        partition: {name: arrays[partition + "_" + field].tolist() if partition + "_" + field in arrays else None
+                    for name, field in (("sample_ids", "ids"), ("groups", "groups"),
+                                        ("replicate_site", "replicate_site"), ("error_group", "error_group"))}
+        for partition in ("train", "selection")}
+    saved["scope"] = ("Frozen observations available to the source Study; actual use is specified by each "
+                      "request/answer. No observation values or Final targets are included.")
+    _validate_observation_context(saved)
+    return saved
+
+
+def _validate_observation_context(saved):
+    """Check portable context consistency without reopening data or inferring independence."""
+    if (not isinstance(saved, dict) or set(saved) != {*_OBSERVATION_CONTEXT_FIELDS, "split_definition", "available_rows", "scope"}
+            or not isinstance(saved.get("data_kind"), str) or not isinstance(saved.get("scope"), str)):
+        raise ValueError("Saved evaluation lost its observation context")
+    for name in ("prepared_sha256", "data_sha256", "split_sha256"):
+        value = saved.get(name)
+        if not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+            raise ValueError("Observation context lost its frozen data/split identity")
+    roles, partitions, rows = saved.get("data_roles"), saved.get("partitions"), saved.get("available_rows")
+    if (not isinstance(roles, dict) or set(roles) != {"evidence_fit", "comparison", "behavior_reference"}
+            or roles["evidence_fit"] != "train" or roles["comparison"] != "selection"
+            or roles["behavior_reference"] not in {"train", "selection"}
+            or not isinstance(partitions, dict) or not isinstance(rows, dict) or set(rows) != {"train", "selection"}
+            or not isinstance(saved.get("split_definition"), dict)):
+        raise ValueError("Observation context has inconsistent frozen roles or partitions")
+    all_ids = set()
+    for partition, entry in rows.items():
+        if not isinstance(entry, dict) or set(entry) != {"sample_ids", "groups", "replicate_site", "error_group"}:
+            raise ValueError("Observation context lost its aligned row identities")
+        ids = entry["sample_ids"]
+        if (not isinstance(ids, list) or any(not isinstance(value, str) or not value for value in ids)
+                or len(set(ids)) != len(ids) or all_ids.intersection(ids)
+                or not isinstance(partitions.get(partition), dict)
+                or partitions[partition].get("n_rows") != len(ids)):
+            raise ValueError("Observation context rows disagree with the frozen partition")
+        all_ids.update(ids)
+        for name in ("groups", "replicate_site", "error_group"):
+            labels = entry[name]
+            if labels is not None and (not isinstance(labels, list) or len(labels) != len(ids)
+                                       or any(not isinstance(value, str) for value in labels)):
+                raise ValueError("Observation context labels are not aligned with sample IDs")
+        if saved.get("group_column") is not None and (entry["groups"] is None
+                or partitions[partition].get("n_groups") != len(set(entry["groups"]))):
+            raise ValueError("Observation context groups disagree with the frozen partition")
+    exposure = saved.get("final_exposure")
+    if (saved.get("final_history") not in {"unknown", "declared_unseen", "known_exposed"}
+            or not isinstance(exposure, dict) or exposure.get("declared_history") != saved["final_history"]):
+        raise ValueError("Observation context lost its declared exposure history")
+
+
+def _pack_evaluation(result, targets):
+    """Store original targets and known fitted states once, without conflating them."""
+    result = deepcopy(result)
+    records, indices = [], {}
+
+    def reference(record):
+        key = value_digest(record)
+        if key not in indices:
+            indices[key] = len(records)
+            records.append(record)
+        elif records[indices[key]] != record:
+            raise ValueError("Conflicting evaluation record digest")
+        return indices[key]
+
+    result["request_subjects"] = {record["id"]: reference(record) for record in targets}
+    if "subjects" in result:
+        result["subjects"] = {name: reference(record) for name, record in result["subjects"].items()}
+    for row in result.get("results", []):
+        if "prediction_record" in row:
+            row["prediction_record"] = reference(row["prediction_record"])
+    result["hypotheses"] = pack_hypotheses(records)
+    return result
+
+
+def _unpack_evaluation(result):
+    """Expand only the ordinary, known record positions for owner validation."""
+    result = deepcopy(result)
+    records = unpack_hypotheses(result.pop("hypotheses", None))
+    used = set()
+
+    def record(index):
+        if type(index) is not int or not 0 <= index < len(records):
+            raise ValueError("Invalid evaluation subject reference")
+        used.add(index)
+        return records[index]
+
+    for field in ("request_subjects", "subjects"):
+        if field not in result:
+            continue
+        if not isinstance(result[field], dict):
+            raise ValueError("Evaluation subjects must be named frozen records")
+        result[field] = {name: record(index) for name, index in result[field].items()}
+        if any(name != item["id"] for name, item in result[field].items()):
+            raise ValueError("Evaluation subject ID differs from its frozen record")
+    for row in result.get("results", []):
+        if "prediction_record" in row:
+            row["prediction_record"] = record(row["prediction_record"])
+    if used != set(range(len(records))):
+        raise ValueError("Unreferenced evaluation subject")
+    return result, records
+
+
+def _validate_evaluation_subject(record):
+    """Inspect data-only subjects without creating a predictor or running a backend."""
+    from ..constraints import dimensions
+    from ..coordinates import prediction_schema
+    from ..data import validate_model_coordinates
+    from ..equation_templates import validate_template_binding
+    from ..parameters import validate_coefficient_values
+
+    verify_subject(record)
+    schema = prediction_schema(record)
+    if schema.get("equation_check_policy") != EQUATION_CHECK_POLICY:
+        raise ValueError("Evaluation subject has no current frozen equation check policy")
+    validate_model_coordinates(schema)
+    equations = []
+    if record["kind"] == "explicit":
+        equations.append((record["equation"], schema["variables"], schema["target"]))
+    elif record["kind"] == "ensemble":
+        from ..hypotheses import _validate_ensemble_weights
+
+        _validate_ensemble_weights(record["members"])
+        equations.extend((member["equation"], schema["variables"], schema["target"]) for member in record["members"])
+    elif record["kind"] == "implicit":
+        equations.append((record["residual"], [*schema["variables"], {"id": "target", **schema["target"]}], {}))
+        if record.get("predictor") is not None:
+            equations.append((record["predictor"], schema["variables"], schema["target"]))
+    _frozen_units(schema, {"equations": [equation for equation, _, _ in equations]}, reading=True)
+    with unit_policy(schema):
+        for equation, variables, target in equations:
+            inspect_equation(equation, variables)
+            validate_coefficient_values(equation)
+            validate_template_binding(equation, variables)
+            if dimensions(equation, variables, target)[0] == "fail":
+                raise ValueError("Evaluation subject has a known unit-coordinate mismatch")
+
+
+
+def _validate_inference_conditions(result, job):
+    """Match saved I/Q meanings to the frozen job, never rerun an inference."""
+    from ..coordinates import prediction_schema
+    from ..question_results import (
+        declared_quantities,
+        get_quantity,
+        inference_request,
+        profile_questions,
+        quantity_binding,
+        quantity_signature,
+    )
+    from ..units import EVIDENCE_COORDINATE_POLICY
+
+    if result.get("result_kind") not in {"evidence.profile/v1", "evidence.bootstrap/v1"}:
+        return
+    if result.get("coordinate_policy") != EVIDENCE_COORDINATE_POLICY:
+        raise ValueError("Unsupported saved inference coordinates")
+    declarations = job["declarations"]
+    declared_questions(declarations["questions"], declared_quantities(declarations["quantities"]))
+    if not isinstance(job.get("quantity_context"), dict) or set(job["quantity_context"]) != {"variables", "target"}:
+        raise ValueError("Saved inference lost its quantity binding context")
+    for item in result.get("results", []):
+        if item["id"] not in result["request_subjects"]:
+            raise ValueError("Inference answer has no frozen request subject")
+        record = result["request_subjects"][item["id"]]
+        profiles = [profile for profile in [*item.get("native", {}).get("profiles", []),
+                    *item.get("native", {}).get("quantities", [])] if profile.get("request")]
+        for answer in [*item.get("questions", []), *profiles]:
+            qid = answer.get("question_id")
+            if qid not in declarations["questions"]:
+                raise ValueError("Inference answer refers to an undeclared question")
+            expected = inference_request(declarations, qid)
+            quantity = get_quantity(declarations, expected["quantity"], subject_id=item["id"])
+            if "derivative_at" in quantity["definition"] and answer.get("coordinate_role") != "difference":
+                raise ValueError("Derivative inference quantity coordinate role must remain difference")
+            if (answer.get("request") != expected or answer.get("confidence_level") != expected["confidence_level"]
+                    or answer.get("unit") != quantity["unit"] or answer.get("definition") != quantity["definition"]
+                    or answer.get("quantity", answer.get("quantity_id")) != expected["quantity"]
+                    or (quantity.get("coordinate_role") is not None
+                        and answer.get("coordinate_role") != quantity["coordinate_role"])):
+                raise ValueError("Saved inference question/request/confidence differs from its frozen definition")
+            if result.get("result_kind") == "evidence.profile/v1":
+                scan = next(value for value in job["options"]["questions"] if value["id"] == qid)
+                expected_sampling = {"kind": "scan" if "step" in scan else "endpoints",
+                                     "range": scan["range"], "step": scan.get("step")}
+                if answer.get("curve_sampling") != expected_sampling:
+                    raise ValueError("Saved profile sampling differs from its frozen scan request")
+            compiled = answer.get("compiled_definition")
+            if compiled is not None:
+                if (compiled.get("request") != expected or compiled.get("definition") != quantity["definition"]
+                        or compiled.get("unit") != quantity["unit"]
+                        or compiled.get("definition_sha256") != quantity_signature(quantity)):
+                    raise ValueError("Saved compiled inference quantity differs from the frozen request")
+                schema = prediction_schema(record)
+                with unit_policy(schema):
+                    binding = quantity_binding(record, job["quantity_context"],
+                        {**quantity, **quantity["definition"], "ast": compiled.get("ast")})
+                if (answer.get("quantity_binding") != binding or compiled.get("quantity_binding") != binding
+                        or answer.get("coordinate_role") != compiled.get("coordinate_role")):
+                    raise ValueError("Saved inference quantity binding/role differs from its frozen subject")
+            elif profiles or result.get("result_kind") == "evidence.bootstrap/v1":
+                # Common question rows are checked against their enriched native
+                # profile below; successful profile/replicate definitions own the AST.
+                if answer in profiles or result.get("result_kind") == "evidence.bootstrap/v1":
+                    raise ValueError("Saved inference is missing its compiled quantity binding")
+        if result.get("result_kind") == "evidence.profile/v1":
+            if item.get("questions", []) != profile_questions(item, coordinate_policy=EVIDENCE_COORDINATE_POLICY):
+                raise ValueError("Saved inference answers differ from their native profile evidence")
+        elif item.get("outcome") != "ok" and any(q.get("status") == "established" for q in item.get("questions", [])):
+            raise ValueError("Incomplete bootstrap cannot claim an established inference interval")
+
+
+
+def _validate_math_references(result, directory):
+    """Bind saved formula answers to the requested original equation states."""
+    from ..formula import mathematical_declaration, read_formula_analysis, read_formula_request
+
+    request = result.get("request", {})
+    if request.get("kind") != "interpretation" or "math" not in request:
+        return
+    mathematics, records = request["math"], result["request_subjects"]
+    references = mathematics.get("compare", [])
+    for item in result["results"]:
+        if "math" not in item:
+            continue
+        if item["id"] not in records:
+            raise ValueError("Saved mathematical answer has no frozen subject")
+        if "math_artifacts" not in item:
+            try:
+                mathematical_declaration(records[item["id"]])
+            except ValueError as error:
+                if item["math"] != {"outcome": "unavailable", "reason": str(error)}:
+                    raise ValueError("Unavailable mathematical answer differs from its frozen subject") from error
+                continue
+            raise ValueError("Mathematical answer lost its saved formula artifacts")
+        root = (directory / item["math_artifacts"]).resolve()
+        if not root.is_relative_to(directory.resolve()):
+            raise ValueError("Saved mathematical artifacts leave their evaluation")
+        declaration, answer = read_formula_analysis(root)
+        child_request = read_formula_request(root)
+        if (answer != item["math"] or answer.get("id") != item["id"]
+                or {k: v for k, v in child_request.items() if k != "compare"} != {k: v for k, v in mathematics.items() if k != "compare"}
+                or len(answer.get("equivalence", [])) != len(references)
+                or len(child_request.get("compare", [])) != len(references)):
+            raise ValueError("Saved mathematical answer differs from its frozen request")
+        left = records[item["id"]]
+        math_context = {"constraint_application": result["constraint_application"]}
+        left_declaration = mathematical_declaration(left, math_context)
+        if declaration != left_declaration:
+            raise ValueError("Mathematical answer declaration differs from its frozen left state")
+        for entry, reference, child in zip(answer["equivalence"], references, child_request["compare"], strict=True):
+            if reference["subject"] not in records:
+                raise ValueError("Mathematical reference lost its frozen right subject")
+            right = records[reference["subject"]]
+            right_declaration = mathematical_declaration(right, math_context)
+            if entry.get("outcome") == "ok" and entry.get("coefficient_scope") != "fixed":
+                raise ValueError("Bound Study mathematical comparison must retain its fixed coefficient scope")
+            for binding, record, formula in ((entry.get("left_binding"), left, left_declaration),
+                                             (entry.get("right_binding"), right, right_declaration)):
+                if (not isinstance(binding, dict) or binding.get("subject") != record.get("subject")
+                        or binding.get("equation_sha256") != value_digest(formula["equation"])
+                        or binding.get("schema_sha256") != value_digest(formula["schema"])):
+                    raise ValueError("Mathematical comparison binding differs from its frozen left/right subject state")
+            if (entry.get("right") != right["id"] or not isinstance(child, dict) or not isinstance(child.get("source"), dict)
+                    or child.get("tolerance") != reference.get("tolerance")
+                    or child.get("domain") != reference.get("domain")
+                    or child["source"] != right_declaration
+                    or entry["left_binding"].get("declaration_sha256") != value_digest(declaration)
+                    or entry["right_binding"].get("declaration_sha256") != value_digest(child["source"])):
+                raise ValueError("Mathematical comparison declaration/request binding changed")
+
+
+
+def _validate_fit_subjects(result, directory):
+    """A reusable baseline is exactly the named fit, never a draw or a relabelled source."""
+    from ..estimation import fit_prediction_record
+
+    if result.get("result_kind") not in {"evidence.profile/v1", "evidence.bootstrap/v1"}:
+        return
+    for item in result["results"]:
+        if result["result_kind"] == "evidence.profile/v1" and item.get("native", {}).get("eiv") is not None:
+            if "prediction_record" not in item:
+                raise ValueError("EIV profile lost its named baseline subject")
+            reference = item.get("native_artifact")
+            if not isinstance(reference, str):
+                raise ValueError("EIV profile lost its explicit native artifact reference")
+            native_path = directory / reference.replace("\\", "/").rsplit("/", 1)[-1]
+            if (not native_path.is_file() or digest(native_path) != item.get("native_sha256")
+                    or read_json(native_path) != item.get("native")):
+                raise ValueError("EIV profile endpoint evidence differs from its saved native artifact")
+        if "prediction_record" not in item:
+            continue
+        reference = item.get("fit_artifact")
+        if not isinstance(reference, str):
+            raise ValueError("Fitted analysis subject lost its named fit artifact")
+        path = directory / reference.replace("\\", "/").rsplit("/", 1)[-1]
+        if not path.is_file() or digest(path) != item.get("fit_sha256"):
+            raise ValueError("Fitted analysis subject artifact changed or is unavailable")
+        fit = read_json(path)
+        if (fit.get("observation_context") != result["observation_context"]
+                or any(fit.get(key) != result["observation_context"][key]
+                       for key in ("data_sha256", "split_sha256", "prepared_sha256"))):
+            raise ValueError("Fitted analysis observations differ from the frozen observation context")
+        parent = result["request_subjects"][item["id"]]
+        expected = fit_prediction_record(parent, path, artifact_reference=reference)
+        if (item.get("parent_id") != parent["id"] or value_digest(expected) != value_digest(item["prediction_record"])
+                or expected["origin"].get("metadata", {}).get("constraint_application") != result.get("constraint_application")):
+            raise ValueError("Fitted analysis subject differs from its validated baseline/parent conditions")
+        if result["result_kind"] != "evidence.profile/v1":
+            continue
+        if fit.get("variant") == "eiv_likelihood_fit":
+            if item.get("native", {}).get("eiv") != fit.get("eiv"):
+                raise ValueError("EIV profile measurements differ from their saved fit")
+            native = item["native"]
+            names = native.get("parameter_names", [])
+            if (names != fit["eiv"].get("parameter_names")
+                    or native.get("optimum") != [fit["equation"]["parameters"][name]["value"] for name in names]):
+                raise ValueError("EIV profile optimum coefficients differ from their saved fit")
+            continue
+        if item.get("native", {}).get("eiv") is not None:
+            raise ValueError("Ordinary profile cannot replace its same-fit observations with EIV evidence")
+        _validate_fit_diagnostics(item, fit, result["observation_context"])
+
+
+def _validate_fit_diagnostics(item, fit, observations):
+    """Bind descriptive Train rows to their existing fit; execute no predictor."""
+    from ..coordinates import prediction_schema
+
+    evidence = item.get("fit_diagnostics")
+    record = item["prediction_record"]
+    schema = prediction_schema(record)
+    train = observations["available_rows"]["train"]
+    count = len(train["sample_ids"])
+    if (not isinstance(evidence, dict) or evidence.get("status") not in {"computed", "unavailable"}
+            or evidence.get("fit_subject_id") != record["id"] or evidence.get("fit_subject") != record["subject"]
+            or evidence.get("inference_binding_sha256") != item.get("inference_validation", {}).get("binding_sha256")
+            or evidence.get("data_role") != "train" or evidence.get("fit_role") != "train"
+            or evidence.get("n_rows") != count or evidence.get("sample_ids") != train["sample_ids"]
+            or evidence.get("groups") != train["groups"]
+            or any(evidence.get(key) != observations[key] for key in ("data_sha256", "split_sha256"))
+            or evidence.get("observation_model") != fit.get("likelihood")
+            or evidence.get("nll") != item.get("native", {}).get("objective_min")
+            or evidence.get("input_columns") != [variable["column"] for variable in schema["variables"]]
+            or evidence.get("input_units") != {variable["column"]: variable.get("unit") for variable in schema["variables"]}
+            or evidence.get("target_unit") != schema["target"].get("unit")
+            or evidence.get("target_coordinate_role") != schema["target"].get("coordinate_role")
+            or evidence.get("residual_coordinate_role") != "difference"):
+        raise ValueError("Same-fit observation evidence differs from its Train/fit/quantity conditions")
+    arrays = ("X", "observed_y", "prediction", "residual", "valid", "invalid_reason")
+    if any(not isinstance(evidence.get(key), list) or len(evidence[key]) != count for key in arrays):
+        raise ValueError("Same-fit observation evidence lost rows or validity reasons")
+
+    def finite(value):
+        return type(value) in (int, float) and bool(np.isfinite(value))
+
+    if (not finite(evidence.get("nll")) or any(
+            not isinstance(row, list) or len(row) != len(schema["variables"])
+            or any(value is not None and not finite(value) for value in row) for row in evidence["X"])):
+        raise ValueError("Same-fit observation evidence has invalid numeric coordinates")
+    for inputs, observed, prediction, residual, valid, reason in zip(*(evidence[key] for key in arrays), strict=True):
+        if (type(valid) is not bool or any(value is not None and not finite(value) for value in (observed, prediction, residual))
+                or valid and (not all(finite(value) for value in inputs) or not all(finite(value) for value in (observed, prediction, residual))
+                              or residual != observed - prediction or reason is not None)
+                or not valid and (residual is not None or not isinstance(reason, str) or not reason)):
+            raise ValueError("Same-fit residual rows disagree with their values or validity")
+    if (evidence["status"] == "computed") != all(evidence["valid"]) or (
+            evidence["status"] == "unavailable" and not evidence.get("reason")):
+        raise ValueError("Same-fit observation evidence completion differs from its row masks")
+    metrics = evidence.get("observed_prediction_metrics")
+    if metrics is None:
+        if evidence["status"] == "computed":
+            raise ValueError("Same-fit observation evidence lost its descriptive metrics")
+    elif (not isinstance(metrics, dict) or set(metrics) != {"rmse", "mae", "r2", "reason"}
+            or any(value is not None and not finite(value) for key, value in metrics.items() if key != "reason")
+            or any(metrics[key] is not None and metrics[key] < 0 for key in ("rmse", "mae"))
+            or not all(evidence["valid"]) and any(metrics[key] is not None for key in ("rmse", "mae", "r2"))):
+        raise ValueError("Same-fit descriptive metrics disagree with numeric validity")
+
+
+def read_evaluation_result(path):
+    """Verify saved answers and subjects without opening the source Study or native runtime."""
+    source = Path(path)
+    source = source / "result.json" if source.is_dir() else source
+    if source.name != "result.json":
+        raise ValueError("Choose an evaluation directory or its result.json")
+    verify_inventory(source.parent, "equation_evaluation", required=("result.json", "job.json"))
+    saved, job = read_json(source), read_json(source.parent / "job.json")
+    request = saved.get("request")
+    if (saved.get("schema_version") != 3 or job.get("schema_version") != 3 or not isinstance(request, dict)
+            or value_digest(request) != saved.get("request_sha256") or request != job.get("request")
+            or saved["request_sha256"] != job.get("request_sha256")
+            or saved.get("job_sha256") != digest(source.parent / "job.json")
+            or any(saved.get(key) != job.get(key) for key in ("study_sha256", "method", "options", "axis", "constraint_application", "observation_context"))):
+        raise ValueError("Evaluation result differs from its frozen job/request")
+    _validate_observation_context(job.get("observation_context"))
+    declarations = job.get("declarations")
+    if not isinstance(declarations, dict) or set(declarations) != {"quantities", "questions", "measurement_requests"}:
+        raise ValueError("Saved evaluation lost its resolved request declarations")
+    kind = request.get("kind")
+    if kind in {"quantity", "interval", "measurement"}:
+        if request.get("quantities", {}) != declarations["quantities"]:
+            raise ValueError("Saved quantity declarations differ from the public request")
+    if kind == "interval":
+        questions = request.get("questions", {})
+        if (not isinstance(questions, dict) or not questions or any(not isinstance(q, dict) for q in questions.values())
+                or {name: {key: value for key, value in question.items() if key not in {"range", "scan_tolerance", "step"}}
+                    for name, question in questions.items()} != declarations["questions"]):
+            raise ValueError("Saved inference declarations differ from the public request")
+    if kind == "measurement" and request.get("requests") != declarations["measurement_requests"]:
+        raise ValueError("Saved measurement declarations differ from the public request")
+    if not isinstance(saved.get("results"), list) or any(not isinstance(row, dict) for row in saved["results"]):
+        raise ValueError("Saved evaluation answers must be a list of result rows")
+    result, records = _unpack_evaluation(saved)
+    targets = result.get("request_subjects")
+    if (not isinstance(targets, dict) or not isinstance(job.get("subject_sha256s"), dict)
+            or {name: value_digest(record) for name, record in targets.items()} != job["subject_sha256s"]):
+        raise ValueError("Evaluation targets differ from the frozen request subjects")
+    for record in records:
+        _validate_evaluation_subject(record)
+    _validate_inference_conditions(result, job)
+    _validate_math_references(result, source.parent)
+    _validate_fit_subjects(result, source.parent)
+    kind = result.get("result_kind")
+    if kind == "quantity.values/v1":
+        from ..question_results import _validate_quantity_result
+
+        _validate_quantity_result(result)
+    elif kind == "measurement.design/v1":
+        from ..measurement_design import _validate_measurement_result
+
+        _validate_measurement_result(result)
+    elif kind == "evidence.bootstrap/v1":
+        from .backends.replicate_uncertainty import _validate_replicate_result
+
+        _validate_replicate_result(result)
+    elif kind == "interpretation.readout/v3":
+        from ..expression_graph import validate_structure_pattern_evidence
+        from .numerical import validate_analytic_samples
+
+        validate_structure_pattern_evidence(result, job["request"].get("structure_patterns", []))
+        for subject in result["results"]:
+            validate_analytic_samples(subject, request)
+    return result
+
+
+def evaluate_equations(study_dir, request, *, run_dir):
+    """Explicit optional analysis; imports no search libraries and never chooses/refits source candidates."""
+    context, records, _, arrays = load_study(study_dir)
+    method, options, declarations, request = resolve_evaluation_request(context, records, request)
+    context = {**context, **declarations}
+    targets = _evaluation_targets(records, options, declarations, method)
+    observations = _observation_context(context, arrays)
     seconds = options.get("max_wall_seconds", 120)
-    if not isinstance(seconds, (int, float)) or not np.isfinite(seconds) or not 0 < seconds <= 3600:
+    if type(seconds) not in (int, float) or not np.isfinite(seconds) or not 0 < seconds <= 3600:
         raise ValueError("Evaluation wall budget must be finite and in (0,3600]")
     directory = new_directory(run_dir)
+    if method == "replicate_uncertainty":
+        from .backends.replicate_uncertainty import scheduled_result
+
+        # Keep the full intended experiment even if the worker never starts.
+        write_json(directory / "progress.json", scheduled_result(records, options))
+    elif method == "measurement_design":
+        from ..measurement_design import scheduled_result
+
+        write_json(directory / "progress.json", scheduled_result(context, records, options))
+    elif method == "quantities":
+        from ..question_results import scheduled_result
+
+        write_json(directory / "progress.json", scheduled_result(context, records, options))
     from ..domains import runtime_extensions
 
     job = write_json(
         directory / "job.json",
         {
+            "schema_version": 3,
             "runtime_extensions": runtime_extensions(),
+            "request_sha256": value_digest(request),
+            "subject_sha256s": {record["id"]: value_digest(record) for record in targets},
+            "quantity_context": {"variables": context["variables"], "target": context["target"]},
+            "constraint_application": deepcopy(context["constraint_application"]),
+            "observation_context": observations,
             "study": str(Path(study_dir).resolve()),
+            "study_sha256": digest(Path(study_dir) / "study.json"),
+            "request": request,
+            "declarations": declarations,
             "method": method,
             "directory": str(directory),
             "options": options,
@@ -1039,16 +1756,47 @@ def evaluate_equations(study_dir, method, *, run_dir, options=None):
                 process.wait(timeout=seconds)
             except subprocess.TimeoutExpired:
                 stop_worker(process)
-                write_json(directory / "result.json", {"outcome": "failed", "reason": "worker timeout", "results": []})
+                partial = read_json(directory / "progress.json") if (directory / "progress.json").is_file() else {}
+                for item in partial.get("results", []):
+                    item.update(outcome="unavailable", reason="worker timeout; incomplete planned work")
+                    if item.get("status") == "running":
+                        item["status"] = "interrupted"
+                    for draw in item.get("draws", []):
+                        if draw.get("status") == "running":
+                            draw.update(status="interrupted", reason="worker timeout")
+                    # A partial schedule is evidence of work, never a completed interval.
+                    if "questions" in item:
+                        item["questions"] = []
+                write_json(directory / "result.json", {**partial, "outcome": "failed", "reason": "worker timeout",
+                                                       "results": partial.get("results", [])})
     result = (
         read_json(directory / "result.json")
         if (directory / "result.json").is_file()
         else {"outcome": "failed", "reason": f"Worker exit {process.returncode}; see worker.log", "results": []}
     )
+    if "result_kind" not in result and (directory / "progress.json").is_file():
+        partial = read_json(directory / "progress.json")
+        failure = result.get("reason", "Worker ended before completing its planned analysis")
+        for item in partial.get("results", []):
+            item.update(outcome="unavailable", reason=failure)
+            if "questions" in item:
+                item["questions"] = []
+            if item.get("status") == "running":
+                item["status"] = "interrupted"
+            for draw in item.get("draws", []):
+                if draw.get("status") == "running":
+                    draw.update(status="interrupted", reason=failure)
+        result = {**partial, "outcome": result.get("outcome", "failed"), "reason": failure}
     result.update(
         {
-            "schema_version": 1,
+            "schema_version": 3,
             "method": method,
+            "request": request,
+            "request_sha256": value_digest(request),
+            "job_sha256": digest(job),
+            "axis": EVALUATION_AXES[method],
+            "constraint_application": deepcopy(context["constraint_application"]),
+            "observation_context": observations,
             "study_sha256": digest(Path(study_dir) / "study.json"),
             "options": options,
             "runtime_image": os.getenv("SYMBOLIC_CONTAINER_IMAGE_ID"),
@@ -1056,5 +1804,9 @@ def evaluate_equations(study_dir, method, *, run_dir, options=None):
             "wall_seconds": time.monotonic() - started,
         }
     )
-    write_json(directory / "result.json", result)
+    write_json(directory / "result.json", _pack_evaluation(result, targets))
+    write_json(directory / "manifest.json", {"schema_version": 1, "kind": "equation_evaluation",
+        "files": {path.relative_to(directory).as_posix(): digest(path)
+                  for path in sorted(directory.rglob("*")) if path.is_file()
+                  and path.relative_to(directory).as_posix() != "manifest.json"}})
     return directory

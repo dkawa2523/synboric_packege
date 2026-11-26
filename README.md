@@ -1,61 +1,35 @@
 # 関数同定基盤
 
-観測・変数・単位・既知式・制約を共通入力し、異なる手法が探した式を同じ条件で評価・比較し、保存後も同じ意味で利用するPythonパッケージです。
-処理は **共通入力の凍結 → native探索 → 共通評価・代表間比較 → 保存と再利用** の順です。
-中心は **PySR / ParFam / TorchSISSO / E2E / PhySO**。mean/linearは比較基準です。
-同じ入力でも探索空間・制約の適用段階・保証は手法ごとに異なります。
-0.97は現行の入力・保存形式だけを扱います。旧成果物の読込・移行・再保存用の分岐は持たず、検証は新規実行します。[実行証拠と限界](docs/validation.md)は、各手法の探索性能や科学的な識別性と分けて確認します。
+観測から得た式と利用者が持ち込んだ式を、変数・単位・既知式・制約の意味を保って比較し、解釈・再利用するPythonパッケージです。研究・技術者は、観測への適合、数式としての成立、統計的支持、用途上の十分性を、それぞれの条件と根拠から判断できます。
 
-## 使う
-
-WindowsではPythonのlauncherからLinux Dockerを使います。初回は [導入](docs/user_manual.md) を確認してください。
-
-```powershell
-python scripts/run_linux.py -- python examples/basic.py --output results/basic
-```
-
-これは小さな合成例の探索・Selection比較です。5手法すべての実行や精度保証ではありません。
-自分の問題では [入力](docs/user_manual.md) に沿ってCSV、単位、固定split、条件と予算を設定します。
-
-```powershell
-python scripts/run_linux.py --config my_problem.json --run-dir results/my_run --compare
-```
-
-`my_run`は新しい名前にします。directory名は任意です。比較出力はその中の`outputs/`へ保存します。
-既定の出力rootは`results`です。別rootではその中へ新しいrunを作ります。
-探索のみなら`--compare`を省略します。比較は採用判断・再fit・Final採点を行いません。
-必要な手法を `search.engines` に指定します。通常起動は全手法を事前確認し、観測ペアなどの解析条件は `--compare --study-plan plan.json` で渡せます。
-メモリなどの実行資源は利用可能量と問題に合わせて明示し、上限到達を精度限界と解釈しません。
-
-```text
-results/my_run/outputs/
-  README.txt     手法の実行状態と固定したSelection代表
-  equations.txt  代表式、変数、既知部と推定部、成立条件
-  figures/       PNG・SVGと独立した数式画像
-  tables/        指標・制約・グラフの元CSV
-  metadata/      表示用JSONと出力hash
-```
-
-入力、候補、study、comparisonの計算記録は`results/my_run/`に残ります。ライブラリとCLIは同じ`prepare_problem` / `run_discovery`を使い、探索時に問題設定を再提出しません。
-
-## 読む順序
-
-| 文書 | 内容 |
+| 目的 | 入口 |
 | --- | --- |
-| [ユーザーマニュアル](docs/user_manual.md) | 役割、導入、データ・設定、5手法、実行、式・グラフと結果の読み方 |
-| [開発者仕様書](docs/developer_spec.md) | 背景、実装の工夫、構成と責務、手法ごとの接続・限界、保存、検証、参考文献 |
-| [設計と改修状況](docs/architecture_review.md) | 再現した問題、実装・確認範囲、残件 |
+| 受け取った結果を読む | 自己完結の `report.html` を開き、問い、対象式・数量、適用条件、根拠の順に読む。Pythonの導入は不要 |
+| 観測から式を探す | 観測CSV、列と単位、固定分割、要求、手法と予算を問題設定に指定する |
+| 持込み式を比較・解析する | 共通の観測条件で比較する場合はStudyを作る。観測を使わない場合は式、係数、成立域を宣言して `analyze_formula` を使う |
+| 数量や不確かさを調べる | 元式から定める数量と、区間推定や測定に使う仮定を明示して、固定した対象へ解析要求を追加する |
+| 実際に同梱された式を使う | HTMLの「保存と次の利用」で対象名と必要列・単位を確認し、新しい入力で予測する。用途への採用は別の判断として記録する |
 
-用途別の小例は [examples](examples/README.md)、回帰テストは [tests](tests/README.md)。
-開発前に [プロジェクト方針](AGENTS.md) を読みます。版の正本は `pkgs/symbolic/pyproject.toml` です。
-source、wheel、実行imageが一致するかは版名だけでなくmanifestとhashで確認します。
+## 最初の実行
 
-## 範囲
+Windowsではリポジトリ直下から、PythonのランチャーでLinux Dockerを使います。初回と実行コード更新後の環境準備はマニュアルを参照してください。[導入と最小実行](docs/user_manual.md#2-導入と最小実行)
 
-単位、既知式、応答条件の全併用に全手法が対応するわけではありません。
-未対応は実行前に拒否し、無制約探索や別手法へ置換しません。
-有限点の制約適合は全域保証ではなく、良い予測は機構・因果・未知法則の同定ではありません。
-Trainで探索、Selectionで代表固定、必要な場合だけFinalを採点します。既露出Finalを未知testへ戻しません。
+```powershell
+py -3.13 scripts/run_linux.py --profile core --build -- python examples/basic.py --output results/basic-example
+```
 
-`data/`・`pretrained/`は入力と資産、`runtime/`はローカル環境、`results/`は実行結果、`build/`は開発生成物です。
-これらの個別実行や過去結果は第三者向けのsource手順には含めません。
+この例は合成観測を固定のTrainとSelectionに分け、mean・linear・dictionaryを比較します。 `results/basic-example/report.html` の **Method results** で手法ごとの候補を選び、**Equation comparison** で固定代表の誤差・式・観測診断・予測差を確認できます。再実行時は新しい出力名を指定します。[利用例](examples/README.md)
+
+自分のCSVを使う場合は、公開列・単位、分割、要求、探索設定を宣言してから、必要な手法を実行します。通常運用の中心はPySR、ParFam、TorchSISSO、E2E、PhySOで、meanとlinearを比較基準に使えます。Trainで探索とfitを行い、Selectionで代表を固定します。Finalは必要な場合に固定した式を明示的に監査します。[入力設定](docs/user_manual.md#3-データと設定) [探索と比較](docs/user_manual.md#5-探索と比較を実行する)
+
+## 文書の入口
+
+| 文書 | 読む目的 |
+| --- | --- |
+| [ユーザーマニュアル](docs/user_manual.md) | 入力を作る、実行する、結果を解釈し保存後に使う |
+| [開発者仕様書](docs/developer_spec.md) | 採用仕様、座標と制約、手法の接続、評価・保存の責務と限界を確認する |
+| [実行と検証](docs/validation.md) | どの実装を何で確認したか、検証時点、観測範囲、残る限界をたどる |
+| [ベンチマーク](benchmarks/README.md)・[観測の由来](data/README.md) | 用途ごとの評価設定、観測・分割・露出履歴を照合し、比較・監査を実行する |
+| [プロジェクト方針](AGENTS.md) | 変更や検証で守るべき意味と、文書の更新責務を確認する |
+
+保存物は現行形式を読み込みます。形式変更後の検証では新しい入力から実行し、過去の結果は当時の記録として扱います。製品版は `pkgs/symbolic/pyproject.toml`、実行したコードと環境は保存された識別情報とハッシュで照合します。ソースの受渡しに含める公開入力と、別管理する学習済み資産・実行結果の扱いはマニュアルを参照してください。[配布と権利](docs/user_manual.md#オフライン配布と権利)

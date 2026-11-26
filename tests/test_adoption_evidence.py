@@ -6,7 +6,7 @@ from ml_platform_symbolic import compare_equations, create_study, evaluate_equat
 from ml_platform_symbolic.data import digest, read_json, write_json
 from ml_platform_symbolic.hypotheses import load_prediction
 from ml_platform_symbolic.selection import choose_hypothesis, finalize_hypothesis, load_audit
-from problem_fixtures import public_study_input
+from ml_platform_symbolic.units import canonical_unit
 
 
 @pytest.mark.parametrize(
@@ -24,22 +24,21 @@ from problem_fixtures import public_study_input
         ("changed_embedding", "analysis changed"),
     ],
 )
-def test_required_interval_binds_adoption_to_matching_saved_proof(synthetic_config, tmp_path, case, reason):
-    synthetic_config["data"]["domain"] = {"x": [0, 3]}
+def test_required_interval_binds_adoption_to_matching_saved_proof(synthetic_problem, tmp_path, case, reason):
+    synthetic_problem["data"]["domain"] = {"x": [0, 3]}
     request = {"column": "x", "unit": "1", "interval": [0.5, 4 if case == "out_of_scope" else 2]}
     if case != "safe_without_monotonicity":
         request["monotonicity"] = "nonincreasing" if case == "refuted_monotonicity" else "nondecreasing"
     expression = "(x-1.113)/(x-1.113)*(2*x*x+1)" if case == "unsafe" else "2*x*x+1"
-    study = create_study(public_study_input({
-        "problem": synthetic_config, "engineering_tolerance": 0.1,
+    study = create_study({
+        "problem": synthetic_problem, "engineering_tolerance": {"value": 0.1, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
         "required_analyses": ["interpretation"], "required_rational_interval": request,
         "sources": [{"manual": {"id": "quadratic", "expression": expression}}],
-    }), run_dir=tmp_path / "study")
+    }, run_dir=tmp_path / "study")
     evaluated_request = {**request, "at": {}}
     if case == "wrong_interval":
         evaluated_request["interval"] = [1, 2]
-    analysis = evaluate_equations(study, "interpretation", run_dir=tmp_path / "analysis",
-                                  options={"rational_interval": evaluated_request, "conditions_only": True})
+    analysis = evaluate_equations(study, {'kind': 'interpretation', 'rational_interval': evaluated_request}, run_dir=tmp_path / "analysis")
     path = analysis / "result.json"
     result = read_json(path)
     candidate, = result["results"]
@@ -50,6 +49,14 @@ def test_required_interval_binds_adoption_to_matching_saved_proof(synthetic_conf
     elif case == "wrong_subject":
         proof["subject"]["view"] = "residual"
         write_json(path, result)
+    if case in {"unknown", "wrong_subject"}:
+        # An unsealed edit is corruption. A sealed negative-evidence fixture
+        # instead exercises the adoption decision without inventing support.
+        with pytest.raises(ValueError, match="checksum"):
+            compare_equations(study, run_dir=tmp_path / "corrupt-analysis", evaluations=[analysis])
+        manifest = read_json(analysis / "manifest.json")
+        manifest["files"]["result.json"] = digest(path)
+        write_json(analysis / "manifest.json", manifest)
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", evaluations=[analysis])
     if case == "changed_file":
         write_json(path, {**result, "outcome": "partial"})
@@ -77,11 +84,11 @@ def test_required_interval_binds_adoption_to_matching_saved_proof(synthetic_conf
         assert not list(tmp_path.rglob("final_access.json"))
 
 
-def test_audit_seal_binds_reported_values_history_and_role(synthetic_config, tmp_path):
-    study = create_study(public_study_input({
-        "problem": synthetic_config, "final_history": "known_exposed",
+def test_audit_seal_binds_reported_values_history_and_role(synthetic_problem, tmp_path):
+    study = create_study({
+        "problem": synthetic_problem, "final_history": "known_exposed",
         "sources": [{"manual": {"id": "sensor", "expression": "2*x*x+1"}}],
-    }), run_dir=tmp_path / "study")
+    }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
     output = score_representatives(study, run_dir=tmp_path / "audit", comparison_dir=comparison)
     audit_path = output / "audit.json"
@@ -103,23 +110,23 @@ def test_audit_seal_binds_reported_values_history_and_role(synthetic_config, tmp
     assert load_audit(output)[0] == audit
 
 
-def test_finalize_owns_one_selected_audit_and_displays_only_saved_evidence(synthetic_config, tmp_path, monkeypatch):
+def test_finalize_owns_one_selected_audit_and_displays_only_saved_evidence(synthetic_problem, tmp_path, monkeypatch):
     import pandas as pd
     from ml_platform_symbolic import data, selection
     from ml_platform_symbolic.report_data import build_report_view
 
-    synthetic_config["search"]["operators"] = ["add", "sub", "mul", "sqrt"]
-    table = Path(synthetic_config["data"]["local_path"])
+    synthetic_problem['requirements']['allowed_operators'] = ["add", "sub", "mul", "sqrt"]
+    table = Path(synthetic_problem["data"]["local_path"])
     pd.read_csv(table).assign(regime="routine").to_csv(table, index=False)
-    study = create_study(public_study_input({
-        "problem": synthetic_config, "engineering_tolerance": .01,
+    study = create_study({
+        "problem": synthetic_problem, "engineering_tolerance": {"value": .01, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
         "final_history": "declared_unseen", "strata_column": "regime",
         "regions": {"tail": {"x": [2.8, 3]}, "empty": {"x": [7, 8]}},
         "sources": [{"manual": {"id": name, "expression": expression}} for name, expression in (
             ("full", "2*x*x+1"), ("limited", "sqrt(2.8-x)*0+2*x*x+1"),
         )],
-    }), run_dir=tmp_path / "study")
-    comparison = compare_equations(study, run_dir=tmp_path / "comparison")
+    }, run_dir=tmp_path / "study")
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=["full@manual", "limited@manual"])
     choice = choose_hypothesis(
         comparison, run_dir=tmp_path / "choice", candidate_id="limited@manual",
         audit_ids=["full@manual", "limited@manual"], reason="Freeze this predictor before its Final audit",
@@ -185,18 +192,18 @@ def test_finalize_owns_one_selected_audit_and_displays_only_saved_evidence(synth
 
 
 
-def test_finalize_without_final_preserves_predictor_without_scoring(synthetic_config, tmp_path, monkeypatch):
+def test_finalize_without_final_preserves_predictor_without_scoring(synthetic_problem, tmp_path, monkeypatch):
     import pandas as pd
     from ml_platform_symbolic import load_prediction, selection
 
-    synthetic_config["evaluation"] = {"mode": "exploratory"}
-    split = pd.read_csv(synthetic_config["split"]["file"])
+    synthetic_problem["evaluation"] = {"mode": "exploratory"}
+    split = pd.read_csv(synthetic_problem["split"]["file"])
     split.loc[split.partition == "final", "partition"] = "selection"
-    split.to_csv(synthetic_config["split"]["file"], index=False)
-    study = create_study(public_study_input({
-        "problem": synthetic_config, "engineering_tolerance": .01,
+    split.to_csv(synthetic_problem["split"]["file"], index=False)
+    study = create_study({
+        "problem": synthetic_problem, "engineering_tolerance": {"value": .01, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
         "sources": [{"manual": {"id": "full", "expression": "2*x*x+1"}}],
-    }), run_dir=tmp_path / "study")
+    }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison")
     choice = choose_hypothesis(comparison, run_dir=tmp_path / "choice", candidate_id="full@manual",
                                reason="Exploratory predictor without a Final partition")
@@ -209,5 +216,5 @@ def test_finalize_without_final_preserves_predictor_without_scoring(synthetic_co
     assert result.extra["final_metrics"] is None and not result.metrics
     assert "audit_path" not in result.extra and "No Final partition" in result.extra["final_evidence_role"]
     assert not list(tmp_path.rglob("final_access.json"))
-    frame = pd.read_csv(synthetic_config["data"]["local_path"])
+    frame = pd.read_csv(synthetic_problem["data"]["local_path"])
     np.testing.assert_allclose(load_prediction(result.artifacts["model_bundle"]).predict(frame), frame.y)

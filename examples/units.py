@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from ml_platform_symbolic import compare_equations, create_study, export_outputs, prepare_problem, run_discovery
+from ml_platform_symbolic import compare_discoveries, prepare_problem, run_discovery
 
 
 def run(root):
@@ -82,17 +82,15 @@ def run(root):
         },
     }
     (root / "problem.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
-    refs = prepare_problem(config, run_dir=root / "prepare")
-    discovery = run_discovery(refs, "template_enumeration", 7, root / "discovery")
-    study = create_study({
-        "prepared_run": refs["run"],
-        "sources": [{"discovery": discovery["summary"]}],
+    plan = {
         "purpose": "local_prediction", "engineering_tolerance": {"value": 1e-6, "unit": "m"},
         "question": "Does the joint finite grammar recover this synthetic dimensional response?",
         "final_history": "known_exposed",
-    }, run_dir=root / "study")
-    compared = compare_equations(study, run_dir=root / "comparison")
-    report = export_outputs(compared, output_dir=output)
+    }
+    refs = prepare_problem(config, run_dir=root / "prepare", study_plan=plan)
+    run_discovery(refs, "template_enumeration", 7, root / "discover" / "template_enumeration" / "7")
+    report = compare_discoveries(refs, root, output_dir=output)
+    study, compared = root / "study", root / "comparison"
     return {"study": str(study), "comparison": str(compared), "results": str(report),
             "scope": "Synthetic Selection demonstration; Final not opened; no unique component or scientific claim"}
 

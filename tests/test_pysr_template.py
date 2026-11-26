@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 from ml_platform_symbolic.engines.pysr_template import export_slot_tree, template_specification
 from ml_platform_symbolic.expressions import evaluate
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 
 
 def literal(value):
@@ -200,9 +201,8 @@ def test_unsupported_template_subprocess_records_not_started(tmp_path, engine, r
 
 @pytest.mark.native
 def test_pysr_native_candidate_creation_uses_declared_values():
-    from pysr.julia_import import jl
-
     from ml_platform_symbolic.engines.pysr_template_spec import DeclaredTemplateExpressionSpec
+    from pysr.julia_import import jl
 
     template = specification()
     template["parameters"]["offset"] = {"value": -13.75, "trainable": True}
@@ -222,9 +222,8 @@ def test_pysr_native_candidate_creation_uses_declared_values():
 
 @pytest.mark.native
 def test_pysr_box_keeps_parent_and_handles_infinite_loss():
-    from pysr.julia_import import jl
-
     from ml_platform_symbolic.engines.pysr_template_spec import DeclaredTemplateExpressionSpec
+    from pysr.julia_import import jl
 
     template = specification()
     template["parameters"]["a"].update(value=0.4, bounds=[0.0, 1.0])
@@ -278,11 +277,11 @@ def test_pysr_box_keeps_parent_and_handles_infinite_loss():
 @pytest.mark.parametrize("parallelism", ["serial", "multithreading"])
 def test_pysr_joint_box_fits_closed_endpoint_and_mixed_bounds(tmp_path, parallelism):
     import pandas as pd
-    from scipy.linalg import hadamard
     from ml_platform_symbolic.engines.base import DiscoveryContext, DiscoveryRequest
     from ml_platform_symbolic.engines.pysr import discover
     from ml_platform_symbolic.equation_templates import validate_template
-    from ml_platform_symbolic.model import load_model, save_model
+    from scipy.linalg import hadamard
+
 
     variables = [{"id": f"x{i}", "column": f"feature{i}", "unit": "1"} for i in range(5)]
     target = {"column": "signal", "unit": "1"}
@@ -335,9 +334,8 @@ def test_pysr_joint_box_fits_closed_endpoint_and_mixed_bounds(tmp_path, parallel
     assert actual[1] == 0.0
     np.testing.assert_allclose(actual[2:], [-0.37, 0.25], rtol=0.0, atol=1e-6)
     holdout = np.random.default_rng(119).uniform(-1, 1, (16, 5))
-    path = save_model(tmp_path / "box.zip", equation,
-                      {"variables": variables, "target": target, "feature_ranges": [[-1., 1.]] * 5}, {})
-    model = load_model(path)
+    path = save_prediction(tmp_path / "box.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, {"variables": variables, "target": target, "feature_ranges": [[-1., 1.]] * 5}, {}))
+    model = load_prediction(path)
     assert model.equation == equation
     prediction = model.predict(pd.DataFrame(holdout, columns=[v["column"] for v in variables]))
     np.testing.assert_allclose(prediction, holdout @ np.array([0.0, upper, 0.0, -0.37, 0.25]), atol=1e-6)
@@ -351,7 +349,7 @@ def test_pysr_joint_shared_template_preserves_fit_and_reload_on_held_out_inputs(
     from ml_platform_symbolic.engines.pysr import discover
     from ml_platform_symbolic.equation_templates import validate_template
     from ml_platform_symbolic.expressions import inspect_equation
-    from ml_platform_symbolic.model import load_model, save_model
+
 
     def node(operator, *arguments):
         return {"op": operator, "args": list(arguments)}
@@ -396,9 +394,8 @@ def test_pysr_joint_shared_template_preserves_fit_and_reload_on_held_out_inputs(
     assert equation["parameters"]["gain"]["value"] == pytest.approx(0.4, abs=0.03)
     assert equation["parameters"]["scale"]["value"] == 0.3
     holdout = np.random.default_rng(20261119).uniform(-1.2, 1.2, (16, 3))
-    bundle = save_model(tmp_path / "joint.zip", equation,
-                        {"variables": variables, "target": target, "feature_ranges": np.array([train.min(0), train.max(0)]).T.tolist()}, {})
-    saved = load_model(bundle)
+    bundle = save_prediction(tmp_path / "joint.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, {"variables": variables, "target": target, "feature_ranges": np.array([train.min(0), train.max(0)]).T.tolist()}, {}))
+    saved = load_prediction(bundle)
     assert saved.equation == equation
     prediction = saved.predict(pd.DataFrame(holdout, columns=[v["column"] for v in variables]))
     np.testing.assert_array_equal(prediction, evaluate(equation, holdout, variables))

@@ -1,14 +1,14 @@
-from problem_fixtures import public_study_input
 from copy import deepcopy
 from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
-from ml_platform_symbolic.engines.e2e import export_candidate,validate_request
-from ml_platform_symbolic.engines.e2e_response import prepare_response_fit,fit_responses
-from ml_platform_symbolic.engines.base import Candidate,DiscoveryRequest,DiscoveryContext
+from ml_platform_symbolic.engines.base import Candidate, DiscoveryContext, DiscoveryRequest
+from ml_platform_symbolic.engines.e2e import export_candidate, validate_request
+from ml_platform_symbolic.engines.e2e_response import fit_responses, prepare_response_fit
 from ml_platform_symbolic.expressions import evaluate
-from ml_platform_symbolic.model import save_model,load_model
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 
 
 def request(limits,options=None):
@@ -26,23 +26,26 @@ def fit(r,pool,tmp_path):
 
 def test_response_coefficient_search_changes_fit_not_native_and_saves(tmp_path):
  r=request({'response_checks':[{'feature':'x','order':1,'sign':1,'step':.1,'tolerance':1e-10,'points':[{'x':-.5},{'x':.5}]}]})
- pool=[candidate(r,'mul,-2.0,x_0')];original=deepcopy(pool)
+ pool=[candidate(r,'mul,-2.0,x_0')]
+ original=deepcopy(pool)
  variants,meta=fit(r,pool,tmp_path)
  assert len(variants)==1 and meta['supplied']==meta['attempted']==1
  assert not meta['decoder_conditioned_on_response'] and pool==original
- v=variants[0]; assert v.equation['arithmetic']=='strict_real'
+ v=variants[0]
+ assert v.equation['arithmetic']=='strict_real'
  assert v.native_check['finite_point_feasible']
  assert 'not native predictor parity' in v.native_check['kind']
  assert not np.allclose(evaluate(v.equation,r.X,r.variables),evaluate(pool[0].equation,r.X,r.variables))
  schema={'variables':r.variables,'target':r.target,'feature_ranges':[[-1,1]]}
- save_model(tmp_path/'derived.zip',v.equation,schema,{})
- np.testing.assert_allclose(load_model(tmp_path/'derived.zip').predict(pd.DataFrame({'x':r.X[:,0]})),evaluate(v.equation,r.X,r.variables))
+ save_prediction(tmp_path/'derived.json', Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": v.equation}, schema, {}))
+ np.testing.assert_allclose(load_prediction(tmp_path/'derived.json').predict(pd.DataFrame({'x':r.X[:,0]})),evaluate(v.equation,r.X,r.variables))
  for name in ['x0_mean','x0_scale']:
   assert v.equation['parameters'][name]==pool[0].equation['parameters'][name]
 
 
 def test_all_supplied_structures_attempted_and_impossible_fixed_retained(tmp_path):
- r=request({'probes':[{'x':0.}],'response_bounds':[1.,1.]});r.y[:]=0
+ r=request({'probes':[{'x':0.}],'response_bounds':[1.,1.]})
+ r.y[:]=0
  pool=[candidate(r,'0','best-raw'),candidate(r,'2.0','flexible','BFGS')]
  variants,meta=fit(r,pool,tmp_path)
  assert meta['supplied']==meta['attempted']==2 and meta['accepted']==1
@@ -54,9 +57,11 @@ def test_all_supplied_structures_attempted_and_impossible_fixed_retained(tmp_pat
 
 def test_contradiction_and_unbounded_probe_rejected_before_native(tmp_path):
  r=request({'probes':[{'x':0.}],'response_bounds':[2.,1.]})
- with pytest.raises(ValueError,match='Contradictory'):validate_request(r,DiscoveryContext(tmp_path))
+ with pytest.raises(ValueError,match='Contradictory'):
+  validate_request(r,DiscoveryContext(tmp_path))
  r.limits['response_bounds']=[None,None]
- with pytest.raises(NotImplementedError,match='finite bound'):validate_request(r,DiscoveryContext(tmp_path))
+ with pytest.raises(NotImplementedError,match='finite bound'):
+  validate_request(r,DiscoveryContext(tmp_path))
 
 
 def test_feasible_best_not_reported_as_converged(tmp_path):
@@ -76,7 +81,8 @@ def test_fixed_feasible_has_no_solver_success(tmp_path):
 def test_entire_stencil_must_be_inside_joint_domain():
  r=request({'response_checks':[{'feature':'x','order':1,'sign':1,'step':.1,'tolerance':0.,'points':[{'x':1.}]}]})
  r.domain={'kind':'box','columns':['x'],'bounds':[[-1,1]]}
- with pytest.raises(ValueError,match='stencil outside'):prepare_response_fit(r)
+ with pytest.raises(ValueError,match='stencil outside'):
+  prepare_response_fit(r)
 
 
 def test_filter_path_unchanged_and_deadline_does_not_hide_unattempted(tmp_path):
@@ -95,8 +101,10 @@ def test_filter_path_unchanged_and_deadline_does_not_hide_unattempted(tmp_path):
 @pytest.mark.parametrize("present", [False, True])
 def test_optional_size_limit_matches_native_unbounded_semantics(tmp_path, present):
  r=request({'probes':[{'x':0.}],'response_bounds':[0.,0.]})
- if present: r.limits['max_nodes']=None
- else: r.limits.pop('max_nodes')
+ if present:
+  r.limits['max_nodes']=None
+ else:
+  r.limits.pop('max_nodes')
  variants,meta=fit(r,[candidate(r,'0')],tmp_path)
  assert len(variants)==1 and meta['accepted']==1
  assert variants[0].native_check['source_n_nodes']==1
@@ -107,13 +115,26 @@ def test_optional_size_limit_matches_native_unbounded_semantics(tmp_path, presen
 def test_e2e_checkpoints_exported_candidates_then_completed_hard_fit(tmp_path, require_proof):
     import json
 
-    from ml_platform_symbolic import compare_equations
-    from ml_platform_symbolic.config import _resolve_config as resolve_config
+    from ml_platform_symbolic import (
+     compare_equations,
+     export_outputs,
+     prepare_problem,
+     run_discovery,
+     select_representatives,
+    )
+    from ml_platform_symbolic.config import _resolve_config
     from ml_platform_symbolic.data import prepare, read_json, write_json
     from ml_platform_symbolic.engines.e2e import discover
     from ml_platform_symbolic.engines.progress import load_progress, save_progress
-    from ml_platform_symbolic.engines.runner import _finalize_discovery, _persist_result, discovery_job, discovery_request
+    from ml_platform_symbolic.engines.runner import (
+     _finalize_discovery,
+     _persist_result,
+     discovery_job,
+     discovery_request,
+    )
     from ml_platform_symbolic.equation_evaluation import create_study, load_study
+    from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
+
 
     pytest.importorskip("symbolicregression")
     assets = Path("pretrained/e2e").resolve()
@@ -131,14 +152,20 @@ def test_e2e_checkpoints_exported_candidates_then_completed_hard_fit(tmp_path, r
     table[["sample_id"]].assign(partition=["train"] * len(r.X) + ["selection"] * 10 + ["final"] * 10).to_csv(
         tmp_path / "split.csv", index=False,
     )
-    cfg = resolve_config({
-        "data": {"local_path": str(tmp_path / "table.csv"), "target_column": "y", "feature_columns": ["x"],
-                 "units": {"x": "1", "y": "1"}, "domain": {"x": [-2, 2]}},
-        "split": {"file": str(tmp_path / "split.csv")},
-        "search": {"engines": ["e2e"], "seeds": [r.seed], "operators": r.operators, "response_mode": "search",
-                   "engine_options": {"e2e": r.options}},
-        "constraints": {"max_nodes": 40, "require_units": False, "probes": r.limits["probes"],
-                        "response_bounds": r.limits["response_bounds"]},
+    config = {'data': {'local_path': str(tmp_path / 'table.csv'), 'target_column': 'y', 'feature_columns': ['x'], 'units': {'x': '1', 'y': '1'}, 'domain': {'x': [-2, 2]}}, 'split': {'file': str(tmp_path / 'split.csv')}, 'search': {'engines': ['e2e'], 'seeds': [r.seed], 'response_mode': 'search', 'engine_options': {'e2e': r.options}}, 'requirements': {'max_nodes': 40, 'require_units': False, 'allowed_operators': r.operators, 'required_responses': {'points': r.limits['probes'], 'bounds': r.limits['response_bounds']}}}
+    # The direct adapter fixture exercises its default enforcement, while the
+    # public worker below freezes the same hard intent at the public boundary.
+    cfg = _resolve_config({
+        "data": deepcopy(config["data"]),
+        "split": deepcopy(config["split"]),
+        "search": {
+            "engines": ["e2e"], "seeds": [r.seed], "response_mode": "search",
+            "engine_options": {"e2e": r.options}, "operators": r.operators,
+        },
+        "constraints": {
+            "max_nodes": 40, "require_units": False,
+            "probes": r.limits["probes"], "response_bounds": r.limits["response_bounds"],
+        },
     })
     refs = prepare(cfg, tmp_path / "prepared")
     provenance = read_json(refs["run"])
@@ -179,7 +206,7 @@ def test_e2e_checkpoints_exported_candidates_then_completed_hard_fit(tmp_path, r
     if not require_proof:
         summary_path = _finalize_discovery(summary, path, job)["summary"]
         sources = [{"discovery": str(summary_path), "prepared_run": refs["run"]}]
-        study = create_study(public_study_input({"prepared_run": refs["run"], "sources": sources}), run_dir=tmp_path / "study")
+        study = create_study({"prepared_run": refs["run"], "sources": sources}, run_dir=tmp_path / "study")
         _, records, rows, _ = load_study(study)
         verified = {record["id"]: record["native_check"]["response_fit_applied"] for record in records}
         original = [row for row in rows if not verified[row["id"]]
@@ -188,3 +215,64 @@ def test_e2e_checkpoints_exported_candidates_then_completed_hard_fit(tmp_path, r
         compared = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
         displayed = read_json(compared / "comparison.json")["display_ids"]
         assert displayed and all(verified[candidate_id] for candidate_id in displayed)
+
+        # The checkpoint oracle above calls the adapter directly. Exercise the
+        # same frozen problem through the public preparation and real worker too.
+        public_root = tmp_path / "public-worker"
+        public_config = deepcopy(config)
+        public_config["model_assets"] = {"e2e": {"manifest_file": str(assets / "manifest.json")}}
+        public_refs = prepare_problem(public_config, run_dir=public_root / "prepared")
+        discovery = run_discovery(public_refs, "e2e", r.seed, public_root / "discover")
+        worker_summary = read_json(discovery["summary"])
+        assert worker_summary["status"] == "ok" and worker_summary["native_execution_status"] == "completed", worker_summary
+        assert worker_summary["worker_returncode"] == 0
+        worker_job = read_json(public_root / "discover/job.json")
+        assert worker_job["engine"] == "e2e" and worker_job["seed"] == r.seed
+        assert worker_job["train"] == public_refs["train"]
+        assert worker_job["asset_manifest"] == str(assets / "manifest.json")
+        assert worker_job["options"] == worker_summary["resolved_native_profile"]["options"] == job["options"]
+        # Public input freezes the same hard intent instead of relying on the
+        # E2E adapter's default used by the direct numerical fixture above.
+        assert job["limits"]["response_enforcement"] is None
+        assert worker_job["limits"]["response_enforcement"] == "hard"
+        assert worker_summary["response_enforcement"]["effective"] == read_json(summary_path)["response_enforcement"]["effective"] == "hard"
+        assert {key: value for key, value in worker_job["limits"].items() if key != "response_enforcement"} == {
+            key: value for key, value in job["limits"].items() if key != "response_enforcement"}
+        assert worker_job["operators"] == job["operators"]
+        assert worker_job["max_export_candidates"] == job["max_export_candidates"]
+        assert worker_job["candidate_pool_policy"] == job["candidate_pool_policy"] == "all"
+        assert worker_summary["input_rows"] == worker_summary["native_effective_rows"] == len(r.X) == 20
+        assert worker_summary["native_input_columns"] == ["x"]
+        assert worker_summary["candidate_pool"]["limit"] is None
+        assert not worker_summary["candidate_pool"]["discarded_from_comparison_ids"]
+        with np.load(worker_job["train"]) as train:
+            np.testing.assert_array_equal(train["row_ids"], table.sample_id.iloc[:20])
+            np.testing.assert_array_equal(train["X"], r.X)
+            np.testing.assert_array_equal(train["y"], r.y)
+        public_study = create_study({"prepared_run": public_refs["run"],
+            "sources": [{"discovery": discovery["summary"]}], "purpose": "local_prediction",
+            "final_history": "known_exposed"}, run_dir=public_root / "study")
+        public_context, public_records, public_rows, public_arrays = load_study(public_study)
+        assert len(public_records) == worker_summary["exported_candidates"] == worker_summary["candidate_pool"]["emitted"] == worker_summary["candidate_pool"]["retained"]
+        np.testing.assert_array_equal(public_arrays["train_ids"], table.sample_id.iloc[:20])
+        np.testing.assert_array_equal(public_arrays["selection_ids"], table.sample_id.iloc[20:30])
+        # Final remains available for a later explicit audit; it is not scored here.
+        assert public_context["prepared"]["final"] == public_refs["final"]
+        assert all("final" not in key.split("_") for key in public_arrays)
+        assert all("final" not in row["metrics"] for row in public_rows)
+        representatives = select_representatives(public_records, public_rows)
+        assert set(representatives) == {("e2e", r.seed)}
+        selected, _ = representatives[("e2e", r.seed)]
+        assert selected["native_check"]["response_fit_applied"]
+        public_comparison = compare_equations(public_study, run_dir=public_root / "comparison", by_method=True)
+        assert read_json(public_comparison / "comparison.json")["display_ids"] == [selected["id"]]
+        output = export_outputs(public_comparison, output_dir=public_root / "output", figures=False)
+        assert len(pd.read_csv(output / "tables/subjects.csv")) == len(public_records)
+        index = next(index for index, record in enumerate(public_records) if record["id"] == selected["id"])
+        bundle = save_prediction(public_root / "prediction.json", Prediction(selected, selected["origin"]))
+        predictor = load_prediction(bundle)
+        for partition in ("train", "selection"):
+            values, valid = predictor.evaluate_working(public_arrays[partition + "_X"])
+            np.testing.assert_array_equal(values, public_arrays[f"c{index}_{partition}_prediction"])
+            np.testing.assert_array_equal(valid, public_arrays[f"c{index}_{partition}_valid"])
+        assert not list(tmp_path.rglob("final_access.json"))

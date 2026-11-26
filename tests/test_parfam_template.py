@@ -1,9 +1,11 @@
 """Shared native coefficient families: full-y arithmetic and portable identity."""
+from copy import deepcopy
 
 import numpy as np
 import pytest
 from ml_platform_symbolic.engines.parfam_template import CompositeFamily, strict_torch, validate_template_scope
 from ml_platform_symbolic.expressions import evaluate, inspect_equation
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 
 torch = pytest.importorskip("torch")
 
@@ -18,7 +20,7 @@ class Native:
 
 def slot_export(native, c, reduced=False):
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "ast": {"op": "add", "args": [{"op": "mul", "args": [{"param": "c0"}, {"var": "u"}]}, {"param": "c1"}]},
         "parameters": {f"c{i}": {"value": float(v), "trainable": True, "unit": None} for i, v in enumerate(c)},
     }
@@ -178,11 +180,11 @@ def test_native_fit_pruning_winner_and_export_use_full_observed_y(tmp_path, oute
         assert np.sqrt(np.mean((evaluate(equation, x, variables) - y) ** 2)) < 1e-3
         assert len(equation["parameters"]) == 2
         import pandas as pd
-        from ml_platform_symbolic.model import load_model, save_model
 
-        saved = tmp_path / (candidate.candidate_id.replace("/", "_") + ".zip")
-        save_model(saved, equation, {"variables": variables, "target": r.target, "feature_ranges": [[-1, 1]]}, {})
-        reloaded = load_model(saved)
+
+        saved = tmp_path / (candidate.candidate_id.replace("/", "_") + ".json")
+        save_prediction(saved, Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, {"variables": variables, "target": r.target, "feature_ranges": [[-1, 1]]}, {}))
+        reloaded = load_prediction(saved)
         np.testing.assert_array_equal(reloaded.predict(pd.DataFrame({"x": x[:, 0]})), evaluate(equation, x, variables))
     r.limits["max_nodes"] = 2
     with pytest.raises(ValueError, match="No configured ParFam family fits max_nodes"):
@@ -194,7 +196,7 @@ def test_native_variable_gain_and_distinct_arguments_share_one_fit(tmp_path):
     import pandas as pd
     from ml_platform_symbolic.engines.base import DiscoveryContext, DiscoveryRequest
     from ml_platform_symbolic.engines.parfam import discover
-    from ml_platform_symbolic.model import load_model, save_model
+
 
     x = np.random.default_rng(47).uniform(0.3, 2.4, (40, 3))
     right, gain, left = x.T
@@ -217,17 +219,16 @@ def test_native_variable_gain_and_distinct_arguments_share_one_fit(tmp_path):
     eq = result.candidates[0].equation
     assert result.candidates[0].native_check["passed"] and len(eq["parameters"]) == 2
     np.testing.assert_allclose(evaluate(eq, x, variables), y, atol=1e-3)
-    bundle = tmp_path / "joint.zip"
-    save_model(bundle, eq, {"variables": variables, "target": r.target, "feature_ranges": [[0.2, 2.5]] * 3}, {})
+    bundle = tmp_path / "joint.json"
+    save_prediction(bundle, Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": eq}, {"variables": variables, "target": r.target, "feature_ranges": [[0.2, 2.5]] * 3}, {}))
     points = np.array([[0.4, 0.6, 1.5], [2.3, 0.4, 0.5]])
-    np.testing.assert_array_equal(load_model(bundle).predict(pd.DataFrame(points, columns=["right", "gain", "left"])),
+    np.testing.assert_array_equal(load_prediction(bundle).predict(pd.DataFrame(points, columns=["right", "gain", "left"])),
                                   evaluate(eq, points, variables))
 
 
 @pytest.mark.parametrize("feature", ["multiple_slots", "outer_free", "nested", "operator", "mapped"])
 def test_unimplemented_common_template_features_rejected_before_native_import(tmp_path, monkeypatch, feature):
     import builtins
-    from copy import deepcopy
 
     from ml_platform_symbolic.engines.base import DiscoveryContext, DiscoveryRequest
     from ml_platform_symbolic.engines.parfam import validate_request

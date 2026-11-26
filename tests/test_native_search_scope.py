@@ -1,16 +1,16 @@
 """Search admission and observed fitting are separate saved scientific evidence."""
-from problem_fixtures import public_study_input
 import csv
 from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 from ml_platform_symbolic import compare_equations, create_study, export_outputs
-from ml_platform_symbolic.config import _resolve_config as resolve_config
+from ml_platform_symbolic.config import resolve_config as resolve_public_config
 from ml_platform_symbolic.data import prepare, read_json, write_json
 from ml_platform_symbolic.engines.parfam_budget import family_budget, started_family
 from ml_platform_symbolic.engines.runner import run_discovery
-from ml_platform_symbolic.report_data import build_report_view
+from ml_platform_symbolic.report_data import build_report_view, project_report_view
+from problem_fixtures import report_projection_input
 
 
 def family(functions, nodes):
@@ -44,9 +44,9 @@ def test_family_gate_keeps_identity_repetitions_and_unvisited_occurrences():
         started_family(audit, parameters[1])
 
 
-def test_saved_search_scope_reaches_readout_without_recomputing(synthetic_config, tmp_path, monkeypatch):
-    synthetic_config["search"].update(engines=["linear"], seeds=[17])
-    refs = prepare(resolve_config(synthetic_config), tmp_path / "prepared")
+def test_saved_search_scope_reaches_readout_without_recomputing(synthetic_problem, tmp_path, monkeypatch):
+    synthetic_problem["search"].update(engines=["linear"], seeds=[17])
+    refs = prepare(resolve_public_config(synthetic_problem), tmp_path / "prepared")
     discovery = run_discovery(refs, "linear", 17, tmp_path / "discovery")
     summary = read_json(discovery["summary"])
     budget = {"max_nodes": 40, "families": [
@@ -57,20 +57,20 @@ def test_saved_search_scope_reaches_readout_without_recomputing(synthetic_config
     summary["source_complexity_budget"] = budget
     summary["requested_constraints"]["max_nodes"] = 40
     write_json(discovery["summary"], summary)
-    study = create_study(public_study_input({"prepared_run": refs["run"], "sources": [{"discovery": discovery["summary"]}]}),
+    study = create_study({"prepared_run": refs["run"], "sources": [{"discovery": discovery["summary"]}]},
                          run_dir=tmp_path / "study")
-    comparison = compare_equations(study, run_dir=tmp_path / "comparison")
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
 
     def forbidden(*args, **kwargs):
         raise AssertionError("Output must only project saved search evidence")
 
     monkeypatch.setattr("ml_platform_symbolic.expressions.evaluate", forbidden)
     view = build_report_view(comparison)
-    assert view["candidates"][0]["source"]["source_complexity_budget"] == budget
-    assert len(view["candidates"]) == 2
-    assert all(card["source"]["source_complexity_budget_ref"] == view["candidates"][0]["id"]
-               for card in view["candidates"][1:])
-    assert sum("source_complexity_budget" in card["source"] for card in view["candidates"]) == 1
+    assert view["subjects"][0]["source"]["source_complexity_budget"] == budget
+    assert len(view["subjects"]) == 2
+    assert all(card["source"]["source_complexity_budget_ref"] == view["subjects"][0]["id"]
+               for card in view["subjects"][1:])
+    assert sum("source_complexity_budget" in card["source"] for card in view["subjects"]) == 1
     output = export_outputs(comparison, output_dir=tmp_path / "output", figures=False, include_html=True)
     with (output / "tables/search_families.csv").open(encoding="utf-8", newline="") as stream:
         rows = list(csv.DictReader(stream))
@@ -79,19 +79,24 @@ def test_saved_search_scope_reaches_readout_without_recomputing(synthetic_config
     assert rows[1]["fit_status"] == "not_recorded"  # No fitted outcome inferred for a family not fitted.
     assert rows[1]["included_before_fit"] == "False" and rows[1]["source_nodes"] == ""
     assert rows[1]["recorded_gate_value"] == "151"
-    assert "source-input AST limit=40" in (output / "README.txt").read_text()
+    assert {row["max_source_nodes"] for row in rows} == {"40"}
     replay = export_outputs(output, output_dir=tmp_path / "replay", figures=False)
     assert (replay / "tables/search_families.csv").read_bytes() == (output / "tables/search_families.csv").read_bytes()
-    compact = export_outputs(output, output_dir=tmp_path / "selected", figures=False, representatives_only=True)
-    assert (compact / "tables/search_families.csv").is_file()
-    assert len(read_json(output / "metadata/report.json")["candidates"]) == 2
+    shown = [view["subjects"][0]["id"]]
+    compact = export_outputs(comparison, output_dir=tmp_path / "selected", figures=False, show_ids=shown)
+    compact_view = read_json(compact / "metadata/report.json")
+    assert compact_view["display_ids"] == shown and len(compact_view["subjects"]) == 2
+    assert (compact / "tables/search_families.csv").read_bytes() == (output / "tables/search_families.csv").read_bytes()
     # Relation powers are saved rational strings, not reconstructed algebra.
-    view["candidates"][0]["coefficient_unit_inference"] = {
+    raw = report_projection_input(comparison)
+    displayed = next(card for card in raw["candidates"] if card["id"] in raw["display_ids"])
+    displayed["coefficient_unit_inference"] = {
         "status": "underdetermined", "unknown_parameters": ["b", "c"],
         "unit_relations": [{"powers": {"b": "1/2", "c": "-1"}, "unit": "A/V"}],
     }
     from ml_platform_symbolic.reporting import _write_output_data
+    view = project_report_view(raw)
     _write_output_data(view, output_dir=tmp_path / "relations", figures=False, include_html=True)
     explanation = (tmp_path / "relations/equations.txt").read_text(encoding="utf-8")
-    assert "Coefficient dimensions remain unknown: b, c" in explanation
-    assert "'b': '1/2', 'c': '-1'" in explanation and "unit=A/V" in explanation
+    assert "unknown_parameters" in explanation and '"b"' in explanation and '"c"' in explanation
+    assert '"b": "1/2"' in explanation and '"c": "-1"' in explanation and '"A/V"' in explanation

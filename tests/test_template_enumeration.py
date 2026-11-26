@@ -14,7 +14,6 @@ from ml_platform_symbolic.engines.template_enumeration import (
 from ml_platform_symbolic.equation_templates import validate_template
 from ml_platform_symbolic.expressions import evaluate
 from ml_platform_symbolic.hypotheses import load_prediction
-from problem_fixtures import public_study_input
 
 
 def request_for(X, y, *, shared=False, outer=False, options=None):
@@ -189,7 +188,7 @@ def test_bounded_slot_coefficients_are_not_relaxed(tmp_path):
 
 
 @pytest.mark.parametrize("mapped", [False, True])
-def test_subprocess_compare_choice_bundle_roundtrip(synthetic_config, tmp_path, mapped):
+def test_subprocess_compare_choice_bundle_roundtrip(synthetic_problem, tmp_path, mapped):
     from ml_platform_symbolic import (
         choose_hypothesis,
         compare_equations,
@@ -201,8 +200,7 @@ def test_subprocess_compare_choice_bundle_roundtrip(synthetic_config, tmp_path, 
     from ml_platform_symbolic.data import read_json
     from ml_platform_symbolic.engines.runner import run_discovery
 
-    config = deepcopy(synthetic_config)
-    config.pop("constraints")
+    config = deepcopy(synthetic_problem)
     spec = request_for(np.ones((3, 1)), np.ones(3)).equation_template
     spec["ast"] = {
         "op": "add",
@@ -245,19 +243,21 @@ def test_subprocess_compare_choice_bundle_roundtrip(synthetic_config, tmp_path, 
     assert summary["status"] == "ok"
     assert summary["attempted_structures"] == 14
     study = create_study(
-        public_study_input({
+        {
             "prepared_run": str(refs["run"]),
             "sources": [{"discovery": discovery["summary"]}],
-            "engineering_tolerance": 0.01,
+            "engineering_tolerance": {"value": 0.01, "unit": "1"},
             "final_history": "known_exposed",
-        }),
+        },
         run_dir=tmp_path / "study",
     )
-    compared = compare_equations(study, run_dir=tmp_path / "comparison")
+    compared = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
     from ml_platform_symbolic.report_data import build_report_view
 
     view = build_report_view(compared)
-    best = min(view["candidates"], key=lambda c: c["selection"]["rmse"])
+    from problem_fixtures import report_subject_evidence
+
+    best = min(view["subjects"], key=lambda c: report_subject_evidence(view, c["id"])["selection"]["rmse"])
     choice = choose_hypothesis(
         compared,
         run_dir=tmp_path / "choice",
@@ -389,7 +389,7 @@ def test_dimensional_inference_solves_rational_and_transcendental_constraints():
     from ml_platform_symbolic.units import unit_dimensions
 
     equation = {
-        "schema_version": 2,
+        "schema_version": 3,
         "ast": {"op": "mul", "args": [
             {"param": "amplitude"},
             {"op": "exp", "args": [{"op": "mul", "args": [{"param": "rate"}, {"var": "t"}]}]},
@@ -453,8 +453,10 @@ def test_dimensional_example_maps_public_units_and_saved_predictions(tmp_path):
     spec.loader.exec_module(example)
     result = example.run(tmp_path / "example")
     view = build_report_view(result["comparison"])
-    best = min(view["candidates"], key=lambda c: c["selection"]["rmse"])
-    assert best["selection"]["rmse"] < 1e-8
+    from problem_fixtures import report_subject_evidence
+
+    best = min(view["subjects"], key=lambda c: report_subject_evidence(view, c["id"])["selection"]["rmse"])
+    assert report_subject_evidence(view, best["id"])["selection"]["rmse"] < 1e-8
     choice = choose_hypothesis(
         result["comparison"], run_dir=tmp_path / "choice", candidate_id=best["id"],
         reason="Synthetic integration regression only; known response, no scientific adoption",
@@ -474,13 +476,12 @@ def test_dimensional_example_maps_public_units_and_saved_predictions(tmp_path):
     }
 
 
-def test_template_validation_binds_to_chart_units_and_chart_variable_count(synthetic_config, tmp_path):
+def test_template_validation_binds_to_chart_units_and_chart_variable_count(synthetic_problem, tmp_path):
     import pandas as pd
     from ml_platform_symbolic import prepare_problem
     from ml_platform_symbolic.data import read_json
 
-    cfg = deepcopy(synthetic_config)
-    cfg.pop("constraints")
+    cfg = deepcopy(synthetic_problem)
     cfg["search"]["engines"] = ["known_form"]
     cfg["input_map"] = {
         "kind": "affine_chart", "target_columns": ["elapsed"], "target_units": {"elapsed": "s"},

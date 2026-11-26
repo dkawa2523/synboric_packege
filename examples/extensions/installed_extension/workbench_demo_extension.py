@@ -66,7 +66,7 @@ def discover(request, context):
     ast = terms[0]
     for term in terms[1:]:
         ast = {"op": "add", "args": [ast, term]}
-    equation = dict(schema_version=1, ast=ast, parameters=parameters)
+    equation = dict(schema_version=3, ast=ast, parameters=parameters)
     candidate = checked_candidate("numpy_polynomial_demo", 0, equation, request, lambda X: native(X[:, 0]))
     artifact = write_json(
         context.work_dir / "numpy_native_fit.json",

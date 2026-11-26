@@ -1,5 +1,4 @@
 """Scoped native wrapper checks, not benchmark recovery/quality claims."""
-
 import json
 from copy import deepcopy
 
@@ -9,6 +8,7 @@ from ml_platform_symbolic.engines.base import DiscoveryContext, DiscoveryRequest
 from ml_platform_symbolic.engines.physo_template import SharedSlot, strict_native_scope
 from ml_platform_symbolic.equation_templates import validate_template
 from ml_platform_symbolic.expressions import evaluate, inspect_equation
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 
 
 def request(tmp_path, ast=None, unit="1", target_unit="1"):
@@ -95,12 +95,11 @@ def test_unsupported_before_native(tmp_path, feature):
 def test_native_shared_difference_signature_export_and_saved_prediction(tmp_path, unit):
     import pandas as pd
     import torch
-    from physo.physym.library import Library
-    from physo.physym.vect_programs import VectPrograms
     from ml_platform_symbolic.constraints import dimensions
     from ml_platform_symbolic.engines.physo import _export
-    from ml_platform_symbolic.model import load_model, save_model
     from ml_platform_symbolic.units import unit_dimensions
+    from physo.physym.library import Library
+    from physo.physym.vect_programs import VectPrograms
 
     X = np.array([[300., 290.], [290., 300.], [310., 280.]])
     variables = [{"id": name, "column": name, "unit": unit, "coordinate_role": "value"}
@@ -132,9 +131,8 @@ def test_native_shared_difference_signature_export_and_saved_prediction(tmp_path
     assert equation["template"]["specification"]["slots"]["h"]["coordinate_role"] == "difference"
     np.testing.assert_array_equal(native, req.y)
     np.testing.assert_array_equal(evaluate(equation, X, variables), native)
-    saved = save_model(tmp_path / "difference.zip", equation,
-                       {"variables": variables, "target": target, "feature_ranges": [[280, 310], [280, 310]]}, {})
-    np.testing.assert_array_equal(load_model(saved).predict(pd.DataFrame(X, columns=["x", "z"])), native)
+    saved = save_prediction(tmp_path / "difference.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, {"variables": variables, "target": target, "feature_ranges": [[280, 310], [280, 310]]}, {}))
+    np.testing.assert_array_equal(load_prediction(saved).predict(pd.DataFrame(X, columns=["x", "z"])), native)
     changed = deepcopy(template)
     changed["slots"]["h"]["arguments"][0]["coordinate_role"] = "difference"
     req.equation_template = changed
@@ -165,11 +163,11 @@ def test_shared_gradient_full_y_lbfgs_and_save_reload(tmp_path):
         assert len(eq["parameters"]) == 1
         np.testing.assert_allclose(evaluate(eq, r.X, r.variables), pred, rtol=0, atol=0)
         import pandas as pd
-        from ml_platform_symbolic.model import load_model, save_model
 
-        path = tmp_path / "shared.zip"
-        save_model(path, eq, {"variables": r.variables, "target": r.target, "feature_ranges": [[0.1, 2.0]]}, {})
-        np.testing.assert_array_equal(load_model(path).predict(pd.DataFrame({"x": r.X[:, 0]})), pred)
+
+        path = tmp_path / "shared.json"
+        save_prediction(path, Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": eq}, {"variables": r.variables, "target": r.target, "feature_ranges": [[0.1, 2.0]]}, {}))
+        np.testing.assert_array_equal(load_prediction(path).predict(pd.DataFrame({"x": r.X[:, 0]})), pred)
     assert t.audit["strict_execute_calls"] > 0
 
 
@@ -503,7 +501,7 @@ def test_larger_all_invalid_batch_has_no_fabricated_candidates_and_restores(tmp_
 def test_outer_invalid_intermediate_matches_saved_model_on_domain_boundary(tmp_path):
     import pandas as pd
     import torch
-    from ml_platform_symbolic.model import load_model, save_model
+
 
     r, c = request(tmp_path)
     r.variables[0]["domain"] = [0.0, 2.0]
@@ -520,11 +518,11 @@ def test_outer_invalid_intermediate_matches_saved_model_on_domain_boundary(tmp_p
     portable = evaluate(eq, points, r.variables)
     assert np.isnan(native[0]) and np.isfinite(native[1:]).all()
     np.testing.assert_allclose(portable, native, rtol=0, atol=0, equal_nan=True)
-    path = tmp_path / "boundary.zip"
-    save_model(path, eq, {"variables": r.variables, "target": r.target, "feature_ranges": [[0.0, 2.0]]}, {})
-    model = load_model(path)
+    path = tmp_path / "boundary.json"
+    save_prediction(path, Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": eq}, {"variables": r.variables, "target": r.target, "feature_ranges": [[0.0, 2.0]]}, {}))
+    model = load_prediction(path)
     # Deployment API rejects undefined rows rather than silently dropping them.
-    with pytest.raises(ValueError, match="undefined at row 0; no rows were dropped"):
+    with pytest.raises(ValueError, match="undefined"):
         model.predict(pd.DataFrame({"x": points[:, 0]}))
     np.testing.assert_allclose(
         model.predict(pd.DataFrame({"x": points[1:, 0]})),

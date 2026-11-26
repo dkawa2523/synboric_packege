@@ -26,7 +26,7 @@ def minus(v):
 
 
 def eq(ast, **extra):
-    return {"schema_version": 2, "ast": ast, "parameters": {}, **extra}
+    return {"schema_version": 3, "ast": ast, "parameters": {}, **extra}
 
 
 def variables(a=0.0, b=4.0):
@@ -246,3 +246,26 @@ def test_invalid_container_schemas_are_unknown_not_safe():
     assert rational_domain_check(eq(x()), variables(), region=[])["status"] == "unknown"
     assert rational_domain_check({**eq(x()), "parameters": []}, variables())["status"] == "unknown"
     assert rational_domain_check({**eq(x()), "parameters": {"a": None}}, variables())["status"] == "unknown"
+def test_inherited_guards_are_not_erased_by_cancelled_value_expression():
+    from ml_platform_symbolic.domains import rational_domain_check
+    variables = [{"id": "x0", "column": "x", "unit": "1", "domain": [-2, 2]}]
+    denominator = {"op": "sub", "args": [{"var": "x0"}, {"const": 1}]}
+    equation = {"schema_version": 3, "ast": {"op": "add", "args": [{"var": "x0"}, {"const": 1}]},
+                "parameters": {}, "guards": [{"expression": denominator, "relation": "nonzero", "lower": 0,
+                                                "upper": None, "origin": "cancelled original denominator"}]}
+    result = rational_domain_check(equation, variables)
+    assert result["status"] == "unsafe", result
+    assert result["reason"] == "proved_additional_guard_violation"
+    result = rational_domain_check(equation, [{**variables[0], "domain": [-2, 0]}])
+    assert result["status"] == "safe", result
+    assert result["additional_guards_checked"] == 1
+
+
+def test_inherited_closed_and_open_guard_have_different_boundary_meaning():
+    from ml_platform_symbolic.domains import rational_domain_check
+    variables = [{"id": "x0", "column": "x", "unit": "1", "domain": [0, 2]}]
+    equation = {"schema_version": 3, "ast": {"var": "x0"}, "parameters": {},
+                "guards": [{"expression": {"var": "x0"}, "relation": "closed", "lower": 0, "upper": None}]}
+    assert rational_domain_check(equation, variables)["status"] == "safe"
+    equation["guards"][0]["relation"] = "open"
+    assert rational_domain_check(equation, variables)["status"] == "unsafe"

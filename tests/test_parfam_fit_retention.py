@@ -3,6 +3,7 @@ import json
 
 import numpy as np
 import pytest
+from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 
 pytestmark = pytest.mark.native
 
@@ -36,7 +37,6 @@ def test_terminal_native_fit_failure_keeps_only_completed_finite_families(tmp_pa
     from ml_platform_symbolic.engines.base import DiscoveryContext
     from ml_platform_symbolic.engines.parfam import discover
     from ml_platform_symbolic.expressions import evaluate
-    from ml_platform_symbolic.model import load_model, save_model
     from parfam import ParFamWrapper
 
     original = ParFamWrapper.fit
@@ -65,9 +65,8 @@ def test_terminal_native_fit_failure_keeps_only_completed_finite_families(tmp_pa
         expected = evaluate(equation, request.X, request.variables)
         assert np.isfinite(expected).all()
         assert np.sqrt(np.mean((expected-request.y)**2)) < 1e-3
-        bundle = save_model(tmp_path / "retained.zip", equation,
-            {"variables": request.variables, "target": request.target, "feature_ranges": [[.2, 1.5]]}, {})
-        np.testing.assert_array_equal(load_model(bundle).predict(pd.DataFrame({"x": request.X[:, 0]})), expected)
+        bundle = save_prediction(tmp_path / "retained.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, {"variables": request.variables, "target": request.target, "feature_ranges": [[.2, 1.5]]}, {}))
+        np.testing.assert_array_equal(load_prediction(bundle).predict(pd.DataFrame({"x": request.X[:, 0]})), expected)
 
 
 def test_real_composite_family_boundary_fails_without_fabricating_candidate(tmp_path, monkeypatch):

@@ -1,5 +1,6 @@
 """Explicit Train estimators. Search, comparison and reporting never call these implicitly."""
 
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,7 +9,13 @@ import numpy as np
 from .data import digest, read_json, value_digest, write_json
 from .expressions import evaluate, inspect_equation
 from .fitting import fit_coefficients, fit_constraints
-from .parameters import free_parameter_bounds, free_parameter_names, with_parameters
+from .parameters import (
+    free_parameter_bounds,
+    free_parameter_names,
+    normalization_groups,
+    validate_coefficient_values,
+    with_parameters,
+)
 from .units import convert_width
 
 
@@ -17,7 +24,7 @@ def fit_binding(context):
     from .problem import problem_config, requirement_reference
 
     provenance = read_json(context["prepared"]["run"])
-    return {
+    binding = {
         "train_sha256": provenance["partition_hashes"]["train"],
         "variables": provenance["variables"],
         "target": provenance["target"],
@@ -26,6 +33,21 @@ def fit_binding(context):
         "requirements_ref": requirement_reference(provenance),
         "response_mode": problem_config(provenance)["search"].get("response_mode", "filter"),
     }
+    observation = context.get("observation_model") or provenance["config"].get("observation_model") or {}
+    if (observation.get("errors") or {}).get("kind") == "gaussian_eiv":
+        binding["observation_model"] = observation
+    return binding
+
+
+def _validate_fit_observations(item):
+    """Keep a named fit's frozen observation meaning independent of live paths."""
+    from .equation_evaluation.api import _validate_observation_context
+
+    saved = item.get("observation_context")
+    _validate_observation_context(saved)
+    if any(item.get(name) != saved[name] for name in ("data_sha256", "split_sha256", "prepared_sha256")):
+        raise ValueError("Derived fit observation context differs from its data/split/prepared identity")
+    return saved
 
 
 def read_fit(path, *, binding, data_sha256, split_sha256, sha256=None, parent=None, inference_validation=None):
@@ -46,12 +68,14 @@ def read_fit(path, *, binding, data_sha256, split_sha256, sha256=None, parent=No
         raise ValueError(
             "Derived fit must bind the same data/split; use a provenance-preserving bundle for a new problem"
         )
-    if item.get("fit_schema_version") != 1 or item.get("fit_role") != "train":
+    if item.get("fit_schema_version") != 2 or item.get("fit_role") != "train":
         raise ValueError(
             "Unsupported derived fit schema or missing frozen Train/coordinate evidence"
         )
+    _validate_fit_observations(item)
     if item.get("fit_binding") != binding:
         raise ValueError("Derived fit needs the same prepared Train, coordinates and requirements")
+    validate_coefficient_values(item["equation"])
     coordinate_keys = ("id", "column", "unit")
     actual_variables, expected_variables = item.get("variables", []), binding["variables"]
     if len(actual_variables) != len(expected_variables) or any(
@@ -88,11 +112,12 @@ def write_fit(path, record, context, equation, *, variant, metadata=None):
     schema = prediction_schema(record)
     variables, target = schema["variables"], schema["target"]
     inspect_equation(equation, variables)
+    coefficient_validation = validate_coefficient_values(equation)
     if digest(context["prepared"]["run"]) != context["prepared_sha256"]:
         raise ValueError("Prepared fitting context changed")
-    return write_json(path, {
+    item = {
         **(metadata or {}),
-        "kind": "derived_equation", "fit_schema_version": 1, "variant": variant,
+        "kind": "derived_equation", "fit_schema_version": 2, "variant": variant,
         "equation": equation, "variables": variables, "target": target,
         "input_geometry": schema.get("input_geometry"),
         "unit_coordinates": schema.get("unit_coordinates"),
@@ -102,12 +127,64 @@ def write_fit(path, record, context, equation, *, variant, metadata=None):
         },
         "data_sha256": context["data_sha256"], "split_sha256": context["split_sha256"],
         "prepared_sha256": context["prepared_sha256"], "fit_binding": fit_binding(context),
+        "observation_context": deepcopy(context["observation_context"]),
         "fit_role": "train",
+        **({"constraint_application": deepcopy(context["constraint_application"])} if "constraint_application" in context else {}),
+        "coefficient_validation": coefficient_validation,
         "fit_source_sha256": {
             name: digest(Path(__file__).with_name(name))
-            for name in ("estimation.py", "fitting.py", "parameters.py")
+            for name in ("estimation.py", "fitting.py", "parameters.py", "eiv.py")
         },
-    })
+    }
+    _validate_fit_observations(item)
+    return write_json(path, item)
+
+
+
+def fit_prediction_record(parent, path, *, artifact_reference=None):
+    """Freeze one named, verified Train fit as a separate executable subject."""
+    from .coordinates import prediction_schema
+    from .execution_views import bind_view, verify_subject
+    from .expression_graph import expanded_equation
+    from .formula import coefficient_condition_metadata
+
+    verify_subject(parent)
+    path = Path(path)
+    item, checksum = read_json(path), digest(path)
+    schema = prediction_schema(parent)
+    expected_parent = {"id": parent["id"], "equation_sha256": value_digest(parent["equation"]),
+                       "subject": parent.get("subject")}
+    validation = item.get("inference_validation", {})
+    if (item.get("kind") != "derived_equation" or item.get("fit_schema_version") != 2 or item.get("fit_role") != "train"
+            or any(item.get("parent", {}).get(key) != value for key, value in expected_parent.items())
+            or validation.get("status") != "verified" or validation.get("fit_feasible") is not True
+            or not validation.get("binding_sha256")):
+        raise ValueError("Named fitted subject lacks its verified Train fit and exact parent binding")
+    _validate_fit_observations(item)
+    if (item.get("variables") != schema["variables"] or item.get("target") != schema["target"]
+            or item.get("input_geometry") != schema.get("input_geometry")
+            or item.get("unit_coordinates") != schema.get("unit_coordinates")):
+        raise ValueError("Named fitted subject changed its parent's frozen coordinates")
+    equation = item["equation"]
+    validate_coefficient_values(equation)
+    matches = False
+    for original in (parent["equation"], expanded_equation(parent["equation"])):
+        names = free_parameter_names(original)
+        if all(name in equation["parameters"] for name in names):
+            expected = with_parameters(original, names, [equation["parameters"][name]["value"] for name in names])
+            matches |= expected == equation
+    if not matches:
+        raise ValueError("Named fitted subject changed its source structure, guards or coefficient feasible declarations")
+    record = {**deepcopy(parent), "id": parent["id"] + "/fit/" + checksum[:12],
+              "candidate_id": parent["id"], "variant": item["variant"], "equation": deepcopy(equation),
+              "native_check": {"passed": None, "kind": "named Train point fit; parent native parity does not apply"},
+              "origin": {"kind": "derived_fit", "parent": deepcopy(item["parent"]),
+                         "fit_artifact": str(path) if artifact_reference is None else artifact_reference,
+                         "fit_sha256": checksum, "fit_role": "train", "variant": item["variant"],
+                         "inference_validation": deepcopy(validation),
+                         "metadata": coefficient_condition_metadata(parent, {
+                             "constraint_application": deepcopy(item["constraint_application"])} if "constraint_application" in item else {})}}
+    return bind_view(record, parent.get("execution_view"))
 
 
 def _scaled_ratio(numerator, denominator, source_scale, target_scale):
@@ -246,9 +323,8 @@ def compile_fit_response(record, context, arrays, variables, target):
     if not requested:
         enforcement = "none"
     X, y = arrays["train_X"], arrays["train_y"]
-    weights = arrays["train_weights"]
-    if not len(weights) or weights[0] <= 0 or not np.all(weights == weights[0]):
-        raise ValueError("Response fitting requires uniform positive Train weights")
+    # Fit objectives give every Train row equal weight. Comparison-risk weights
+    # are not fit weights and do not enter response-constraint compilation.
     schema = prediction_schema(record)
     domain = schema.get("execution_domain")
     validate_input_domain(X, variables)
@@ -287,28 +363,47 @@ def _response_fit_evidence(equation, variables, compiled, enforcement):
 def fit_hypotheses(study_dir, *, run_dir, ids, estimator="least_squares", options=None):
     """Create named immutable fit variants, using Train only; never update native particles."""
     from .coordinates import prediction_schema
-    from .equation_evaluation.api import load_study, new_directory
+    from .equation_evaluation.api import _observation_context, load_study, new_directory
     from .units import unit_policy
 
     context, records, _, arrays = load_study(study_dir)
-    context = {**context, "study_sha256": digest(Path(study_dir) / "study.json")}
+    context = {**context, "study_sha256": digest(Path(study_dir) / "study.json"),
+               "observation_context": _observation_context(context, arrays)}
     known = {r["id"]: r for r in records}
     if not ids or len(set(ids)) != len(ids) or not set(ids) <= known.keys():
         raise ValueError("Fit requires explicit IDs from this immutable study")
-    if estimator not in {"least_squares", "linear_deming"}:
+    if estimator not in {"least_squares", "linear_deming", "eiv"}:
         raise ValueError("Unsupported estimator; no automatic fallback")
+    if estimator != "eiv" and not np.all(arrays.get("train_input_observation_valid", np.ones(len(arrays["train_y"]), bool))):
+        raise ValueError("Observed Train inputs leave the latent source domain/chart; use explicit EIV, never ordinary fitting on a projection")
     options = {} if options is None else options
     if not isinstance(options, dict):
         raise ValueError("Estimator options must be a mapping")
     if estimator == "least_squares" and options:
         raise ValueError("Least-squares fitting inherits the frozen Study conditions; it accepts no condition overrides")
+    if estimator == "linear_deming" and any(normalization_groups(known[name]["equation"], free_only=True) for name in ids
+                                             if known[name]["kind"] == "explicit"):
+        raise ValueError("Closed-form linear Deming does not support declared coefficient normalizations; no unconstrained substitute")
     with unit_policy(context):
         directory = new_directory(run_dir)
         artifacts = []
         for index, name in enumerate(ids):
             record = known[name]
-            if record["kind"] != "explicit" or not free_parameter_names(record["equation"], require_origin=True):
+            if record["kind"] != "explicit" or (estimator != "eiv" and not free_parameter_names(record["equation"], require_origin=True)):
                 raise ValueError("Point fitting requires an explicit equation with audited free parameters")
+            if estimator == "eiv":
+                from .eiv import saved_fit, solve_eiv
+
+                solution = solve_eiv(record, context, arrays, options=options)
+                path = write_fit(directory / f"fit_{index}.json", record, context, solution["equation"],
+                                 variant="train_eiv_fit", metadata={
+                                     "method": estimator, "observation_model": saved_fit(solution),
+                                     "prediction_record": solution["prediction_record"],
+                                     "solver": solution["solver"], "eiv": saved_fit(solution), "options": options,
+                                     "meaning": solution["meaning"],
+                                 })
+                artifacts.append(str(path))
+                continue
             schema = prediction_schema(record)
             variables, target = schema["variables"], schema["target"]
             compiled, enforcement = compile_fit_response(record, context, arrays, variables, target)

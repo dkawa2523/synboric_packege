@@ -1,6 +1,4 @@
 """Real native checkpoints and injected process interruption, no fabricated hypotheses."""
-from problem_fixtures import public_study_input
-
 import subprocess
 import time
 from pathlib import Path
@@ -8,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-from ml_platform_symbolic.config import _resolve_config as resolve_config
+from ml_platform_symbolic.config import resolve_config as resolve_public_config
 from ml_platform_symbolic.data import prepare, read_json, write_json
 from ml_platform_symbolic.engines import runner
 from ml_platform_symbolic.equation_evaluation import create_study, load_study
@@ -34,30 +32,10 @@ def test_real_completed_native_work_survives_process_interruption(tmp_path, monk
         "parfam": {"family": "polynomial", "degree": 1, "maxiter": 12, "repetitions": 30},
         "e2e": {"beam_size": 16, "n_trees_to_refine": 12, "refinement_seconds": 2},
     }
-    cfg = resolve_config(
-        {
-            "data": {
-                "local_path": str(tmp_path / "table.csv"),
-                "target_column": "y",
-                "feature_columns": ["x"],
-                "units": {"x": "1", "y": "1"},
-                "domain": {"x": [0.2, 2.0]},
-            },
-            "split": {"file": str(tmp_path / "split.csv")},
-            "search": {
-                "engines": [engine],
-                "seeds": [0],
-                "max_wall_seconds": 60,
-                "allow_partial_engines": True,
-                "operators": ["add", "sub", "mul", "div", "exp", "sin", "pow_int"],
-                "engine_options": {engine: engine_options[engine]},
-            },
-            "constraints": {"max_nodes": 100 if engine == "e2e" else 16},
-            **({"model_assets": {"e2e": {"manifest_file": str(assets)}}} if engine == "e2e" else {}),
-        }
+    cfg = resolve_public_config(
+        {'data': {'local_path': str(tmp_path / 'table.csv'), 'target_column': 'y', 'feature_columns': ['x'], 'units': {'x': '1', 'y': '1'}, 'domain': {'x': [0.2, 2.0]}}, 'split': {'file': str(tmp_path / 'split.csv')}, 'search': {'engines': [engine], 'seeds': [0], 'max_wall_seconds': 60, 'allow_partial_engines': True, 'engine_options': {engine: engine_options[engine]}}, 'requirements': {'max_nodes': 100 if engine == 'e2e' else 16, 'allowed_operators': ['add', 'sub', 'mul', 'div', 'exp', 'sin', 'pow_int']}}
     )
     refs = prepare(cfg, tmp_path / "prepared")
-    provenance = read_json(refs["run"])
     directory = tmp_path / "native"
     real_popen = runner.subprocess.Popen
 
@@ -110,7 +88,7 @@ def test_real_completed_native_work_survives_process_interruption(tmp_path, monk
         assert summary["native_refinement_counts"]["NoRef"] >= 1
     assert summary["exported_candidates"] > 0
     sources = [{"discovery": artifacts["summary"], "prepared_run": refs["run"]}]
-    study = create_study(public_study_input({"prepared_run": refs["run"], "sources": sources}), run_dir=tmp_path / "study")
+    study = create_study({"prepared_run": refs["run"], "sources": sources}, run_dir=tmp_path / "study")
     _, records, rows, _ = load_study(study)
     assert any(v["kind"] == "explicit" for v in records)
     assert all(v["origin"]["summary"]["status"] == "partial" for v in records)

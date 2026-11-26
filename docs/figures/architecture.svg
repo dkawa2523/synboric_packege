@@ -1,33 +1,54 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="420" viewBox="0 0 1120 420" role="img" aria-labelledby="title desc">
-<title id="title">入力から表示までの責務</title><desc id="desc">共通化するのは問題と証拠の意味。探索アルゴリズムは各手法のままです。</desc>
-<defs><marker id="arrow" markerWidth="9" markerHeight="9" refX="8" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8" fill="none" stroke="#64748b" stroke-width="1.5"/></marker></defs>
-<rect width="1120" height="420" fill="#ffffff"/>
-<g font-family="Noto Sans CJK JP, sans-serif" fill="#172a3a">
-<text x="40" y="52" font-size="27" font-weight="700">入力から表示までの責務</text>
-<text x="40" y="88" font-size="16" fill="#526471">共通化するのは問題と証拠の意味。探索アルゴリズムは各手法のままです。</text>
-<rect x="40.0" y="132" width="240.5" height="164" rx="9" fill="#f3f7fa" stroke="#a6bac9"/>
-<text x="57.0" y="167" font-size="20" font-weight="700">共通準備</text>
-<text x="57.0" y="204" font-size="16">config / problem</text>
-<text x="57.0" y="233" font-size="16">data / coordinates</text>
-<text x="57.0" y="262" font-size="16">単位・splitを凍結</text>
-<path d="M283.5,214 H302.5" stroke="#64748b" fill="none" stroke-width="1.8" marker-end="url(#arrow)"/>
-<rect x="306.5" y="132" width="240.5" height="164" rx="9" fill="#f3f7fa" stroke="#a6bac9"/>
-<text x="323.5" y="167" font-size="20" font-weight="700">手法別worker</text>
-<text x="323.5" y="204" font-size="16">PySR / ParFam</text>
-<text x="323.5" y="233" font-size="16">TorchSISSO / E2E</text>
-<text x="323.5" y="262" font-size="16">PhySO</text>
-<path d="M550.0,214 H569.0" stroke="#64748b" fill="none" stroke-width="1.8" marker-end="url(#arrow)"/>
-<rect x="573.0" y="132" width="240.5" height="164" rx="9" fill="#f3f7fa" stroke="#a6bac9"/>
-<text x="590.0" y="167" font-size="20" font-weight="700">共通評価・保存</text>
-<text x="590.0" y="204" font-size="16">portable AST</text>
-<text x="590.0" y="233" font-size="16">native予測と照合</text>
-<text x="590.0" y="262" font-size="16">study / comparison</text>
-<path d="M816.5,214 H835.5" stroke="#64748b" fill="none" stroke-width="1.8" marker-end="url(#arrow)"/>
-<rect x="839.5" y="132" width="240.5" height="164" rx="9" fill="#f3f7fa" stroke="#a6bac9"/>
-<text x="856.5" y="167" font-size="20" font-weight="700">表示・持出し</text>
-<text x="856.5" y="204" font-size="16">保存値だけを描画</text>
-<text x="856.5" y="233" font-size="16">式 / PNG / CSV</text>
-<text x="856.5" y="262" font-size="16">hash付き結果</text>
-<rect x="40" y="329" width="1040" height="54" rx="6" fill="#eef5f3"/>
-<text x="58" y="363" font-size="17">Selection / Final や表示結果をnative探索へ戻さない。表示からfit・採点を逆呼出ししない。</text>
-</g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="462" viewBox="0 0 1120 462" role="img" aria-labelledby="title desc">
+  <title id="title">探索式と持込み式を評価・保存する流れ</title>
+  <desc id="desc">公開入力を凍結し、Trainから探索した候補と持込み式をStudyで比較する。固定式の監査と観測のない数学解析の結果も、それぞれ保存後に読解・再利用する。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0 L7 4 L0 8" fill="none" stroke="#607485" stroke-width="1.4"/>
+    </marker>
+  </defs>
+  <rect width="1120" height="462" fill="#fff"/>
+  <g font-family="Noto Sans CJK JP, Yu Gothic, sans-serif" fill="#172a3a">
+    <text x="40" y="50" font-size="27" font-weight="700">探索式と持込み式を評価・保存する流れ</text>
+    <g fill="#f3f7fa" stroke="#a6bac9">
+      <rect x="40" y="106" width="230" height="124" rx="9"/>
+      <rect x="305" y="106" width="230" height="124" rx="9"/>
+      <rect x="570" y="106" width="235" height="124" rx="9"/>
+      <rect x="840" y="106" width="240" height="124" rx="9"/>
+      <rect x="40" y="302" width="230" height="105" rx="9"/>
+      <rect x="305" y="302" width="230" height="105" rx="9"/>
+      <rect x="570" y="302" width="235" height="105" rx="9"/>
+    </g>
+    <g font-size="19" font-weight="700">
+      <text x="56" y="141">公開入力を凍結</text>
+      <text x="321" y="141">Trainで探索</text>
+      <text x="586" y="141">共通評価と比較</text>
+      <text x="856" y="141">読解・持出し</text>
+      <text x="56" y="337">持込み式</text>
+      <text x="321" y="337">観測なしの解析</text>
+      <text x="586" y="337">固定式の監査</text>
+    </g>
+    <g font-size="16">
+      <text x="56" y="176">観測・単位・固定分割</text>
+      <text x="56" y="203">既知式・条件・予算</text>
+      <text x="321" y="176">native返却の原記録</text>
+      <text x="321" y="203">可搬式の数値照合</text>
+      <text x="586" y="176">凍結した式・評価条件</text>
+      <text x="586" y="203">Selectionで代表を固定</text>
+      <text x="856" y="176">保存回答・式・図表</text>
+      <text x="856" y="203">凍結予測器と入力仕様</text>
+      <text x="56" y="373">元の式・係数・guard</text>
+      <text x="321" y="373">数学的な性質・数量</text>
+      <text x="586" y="373">Final・外部観測</text>
+    </g>
+    <g fill="none" stroke="#607485" stroke-width="1.7" marker-end="url(#arrow)">
+      <path d="M272 168 H300"/>
+      <path d="M537 168 H565"/>
+      <path d="M807 168 H835"/>
+      <path d="M155 300 V260 H620 V235"/>
+      <path d="M272 354 H300"/>
+      <path d="M717 232 V297"/>
+      <path d="M807 354 H949 V235"/>
+      <path d="M420 409 V432 H1034 V235"/>
+    </g>
+  </g>
+</svg>

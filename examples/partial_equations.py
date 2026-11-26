@@ -12,9 +12,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from ml_platform_symbolic import (
-    compare_equations,
-    create_study,
-    export_outputs,
+    compare_discoveries,
     prepare_problem,
     run_discovery,
 )
@@ -138,21 +136,15 @@ def main():
         },
     }
     (root / "problem.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-    refs = prepare_problem(cfg, run_dir=root / "prepare")
-    discovery = run_discovery(refs, engine, 7, root / "discovery")
-    study = create_study(
-        {
-            "prepared_run": refs["run"],
-            "sources": [{"discovery": discovery["summary"]}],
-            "purpose": "local_prediction",
-            "engineering_tolerance": {"value": 0.1, "unit": "1"},
-            "question": "Does this declared family predict the frozen Selection observations?",
-            "final_history": "known_exposed",
-        },
-        run_dir=root / "study",
-    )
-    comparison = compare_equations(study, run_dir=root / "comparison")
-    report = export_outputs(comparison, output_dir=output)
+    plan = {
+        "purpose": "local_prediction",
+        "engineering_tolerance": {"value": 0.1, "unit": "1"},
+        "question": "Does this declared family predict the frozen Selection observations?",
+        "final_history": "known_exposed",
+    }
+    refs = prepare_problem(cfg, run_dir=root / "prepare", study_plan=plan)
+    run_discovery(refs, engine, 7, root / "discover" / engine / "7")
+    report = compare_discoveries(refs, root, output_dir=output)
     print(
         json.dumps(
             {

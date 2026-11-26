@@ -12,7 +12,37 @@ from ml_platform_symbolic._version import runtime_identity
 from scripts import run_linux
 
 
-@pytest.mark.parametrize("change", ["python", "julia", "html", "rename", "version"])
+def test_output_byte_observation_counts_owned_files_without_following_native_or_lx_links(tmp_path, monkeypatch):
+    import stat
+    from types import SimpleNamespace
+
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "owned.bin").write_bytes(b"12345")
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"external target" * 100)
+    (output / "native-link").symlink_to(outside)
+    (output / "dangling-link").symlink_to(tmp_path / "missing")
+    lx_link = output / "linux-created-current"
+    lx_link.write_bytes(b"unreadable target must not be inspected")
+    ordinary_lstat = Path.lstat
+
+    def lstat(path):
+        info = ordinary_lstat(path)
+        if path == lx_link:
+            # Windows reports Docker-created LX links as regular-file reparse
+            # points; is_symlink() is false but following their target fails.
+            return SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size,
+                                   st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    assert run_linux.tree_bytes(output) == 5
+    assert outside.read_bytes() == b"external target" * 100
+
+
+@pytest.mark.parametrize("change", ["python", "julia", "html", "rename", "version",
+                                  "renderer_entry", "renderer_vendor", "renderer_manifest", "renderer_missing"])
 def test_runtime_identity_detects_semantic_payload_drift_at_any_install_location(tmp_path, change):
     source = tmp_path / "source"
     package = source / "src/ml_platform_symbolic"
@@ -20,6 +50,12 @@ def test_runtime_identity_detects_semantic_payload_drift_at_any_install_location
     (source / "pyproject.toml").write_text('[project]\nname="ml-platform-symbolic"\nversion="1.0"\n')
     for name, text in {"__init__.py": "", "model.py": "VALUE=1\n", "worker.jl": "value=1\n", "report.html": "one"}.items():
         (package / name).write_text(text)
+    renderer = package / "math_render"
+    (renderer / "vendor").mkdir(parents=True)
+    for name, text in {"renderer.mjs": "export const renderer='current';\n",
+                       "vendor/mathjax.mjs": "export const mathjax='pinned';\n",
+                       "vendor/manifest.json": '{"version":"pinned"}\n'}.items():
+        (renderer / name).write_text(text)
     installed = tmp_path / "installed"
     shutil.copytree(source, installed)
     actual = installed / "src/ml_platform_symbolic"
@@ -28,8 +64,12 @@ def test_runtime_identity_detects_semantic_payload_drift_at_any_install_location
         (actual / "model.py").rename(actual / "renamed.py")
     elif change == "version":
         (installed / "pyproject.toml").write_text('[project]\nname="ml-platform-symbolic"\nversion="1.1"\n')
+    elif change == "renderer_missing":
+        (actual / "math_render/vendor/mathjax.mjs").unlink()
     else:
-        name = {"python": "model.py", "julia": "worker.jl", "html": "report.html"}[change]
+        name = {"python": "model.py", "julia": "worker.jl", "html": "report.html",
+                "renderer_entry": "math_render/renderer.mjs", "renderer_vendor": "math_render/vendor/mathjax.mjs",
+                "renderer_manifest": "math_render/vendor/manifest.json"}[change]
         (actual / name).write_text("changed")
     assert runtime_identity(package) != runtime_identity(actual)
 

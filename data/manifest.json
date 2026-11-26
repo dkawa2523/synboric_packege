@@ -3,8 +3,8 @@
   "files": [
     {
       "path": "data/yacht/metadata.json",
-      "bytes": 1793,
-      "sha256": "3093ea2c9c851b9e8f156fa15bd3b893703385ea87b42821c9a4fab59dca2f35",
+      "bytes": 1636,
+      "sha256": "b398f890cbd072423ce39efd4f236c2fbb52df5dd9a14ca986407242eae8a7ed",
       "copied_source_sha256": "5ef17545eaa46ed1ded0d550dea4a02284a00895d4a184a8fb049a1978e0ddad"
     },
     {
