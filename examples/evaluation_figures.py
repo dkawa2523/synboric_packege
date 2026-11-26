@@ -1,4 +1,4 @@
-"""Reproduce conditional, structural and distance figures on constructed observations."""
+"""Compare observed fits and declared response, sensitivity and disagreement on one Study."""
 
 import argparse
 from pathlib import Path
@@ -55,11 +55,29 @@ def observed_figures(root):
         {"id": "offset", "label": "Additive offset", "where": "root", "pattern": {
             "op": "add", "args": [{"wildcard": "response"}, {"coefficient": "offset"}]}},
     ]
-    evaluation = evaluate_equations(study, {
+    def path(name, start, stop):
+        return {"id": name, "at": {"P": 0, "T": 1}, "direction": {"P": 1, "T": 0},
+                "steps": np.linspace(start, stop, 41).tolist(), "path_unit": "1", "analytic_orders": [1, 2]}
+
+    unit_scale = {"value": 1, "unit": "1"}
+    score_domains = [{"kind": "path", "id": name, "derivatives": [["P"], ["P", "P"]]}
+                     for name in ("reference_pressure", "extrapolation_pressure")]
+    grid = "pressure_temperature"
+    request = {
         "kind": "interpretation", "ids": ids, "candidate_band": True, "structure_patterns": patterns,
-        "paths": [{"id": "pressure_at_T_1", "at": {"P": 0, "T": 1}, "direction": {"P": 1, "T": 0},
-                   "steps": np.linspace(.05, 4, 81).tolist(), "path_unit": "1", "analytic_orders": [1]}],
-    }, run_dir=root / "evaluation")
+        "paths": [path("full_pressure_sweep", .05, 4), path("reference_pressure", 1, 2), path("extrapolation_pressure", 2.1, 4)],
+        "surfaces": [{"id": grid, "at": {"P": 0, "T": 1}, "axes": [
+            {"column": "P", "values": np.linspace(.2, 4, 11).tolist(), "unit": "1"},
+            {"column": "T", "values": np.linspace(.7, 1.3, 9).tolist(), "unit": "1"}],
+            "derivatives": [["P"], ["T"], ["P", "T"]]}],
+        "distance": {"structure": True, "domains": score_domains, "output_scale": unit_scale, "input_scales": {"P": unit_scale}},
+        "sensitivity_fingerprint": {"domains": [{"kind": "surface", "id": grid, "derivatives": [["P"], ["T"], ["P", "T"]]}],
+                                    "output_scale": unit_scale, "input_scales": {"P": unit_scale, "T": unit_scale}},
+        "disagreement": {"surfaces": [grid]},
+        "sobol": {"independent_uniform": {"P": {"bounds": [1, 2], "unit": "1"}, "T": {"bounds": [.8, 1.2], "unit": "1"}},
+                  "base_size": 512, "seed": 19},
+    }
+    evaluation = evaluate_equations(study, request, run_dir=root / "evaluation")
     comparison = compare_equations(study, pair_ids=ids, evaluations=[evaluation], run_dir=root / "comparison")
     return export_outputs(comparison, output_dir=root / "output") / "report.html"
 

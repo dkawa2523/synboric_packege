@@ -75,7 +75,8 @@ METHODS["quantities"] = "ml_platform_symbolic.question_results"
 METHODS["replicate_uncertainty"] = f"{__package__}.backends.replicate_uncertainty"
 OPTIONS = {
     "interpretation": {"ids", "max_wall_seconds", "paths", "reference", "rational_interval", "math",
-                       "structure_patterns", "candidate_band", "surfaces"},
+                       "structure_patterns", "candidate_band", "surfaces", "distance", "sensitivity_fingerprint",
+                       "disagreement", "sobol"},
     "reggression": {"ids", "max_wall_seconds", "patterns"},
     "effector": {"ids", "max_wall_seconds", "kind", "features", "bins", "centering", "grid_points"},
     "likelihood_profiler": {
@@ -1178,12 +1179,23 @@ def _resolve_evaluation_request(context, records, request):
                 or len(set(ids)) != len(ids) or not set(ids) <= {r["id"] for r in records}):
             raise ValueError("Request IDs must be unique nonempty IDs from the frozen hypothesis pool")
     if kind == "interpretation":
+        schema = {key: context[key] for key in ("variables", "target", "unit_coordinates", "input_geometry", "public_units")
+                  if key in context}
         if "surfaces" in options:
             from ..formula import _surface_inputs
 
-            schema = {key: context[key] for key in ("variables", "target", "unit_coordinates", "input_geometry", "public_units")
-                      if key in context}
             _surface_inputs(schema, options["surfaces"])
+        if {"distance", "sensitivity_fingerprint", "disagreement"} & options.keys():
+            from .backends.interpretation import _paths
+            from .comparative import validate_comparative_options
+
+            validate_comparative_options(options, schema, _paths(context, options, schema), options.get("surfaces", []))
+        if "sobol" in options:
+            from .sensitivity import validate_sobol_request
+
+            if not options.get("ids"):
+                raise ValueError("Study Sobol requires explicit frozen subject IDs")
+            validate_sobol_request(options["sobol"], schema)
         if "structure_patterns" in options:
             validate_structure_patterns(options["structure_patterns"], {v["column"] for v in input_variables(context)})
         if "candidate_band" in options and (
@@ -1690,9 +1702,11 @@ def read_evaluation_result(path):
         _validate_replicate_result(result)
     elif kind == "interpretation.readout/v3":
         from ..expression_graph import validate_structure_pattern_evidence
+        from .comparative import validate_comparative_evidence
         from .numerical import validate_analytic_samples
 
         validate_structure_pattern_evidence(result, job["request"].get("structure_patterns", []))
+        validate_comparative_evidence(result, request)
         for subject in result["results"]:
             validate_analytic_samples(subject, request)
     return result

@@ -7,6 +7,8 @@ import io
 import json
 import os
 import re
+import xml.etree.ElementTree as ET
+from collections import defaultdict
 from pathlib import Path
 
 
@@ -44,6 +46,8 @@ def _csv_bytes(rows):
 
 def _figure_text(figure, csv_file, method_conditions, subjects):
     """Keep figure-specific conditions and refer to the single exact row table."""
+    from .figure_equations import equation_references
+
     metadata = {key: value for key, value in figure.items() if key not in {"rows", "models"}}
     if method_conditions is not None:
         metadata["method_conditions"] = method_conditions
@@ -51,9 +55,10 @@ def _figure_text(figure, csv_file, method_conditions, subjects):
         labels = figure.get("series_labels", {})
         metadata["equation_references"] = [
             {"id": identifier, "label": labels.get(identifier, subjects[identifier].get("label")),
+             "figure_symbol": f"f{index}", "method": subjects[identifier].get("method"),
              "state_role": subjects[identifier].get("state_role"),
              "equations_table": "tables/equations.csv"}
-            for identifier in figure.get("subject_ids", []) if identifier in subjects
+            for identifier, index in equation_references(figure) if identifier in subjects
         ]
     return "\n".join([
         figure["title"], "", f"All saved rows are in {csv_file}.",
@@ -77,10 +82,57 @@ def _figure_directory(figure):
     if collection == "individual":
         return Path("figures", "equations")
     if collection == "comparison":
-        return Path("figures", "comparison")
+        directory = Path("figures", "comparison")
+        return directory / "candidates" if figure.get("candidate_scope") == "cross_method" else directory
     if collection == "request":
         return Path("figures", "requests")
     raise ValueError(f"Unknown saved figure collection: {collection}")
+
+
+def _write_panels(groups, directory, axes, keys, inventory):
+    from resvg_py import svg_to_bytes
+
+    from .figure_equations import attach_equation_key
+    from .figure_render import render_figure
+
+    svg_ns = "{http://www.w3.org/2000/svg}"
+    for group, panels in groups.items():
+        if len(panels) < 2:
+            continue
+        first = panels[0]
+        across = first.get("panel_layout") == "horizontal"
+        columns = 2 if across else 1
+        width = 580 if across else 940
+        x = y = row_height = 0
+        entry = _figure_directory(first)
+        combined = ET.Element(svg_ns + "svg", {"width": str(width * columns), "role": "img", "data-figure-id": group})
+        ET.SubElement(combined, svg_ns + "title").text = " · ".join(figure["title"] for figure in panels)
+        ET.SubElement(combined, svg_ns + "rect", {"width": "100%", "height": "100%", "fill": "white"})
+        for index, figure in enumerate(panels):
+            selected = keys.get(figure["id"], [])
+            files = inventory[figure["id"]]
+            csv_path = Path(os.path.relpath(files["files"]["csv"], entry)).as_posix()
+            shown = {**figure, "hide_color_key": len(panels) == 2 and first.get("share_color_key") and index == 0,
+                     "panel_heading_lines": 2 if across else 1}
+            svg = render_figure(shown, csv_path, files["csv_sha256"], width=width, axes=axes.get(figure["id"]),
+                                equation_ids=[row[0] for row in selected])
+            node = ET.fromstring(svg)
+            node.attrib.update(x=str(x), y=str(y))
+            combined.append(node)
+            x += width
+            row_height = max(row_height, int(float(node.get("height"))))
+            if x == width * columns or index == len(panels) - 1:
+                y += row_height
+                x = row_height = 0
+        combined.attrib.update(height=str(y), viewBox=f"0 0 {width * columns} {y}")
+        svg = attach_equation_key(ET.tostring(combined, encoding="unicode"), keys.get(first["id"], []))
+        svg_path = entry / (_file_id(group) + "_panels.svg")
+        png_path = svg_path.with_suffix(".png")
+        (directory / svg_path).parent.mkdir(parents=True, exist_ok=True)
+        (directory / svg_path).write_text(svg, encoding="utf-8")
+        (directory / png_path).write_bytes(svg_to_bytes(svg_string=svg, zoom=1.5, font_family="DejaVu Sans"))
+        for figure in panels:
+            inventory[figure["id"]]["files"].update(panel_svg=svg_path.as_posix(), panel_png=png_path.as_posix())
 
 
 def write_figures(plot_data, directory, *, table_rows, display_ids, images, axes=None, subjects=None):
@@ -99,7 +151,7 @@ def write_figures(plot_data, directory, *, table_rows, display_ids, images, axes
     group_conditions = {group["id"]: {key: group[key] for key in ("method", "seed", "condition_sha256",
                                                                     "evaluation", "conditions")}
                         for group in plot_data.get("method_groups", [])}
-    inventory = {}
+    inventory, panel_groups = {}, defaultdict(list)
     for figure in plot_data["figures"]:
         identifier = _file_id(figure["id"])
         if identifier in inventory:
@@ -134,24 +186,32 @@ def write_figures(plot_data, directory, *, table_rows, display_ids, images, axes
         if image_requested and image_available:
             from resvg_py import svg_to_bytes
 
-            from .figure_equations import attach_equation_key
+            from .figure_equations import attach_equation_key, comparison_header_height, comparison_width
             from .figure_render import render_figure
 
             csv_link = Path(os.path.relpath(csv_file, image_dir)).as_posix()
             key = equation_keys.get(identifier, [])
-            svg = render_figure(figure, csv_link, sha, axes=(axes or {}).get(identifier),
-                                equation_ids=[entry[0] for entry in key])
-            svg = attach_equation_key(svg, key)
+            comparison = collection == "comparison"
+            width = comparison_width(key) if comparison else 1000
+            diagnostics = kind in {"observed_prediction", "residual", "selection_pair_difference"}
+            header = comparison_header_height(key, width) if comparison and diagnostics else 0
+            svg = render_figure(figure, csv_link, sha, width=width, axes=(axes or {}).get(identifier),
+                                equation_ids=[entry[0] for entry in key], equation_header=header)
+            svg = attach_equation_key(svg, key, comparison=comparison)
             (directory / image_dir).mkdir(parents=True, exist_ok=True)
             svg_path = image_dir / (identifier + ".svg")
             png_path = image_dir / (identifier + ".png")
             (directory / svg_path).write_text(svg, encoding="utf-8")
             (directory / png_path).write_bytes(svg_to_bytes(svg_string=svg, zoom=1.5, font_family="DejaVu Sans"))
             files.update(png=png_path.as_posix(), svg=svg_path.as_posix())
+        if image_requested and figure.get("panel_group"):
+            panel_groups[figure["panel_group"]].append(figure)
         inventory[identifier] = {
             "kind": kind, "title": figure["title"], "collection": collection, "partition": figure.get("partition"),
             "method_group_id": figure.get("method_group_id"), "subject_ids": subject_ids, "csv_sha256": sha,
             "row_count": len(rows), "plotted_count": plotted_count,
             "files": files,
         }
+    if panel_groups:
+        _write_panels(panel_groups, directory, axes or {}, equation_keys, inventory)
     return inventory

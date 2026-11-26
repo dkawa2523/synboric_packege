@@ -19,7 +19,8 @@
   }
 
   function labels(f) {
-    return [f.value_label, '×', 'No value', ...tickMap(f, 'x').map(entry => entry.label), ...tickMap(f, 'y').map(entry => entry.label)];
+    return [f.value_label, '×', 'No value', ...tickMap(f, 'x').map(entry => entry.label), ...tickMap(f, 'y').map(entry => entry.label),
+      ...(f.rows||[]).map(row=>row.cell_label), ...(f.color_categories||[]).map(category=>category.label)];
   }
 
   function cellBounds(indexed, key) {
@@ -54,14 +55,32 @@
 
   function drawable(row, key) { return row.plotted && row.supported !== false && finite(row[key]); }
 
+  function shade(palette, fraction) {
+    const at = Math.max(0, Math.min(1, fraction)) * (palette.length - 1);
+    const lo = Math.floor(at), hi = Math.ceil(at);
+    const rgb = [1,3,5].map(start => {
+      const first = parseInt(palette[lo].slice(start,start+2),16), last = parseInt(palette[hi].slice(start,start+2),16);
+      return Math.round(first + (last-first)*(at-lo));
+    });
+    const light = rgb.map(value => value <= 10 ? value/3294.6 : ((value/255+0.055)/1.055)**2.4);
+    return {color:`rgb(${rgb.join(',')})`, lightText:0.2126*light[0]+0.7152*light[1]+0.0722*light[2]<0.19};
+  }
+
   function colorScale(f, indexed) {
     const values = indexed.filter(([, row]) => drawable(row, 'z')).map(([, row]) => row.z);
-    if (!values.length) return null;
+    const range = f.color_range;
+    if (!values.length && !range) return null;
+    if (f.color_categories?.length) {
+      const categories = f.color_categories;
+      return {palette:categories.map(category=>category.color), fraction:value=>(value+0.5)/categories.length,
+        categories, center:null, constant:false};
+    }
     if (f.binary_cells)
       return {palette:['#e6edf2','#00558a'], fraction:value=>value, valueAt:value=>value, constant:false, center:null, binary:true};
     const center = finite(f.color_center) ? f.color_center : null;
     let lo = Infinity, hi = -Infinity;
     for (const value of values) { lo = Math.min(lo, value); hi = Math.max(hi, value); }
+    if (range) [lo, hi] = range;
     const scale = Math.max(1, Math.abs(lo), Math.abs(hi), Math.abs(center || 0));
     let lower = lo / scale, upper = hi / scale;
     if (center !== null) {
@@ -78,6 +97,8 @@
 
   function colorKey(f, indexed, T, tick) {
     const scale = colorScale(f, indexed);
+    if (scale?.categories)
+      return {scale, levels:[], margin:Math.ceil(36+Math.max(...scale.categories.map(category=>T.measure(category.label,11))))};
     const levels = scale ? (scale.binary ? [0, 1] : scale.constant ? [0.5] : [0, 0.5, 1]).map(level => ({level,
       label:tick(level === 0.5 && scale.center !== null ? scale.center : scale.valueAt(level))})) : [];
     const widest = Math.max(0, ...levels.map(({label}) => T.measure(label, 11)));
@@ -112,7 +133,7 @@
   }
 
   function grid(f, indexed, layout) {
-    const {px, py, attrs, path, T, tick, right, top, bottom, colorKey} = layout;
+    const {px, py, attrs, path, T, tick, right, top, bottom, colorKey, colorMath, placeMath, prefix} = layout;
     const xs = cellBounds(indexed, 'x'), ys = cellBounds(indexed, 'y');
     const {scale, levels, titleOffset} = colorKey, missing = '#e3e8ec', dark = '#152532';
     let body = '<g data-grid="true">';
@@ -125,40 +146,54 @@
       const valid = drawable(row, 'z');
       if (!valid) hasMissing = true;
       const role = valid ? Math.max(0, Math.min(scale.palette.length - 1, Math.floor(scale.fraction(row.z) * scale.palette.length))) : null;
+      const paint = !valid ? {color:missing} : scale.categories || scale.binary ?
+        {color:scale.palette[role],lightText:scale.categories?.[role].light_text ?? (role===1)} : shade(scale.palette,scale.fraction(row.z));
       const cell = row.x + '|' + row.y;
       if (occupied.has(cell)) throw Error('A saved grid must have one value per cell');
       occupied.add(cell);
       const data = {'data-row':index, 'data-x':row.x, 'data-y':row.y, 'data-z':valid?row.z:undefined,
         'data-grid-valid':String(Boolean(valid))};
-      body += `<g${attrs(data)}><rect${attrs({x,y,width,height,fill:valid?scale.palette[role]:missing,stroke:'white','stroke-width':1})}/>`;
+      body += `<g${attrs(data)}><rect${attrs({x,y,width,height,fill:paint.color,stroke:'white','stroke-width':1})}/>`;
       if (!valid && width >= 12 && height >= 12) {
         body += T.text(x + width / 2, y + height / 2 + 4, '×', 13, {'text-anchor':'middle',fill:'#596c78'});
       } else if (valid && f.label_cells) {
-        const label = tick(row.z);
-        const lightText = scale.binary ? role === 1
-          : scale.center === null ? role >= scale.palette.length - 2 : role < 2 || role === scale.palette.length - 1;
-        const foreground = lightText ? 'white' : dark;
+        const label = row.cell_label ?? tick(row.z);
+        const foreground = paint.lightText ? 'white' : dark;
         if (T.measure(label,12) + 5 <= width && height >= 14)
           body += T.text(x + width / 2,y + height / 2 + 4,label,12,{'text-anchor':'middle',fill:foreground});
       }
       body += '</g>';
     }
     if (f.zero_guide) body += zeroGuide(indexed,[...xs.keys()],[...ys.keys()],px,py,path);
-    if (scale) {
+    if (scale?.categories) {
+      scale.categories.forEach((category,i)=>{
+        const x=right+13,y=top+12+i*23;
+        body+=`<rect${attrs({x,y,width:12,height:12,fill:category.color})}/>`;
+        body+=T.text(x+17,y+10,category.label,11,{fill:dark});
+      });
+    } else if (scale && !f.hide_color_key) {
       const {palette, constant} = scale, x = right + 13, barWidth = 12, barHeight = (bottom-top)*0.78;
       const y = top + (bottom-top-barHeight)/2;
-      const colors = constant ? [palette[Math.floor(palette.length/2)]] : palette;
+      const colors = constant ? [shade(palette,.5).color] : scale.binary ? palette :
+        Array.from({length:48},(_,i)=>shade(palette,i/47).color);
       colors.forEach((fill,i)=>{body+=`<rect${attrs({x,y:y+barHeight-(i+1)*barHeight/colors.length,width:barWidth,height:barHeight/colors.length,fill})}/>`;});
       for (const {level, label} of levels) {
         body += T.text(x+barWidth+4, y+barHeight*(1-level)+4,label,11,{fill:dark,'data-colorbar-tick':level});
       }
       const middle = (top + bottom) / 2;
-      const lines = T.wrap(f.value_label || '', 13, bottom - top - 16);
-      lines.slice(0, 2).forEach((label, i) => {
-        const offset = right + titleOffset + 13 * i;
-        body += T.text(offset, middle, label, 13, {'text-anchor':'middle',fill:dark,
-          transform:`rotate(-90 ${offset} ${middle})`,'data-colorbar-label':'true'});
-      });
+      if(colorMath){
+        const offset=right+titleOffset;
+        body+=`<g transform="rotate(-90 ${offset} ${middle})">`+
+          placeMath(colorMath,offset-colorMath.width/2,middle-colorMath.height/2,prefix+'color',
+            {'data-colorbar-label':'true','data-math-axis':'color','aria-label':f.value_label})+'</g>';
+      }else{
+        const lines = T.wrap(f.value_label || '', 13, bottom - top - 16);
+        lines.slice(0, 2).forEach((label, i) => {
+          const offset = right + titleOffset + 13 * i;
+          body += T.text(offset, middle, label, 13, {'text-anchor':'middle',fill:dark,
+            transform:`rotate(-90 ${offset} ${middle})`,'data-colorbar-label':'true'});
+        });
+      }
     }
     if (hasMissing) {
       const x = right + 13, y = bottom - 13;

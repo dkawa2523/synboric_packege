@@ -71,6 +71,25 @@ test('method Pareto joins saved eligible points and preserves an independent fro
   const [x,y,w,h]=legendBounds(svg);
   assert(x>=left&&x+w<=right&&y>=top&&y+h<=bottom);
 });
+test('cross-method Pareto uses method colors and separates its legend from all saved points',()=>{
+  const f=figure({kind:'selection_tradeoff',collection:'comparison',candidate_scope:'cross_method',reference:null,
+    title:'Cross-method candidate Pareto front',x_label:'Expression size [AST nodes]',y_label:'Selection RMSE [m]',
+    formula_subject_ids:[],series_order:['pysr','parfam'],series_colors:{pysr:'#005a9c',parfam:'#b84a00'},y_scale:'log',rows:[
+      {x:2,y:.8,series:'pysr',method:'pysr',plotted:true,eligible:true,pareto:true},
+      {x:3,y:.4,series:'parfam',method:'parfam',plotted:true,eligible:true,pareto:true,representative:true},
+      {x:4,y:.6,series:'parfam',method:'parfam',plotted:true,eligible:true},
+      {x:5,y:1,series:'pysr',method:'pysr',plotted:true,eligible:false}]});
+  const svg=render(f,{width:400}), [, , ,bottom]=plotBounds(svg);
+  assert(legendBounds(svg)[1]>bottom);
+  assert(svg.includes('data-y-scale="log"'));
+  assert(/<path d="M [^"]+ H [^"]+ V [^"]+"[^>]*data-pareto-front="true"/.test(svg));
+  assert(svg.includes('stroke="#005a9c"')&&svg.includes('stroke="#b84a00"'));
+  assert(svg.includes('data-pareto-highlight="true" data-source-row="1"'));
+  assert(visible(svg).includes('PySR')&&visible(svg).includes('ParFam'));
+  assert.equal((svg.match(/data-mark-role=/g)||[]).length,4);
+  const zero=render({...f,y_scale:'linear',rows:[...f.rows,{...f.rows[3],x:6,y:0}]});
+  assert(zero.includes('data-y-scale="linear"')&&zero.includes('data-y="0"'));
+});
 test('comparison preserves the sign and position of the archived differences',()=>{
   const f=figure({kind:'selection_pair_difference',collection:'comparison',reference:'zero',
     rows:[{x:1,y:-2,series:'a-b',left:'a',right:'b',plotted:true},{x:2,y:3,series:'a-b',left:'a',right:'b',plotted:true}]});
@@ -138,7 +157,7 @@ test('saved grids reserve measured space for color ticks and show unavailable ce
 });
 test('log response shades the Train range and breaks the candidate envelope at invalid rows',()=>{
   const f=figure({kind:'detail',collection:'request',geometry:'line',reference:null,x_scale:'log',reference_x_range:[.1,10],
-    title:'Conditional response · E12345678',subject_ids:['a','b'],models:[{candidate_id:'a',label:'E12345678'},{candidate_id:'b',label:'E87654321'}],
+    title:'Conditional response',title_subject_ids:['a'],subject_ids:['a','b'],models:[{candidate_id:'a',label:'E17'},{candidate_id:'b',label:'E28'}],
     rows:[{x:.1,y:.4,series:'a',candidate_id:'a',plotted:true,band_valid:true,band_lower:.3,band_upper:.6},
       {x:1,y:.3,series:'a',candidate_id:'a',plotted:true,band_valid:true,band_lower:.2,band_upper:.5},
       {x:10,y:null,series:'a',candidate_id:'a',plotted:false,band_valid:false},
@@ -150,7 +169,7 @@ test('log response shades the Train range and breaks the candidate envelope at i
   assert(svg.includes('data-x-scale="log"')&&svg.includes('data-train-range="true"'));
   assert.equal((svg.match(/data-candidate-range=/g)||[]).length,2);
   assert.match(visible(svg),/Conditional response · f1/);
-  assert(!visible(svg).includes('E12345678'));
+  assert(!visible(svg).includes('E17'));
 });
 test('math axes occupy measured space and get local IDs',()=>{
   const f=figure({subject_ids:['a'],models:[{candidate_id:'a',label:'E1',display_name:'Saved equation A'}]});
@@ -163,12 +182,12 @@ test('math axes occupy measured space and get local IDs',()=>{
   }
   assert(!render(f,{axisMath:{x:{...asset,width:2000}}}).includes('data-math-axis="x"'));
 });
-test('crowded charts preserve points without a legend outside the axes',()=>{
+test('crowded charts preserve points and move the legend below the axes',()=>{
   const styles=Array.from({length:4},(_,i)=>'Equation E'+i);
   const f=figure({geometry:'line',reference:null,rows:Array.from({length:100},(_,i)=>({
     x:i%10,y:Math.floor(i/10),series:String(i%4),series_label:styles[i%4],plotted:true}))});
   const svg=render(f,{width:400});
-  assert.equal(legendBounds(svg),undefined);
+  assert(legendBounds(svg)[1]>plotBounds(svg)[3]);
   assert.equal((svg.match(/data-row=/g)||[]).length,100);
 });
 test('saved interval parity retains endpoints and source positions',()=>{
@@ -217,7 +236,9 @@ test('both viewport widths show zero on mixed linear-log scales and preserve off
     const log=render(mixed,{width}),zoomed=render(offset,{width});
     assert(log.includes('data-y-scale="symlog"')&&log.includes('data-tick="0"'));
     assert(visible(log).includes('log above'));
-    assert(render({...mixed,collection:'comparison'},{width}).includes('data-y-scale="linear"'));
+    const comparison=render({...mixed,collection:'comparison'},{width});
+    assert(comparison.includes('data-y-scale="symlog"')&&comparison.includes('data-tick="0"'));
+    assert(!comparison.includes('data-pareto-front'));
     assert(zoomed.includes('data-x-offset="1000000000000"'));
     assert(visible(zoomed).includes('Ticks + 1000000000000'));
     assert(!log.includes('NaN')&&!zoomed.includes('NaN'));

@@ -7,9 +7,15 @@
 <style>
 .figure-block>summary>.hide-figure{display:none}.figure-block[open]>summary>.show-figure{display:none}.figure-block[open]>summary>.hide-figure{display:inline}
 .figure-equation-key{max-height:360px;overflow:auto}.figure-equation-key>article+article{border-top:1px solid #d6e0e6}.figure-equation-key .formula{padding:2px 0 8px}.figure-equation-key .formula svg{max-width:none}
+.comparison-figure-layout{container-type:inline-size}.comparison-figure-workspace>*{min-width:0}.comparison-figure-workspace>.plot{width:100%}
+.comparison-equation-key{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,365px),1fr));gap:8px;align-items:start;max-height:min(36rem,72vh);overflow:auto;border:1px solid #d6e0e6;border-radius:4px;padding:8px}
+.comparison-equation-key>article{min-width:0;padding:8px;background:#f7fafb;border:1px solid #d6e0e6;border-radius:4px}
+.comparison-equation-key h5{margin:0;font-size:.95rem}.comparison-equation-key h5 a{display:inline-flex;align-items:center;gap:8px}
+.comparison-equation-key h5 svg{display:block}.comparison-equation-key .formula{padding:2px 0 8px}.comparison-equation-key .formula svg{display:block;max-width:none}
+@container (min-width:850px){.comparison-figure-workspace{display:grid;grid-template-columns:minmax(0,2fr) minmax(285px,1fr);gap:12px;align-items:start}.comparison-figure-workspace>[data-figure-equations]{margin-top:12px}.comparison-equation-key{grid-template-columns:minmax(0,1fr)}}
 .comparison-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
 .comparison-equation{border:1px solid #d6e0e6;border-top:3px solid #35718a;border-radius:4px;padding:12px;min-width:0}
-.comparison-equation h4{margin:0;font-size:1rem}.comparison-equation .formula svg{max-width:none}
+.comparison-equation h4{margin:0;font-size:1rem}.comparison-equation .formula{max-height:min(25rem,55vh)}.comparison-equation .formula svg{display:block;max-width:none}
 .comparison-coefficients th,.comparison-coefficients td{padding:6px 8px}.comparison-coefficients td{white-space:nowrap}
 .comparison-grid .figure-block{margin-top:0}.comparison-grid .plot{min-width:0}
 .comparison-metrics{display:flex;flex-wrap:wrap;gap:10px 24px;margin-top:.5em}.comparison-metrics dt{font-size:.9rem;color:#425e6d}.comparison-metrics dd{margin:0;font-weight:600}
@@ -33,12 +39,26 @@
 <script>
 const report=JSON.parse(document.getElementById('report-data').textContent);
 const presentation=report.presentation;
-const parseElement=id=>JSON.parse(document.getElementById(id).textContent);
+const decodedChunks=new Map();
+const parseElement=id=>JSON.parse(decodedChunks.get(id)??document.getElementById(id).textContent);
 const ownerCache=new Map();
 function ownerValue(value){if(!value?.embedded_element)return value;const key=value.embedded_element;if(!ownerCache.has(key))ownerCache.set(key,parseElement(key));return ownerCache.get(key);}
 function sourceValue(reference){const source=ownerValue(report.sources[reference]);return source.source_complexity_budget_context===undefined?source:{...source,source_complexity_budget:ownerValue(report.hypotheses.contexts[source.source_complexity_budget_context]).origin.summary.source_complexity_budget};}
 const savedTables=[...report.sections.flatMap(s=>s.tables),...(report.requests||[]).flatMap(r=>r.tables||[])];
-function lazyRows(table){if(!table.row_storage)return;let rows;Object.defineProperty(table,'rows',{enumerable:false,get(){if(rows)return rows;const storage=table.row_storage,values=storage.values||parseElement(storage.values_element),chunks=storage.chunks||parseElement(storage.chunks_element);rows=[];for(const chunk of chunks){if(chunk.offset!==rows.length)throw Error('Saved table row order changed');for(const saved of chunk.rows){const row={};storage.keys.forEach((key,i)=>{if(saved[i]!==-1)row[key]=values[saved[i]];});rows.push(table.id==='execution_states'&&row.source_ref!==undefined?{...sourceValue(row.source_ref),...row}:row);}}if(rows.length!==storage.row_count)throw Error('Saved table row count changed');return rows;}});}
+function tableValues(storage){
+ const values=storage.values||parseElement(storage.values_element);
+ if(!storage.shared_values)return values;
+ const shared=ownerValue(report.shared_table_values), restored=values.slice(), used=new Set();
+ for(const [local,reference] of storage.shared_values){
+  if(!Number.isInteger(local)||used.has(local)||restored[local]!==null||
+     !Number.isInteger(reference)||!Array.isArray(shared)||reference<0||reference>=shared.length)
+   throw Error('Invalid shared scientific table value reference');
+  used.add(local);
+  restored[local]=shared[reference];
+ }
+ return restored;
+}
+function lazyRows(table){if(!table.row_storage)return;let rows;Object.defineProperty(table,'rows',{enumerable:false,get(){if(rows)return rows;const storage=table.row_storage,values=tableValues(storage),chunks=storage.chunks||parseElement(storage.chunks_element);rows=[];for(const chunk of chunks){if(chunk.offset!==rows.length)throw Error('Saved table row order changed');for(const saved of chunk.rows){const row={};storage.keys.forEach((key,i)=>{if(saved[i]!==-1)row[key]=values[saved[i]];});rows.push(table.id==='execution_states'&&row.source_ref!==undefined?{...sourceValue(row.source_ref),...row}:row);}}if(rows.length!==storage.row_count)throw Error('Saved table row count changed');return rows;}});}
 savedTables.forEach(lazyRows);
 const displayTables=report.equation_display||{};
 for(const kind of ['parameters','symbols','conditions','texts'])if(displayTables[kind])lazyRows(displayTables[kind]);
@@ -77,7 +97,7 @@ function idsOf(row){return ['subject_id','candidate_id','fit_subject_id','left',
 function activeIds(){const value=$('subject-filter').value;return value==='__all'?report.subjects.map(s=>s.id):value.startsWith('subject:')?[value.slice(8)]:report.display_ids;}
 function relevant(row,ids){const own=idsOf(row);return !own.length||own.some(id=>ids.includes(id));}
 function comparisonIds(item,ids){const cohort=item.comparison_subject_ids||[];return cohort.some(id=>ids.includes(id))||(!ids.length&&$('subject-filter').value==='')?cohort:[];}
-const graphSelection={method:null,candidate:null,partition:null,pair:null};
+const graphSelection={method:null,candidate:null,partition:null,pair:null,cross:null};
 function figureView(f,ids){
  const entry=presentation.figures[f.id];
  if(!entry)return null;
@@ -111,7 +131,15 @@ function graphsForCandidate(id){
 function candidateTable(group,figure){
  const rows=byTable.get(group.candidate_table_id)?.rows||figure?.rows||[];
  if(!rows.length)return group.candidate_ids.length?'<ul>'+group.candidate_ids.map(id=>'<li>'+subjectLink(id)+'</li>').join('')+'</ul>':'';
- return tableHtml({columns:[{key:'candidate_id',label:'Equation'},{key:'x',label:'AST nodes'},{key:'y',label:figure?.y_label||'Selection RMSE'},{key:'eligible',label:'Eligible'},{key:'pareto',label:'Pareto front'},{key:'representative',label:'Fixed representative'},{key:'plotted',label:'Drawn'},{key:'reason',label:'Reason'},{key:'plot_reason',label:'Plot status'}],rows},true);
+ const source=group.methods?[{key:'formula',label:'Saved formula'},{key:'method',label:'Method'}]:[];
+ return tableHtml({columns:[{key:'candidate_id',label:'Equation'},...source,{key:'kind',label:'Saved record'},{key:'x',label:'AST nodes'},{key:'y',label:figure?.y_label||'Selection RMSE'},{key:'n_parameters',label:'Free coefficients'},{key:'eligible',label:'Eligible'},{key:'pareto',label:'Pareto front'},{key:'representative',label:'Fixed representative'},{key:'plotted',label:'Drawn'},{key:'reason',label:'Reason'},{key:'plot_reason',label:'Plot status'}],rows},true);
+}
+function candidateInventory(group){
+ const entries=[['Saved entries',group.candidate_ids.length],['Saved candidates',group.n_candidates],['Eligible',group.n_eligible],
+  ['Drawn',group.n_plotted],['Distinct positions',group.n_distinct_positions],['Pareto',group.n_pareto_plotted],
+  ['Dominated eligible',group.n_dominated_plotted],['Ineligible drawn',group.n_ineligible_plotted],
+  ['Eligibility unknown',group.n_unknown_plotted],['Undrawn',group.n_undrawn]];
+ return entries.filter(([,count])=>count!=null).map(([name,count])=>name+' '+esc(count)).join(' · ');
 }
 function methodName(group){
  const method=group.method||'Method';
@@ -147,14 +175,14 @@ function methodReadout(groups,ids){
  const candidate=candidates.includes(graphSelection.candidate)?graphSelection.candidate:focused||group.representative_id||candidates[0];
  const chart=plotById.get(group.figure_id);
  let out='<div class="controls">'+graphControl('method','Method and seed',groups,group.id,methodName,g=>g.id)+'</div>';
- out+='<p>Saved candidates '+(group.n_candidates??candidates.length)+(group.n_eligible==null?'':' · Eligible '+esc(group.n_eligible))
-   +(group.n_plotted==null?'':' · Drawn '+esc(group.n_plotted)+' / '+esc(candidates.length)+' saved entries')
-   +(group.n_pareto_plotted==null?'':' · Pareto '+esc(group.n_pareto_plotted)+' · Other drawn '+esc(group.n_other_plotted))
+ out+='<p>'+candidateInventory(group)
    +(group.representative_id?' · Fixed representative '+subjectLink(group.representative_id):'')+'</p>';
  const risk=comparisonRiskLabel(group.evaluation?.comparison_risk);
  if(risk)out+='<p>Selection risk · '+esc(risk)+'</p>';
  for(const run of group.execution_states||[]){
   const state=[...new Set([run.native_execution_status,run.status,run.termination_reason,run.reason].filter(Boolean))];
+  for(const [name,count] of [['Native output records',run.native_output_records],['Portable exports',run.exported_candidates],['Selection pool',run.selection_candidates]])
+   if(count!=null)state.push(name+' '+count);
   if(state.length)out+='<p>Execution · '+state.map(esc).join(' · ')+'</p>';
  }
  if(group.reason)out+='<p class="muted">'+esc(group.reason)+'</p>';
@@ -179,17 +207,14 @@ function comparisonTable(tableId,rowsToShow,keys){
 }
 function comparisonEquation(id,label,side){
  const subject=byId.get(id);
- const output=subject.equation_output||subject.residual?.equation_output;
  const state=[subject.state_role,subject.method,subject.kind].filter(Boolean).join(' · ');
  const target=subject.equation_output?.readable?.symbols?.find(symbol=>symbol.kind==='target');
  const guards=byTable.get('subject_conditions');
- const parameters=subject.parameters||output?.parameters||[];
  return '<article class="comparison-equation" data-comparison-subject="'+esc(id)+'"><h4>'+esc(side?side+' · '+label:label)+'</h4>'
+  +comparisonFormula(subject)
   +'<p>'+subjectLink(id)+(state?' · '+esc(state):'')+'</p>'
   +'<p class="muted">'+esc(id)+(target?(' · '+esc(target.name)+' ['+esc(target.unit||'unknown unit')+']'):'')+'</p>'
   +(subject.residual&&!subject.equation_output?'<p>Implicit relation · '+esc(subject.residual.prediction_unavailable_reason)+'</p>':'')
-  +targetFormula(subject,true)
-  +(parameters.length?'<div class="comparison-coefficients">'+parameterTable(parameters)+'</div>':'')
   +(guards?lazyDetails('Original conditions and units',()=>comparisonTable(guards.id,row=>row.subject_id===id)):'')
   +'</article>';
 }
@@ -199,7 +224,7 @@ function comparisonDiagnostics(partition,ids,labels){
  const kindLabel={observed_prediction:'Observed vs predicted',residual:'Residuals'};
  return Object.entries(kindLabel).map(([kind,title])=>'<h4>'+title+'</h4><div class="comparison-grid">'+ids.map(id=>{
   const item=bySubject.get(id),figure=plotById.get(item?.[kind+'_id']);
-  if(figure)return figureHtml(figure,[id]);
+  if(figure)return figureHtml(figure,[id],{equationsInContext:true});
   return '<p class="notice">'+esc(labels(id))+' · '+esc(item?.[kind+'_reason']||'No saved comparison diagnostic for this equation and partition.')+'</p>';
  }).join('')+'</div>').join('');
 }
@@ -242,14 +267,39 @@ function comparisonDetails(pair){
   +'" onclick="showGraphSubject(this.dataset.subject);openCondition(this.hash.slice(1))">'+esc(title)+'</a></li>').join('');
  return math+(linkHtml?'<h4>Saved analyses for this pair</h4><ul>'+linkHtml+'</ul>':'');
 }
+function crossMethodReadout(cross){
+ if(!cross)return '';
+ const group=cross.groups.find(item=>item.id===graphSelection.cross)||cross.groups[0];
+ let out='<h3 id="cross-method-candidates">Cross-method candidate Pareto</h3>';
+ if(cross.reason)out+='<p class="notice">'+esc(cross.reason)+'</p>';
+ if(group){
+  if(cross.groups.length>1)out+='<div class="controls">'+graphControl('cross','Comparable group',cross.groups,group.id,
+   item=>'Seed '+item.seed+' · '+item.methods.join(', ')+' · '+item.applicable_schema_sha256.slice(0,8),item=>item.id)+'</div>';
+  const chart=plotById.get(group.figure_id);
+  out+='<p>'+candidateInventory(group)+'</p><p class="scope">'+esc(group.scope)+'</p>';
+  out+=lazyDetails('Saved evaluation, discovery plans and execution states',()=>'<pre>'+json({seed:group.seed,
+   prepared_sha256:group.prepared_sha256,applicable_schema_sha256:group.applicable_schema_sha256,
+   evaluation:group.evaluation,conditions:group.conditions,attempts:group.attempts})+'</pre>');
+  if(group.reason)out+='<p class="notice">'+esc(group.reason)+'</p>';
+  if(chart)out+=figureHtml(chart,group.candidate_ids);
+  out+=lazyDetails('All saved candidates in this group',()=>candidateTable(group,chart));
+ }
+ if(cross.excluded_table_id)out+=lazyDetails('Saved records outside comparable groups',()=>comparisonTable(cross.excluded_table_id,()=>true));
+ return out;
+}
 function comparisonReadout(comparison){
  const partitions=comparison.partitions, partition=partitions.find(item=>item.partition===graphSelection.partition)||partitions[0];
  const pairs=comparison.pairs.filter(item=>item.partition===(partition?.partition??null));
  const pair=pairs.find(item=>comparisonPairKey(item)===graphSelection.pair)
   ||pairs.find(item=>item.left===comparison.reference_id||item.right===comparison.reference_id)||pairs[0];
- const labels=id=>Object.hasOwn(comparison.labels,id)?comparison.labels[id]:alias(id);
+ const symbols=new Map();
+ for(const figure of report.plots.figures)if(figure.collection==='comparison'&&figure.series_order?.length)
+  for(const [id,symbol] of SymbolicFigures.equationLabels(figure))if(!symbols.has(id))symbols.set(id,symbol);
+ const labels=id=>symbols.get(id)||(Object.hasOwn(comparison.labels,id)?comparison.labels[id]:alias(id));
  const compareIds=pair?[pair.left,pair.right]:comparison.subject_ids;
- let out='<h3>Comparison conditions</h3>';
+ const cross=crossMethodReadout(comparison.cross_method_pareto);
+ if(cross&&!compareIds.length&&!partitions.length)return cross;
+ let out=cross+'<h3>Comparison conditions</h3>';
  if(comparison.scope)out+='<p class="scope">'+esc(comparison.scope)+'</p>';
  if(partitions.length>1)out+='<div class="controls">'+graphControl('partition','Observation partition',partitions,partition.partition,item=>item.partition,item=>item.partition)+'</div>';
  if(partition){
@@ -291,16 +341,17 @@ function comparisonReadout(comparison){
  out+=comparison.overview_figure_ids.map(id=>plotById.get(id)).filter(Boolean)
   .filter(figure=>!partition||!figure.partition||partition.partition===figure.partition)
   .map(figure=>figureHtml(figure,comparison.subject_ids)).join('');
+ if(comparison.distance_reason&&partition?.partition==='Selection')out+='<p class="scope">'+esc(comparison.distance_reason)+'</p>';
  if(!compareIds.length)return out+'<p class="notice">No fixed equation was saved for this comparison. See the saved execution states above.</p>';
  if(pair){
   out+='<h3>Equation pair</h3>';
   if(pairs.length>1)out+='<div class="controls">'+graphControl('pair','Ordered pair',pairs,comparisonPairKey(pair),
-   item=>labels(item.left)+' − '+labels(item.right),comparisonPairKey)+'</div>';
-  out+='<div class="comparison-grid">'+compareIds.map((id,index)=>comparisonEquation(id,labels(id),index?'Right':'Left')).join('')+'</div>';
+   item=>[item.left,item.right].map(id=>[labels(id),byId.get(id)?.method].filter(Boolean).join(' · ')).join(' − '),comparisonPairKey)+'</div>';
+  out+='<div id="comparison-pair-equations" class="comparison-grid">'+compareIds.map((id,index)=>comparisonEquation(id,labels(id),index?'Right':'Left')).join('')+'</div>';
   out+=comparisonDiagnostics(partition,compareIds,labels);
   const difference=plotById.get(pair.figure_id);
   if(difference||partition)out+='<h4>Prediction difference · '+esc(labels(pair.left))+' − '+esc(labels(pair.right))+'</h4>'
-   +(difference?figureHtml(difference,compareIds):'<p class="notice">'+esc(pair.reason||'No saved difference for this pair and partition.')+'</p>')
+   +(difference?figureHtml(difference,compareIds,{equationsInContext:true}):'<p class="notice">'+esc(pair.reason||'No saved difference for this pair and partition.')+'</p>')
    +comparisonPairEvidence(pair,partition);
   out+=comparisonDetails(pair);
  }else{
@@ -334,7 +385,11 @@ function tableHtml(t,complete=false,exact=false){
  const rows=t.rows;
  return '<div class="tablewrap"><table><thead><tr>'+cols.map(c=>'<th>'+esc(c.label)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+cols.map(c=>{const v=row[c.key];return '<td>'+(exact&&typeof v==='number'?esc(Object.is(v,-0)?'-0.0':v):cell(row,c.key,keys))+'</td>';}).join('')+'</tr>').join('')+'</tbody></table></div>';
 }
-function formula(output){const r=output?.readable;return r?.symbolic_asset_ids?.length?'<div class="formula">'+r.symbolic_asset_ids.map(mathSvg).join('')+'</div>':'<div class="formula">'+esc(output?.public_display_text||output?.public_text||output?.text||'数値実行できる陽関数式はありません')+'</div>'}
+function formula(output,fitted=false){
+ const readable=output?.readable;
+ const assets=fitted&&readable?.approximate_asset_ids?.length?readable.approximate_asset_ids:readable?.symbolic_asset_ids;
+ return '<div class="formula">'+(assets?.length?assets.map(mathSvg).join(''):esc(output?.public_display_text||output?.public_text||output?.text||'数値実行できる陽関数式はありません'))+'</div>';
+}
 function definitionGuard(s){return s?.conditions?.length?'<p class="condition">式の実行guard ['+esc(s.guard_coordinates||'保存座標')+']: '+esc(s.guard_summary||s.conditions.join('; '))+' · <a href="#conditions">元の条件と入力域</a></p>':'';}
 function ensembleMembersHtml(s){return (s.members||[]).map(m=>'<details data-member="'+esc(m.index)+'"><summary>member '+fmt(m.index)+' · 保存重み '+fmt(m.weight)+'</summary>'+targetFormula(m)+'</details>').join('');}
 function targetFormula(s,showLong=false){
@@ -344,15 +399,16 @@ function targetFormula(s,showLong=false){
  const long=!showLong&&((output?.readable?.symbolic_asset_ids?.length||0)>2||(output?.public_display_text||output?.public_text||'').length>140);
  return (long?'<details><summary>長い式の全体を確認する</summary>'+formula(output)+'</details>':formula(output))+definitionGuard(own);
 }
-function parameterTable(rows){
+function parameterTable(rows,exact=false){
  return rows.length?tableHtml({columns:[{key:'name',label:'係数'},{key:'value',label:'保存値'},{key:'unit',label:'単位'},{key:'role',label:'固定/自由/共有'},{key:'bounds',label:'範囲'}],
-  rows:rows.map(row=>Array.isArray(row.bounds)&&row.bounds.every(value=>value===null)?{...row,bounds:null}:row)}):'';
+  rows:rows.map(row=>Array.isArray(row.bounds)&&row.bounds.every(value=>value===null)?{...row,bounds:null}:row)},false,exact):'';
 }
 function subjectHtml(s,loaded=false){
  if(!loaded&&($('subject-filter').value==='__all'||!activeIds().includes(s.id)))return '<details class="subject" id="subject-'+esc(s.id)+'" data-lazy-subject="'+esc(s.id)+'"><summary>'+esc(alias(s.id))+' · '+esc(s.state_role||s.method||s.kind)+'</summary><p class="muted">元ID: '+esc(s.id)+'</p><div></div></details>';
  let body='<details class="subject" id="subject-'+esc(s.id)+'"'+(activeIds().includes(s.id)?' open':'')+'><summary>'+esc(alias(s.id))+' · '+esc(s.state_role||s.method||s.kind)+'</summary>';
  const comparison=report.plots.comparison;
  if(comparison?.active&&(comparison.subject_ids.includes(s.id)||comparison.pairs.some(pair=>pair.left===s.id||pair.right===s.id)))body+='<p><a href="#equation-comparison">Back to equation comparison</a></p>';
+ if(comparison?.cross_method_pareto?.groups.some(group=>group.candidate_ids.includes(s.id)))body+='<p><a href="#cross-method-candidates">Back to cross-method candidates</a></p>';
  if(s.kind==='ensemble')body+=targetFormula(s);else if(s.equation_output)body+=formula(s.equation_output)+definitionGuard(s);else if(!s.residual)body+=targetFormula(s);
  if(s.residual)body+='<p>陰関係の残差。target予測誤差とは別の数量です。</p>'+targetFormula(s.residual)+'<p>'+esc(s.residual.prediction_unavailable_reason)+'</p>';
  const nativeStates=[['native_admission','元nativeで実施した数値検査'],['numerical_availability','この保存状態での数値実行・比較pool'],['native_state','元nativeの式・係数状態'],['mathematical_state','今回の数学解析の式・係数状態']].filter(([key])=>s[key]!==undefined).map(([key,label])=>({role:label,saved:s[key]}));
@@ -399,7 +455,22 @@ function figureEvidence(f,ids){
   +models.map(m=>'<p>'+subjectLink(m.candidate_id)+(m.conditions?.length?' · '+esc(m.conditions.join(' · ')):'')+'</p>').join('')
   +tableHtml({columns:fields.map(key=>({key,label:readable.get(key)||key})),rows},true,true);
 }
-function figureEquationKey(ids,labels){
+function comparisonFormula(subject){
+ const own=subject.equation_output?subject:subject.residual,output=own?.equation_output;
+ const rounded=Boolean(output?.readable?.approximate_asset_ids?.length);
+ const parameters=subject.parameters||output?.parameters||[];
+ const precision=rounded?lazyDetails('Exact symbolic form and saved coefficients',()=>formula(output)+parameterTable(parameters,true)+definitionGuard(own))
+   :parameters.length?'<div class="comparison-coefficients">'+parameterTable(parameters,true)+'</div>':'';
+ return (rounded?'<p class="muted">Fitted equation · rounded for display</p>'+formula(output,true):targetFormula(subject,true))+precision;
+}
+function figureEquationKey(ids,labels,comparison,math){
+ if(comparison)return '<div class="comparison-equation-key" role="region" aria-label="Equations for this figure" tabindex="0">'+ids.map(id=>{
+  const subject=byId.get(id),label=labels.get(id)||alias(id),symbol=math['ref:'+label];
+  const mode=subject.method||subject.state_role||'Equation';
+  return '<article data-equation-subject="'+esc(id)+'"><h5><a href="#subject-'+esc(id)+'" title="'+esc(label+' · '+mode)+'">'
+   +(symbol?symbol.svg:esc(label))+'<span>'+esc(mode)+'</span></a></h5>'
+   +comparisonFormula(subject)+'</article>';
+ }).join('')+'</div>';
  return '<div class="figure-equation-key">'+ids.map(id=>{
   const subject=byId.get(id),label=labels.get(id)||alias(id);
   const output=subject.equation_output||subject.residual?.equation_output;
@@ -408,16 +479,17 @@ function figureEquationKey(ids,labels){
    +(subject.state_role?' · '+esc(subject.state_role):'')+'</p>'+body+'</article>';
  }).join('')+'</div>';
 }
-function figureHtml(f,ids){
+function figureHtml(f,ids,{equationsInContext=false}={}){
  const entry=presentation.figures[f.id];
  if(!entry)return '';
  const files=Object.entries(entry.files||{}).filter(([,path])=>path).map(([format,path])=>'<a href="'+esc(path)+'" download>'+esc(format.toUpperCase())+'</a>');
  const subjectIds=(f.formula_subject_ids||figureContext(f,ids)).filter(id=>knownIds.has(id));
  const labels=SymbolicFigures.equationLabels(f),title=SymbolicFigures.equationTitle(f,labels);
- const showKey=subjectIds.length&&!(f.collection==='method'&&f.kind==='selection_tradeoff');
+ const showKey=!equationsInContext&&subjectIds.length&&!(f.collection==='method'&&f.kind==='selection_tradeoff');
+ const key=showKey?'<div data-figure-equations></div>':'', comparison=f.collection==='comparison';
+ const plot='<div class="plot" data-lazy-plot="'+esc(f.id)+'" data-plot-focus="'+esc(JSON.stringify(ids))+'">Loading saved figure</div>';
  return '<details'+(f.collection==='request'&&f.supplementary?'':' open')+' class="figure-block" id="figure-'+esc(f.id)+'"><summary aria-label="'+esc(title)+'"><span class="show-figure">'+esc(title)+'</span><span class="hide-figure" aria-hidden="true">Hide figure</span></summary>'
-   +(showKey?'<div data-figure-equations></div>':'')
-   +'<div class="plot" data-lazy-plot="'+esc(f.id)+'" data-plot-focus="'+esc(JSON.stringify(ids))+'">Loading saved figure</div>'
+   +(comparison&&showKey?'<div class="comparison-figure-layout"><div class="comparison-figure-workspace">'+plot+key+'</div></div>':key+plot)
    +(files.length?'<p class="plot-links">'+files.join('')+'</p>':'')
    +lazyDetails('Conditions and all saved rows',()=>figureEvidence(f,ids))+'</details>';
 }
@@ -428,7 +500,10 @@ function figurePanels(figures,ids){
   if(!f.panel_group)return figureHtml(f,ids);
   const panels=figures.filter(other=>other.panel_group===f.panel_group);
   for(const panel of panels)consumed.add(panel.id);
-  return panels.length===1?figureHtml(f,ids):'<div class="comparison-grid">'+panels.map(panel=>figureHtml(panel,ids)).join('')+'</div>';
+  if(panels.length===1)return figureHtml(f,ids);
+  const width=f.panel_layout==='vertical'?'':'comparison-grid';
+  return '<div data-figure-panel-group><div data-panel-equations></div><div class="'+width+'">'
+   +panels.map(panel=>figureHtml(panel,ids,{equationsInContext:true})).join('')+'</div></div>';
  }).join('');
 }
 function chartMathAsset(id){
@@ -447,9 +522,11 @@ function drawPlot(element){
   const width=plotWidth(element),instanceId='chart-'+(++svgInstance);
   const figure={...f,rows:f.rows,models:f.models.filter(m=>saved.subject_ids.includes(m.candidate_id)),visible_subject_ids:saved.subject_ids};
   const axisMath=Object.fromEntries(Object.entries(entry.axis_math||{}).map(([axis,id])=>[axis,chartMathAsset(id)]));
-  const keyIds=(f.formula_subject_ids||saved.subject_ids).filter(id=>knownIds.has(id)),panel=element.previousElementSibling;
-  if(panel?.hasAttribute('data-figure-equations')&&!panel.firstElementChild)panel.innerHTML=figureEquationKey(keyIds,SymbolicFigures.equationLabels(f));
-  const equationIds=keyIds.filter(id=>byId.get(id)?.equation_output||byId.get(id)?.residual?.equation_output);
+  const keyIds=(f.formula_subject_ids||saved.subject_ids).filter(id=>knownIds.has(id)),comparison=f.collection==='comparison';
+  const shared=element.closest('[data-figure-panel-group]')?.querySelector('[data-panel-equations]');
+  const panel=shared||(comparison?element.nextElementSibling:element.previousElementSibling);
+  if((shared||panel?.hasAttribute('data-figure-equations'))&&!panel.firstElementChild)panel.innerHTML=figureEquationKey(keyIds,SymbolicFigures.equationLabels(f),comparison,axisMath);
+  const equationIds=comparison?keyIds:keyIds.filter(id=>byId.get(id)?.equation_output||byId.get(id)?.residual?.equation_output);
   element.innerHTML=SymbolicFigures.renderFigure(figure,glyphs,{width,instanceId,rowIndices:saved.indices,csv:entry.csv,sha:entry.sha,axisMath,equationIds});
   element.dataset.rendered='true';
   element.onclick=event=>inspectPoint(element,event);
@@ -461,16 +538,17 @@ function inspectPoint(element,event){
  const chart=mark.closest('svg[data-figure-id]'),figure=plotById.get(chart?.dataset.figureId);
  if(!figure)return;
  let indices=mark.dataset.sourceRows?JSON.parse(mark.dataset.sourceRows):[Number(mark.dataset.row??mark.dataset.sourceRow)];
- if(figure.collection==='method'&&figure.kind==='selection_tradeoff'&&mark.dataset.centerX!==undefined){
+ const candidateCloud=figure.kind==='selection_tradeoff'&&(figure.collection==='method'||figure.candidate_scope==='cross_method');
+ if(candidateCloud&&mark.dataset.centerX!==undefined){
   const x=Number(mark.dataset.centerX),y=Number(mark.dataset.centerY);
   indices=[...chart.querySelectorAll('[data-row][data-center-x]')].filter(point=>
    Math.hypot(Number(point.dataset.centerX)-x,Number(point.dataset.centerY)-y)<=18).map(point=>Number(point.dataset.row)).sort((a,b)=>a-b);
  }
  const rows=indices.map(i=>({point_index:i,...figure.rows[i]}));
- const candidates=figure.collection==='method'&&figure.kind==='selection_tradeoff'
+ const candidates=candidateCloud
   ?[...new Set(rows.map(row=>row.candidate_id))].map(id=>byId.get(id)).filter(Boolean):[];
  const equations=candidates.map(subject=>'<article><p>'+subjectLink(subject.id)+'</p>'
-  +(subject.equation_output||subject.residual?.equation_output?targetFormula(subject,true):'')+'</article>').join('');
+  +(subject.kind==='ensemble'||subject.equation_output||subject.residual?.equation_output?targetFormula(subject,true):'')+'</article>').join('');
  let details=element.querySelector('.point-inspection');
  if(!details){details=document.createElement('details');details.className='point-inspection';element.appendChild(details);}
  details.open=true;
@@ -571,8 +649,26 @@ function render(){
  $('reuse-state').innerHTML=reuseHtml(ids);
  $('evidence').innerHTML=(report.requests||[]).map(r=>'<details><summary>元の要求 '+esc(r.id.slice(0,12))+'</summary><pre>'+json(r.request)+'</pre></details>').join('')+report.attachments.map(a=>'<details id="evidence-'+esc(a.id)+'"><summary data-evidence="'+esc(a.id)+'" onclick="loadEvidence(this)">'+esc(a.title)+'</summary><pre></pre></details>').join('')+(report.hypotheses?.contexts||[]).map((c,i)=>'<details id="shared-context-'+i+'"><summary data-context="'+i+'" onclick="loadContext(this)">共有出典・凍結schema context '+i+'</summary><pre></pre></details>').join('');
 }
-$('subject-filter').innerHTML+=[...byId.values()].map(s=>'<option value="'+esc('subject:'+s.id)+'">'+esc(alias(s.id))+' · '+esc(s.state_role||s.id)+'</option>').join('');
-$('search').addEventListener('input',()=>{render();watchPlots();});$('subject-filter').addEventListener('change',()=>{render();watchPlots();});render();
-document.addEventListener('toggle',event=>{const element=event.target;if(element.tagName!=='DETAILS'||!element.open)return;materializeDetails(element);if(element.dataset.lazySubject){const subject=byId.get(element.dataset.lazySubject),holder=document.createElement('div');holder.innerHTML=subjectHtml(subject,true);element.innerHTML=holder.firstElementChild.innerHTML;delete element.dataset.lazySubject;}for(const plot of element.querySelectorAll('[data-lazy-plot]'))drawPlot(plot);},true);
-watchPlots();
+function startReport(){
+ $('subject-filter').innerHTML+=[...byId.values()].map(s=>'<option value="'+esc('subject:'+s.id)+'">'+esc(alias(s.id))+' · '+esc(s.state_role||s.id)+'</option>').join('');
+ $('search').addEventListener('input',()=>{render();watchPlots();});
+ $('subject-filter').addEventListener('change',()=>{render();watchPlots();});
+ document.addEventListener('toggle',event=>{const element=event.target;if(element.tagName!=='DETAILS'||!element.open)return;materializeDetails(element);if(element.dataset.lazySubject){const subject=byId.get(element.dataset.lazySubject),holder=document.createElement('div');holder.innerHTML=subjectHtml(subject,true);element.innerHTML=holder.firstElementChild.innerHTML;delete element.dataset.lazySubject;}for(const plot of element.querySelectorAll('[data-lazy-plot]'))drawPlot(plot);},true);
+ render();
+ watchPlots();
+}
+async function decodeChunk(element){
+ const bytes=Uint8Array.from(atob(element.textContent.trim()),character=>character.charCodeAt(0));
+ const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+ decodedChunks.set(element.id,await new Response(stream).text());
+}
+const compressedChunks=[...document.querySelectorAll('script[data-saved-encoding="gzip"]')];
+if(compressedChunks.length){
+ $('purpose').textContent='保存データを展開しています。';
+ Promise.all(compressedChunks.map(decodeChunk)).then(startReport).catch(error=>{
+  $('purpose').textContent='保存データを読み込めませんでした。'+error.message;
+ });
+}else{
+ startReport();
+}
 </script></html>

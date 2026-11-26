@@ -17,7 +17,7 @@ from ...domains import rational_domain_check, validate_bounds
 from ...equation_output import condition_text, format_equation
 from ...expression_graph import expanded_equation, structure_pattern_results
 from ...expressions import equation_text, evaluate, inspect_equation
-from ...hypotheses import evaluate_prediction, prediction_equations
+from ...hypotheses import Prediction, evaluate_prediction, prediction_equations
 from ...operators import guard_mask, operand_guard
 from ...parameters import free_parameter_names, infer_quantity_unit, parameter_table
 from ...units import coherent_unit_label
@@ -558,7 +558,7 @@ def _path_bands(results, paths, ids):
     for specification, _ in paths:
         identity = specification["path_identity"]
         cohort = [next((path for path in by_id.get(subject, {}).get("paths", [])
-                        if path.get("path_identity") == identity), None) for subject in ids]
+                        if path.get("id") == specification["id"] and path.get("path_identity") == identity), None) for subject in ids]
         binding = {"path_id": specification["id"], "path_identity": identity, "subject_ids": ids,
                    "scope": "Min/max and population variance of the same frozen candidate predictions at common declared inputs. Train shading is the marginal range of the swept input."}
         if any(path is None for path in cohort):
@@ -588,6 +588,8 @@ def _path_bands(results, paths, ids):
 
 def run(context, records, rows, arrays, directory, options):
     from ...formula import _sample_surfaces, _surface_inputs
+    from ..comparative import comparative_evidence
+    from ..sensitivity import sobol_indices
 
     schema = {key: context[key] for key in ("variables", "target", "unit_coordinates", "input_geometry", "public_units") if key in context}
     interval = _rational_request(options, schema)
@@ -678,11 +680,15 @@ def run(context, records, rows, arrays, directory, options):
                 item["paths"] = [{"id": spec["id"], "outcome": "unavailable", "reason": reason} for spec, _ in paths]
             else:
                 item.update(outcome="unavailable", reason=reason)
+            if "sobol" in options:
+                item["sobol"] = {**sobol_indices(options["sobol"], None, schema), "reason": reason}
             if surface_specs:
                 item["surfaces"] = [{"id": surface["id"], "outcome": "unavailable", "reason": reason,
                                     "request_index": index, "request": deepcopy(request)}
                                     for index, (surface, _, _, _, request) in enumerate(surface_specs)]
         else:
+            if "sobol" in options:
+                item["sobol"] = sobol_indices(options["sobol"], Prediction(record, {}), schema)
             if surface_specs:
                 item["surfaces"] = _sample_surfaces(record, schema, surface_specs)
             for spec, X in paths:
@@ -723,6 +729,8 @@ def run(context, records, rows, arrays, directory, options):
     }
     if options.get("candidate_band"):
         result["path_bands"] = list(_path_bands(results, paths, options["ids"]))
+    if {"distance", "sensitivity_fingerprint", "disagreement"} & options.keys():
+        result.update(comparative_evidence(options, records, results, schema, paths, surface_specs))
     if any(item["terms"] for item in results):
         result["term_inputs"] = {
             "role": "Selection", "columns": columns,

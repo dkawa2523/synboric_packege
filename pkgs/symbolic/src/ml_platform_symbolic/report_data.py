@@ -23,7 +23,7 @@ from .question_results import resolved_questions
 from .selection import COMPARISON_SCHEMA, load_audit
 from .units import Unit, coherent_unit_label, conversion, output_difference, unit_policy, unit_spec
 
-REPORT_SCHEMA = 10
+REPORT_SCHEMA = 11
 
 
 def _report_tables(view):
@@ -102,7 +102,7 @@ def _pack_display_output(output, owner):
     return result
 
 
-def _display_tables(saved):
+def _display_tables(saved, shared_values):
     if (not isinstance(saved, dict) or set(saved) != {"schema_version", *_DISPLAY_TABLES}
             or type(saved["schema_version"]) is not int or saved["schema_version"] != 1):
         raise ValueError("Unsupported equation display storage")
@@ -110,7 +110,7 @@ def _display_tables(saved):
     for kind in _DISPLAY_TABLES:
         if not isinstance(saved[kind], dict) or saved[kind].get("id") != "equation_display_" + kind:
             raise ValueError("Equation display table identity differs")
-        tables[kind] = _resolve_table_rows(saved[kind])
+        tables[kind] = _resolve_table_rows(saved[kind], shared_values)
     return tables
 
 
@@ -397,11 +397,39 @@ def _pack_table_rows(table):
             "row_count": len(rows), "chunks": chunks}
 
 
-def _resolve_table_rows(table):
+def _share_table_values(storages):
+    """Store repeated substantial values once across scientific tables."""
+    positions, shared = {}, []
+    encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode
+    for storage in storages:
+        for index, value in enumerate(storage["values"]):
+            if not isinstance(value, (dict, list, str)):
+                continue
+            encoded = encode(value)
+            if len(encoded.encode("utf-8")) < 64:
+                # A short value costs less than storing and resolving references.
+                continue
+            previous = positions.get(encoded)
+            if previous is None:
+                positions[encoded] = storage, index
+                continue
+            if isinstance(previous, tuple):
+                first, first_index = previous
+                previous = len(shared)
+                shared.append(first["values"][first_index])
+                first["values"][first_index] = None
+                first.setdefault("shared_values", []).append([first_index, previous])
+                positions[encoded] = previous
+            storage["values"][index] = None
+            storage.setdefault("shared_values", []).append([index, previous])
+    return shared
+
+
+def _resolve_table_rows(table, shared_values=()):
     storage = table.get("row_storage")
     if storage is None:
         return table.get("rows", [])
-    if (set(storage) != {"schema_version", "keys", "values", "schema_sha256", "row_count", "chunks"}
+    if (set(storage) - {"shared_values"} != {"schema_version", "keys", "values", "schema_sha256", "row_count", "chunks"}
             or type(storage["schema_version"]) is not int or storage["schema_version"] != 1 or type(storage["row_count"]) is not int
             or storage["row_count"] < 0 or not isinstance(storage["keys"], list)
             or any(not isinstance(key, str) for key in storage["keys"])
@@ -410,7 +438,21 @@ def _resolve_table_rows(table):
         raise ValueError("Unsupported scientific table row storage")
     from .hypothesis_storage import _shared
 
-    keys, values = storage["keys"], _shared(storage["values"], {})
+    keys, values = storage["keys"], list(storage["values"])
+    references = storage.get("shared_values", [])
+    local_indices = set()
+    if not isinstance(references, list):
+        raise ValueError("Invalid shared scientific table values")
+    for reference in references:
+        if (not isinstance(reference, list) or len(reference) != 2
+                or type(reference[0]) is not int or not 0 <= reference[0] < len(values)
+                or reference[0] in local_indices or values[reference[0]] is not None
+                or type(reference[1]) is not int or not 0 <= reference[1] < len(shared_values)):
+            raise ValueError("Invalid shared scientific table value reference")
+        local, owner = reference
+        local_indices.add(local)
+        values[local] = shared_values[owner]
+    values = _shared(values, {})
     expected = value_digest({"table_id": table["id"], "keys": keys, "values": values})
     if storage["schema_sha256"] != expected:
         raise ValueError("Scientific table schema/values checksum differs: " + table["id"])
@@ -439,6 +481,7 @@ def resolve_plot_data(view_or_plots):
     view = view_or_plots if "plots" in view_or_plots else None
     plots = view["plots"] if view is not None else view_or_plots
     tables = {table["id"]: table for table in _report_tables(view)} if view is not None else {}
+    shared_values = view.get("shared_table_values", []) if view is not None else []
     row_cache = {}
     owners = plots.get("models", [])
     model_map = owners if isinstance(owners, dict) else {model["candidate_id"]: model for model in owners}
@@ -466,14 +509,15 @@ def resolve_plot_data(view_or_plots):
                 raise ValueError("Figure references a missing model") from error
             projected.pop("model_ids", None)
         if "row_storage" in figure:
-            projected["rows"] = _resolve_table_rows({"id": "figure_" + figure["id"], "row_storage": figure["row_storage"]})
+            projected["rows"] = _resolve_table_rows({"id": "figure_" + figure["id"], "row_storage": figure["row_storage"]},
+                                                     shared_values)
             projected.pop("row_storage", None)
         elif "rows" not in figure:
             identifier = figure.get("source_table")
             if identifier not in tables:
                 raise ValueError("Figure references a missing scientific table: " + str(identifier))
             if identifier not in row_cache:
-                row_cache[identifier] = _resolve_table_rows(tables[identifier])
+                row_cache[identifier] = _resolve_table_rows(tables[identifier], shared_values)
             rows = row_cache[identifier]
             indices = figure.get("row_indices")
             if indices is not None:
@@ -600,6 +644,13 @@ def pack_report_view(view):
             item["row_storage"] = _pack_table_rows({"id": "figure_" + figure["id"], "rows": rows})
         figures.append(item)
     packed["plots"] = {**plots, "models": model_owners, "figures": figures}
+    storages = [table["row_storage"] for table in _report_tables(packed)]
+    storages.extend(table["row_storage"] for kind, table in packed["equation_display"].items()
+                    if kind in _DISPLAY_TABLES)
+    storages.extend(figure["row_storage"] for figure in figures if "row_storage" in figure)
+    shared_values = _share_table_values(storages)
+    if shared_values:
+        packed["shared_table_values"] = shared_values
     return packed
 
 
@@ -609,8 +660,11 @@ def resolve_report_view(view):
         raise ValueError("Unsupported saved report format; generate a fresh output")
     if type(view.get("storage_version")) is not int or view["storage_version"] != 1 or not isinstance(view.get("sources"), list):
         raise ValueError("Unsupported normalized report storage")
+    shared_values = view.get("shared_table_values", [])
+    if not isinstance(shared_values, list):
+        raise ValueError("Invalid shared scientific table values")
     result = {key: item for key, item in view.items() if key not in {"storage_version", "sources", "equation_display"}}
-    display = _display_tables(view["equation_display"]) if "equation_display" in view else {}
+    display = _display_tables(view["equation_display"], shared_values) if "equation_display" in view else {}
     sources = []
     contexts = view.get("hypotheses", {}).get("contexts", [])
     for saved in view["sources"]:
@@ -639,13 +693,14 @@ def resolve_report_view(view):
         for owner in view.get(group, []):
             tables = []
             for table in owner.get("tables", []):
-                rows = _resolve_table_rows(table)
+                rows = _resolve_table_rows(table, shared_values)
                 if table["id"] == "execution_states":
                     rows = [{**source(row["source_ref"]), **{key: item for key, item in row.items() if key != "source_ref"}} for row in rows]
                 tables.append({**{key: item for key, item in table.items() if key != "row_storage"}, "rows": rows})
             owners.append({**owner, "tables": tables} if "tables" in owner else dict(owner))
         result[group] = owners
     result["plots"] = resolve_plot_data(result)
+    result.pop("shared_table_values", None)
     return result
 
 
@@ -1597,7 +1652,8 @@ def _project_analysis(view, item, index):
         "measurement": "明示した追加測定で何を区別・推定できるか", "interpretation": "指定した条件で式はどう応答するか",
         "effects": "保存観測を参照した変化と支持はどうか", "structure": "保存した構造はどう対応するか",
         "formula": "宣言した式・数量・領域について何が分かるか"}
-    has_response = bool(request.get("paths")) or any(row.get("paths") for row in result.get("results", []))
+    has_response = any(request.get(key) for key in ("paths", "surfaces", "distance", "sensitivity_fingerprint", "disagreement", "sobol")) or any(
+        row.get("paths") for row in result.get("results", []))
     if purpose == "interpretation" and not has_response:
         titles["interpretation"] = "保存した式の構造・成立条件と数学解析"
     title = titles.get(purpose, {"formula.analysis/v2": titles["formula"], "stability": "指定した反復で何が得られたか"}.get(result.get("result_kind")))
@@ -1619,15 +1675,47 @@ def _project_analysis(view, item, index):
 
     state_columns = [("status", "状態（この解析）"), ("reason", "理由")]
 
-    if "sobol" in result:
-        sobol = result["sobol"]
-        rows = [{**row, "subject_id": result.get("id"), "request_item": "sobol",
+    sobol_owners = [result] if "sobol" in result else [owner for owner in result.get("results", []) if "sobol" in owner]
+    for owner_index, owner in enumerate(sobol_owners):
+        sobol = owner["sobol"]
+        rows = [{**row, "subject_id": owner.get("id"), "request_item": "sobol",
                  "status": sobol["outcome"], "request": sobol["request"], "method": sobol["method"]}
                 for row in (sobol["rows"] or [{"reason": sobol.get("reason")}])]
-        add("sobol", "宣言した独立入力分布でのSobol感度",
+        add("sobol" if len(sobol_owners) == 1 else f"sobol_{owner_index}", "宣言した独立入力分布でのSobol感度",
             [("column", "公開入力"), ("first_order", "一次指数"), ("total_order", "全効果指数"),
              ("method", "推定法"), ("request", "分布・標本・seed"), *state_columns],
             rows, scope=sobol["scope"], detail="sobol")
+
+    for key, title in (("distance", "同一の宣言領域における式の距離"),
+                       ("sensitivity_fingerprint", "同一の宣言領域における無次元感度・交互作用")):
+        if key not in result:
+            continue
+        saved = result[key]
+        rows = [{**row, "request_item": key, "subject_ids": saved["subject_ids"], "answer_cohort_ids": saved["subject_ids"],
+                 "request": saved["request"]}
+                for row in saved["rows"]]
+        subjects = [("left", "左式"), ("right", "右式")] if key == "distance" else [("subject_id", "対象式")]
+        add(key, title, [*subjects, ("metric", "量"), ("domain_id", "宣言した領域"), ("derivative_columns", "微分する入力"),
+            ("value", "保存値"), ("unit", "単位"), ("n_used", "全式で共通して有効な点数"),
+            ("n_total", "宣言点数"), *state_columns], rows,
+            scope=saved.get("scope"), detail=key)
+        add(key + "_support", "全式の共通有効点と使用した領域",
+            [("domain_id", "宣言した領域"), ("derivative_columns", "微分する入力"), ("n_total", "宣言点数"),
+             ("n_used", "使用点数"), ("used_point_indices", "使用した格子点番号"), ("valid_counts", "式別有効点数"),
+             ("subject_reasons", "式別未計算理由")],
+            [{**row, "request_item": key, "subject_ids": saved["subject_ids"]} for row in saved.get("supports", [])], role="evidence")
+
+    for grid_index, grid in enumerate(result.get("disagreement", {}).get("grids", [])):
+        condition = {key: grid.get(key) for key in ("axes", "at", "input_units", "grid_shape", "surface_identity")}
+        condition["axes"] = [{key: axis[key] for key in ("column", "unit")} for axis in grid["axes"]]
+        rows = [{**row, "surface_id": grid["surface_id"], "subject_ids": grid["subject_ids"], "unit": grid["unit"],
+                 "answer_cohort_ids": grid["subject_ids"], "condition": condition, "weights": grid["weights"],
+                 "request_item": "disagreement"} for row in grid["rows"]]
+        add(f"disagreement_{grid_index}", "固定した式の重み付き予測標準偏差",
+            [("subject_ids", "固定した対象式"), ("point", "公開入力"), ("mean", "重み付き平均"),
+             ("spread", "重み付き標準偏差"), ("unit", "単位"), ("weights", "候補重み"),
+             ("valid_subject_ids", "有効な候補"), ("valid", "有効性"), ("reason", "無効理由")], rows,
+            scope="この固定候補群の予測の広がり。予測区間・精度・実験費用を表さない。", detail="disagreement")
 
     pattern_rows = [{"subject_id": owner["id"], "request_item": "structure_patterns/" + str(i), **row}
                     for owner in result.get("results", [])
@@ -1638,15 +1726,34 @@ def _project_analysis(view, item, index):
              ("matches", "元ASTで確認した場所と束縛"), ("reason", "未判定の理由")],
             pattern_rows, scope="元の公開座標ASTの照合。構文上の一致と物理機構の判断を区別する。", detail="structure_patterns")
 
-    if result.get("path_bands"):
+    if result.get("path_bands") or (purpose == "interpretation" and len(result.get("results", [])) > 1):
         owners = {owner["id"]: owner for owner in result["results"]}
-        for band_index, band in enumerate(result["path_bands"]):
+        bands = list(result.get("path_bands", []))
+        if not bands:
+            paths = {}
+            for identifier, owner in owners.items():
+                for path in owner.get("paths", []):
+                    if path.get("path_identity") and path.get("outcome") != "unavailable":
+                        paths.setdefault((path["id"], path["path_identity"]), {})[identifier] = path
+            request_indices = {spec["id"]: i for i, spec in enumerate(request.get("paths", []))}
+            for (name, identity), group in paths.items():
+                if group.keys() != owners.keys():
+                    continue
+                route = next(iter(group.values()))
+                bands.append({"path_id": name, "path_identity": identity, "subject_ids": list(owners), "outcome": "ok",
+                              "unit": route["unit"], "scope": route.get("scope"), "request_index": request_indices.get(name),
+                              "rows": [{"point_index": i, "source_point": point} for i, point in enumerate(route["source_points"])]})
+        for band_index, band in enumerate(bands):
             identifiers = band["subject_ids"]
+            rate_only = "request_index" in band
+            request_item = f"paths/{band['request_index']}" if rate_only and band['request_index'] is not None else "candidate_band"
             binding = {"path_id": band["path_id"], "path_identity": band["path_identity"], "subject_ids": identifiers,
-                       "status": band["outcome"], "request_item": "candidate_band"}
+                       "answer_cohort_ids": identifiers, "status": band["outcome"], "request_item": request_item,
+                       "analysis_sha256": item.get("analysis_sha256") or result.get("analysis_sha256"), "show_band": not rate_only}
             points = []
             if band["outcome"] == "ok":
-                paths = [next(path for path in owners[key]["paths"] if path.get("path_identity") == band["path_identity"])
+                paths = [next(path for path in owners[key]["paths"] if path.get("id") == band["path_id"] and
+                              path.get("path_identity") == band["path_identity"])
                          for key in identifiers]
                 condition = {key: paths[0].get(key) for key in
                              ("source_columns", "input_units", "at", "direction", "path_unit", "horizontal_scale", "reference_geometry")}
@@ -1665,13 +1772,15 @@ def _project_analysis(view, item, index):
                             for identifier, path in zip(identifiers, paths, strict=True)]})
             else:
                 points.append({**binding, "reason": band.get("reason")})
-            add(f"path_band_{band_index}", "共通経路上の固定候補範囲",
-                [("subject_ids", "固定した対象式"), ("point", "公開入力"), ("lower", "候補の最小値"), ("upper", "候補の最大値"),
-                 ("variance", "候補予測の母分散"), ("valid_subject_ids", "有効な候補"), ("members", "各式の保存値"), *state_columns],
+            band_columns = [] if rate_only else [("lower", "候補の最小値"), ("upper", "候補の最大値"),
+                                                 ("variance", "候補予測の母分散"), ("valid_subject_ids", "有効な候補")]
+            add(f"path_band_{band_index}", "共通経路上の応答と微分" if rate_only else "共通経路上の固定候補範囲",
+                [("subject_ids", "固定した対象式"), ("point", "公開入力"), *band_columns, ("members", "各式の保存値"), *state_columns],
                 points, scope=band["scope"], detail="candidate_band")
 
     surface_owners = [(request.get("source_id", result.get("id")), result)] if result.get("result_kind") == "formula.analysis/v2" else [
         (owner["id"], owner) for owner in result.get("results", []) if owner.get("surfaces")]
+    surface_subjects = [identifier for identifier, _ in surface_owners]
     for owner_index, (identifier, owner) in enumerate(surface_owners):
         for surface_index, surface in enumerate(owner.get("surfaces", [])):
             if surface.get("outcome") == "unavailable":
@@ -1683,9 +1792,36 @@ def _project_analysis(view, item, index):
                 continue
             condition = {key: surface[key] for key in ("axes", "at", "input_units", "grid_shape", "surface_identity")}
             condition["axes"] = [{key: axis[key] for key in ("column", "unit")} for axis in surface["axes"]]
+            contrast = surface.get("interaction")
+            if contrast is not None:
+                condition.update(reference=contrast["reference"], contrast_meaning=contrast["meaning"])
+            request_item = "surfaces/" + str(surface.get("request_index", surface_index))
+            fields = ("prediction", "valid", "input_valid", "working_prediction", "working_valid")
+            points = []
+            for point_index, point in enumerate(surface["source_points"]):
+                row = {"subject_id": identifier, "surface_id": surface["id"], "request_item": request_item,
+                    "surface_subject_order": surface_subjects,
+                    "point_index": point_index, "point": dict(zip(surface["source_columns"], point, strict=True)),
+                    "unit": surface["unit"], "working_unit": surface["working_unit"], "condition": condition,
+                    **{key: surface[key][point_index] for key in fields}}
+                if contrast is not None:
+                    row.update(contrast=contrast["values"][point_index], contrast_valid=contrast["valid"][point_index],
+                        contrast_working=contrast["working_values"][point_index], contrast_unit=contrast["unit"],
+                        operands=[{"label": item["label"], **{key: item[key][point_index] for key in
+                            ("source_points", "prediction", "valid", "working_prediction", "working_valid", "input_valid")}}
+                            for item in contrast["operands"]])
+                points.append(row)
+            columns = [("subject_id", "対象式"), ("surface_id", "指定格子"), ("point", "公開入力"),
+                       ("prediction", "保存した出力"), ("unit", "出力単位"), ("valid", "有限実行")]
+            if contrast is not None:
+                columns.extend([("contrast", "四点有限差"), ("contrast_unit", "差の単位"), ("contrast_valid", "差の数値有効性")])
+            columns.append(("condition", "格子の固定条件と公開入力単位"))
+            title = "指定した格子の出力・四点有限差" if contrast is not None else "指定した格子の出力"
+            table = f"surface_points_{surface_index}" if owner is result else f"surface_points_{owner_index}_{surface_index}"
+            add(table, title, columns, points, scope=surface.get("scope"), detail="surface")
             for derivative_index, derivative in enumerate(surface.get("derivatives", [])):
-                rows = [{"subject_id": identifier, "surface_id": surface["id"],
-                         "request_item": "surfaces/" + str(surface.get("request_index", surface_index)),
+                rows = [{"subject_id": identifier, "surface_id": surface["id"], "surface_subject_order": surface_subjects,
+                         "request_item": request_item,
                          "point_index": i, "point": dict(zip(surface["source_columns"], point, strict=True)),
                          "condition": condition, "derivative_columns": derivative["columns"], "order": derivative["order"],
                          "definition": derivative.get("definition"), "expression_latex": derivative.get("expression_latex"),
@@ -1984,37 +2120,6 @@ def _project_analysis(view, item, index):
                  ("value", "保存値"), ("unit", "単位"), ("valid", "有効性"), ("request", "明示要求"), ("meaning", "意味")], rows,
                 primary_columns=["kind", "condition", "point_index", "value", "unit", "valid"],
                 scope="有限差・構文相殺・確率区間・数値誤差上界を混同しません。")
-        for surface_index, surface in enumerate(result.get("surfaces", [])):
-            if surface.get("outcome") == "unavailable":
-                continue
-            contrast = surface.get("interaction")
-            condition = {key: surface[key] for key in ("axes", "at", "input_units", "grid_shape", "surface_identity")}
-            condition["axes"] = [{key: axis[key] for key in ("column", "unit")} for axis in surface["axes"]]
-            if contrast is not None:
-                condition.update(reference=contrast["reference"], contrast_meaning=contrast["meaning"])
-            fields = ("prediction", "valid", "input_valid", "working_prediction", "working_valid")
-            rows = []
-            for point_index, point in enumerate(surface["source_points"]):
-                row = {"subject_id": request.get("source_id", result.get("id")), "surface_id": surface["id"],
-                    "request_item": "surfaces/" + str(surface.get("request_index", surface_index)),
-                    "point_index": point_index, "point": dict(zip(surface["source_columns"], point, strict=True)),
-                    "unit": surface["unit"], "working_unit": surface["working_unit"], "condition": condition,
-                    **{key: surface[key][point_index] for key in fields}}
-                if contrast is not None:
-                    row.update(contrast=contrast["values"][point_index], contrast_valid=contrast["valid"][point_index],
-                        contrast_working=contrast["working_values"][point_index], contrast_unit=contrast["unit"],
-                        operands=[{"label": item["label"], **{key: item[key][point_index] for key in
-                            ("source_points", "prediction", "valid", "working_prediction", "working_valid", "input_valid")}}
-                            for item in contrast["operands"]])
-                rows.append(row)
-            columns = [
-                ("subject_id", "対象式"), ("surface_id", "指定格子"), ("point", "公開入力"),
-                ("prediction", "保存した出力"), ("unit", "出力単位"), ("valid", "有限実行")]
-            if contrast is not None:
-                columns.extend([("contrast", "四点有限差"), ("contrast_unit", "差の単位"), ("contrast_valid", "差の数値有効性")])
-            columns.append(("condition", "格子の固定条件と公開入力単位"))
-            title = "指定した格子の出力・四点有限差" if contrast is not None else "指定した格子の出力"
-            add(f"surface_points_{surface_index}", title, columns, rows, scope=surface.get("scope"), detail="surface")
         terminal = []
         for field in ("paths", "surfaces"):
             for index, value in enumerate(result.get(field, [])):
@@ -2077,6 +2182,20 @@ def _project_analysis(view, item, index):
             ("denominator", "全予定run数"), ("subject_ids", "保存式ID"), ("meaning", "意味")],
             [{"family": i, **family} for i, family in enumerate(result.get("families", []), 1)],
             primary_columns=["family", "n", "denominator", "subject_ids", "meaning"], detail="recurrence")
+        if saved := result.get("structure_patterns"):
+            add("pattern_frequency", "予定runでの手法別パターン出現",
+                [("method", "手法"), ("label", "明示パターン"), ("n_present", "一致"), ("n_absent", "不一致"),
+                 ("n_scheduled", "予定"), ("n_unknown", "未判定"), ("n_failed", "失敗"),
+                 ("n_not_run", "未実行"), ("n_no_representative", "適格式なし"), ("rate", "全件判定時の頻度"),
+                 ("rate_lower", "確認済みの割合"), ("rate_upper", "未確認を含む可能範囲の上端")],
+                [{**row, "mode": saved["mode"], "request_item": "structure_frequency"} for row in saved["rows"]],
+                scope="手法ごとの固定代表を同じ規則で照合。分母は全予定runで、未判定は不一致に数えない。", detail="structure_frequency")
+            add("pattern_run_evidence", "各反復で保存された式とパターン照合",
+                [("run_id", "実行"), ("method", "手法"), ("subject_id", "固定式"), ("status", "状態"),
+                 ("reason", "理由"), ("evidence", "元ASTでの照合と根拠")],
+                [{**row, "run_id": run["run_id"], "request_item": "structure_frequency",
+                  "search_seed": run["search_seed"], "resample_seed": run["resample_seed"]}
+                 for run in result["runs"] for row in run.get("structure_patterns", [])], role="evidence")
 
     eiv = result.get("eiv")
     if eiv:
@@ -3246,21 +3365,29 @@ def _interpretation_views(analysis_sources, comparisons):
             sources[fingerprint][item["id"]] = saved
     bound = []
     definition_keys = ("at", "direction", "steps", "path_unit", "input_units", "source_points", "unit")
+
+    def source_paths(item, side):
+        for ref in item[side + "_sources"]:
+            paths = sources.get(ref["analysis_sha256"], {}).get(item[side], {}).get("paths", [])
+            index = ref["path_index"]
+            if 0 <= index < len(paths) and paths[index].get("id") == ref["path_id"]:
+                yield paths[index]
+
     for item in comparisons:
         if item.get("axis") != "path_response_difference":
             bound.append(item)
             continue
         matches = {}
-        left = [p for records in sources.values() for p in records.get(item["left"], {}).get("paths", [])]
-        right = [p for records in sources.values() for p in records.get(item["right"], {}).get("paths", [])]
-        for a in left:
+        right = list(source_paths(item, "right"))
+        for a in source_paths(item, "left"):
             if a.get("path_identity") != item.get("path_identity"):
                 continue
             for b in right:
                 if a.get("path_identity") == b.get("path_identity") and all(
                     a.get(key) == b.get(key) for key in definition_keys
                 ):
-                    matches[a["display_id"]] = {key: a.get(key) for key in (*definition_keys, "source_columns")}
+                    matches[a["display_id"]] = {key: a.get(key) for key in
+                        (*definition_keys, "source_columns", "reference_geometry", "horizontal_scale")}
         bound.append({
             **item,
             "path_display_id": next(iter(matches)) if len(matches) == 1 else None,
@@ -3701,6 +3828,9 @@ def _assemble_report_view(path, comparison, evidence, *, decision_dir, show_ids,
         supplemental_path = Path(supplemental_comparison) / "comparison.json"
         supplemental = read_json(supplemental_path)
         _verify_comparison(supplemental_path, supplemental, primary=comparison)
+    cross_method_pareto = comparison.get("cross_method_pareto")
+    if cross_method_pareto is None and supplemental is not None:
+        cross_method_pareto = supplemental.get("cross_method_pareto")
     # A supplement adds evidence. It never replaces the evidence that supported
     # the frozen decision or suppresses an existing analysis/limitation.
     analysis_sources = {a["sha256"]: a for a in [*comparison["analyses"], *(supplemental or {}).get("analyses", [])]}
@@ -3800,6 +3930,7 @@ def _assemble_report_view(path, comparison, evidence, *, decision_dir, show_ids,
             current_record=claim,
         ),
         method_groups=deepcopy(comparison["method_groups"]),
+        cross_method_pareto=deepcopy(cross_method_pareto),
         method_summaries=[{
             **summary,
             "selection": _metrics(summary.get("selection"), schema),
@@ -4393,6 +4524,8 @@ def _tradeoff_row(card, unit, *, working=False, pareto=False, representative=Fal
         **_rows(card["id"], [x], [y], [not missing])[0],
         "plot_reason": "Missing or nonfinite saved " + " and ".join(missing) if missing else None,
         "candidate_id": card["id"], "unit": unit,
+        "method": card.get("method"), "seed": card.get("seed"), "kind": card.get("kind"),
+        "n_parameters": (card.get("complexity") or {}).get("free"),
         "eligible": card.get("eligible"), "pareto": pareto, "representative": representative,
         "risk": score.get("risk"), "public_rmse": score.get("rmse"),
         "working_rmse": saved.get("rmse"), "working_unit": saved.get("unit"),
@@ -4430,6 +4563,19 @@ def _target_axes(view, label):
             difference_label)
 
 
+def _candidate_inventory(rows):
+    drawn = [row for row in rows if row["plotted"]]
+    n_pareto = sum(row["pareto"] for row in drawn)
+    positions = Counter((row["x"], row["y"]) for row in drawn)
+    return dict(n_plotted=len(drawn), n_pareto_plotted=n_pareto, n_other_plotted=len(drawn) - n_pareto,
+                n_dominated_plotted=sum(row["eligible"] is True and not row["pareto"] for row in drawn),
+                n_ineligible_plotted=sum(row["eligible"] is False for row in drawn),
+                n_unknown_plotted=sum(row["eligible"] is None for row in drawn),
+                n_distinct_positions=len(positions), n_undrawn=len(rows) - len(drawn),
+                n_candidates=sum(row["kind"] != "native_result" for row in rows),
+                n_eligible=sum(row["eligible"] is True for row in rows))
+
+
 def _method_figures(view, cards, add, unavailable, unit):
     groups, candidate_groups = [], {}
     for saved in view.pop("method_groups", []):
@@ -4443,21 +4589,18 @@ def _method_figures(view, cards, add, unavailable, unit):
             row["point_index"] = index
         title = f"{group['method']} candidates (seed {group['seed']}) · Selection"
         scope = "All saved candidates in this method, seed and condition group. The Pareto front uses eligible finite Selection scores. The fixed representative follows the saved rule."
-        n_plotted = sum(row["plotted"] for row in rows)
-        n_pareto = sum(row["plotted"] and row["pareto"] for row in rows)
-        group.update(scope=scope, figure_id=None, n_plotted=n_plotted,
-                     n_pareto_plotted=n_pareto, n_other_plotted=n_plotted - n_pareto,
-                     n_candidates=sum(cards[key]["kind"] != "native_result" for key in ids),
-                     n_eligible=sum(row["eligible"] is True for row in rows),
-                     status="available" if n_plotted else "unavailable",
-                     reason=None if n_plotted else "No finite saved Selection error and source expression size",
+        counts = _candidate_inventory(rows)
+        group.update(scope=scope, figure_id=None, **counts,
+                     status="available" if counts["n_plotted"] else "unavailable",
+                     reason=None if counts["n_plotted"] else "No finite saved Selection error and source expression size",
                      candidate_table_id=f"{method_id}_candidates")
         for identifier in ids:
             candidate_groups[identifier] = method_id
-        if n_plotted:
+        if counts["n_plotted"]:
             common = dict(collection="method", method_group_id=method_id, partition="Selection",
                 source_table=group["candidate_table_id"], evaluation_quantity="absolute_target_level",
                 x_label="Expression size [AST nodes]", y_label=f"Selection RMSE [{label}]",
+                y_scale="linear" if any(row["plotted"] and row["y"] == 0 for row in rows) else "log_or_symlog",
                 axes={"x": _axis("expression_size", "nodes"), "y": _axis("rmse", number_unit, label=label)},
                 **({"purpose_relation": "outside_paired_response_adoption"}
                    if view.get("purpose") == "response_comparison" else {}))
@@ -4467,12 +4610,65 @@ def _method_figures(view, cards, add, unavailable, unit):
             unavailable.append({"kind": "selection_tradeoff", "collection": "method", "method_group_id": method_id,
                                 "subject_ids": ids, "reason": group["reason"]})
         table = _readout_table(group["candidate_table_id"], "Saved method candidates",
-            [(key, key) for key in ("candidate_id", "x", "y", "unit", "eligible", "pareto", "representative",
+            [(key, key) for key in ("candidate_id", "kind", "x", "y", "unit", "n_parameters", "eligible", "pareto", "representative",
                                     "plotted", "reason", "plot_reason")],
             rows, role="evidence", scope=scope)
         view["sections"].append({"id": method_id, "title": title, "tables": [table]})
         groups.append(group)
     return groups, candidate_groups
+
+
+def _cross_method_figures(view, cards, add, unit):
+    from .figure_output import method_color
+
+    saved = view.pop("cross_method_pareto", None)
+    if saved is None:
+        return None
+    groups, tables = [], []
+    scope = ("All saved records from matching discovery plans on the same Selection partition and evaluation conditions. "
+             "The front uses eligible finite results. Fixed representatives remain unchanged.")
+    for cohort in saved["fronts"]:
+        group = dict(cohort)
+        ids = cohort["candidate_ids"]
+        pareto, representatives = set(cohort["pareto_ids"]), set(cohort["representative_ids"])
+        number_unit, label, working = _tradeoff_units([cards[key] for key in ids], view, unit)
+        rows = []
+        for index, identifier in enumerate(ids):
+            card = cards[identifier]
+            row = _tradeoff_row(card, number_unit, working=working, pareto=identifier in pareto,
+                                representative=identifier in representatives)
+            rows.append({**row, "point_index": index, "series": row["method"],
+                         "formula": card.get("public_formula") or card.get("formula")})
+        title = f"Cross-method candidate Pareto front · Seed {cohort['seed']} · Selection"
+        table_id = f"{cohort['id']}_candidates"
+        counts = _candidate_inventory(rows)
+        group.update(scope=scope, **counts, candidate_table_id=table_id, figure_id=None,
+                     reason=None if counts["n_plotted"] else "No finite drawable common Selection coordinates")
+        if counts["n_plotted"]:
+            methods = cohort["methods"]
+            group["figure_id"] = add(f"{cohort['id']}_tradeoff", "selection_tradeoff", title,
+                "Expression size [AST nodes]", f"Selection RMSE [{label}]", rows, scope=scope,
+                collection="comparison", subject_ids=ids, formula_subject_ids=[], source_table=table_id,
+                candidate_scope="cross_method", partition="Selection",
+                y_scale="log" if all(row["y"] > 0 for row in rows if row["plotted"]) else "linear",
+                series_order=methods, series_colors={method: method_color(method) for method in methods},
+                axes={"x": _axis("expression_size", "nodes"), "y": _axis("rmse", number_unit, label=label)},
+                comparison_conditions={key: cohort[key] for key in (
+                    "seed", "prepared_sha256", "applicable_schema_sha256", "evaluation", "conditions", "attempts",
+                )}, evaluation_quantity="absolute_target_level",
+                **({"purpose_relation": "outside_paired_response_adoption"}
+                   if view.get("purpose") == "response_comparison" else {}))
+        tables.append(_readout_table(table_id, title,
+            [(key, key) for key in ("candidate_id", "formula", "method", "seed", "kind", "x", "y", "unit",
+                                    "n_parameters", "eligible", "pareto", "representative", "plotted", "reason", "plot_reason")],
+            rows, role="evidence", scope=scope))
+        groups.append(group)
+    if saved["excluded"]:
+        tables.append(_readout_table("cross_method_excluded", "Saved records outside comparable groups",
+            [("candidate_id", "Equation"), ("reason", "Reason")], saved["excluded"], role="evidence", scope=scope))
+    if tables:
+        view["sections"].append({"id": "cross_method_pareto", "title": "Cross-method candidate Pareto", "tables": tables})
+    return {"groups": groups, "reason": saved["reason"], "excluded_table_id": "cross_method_excluded" if saved["excluded"] else None}
 
 
 def _figure_risks(rows):
@@ -4548,7 +4744,7 @@ def _observation_figures(view, cards, candidate_groups, add, unavailable, unit):
                 risk = (owner.get("selection") or owner.get("metrics") or {}).get("risk")
                 if role != "Selection":
                     risk = risk or audit.get("comparison_risk")
-                add(f"{kind}_{number}_{role.lower()}", kind, f"{title} · {card['label']} · {role}", xlabel, ylabel, rows,
+                add(f"{kind}_{number}_{role.lower()}", kind, f"{title} · {role}", xlabel, ylabel, rows,
                     scope=("Saved Selection values at actual observation rows" if role == "Selection"
                            else audit.get("role") or f"Saved {role} audit"), collection=collection,
                     subject_ids=[candidate_id], candidate_id=candidate_id, method_group_id=group,
@@ -4582,7 +4778,7 @@ def _observation_figures(view, cards, candidate_groups, add, unavailable, unit):
 
 def _prediction_distance_matrix(ids, cards, groups, summaries, add, *, labels=None, tolerance=None):
     """Arrange saved full-pair Selection RMS values on one verified observation set."""
-    if len(ids) < 3:
+    if len(ids) < 2:
         return None
     distances = {}
     common = None
@@ -4705,13 +4901,13 @@ def _comparison_observations(view, ids, labels, observations, add):
                                                 if kind == "observed_prediction" else "Residuals were not saved for this equation and partition")
                     continue
                 identifier = f"comparison_{kind}_{index}_{role.lower()}"
-                entry[f"{kind}_id"] = add(identifier, kind, f"{title} · {labels[subject_id]} · {role}",
+                entry[f"{kind}_id"] = add(identifier, kind, f"{title} · {role}",
                     saved["x_label"], saved["y_label"], saved["rows"],
                     scope=saved["scope"], collection="comparison", subject_ids=[subject_id],
                     candidate_id=subject_id, partition=role, reference=saved["reference"],
                     axis_ranges={key: value for key, value in ranges[kind].items() if value is not None},
                     axes=saved["axes"], source_table="plot_" + saved["id"],
-                    series_order=ids, series_labels=labels,
+                    series_order=ids, series_labels=labels, title_subject_ids=[subject_id],
                     **{key: saved[key] for key in ("risk_contexts", "observation_history", "observation_role",
                                                    "observation_history_scope", "evaluation_quantity",
                                                    "purpose_relation") if key in saved},
@@ -4759,6 +4955,7 @@ def _comparison_figures(view, cards, observations, add, unit):
                 scope="Same saved Selection partition. Only the saved comparison cohort is included.",
                 collection="comparison", subject_ids=ids, candidate_scope="representatives" if by_method else "explicit",
                 risk_contexts=_figure_risks(rows), partition="Selection", series_order=ids, series_labels=labels,
+                y_scale="linear" if any(row["plotted"] and row["y"] == 0 for row in rows) else "log_or_symlog",
                 axes={"x": _axis("expression_size", "nodes"), "y": _axis("rmse", number_unit, label=label)},
                 **({"purpose_relation": "outside_paired_response_adoption"} if view.get("purpose") == "response_comparison" else {})))
     active = bool(ids or mode == "all frozen method representatives" or view.get("pairs"))
@@ -4803,9 +5000,10 @@ def _comparison_figures(view, cards, observations, add, unit):
             summary = summaries.get((left, right, partition)) or {}
             pair_figures[left, right, partition] = add(
                 f"comparison_pair_{len(pair_figures) + 1}", "selection_pair_difference",
-                f"Prediction difference · {series} · {partition}", "Observation index",
+                f"Prediction difference · {partition}", "Observation index",
                 f"Prediction difference [{difference_label}]", rows, collection="comparison", subject_ids=[left, right],
                 left=left, right=right, partition=partition, source_table=key, reference="zero",
+                series_order=comparison_order, series_labels=labels, title_subject_ids=[left, right],
                 axes={"x": _axis("row_index", None), "y": _axis("prediction_difference", view.get("unit"), label=difference_label)},
                 **({"axis_ranges": {"x": [1, len(rows)], "y": cohort_ranges[partition]}}
                    if left in cohort and right in cohort and partition in cohort_ranges else {}),
@@ -4835,7 +5033,9 @@ def _comparison_figures(view, cards, observations, add, unit):
                 conditions_table_ids=[key for key in ("observation_context_summary", "subject_conditions") if key in tables],
                 metrics_table_ids=[key for key in ("observation_summary", "method_usefulness", "audit_metrics",
                                                     "simpler_alternatives", "use_decision") if key in tables],
-                details_table_ids=[key for key in ("comparison_structure",) if key in tables])
+                details_table_ids=[key for key in ("comparison_structure", "physical_consistency") if key in tables],
+                distance_reason=("A distance matrix needs the same ordered Selection rows, risk and valid predictions for every fixed pair."
+                                 if len(ids) > 1 and "comparison_prediction_distance" not in overview_figure_ids else None))
 
 
 def _request_figures(view, cards, add):
@@ -4862,7 +5062,6 @@ def _request_figures(view, cards, add):
                 if not rows:
                     continue
                 ids = list(dict.fromkeys(identifier for row in rows for identifier in _row_subject_ids(row, cards)))
-                alias = " · ".join(cards[key]["label"] for key in ids)
                 quantity = spec.get("evaluation_quantity")
                 title = {"prediction_interval_audit": "Prediction interval audit",
                          "paired_response_change": "Observed vs predicted change"}.get(
@@ -4888,7 +5087,6 @@ def _request_figures(view, cards, add):
                     threshold = metadata.get("threshold")
                     endpoint = deepcopy(metadata.get("endpoint_validation") or {})
                     fit_ids = list(dict.fromkeys(row["fit_subject_id"] for row in rows if row.get("fit_subject_id") in cards))
-                    alias = " · ".join(cards[key]["label"] for key in (fit_ids or ids))
                     metadata.update(axis_latex={"y": r"-2\Delta\log L"},
                                     source_threshold_delta_nll=threshold,
                                     likelihood_quantity="-2 log L + 2 log L at the saved optimum",
@@ -4900,9 +5098,10 @@ def _request_figures(view, cards, add):
                             side: 2.0 * value if _finite(value) and _finite(2.0 * value) else None
                             for side, value in endpoint["delta_nll"].items()
                         }
-                add(f"{table['id']}_{index}", kind, " · ".join(part for part in (title, alias, role) if part),
+                add(f"{table['id']}_{index}", kind, " · ".join(part for part in (title, role) if part),
                     x_label, y_label, rows, scope=table.get("scope", ""), collection="request",
                     subject_ids=ids, partition=role, source_table=table["id"],
+                    title_subject_ids=metadata.get("formula_subject_ids", ids),
                     answer=spec.get("answer", table["role"] == "answer"), **({"axes": axes} if axes else {}), **metadata)
 
 
@@ -4923,14 +5122,19 @@ def _project_plot_data(view):
 
     _, _, difference_label = _target_axes(view, unit)
     groups, candidate_groups = _method_figures(view, cards, add, unavailable, difference_label)
+    cross_method_pareto = _cross_method_figures(view, cards, add, difference_label)
     _observation_figures(view, cards, candidate_groups, add, unavailable, unit)
     observations = {(figure["partition"], figure["candidate_id"], figure["kind"]): figure
                     for figure in figures if figure["kind"] in {"observed_prediction", "residual"}}
     comparison = _comparison_figures(view, cards, observations, add, unit)
+    if cross_method_pareto is not None:
+        comparison.update(active=True, cross_method_pareto=cross_method_pareto)
     _request_figures(view, cards, add)
-    project_detail_plots(view, cards, add)
+    project_detail_plots(view, cards, add, unavailable)
     details = defaultdict(list)
     for figure in figures:
+        if figure.get("detail_kind") == "physical_consistency":
+            comparison["overview_figure_ids"].append(figure["id"])
         if figure["collection"] == "request":
             for group in figure.get("comparison_groups", []):
                 details[frozenset(group["subject_ids"])].append(figure)
@@ -5239,14 +5443,15 @@ def _organize_answer_items(view):
             for index, row in enumerate(table["rows"]):
                 if row.get("point_answer_table"):
                     continue
-                subjects = _row_subject_ids(row, known)
+                cohort = tuple(identifier for identifier in row.get("answer_cohort_ids", []) if identifier in known)
+                subjects = list(cohort) if cohort else _row_subject_ids(row, known)
                 request_item = row.get("request_item") or ("questions/" + str(row["question_id"]) if row.get("question_id") else
                     "measurement/" + str(row["measurement_id"]) if row.get("measurement_id") else
                     "structure" if table["id"] in structural else table["id"])
                 paired = (row.get("pair_left", row.get("left")), row.get("pair_right", row.get("right")), row.get("quantity_id", row.get("quantity"))) if row.get("left") and row.get("right") else None
                 if section["id"] == "pair_answers" and paired:
                     request_item = "comparison"
-                target_key = paired or (row.get("subject_id"),) if row.get("request_item") or row.get("question_id") or paired else ()
+                target_key = cohort or (paired or (row.get("subject_id"),) if row.get("request_item") or row.get("question_id") or paired else ())
                 key = (request_item, target_key)
                 title = ("二式の観測上の差と数学的な関係" if request_item == "comparison" else
                          "保存観測に対する固定構造fit・測定移動・可行性" if request_item == "fit" else
@@ -5254,7 +5459,7 @@ def _organize_answer_items(view):
                 target = item(key, title)
                 target["target_subject_ids"] = list(dict.fromkeys([*target["target_subject_ids"], *subjects]))
                 target["subject_ids"] = list(target["target_subject_ids"])
-                if table["id"] == "method_usefulness":
+                if table["id"] == "method_usefulness" or cohort:
                     target["comparison_subject_ids"] = list(target["target_subject_ids"])
                 reference(target, "answer_refs", table["id"], index)
                 row_items[table["id"], index] = target
@@ -6024,6 +6229,48 @@ def _comparison_structure(view, cards):
         scope="Value and guard syntax of the saved target prediction components. Absence requires a saved assessment. Component and guard ordinals are one-based.")
 
 
+def _consistency_table(view, evidence):
+    ids = view.get("comparison_subject_ids", [])
+    if len(ids) < 2:
+        return None
+    checks = defaultdict(dict)
+    for source in ("constraints", "response_checks", "domain_intervals"):
+        for row in evidence[source]:
+            identifier = row.get("subject_id")
+            if identifier not in ids or row.get("status") == "not_evaluated":
+                continue
+            if source == "constraints" and (row.get("name") != "units" or row.get("required") is not True):
+                continue
+            label = "Rational domain" if source == "domain_intervals" else (row.get("name") or "Response check").replace("_", " ")
+            if source == "response_checks" and row.get("point_origin"):
+                label += " · " + str(row["point_origin"]).replace("_", " ")
+            condition = {key: row[key] for key in ("point_origin", "points", "direction", "order", "sign", "step",
+                "tolerance", "path_unit", "response_bounds", "request", "bounds_scope") if key in row}
+            identity = (source, label, value_digest(condition))
+            status = row["status"]
+            if source == "domain_intervals":
+                shown = {"safe": "Proved", "unsafe": "Violation"}.get(status, "Unresolved")
+            elif status == "pass":
+                shown = "Finite check" if source == "response_checks" else "Verified"
+            elif status == "fail":
+                shown = "Invalid rows" if row.get("n_invalid") and not row.get("n_violating") else "Violation"
+            else:
+                shown = "Unresolved"
+            cell = {"assessment": shown, "condition": condition, "source_table": source, "evidence": row}
+            checks[identity].setdefault(identifier, []).append(cell)
+    rows = []
+    for index, ((source, label, _), grid) in enumerate(checks.items(), 1):
+        for identifier in ids:
+            cells = grid.get(identifier, [])
+            states = {cell["assessment"] for cell in cells}
+            status = next(iter(states)) if len(states) == 1 else "Unresolved" if cells else "Not evaluated"
+            rows.append({"subject_id": identifier, "subject_ids": ids, "check": index, "label": label, "status": status,
+                         "source_table": source, "assessments": cells})
+    return _readout_table("physical_consistency", "指定した制約と成立域の確認", [("subject_id", "対象式"), ("label", "要求"),
+        ("status", "確認の強さ・状態"), ("assessments", "条件と元の証拠")], rows, role="evidence", detail="physical_consistency",
+        scope="要求の条件ごとの確認。有限点での確認と全域の証明を区別する。") if rows else None
+
+
 def _project_subject_evidence(view):
     """Ordinary tables for conditions and stored evidence previously isolated in cards."""
     groups = {name: [] for name in ("constraints", "domain_conditions", "domain_intervals", "observation_pair_points",
@@ -6245,15 +6492,18 @@ def _project_subject_evidence(view):
             continue
         path = axis == "path_response_difference"
         conditions = (saved.get("path_conditions") or {}) if path else {
-            key: saved.get(key) for key in ("axes", "at", "source_columns", "source_points", "grid_shape")}
+            key: saved.get(key) for key in ("axes", "at", "source_columns", "source_points", "grid_shape", "input_units")}
+        if not path:
+            conditions["axes"] = [{key: axis[key] for key in ("column", "unit")} for axis in conditions["axes"]]
         coordinates = conditions.get("source_points")
-        common = {key: saved[key] for key in ("left", "right", "difference_definition", "meaning", "output_schema_sha256",
+        common = {key: saved[key] for key in ("left", "right", "difference_definition", "meaning", "output_schema_sha256", "analysis_sha256",
             "path_id", "path_identity", "path_binding", "path_unit", "surface_id", "surface_identity",
             "left_sources", "right_sources", "left_source", "right_source") if key in saved}
-        answer = {"prediction": {"values": saved["difference"], "valid": saved["valid"], "unit": saved["unit"],
-                   "joint_valid": saved["joint_prediction_valid"], "working_valid": saved["working_difference_valid"]}}
+        answers = [("prediction", {"values": saved["difference"], "valid": saved["valid"], "unit": saved["unit"],
+                   "joint_valid": saved["joint_prediction_valid"], "working_valid": saved["working_difference_valid"]})]
         if path:
-            answer.update({key: saved[key + "_difference"] for key in ("derivative", "secants") if key + "_difference" in saved})
+            answers.extend((key, saved[key + "_difference"]) for key in ("derivative", "secants") if key + "_difference" in saved)
+        answers.extend(("analytic_partial", item) for item in saved.get("analytic_differences", []))
         operands = {}
         if path and coordinates is not None:
             for side in ("left", "right"):
@@ -6266,39 +6516,47 @@ def _project_subject_evidence(view):
                         _aligned(record["prediction"], record["valid"], saved["steps"])
                         operands[side] = record
                         break
-        derivatives = {side: record["derivative"] for side, record in operands.items()} if "derivative" in answer else {}
+        derivatives = {side: record["derivative"] for side, record in operands.items()} if "derivative_difference" in saved else {}
         for rate in derivatives.values():
             _aligned(rate["values"], rate["valid"], rate["invalid_reason"], saved["steps"])
-        for quantity, item in answer.items():
+        for quantity, item in answers:
             _aligned(item["values"], item["valid"], item["joint_valid"])
             point_rows = []
             for index, (value, valid, joint) in enumerate(zip(item["values"], item["valid"], item["joint_valid"], strict=True)):
                 row = {**common, "quantity": quantity, "point_index": index, "difference": value, "valid": valid,
                     "joint_valid": joint, "unit": item.get("unit"), "condition": {key: value for key, value in conditions.items()
                         if key not in {"source_points", "steps"}}}
+                if coordinates is not None:
+                    row["point"] = dict(zip(conditions["source_columns"], coordinates[index], strict=True))
+                if path:
+                    row["step"] = saved["steps"][index]
                 if quantity == "prediction":
                     row["working_difference_valid"] = item["working_valid"][index]
                     if "joint_public_prediction_valid" in saved:
                         row["joint_public_prediction_valid"] = saved["joint_public_prediction_valid"][index]
-                    if coordinates is not None:
-                        row["point"] = dict(zip(conditions["source_columns"], coordinates[index], strict=True))
-                    if path:
-                        row["step"] = saved["steps"][index]
                     for side, record in operands.items():
                         row[side + "_prediction"] = record["prediction"][index]
                         row[side + "_prediction_valid"] = record["valid"][index]
+                    if not path and "left_prediction" in saved:
+                        row.update({key: saved[key][index] for key in
+                            ("left_prediction", "right_prediction", "left_prediction_valid", "right_prediction_valid")})
                 else:
                     row["definition"] = item.get("definition")
                     if quantity == "derivative":
-                        row["step"] = saved["steps"][index]
-                        if coordinates is not None:
-                            row["point"] = dict(zip(conditions["source_columns"], coordinates[index], strict=True))
                         for side, rate in derivatives.items():
                             row[side + "_derivative"] = rate["values"][index]
                             row[side + "_derivative_valid"] = rate["valid"][index]
                             row[side + "_derivative_reason"] = rate["invalid_reason"][index]
                             row[side + "_derivative_method"] = rate["method"]
                             row[side + "_derivative_step"] = rate["step"]
+                    elif quantity == "analytic_partial":
+                        row["derivative_columns"] = item["columns"]
+                        for side in ("left", "right"):
+                            rate = item[side]
+                            row[side + "_derivative"] = rate["values"][index]
+                            row[side + "_derivative_valid"] = rate["valid"][index]
+                            row[side + "_derivative_reason"] = rate["invalid_reason"][index]
+                            row[side + "_derivative_definition"] = rate.get("definition")
                 point_rows.append(row)
             groups["path_pair_points" if path else "surface_pair_points"].extend(point_rows)
     labels = {"constraints": "制約ごとの保存検査と適用段階", "domain_conditions": "式の成立条件と観測ごとの検査",
@@ -6326,6 +6584,8 @@ def _project_subject_evidence(view):
         if name == "training_ranges":
             table["scope"] = "working座標の各列の周辺範囲です。元入力のjoint支持・予測精度・運用安全性ではありません。"
         tables.append(table)
+    if consistency := _consistency_table(view, groups):
+        tables.append(consistency)
     structure = _comparison_structure(view, cards)
     if structure is not None:
         tables.append(structure)

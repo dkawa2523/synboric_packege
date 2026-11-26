@@ -26,9 +26,9 @@ def _plan(value):
     from .config import load_config
 
     value = load_config(value) if isinstance(value, (str, Path)) else deepcopy(value)
-    allowed = {"mode", "unit", "resample_seeds", "search_seeds", "engines", "operation", "fit", "study_plan"}
+    allowed = {"mode", "unit", "resample_seeds", "search_seeds", "engines", "operation", "fit", "study_plan", "structure_patterns"}
     if not isinstance(value, dict) or set(value) - allowed:
-        raise ValueError("Stability plan declares mode/unit/seeds/engines/operation/fit/study_plan")
+        raise ValueError("Stability plan declares mode/unit/seeds/engines/operation/fit/study_plan/structure_patterns")
     if value.get("mode") not in {"resample", "search", "crossed"}:
         raise ValueError("Stability mode is resample, search or crossed")
     if value.get("unit") not in {"row", "group"}:
@@ -63,6 +63,8 @@ def _plan(value):
             raise ValueError("Stability fit options must be an object")
     elif "fit" in value:
         raise ValueError("Discovery stability does not use fit options")
+    if "structure_patterns" in value and value["operation"] != "discover":
+        raise ValueError("Method structure frequency requires a discovery stability plan")
     if "study_plan" in value and not isinstance(value["study_plan"], dict):
         raise ValueError("Stability study_plan must be an object")
     return value
@@ -121,6 +123,12 @@ def prepare_stability(prepared, plan, *, run_dir):
             or (not engines and request["operation"] == "discover") or len(set(engines)) != len(engines)
             or set(engines) - set(cfg["search"]["engines"])):
         raise ValueError("Stability engines must be a prepared subset, nonempty for discovery")
+    if "structure_patterns" in request:
+        from .coordinates import input_variables
+        from .expression_graph import validate_structure_patterns
+
+        validate_structure_patterns(request["structure_patterns"], {v["column"] for v in input_variables(parent_context)})
+        request["engines"] = engines
     identity = observation_index(provenance)
     group_lookup = dict(zip(identity["sample_id"], identity["group"], strict=True))
     train = load_prepared(refs, provenance, "train", include_source=True)
@@ -336,16 +344,69 @@ def _validate_fit_source(saved, plan):
         raise ValueError("Stability fixed-fit source must freeze its Study and selected subject states")
 
 
+def _run_patterns(run, methods, assessed):
+    attempts = {attempt["engine"]: attempt for attempt in run["attempts"]}
+    results = []
+    for method in methods:
+        if method in assessed:
+            results.append({"method": method, **assessed[method]})
+            continue
+        attempt = attempts.get(method, {})
+        attempt_status = attempt.get("status") or run["status"]
+        if attempt and attempt_status == "not_run":
+            status = "not_run"
+        elif run["status"] == "failed":
+            status = "failed"
+        elif attempt_status in {"ok", "partial", "completed", "no_eligible_representative"}:
+            status = "no_eligible_representative"
+        else:
+            status = "not_run" if attempt_status == "not_run" else "failed"
+        reason = (attempt.get("reason") or run["reason"] or
+                  {"not_run": "No saved discovery attempt", "failed": "Discovery failed",
+                   "no_eligible_representative": "No eligible saved Selection representative"}[status])
+        results.append({"method": method, "subject_id": None, "status": status, "reason": reason})
+    return results
+
+
+def _pattern_frequencies(plan, runs):
+    methods = plan["engines"]
+    patterns = plan["structure_patterns"]
+    rows = []
+    for i, method in enumerate(methods):
+        attempts = [run["structure_patterns"][i] for run in runs]
+        for j, spec in enumerate(patterns):
+            present = sum(item["evidence"]["patterns"][j]["present"] is True for item in attempts if item["status"] == "assessed")
+            absent = sum(item["evidence"]["patterns"][j]["present"] is False for item in attempts if item["status"] == "assessed")
+            unknown = sum(item["status"] == "unknown" for item in attempts)
+            failed = sum(item["status"] == "failed" for item in attempts)
+            not_run = sum(item["status"] == "not_run" for item in attempts)
+            no_representative = sum(item["status"] == "no_eligible_representative" for item in attempts)
+            total = len(attempts)
+            unavailable = failed + not_run + no_representative
+            rows.append({"method": method, "pattern_id": spec["id"], "label": spec.get("label", spec["id"]),
+                         "n_scheduled": total, "n_assessed": present + absent, "n_present": present, "n_absent": absent,
+                         "n_unknown": unknown, "n_unavailable": unavailable, "n_failed": failed, "n_not_run": not_run,
+                         "n_no_representative": no_representative,
+                         "rate": present / total if not (unknown or unavailable) else None,
+                         "rate_lower": present / total, "rate_upper": (present + unknown + unavailable) / total})
+    return {"mode": plan["mode"], "methods": methods, "patterns": patterns, "rows": rows}
+
+
 def compare_stability(experiment, *, run_dir):
     """Aggregate frozen child Selection evidence; preserve failures and parent fits."""
     from .equation_comparison import canonical
     from .equation_evaluation.api import load_study, new_directory
     from .equation_output import original_equation
-    from .hypotheses import Prediction, save_prediction
+    from .hypotheses import Prediction, prediction_equations, save_prediction
     from .selection import select_representatives
     from .units import apply_coordinate, output_difference, output_width
 
     directory, manifest = _experiment(experiment)
+    plan = manifest["plan"]
+    patterns = plan.get("structure_patterns")
+    methods = plan["engines"] if patterns else []
+    if methods:
+        from .equation_evaluation.backends.interpretation import _public_structure
     refs, provenance = load_prepared_run(manifest["parent"]["run"])
     _, y, ids, source_X = load_prepared(refs, provenance, "selection", include_source=True)
     output = new_directory(run_dir)
@@ -359,6 +420,7 @@ def compare_stability(experiment, *, run_dir):
                               for k, c in enumerate(columns)])
     for run in manifest["runs"]:
         item = {**run, "status": "not_run", "reason": None, "subjects": [], "attempts": []}
+        assessed = {}
         task = directory / run["task"]
         try:
             prepared = directory / run["prepared"]
@@ -387,7 +449,7 @@ def compare_stability(experiment, *, run_dir):
                 "data_kind": context["data_kind"], "final_history": context["final_history"], "comparison_risk": deepcopy(context["comparison_risk"]),
                 "scope": "This child uses its scheduled Train draw and the fixed parent Selection; not independent validation"}
             selected = select_representatives(records, rows)
-            for record, row in selected.values():
+            for (method, seed), (record, row) in selected.items():
                 index = records.index(record)
                 prediction = np.asarray(arrays[f"c{index}_selection_prediction"])
                 valid = np.asarray(arrays[f"c{index}_selection_valid"], dtype=bool)
@@ -422,11 +484,18 @@ def compare_stability(experiment, *, run_dir):
                                            for v, ok in zip(residual, public_valid, strict=True)],
                     "selection_valid": public_valid.tolist(), "working_prediction_valid": valid.tolist(), "source_run": str(task),
                     "fit_training_binding_preserved": True})
+                if method in methods and seed == run["search_seed"]:
+                    evidence = _public_structure(record, prediction_equations(record), patterns)
+                    assessed[method] = {"subject_id": subject_id, "evidence": evidence,
+                                        "status": "assessed" if evidence["status"] == "ok" else "unknown",
+                                        "reason": evidence.get("reason")}
             item["status"] = ("partial" if any(a["status"] not in {"ok", "completed"} for a in item["attempts"])
                               else "completed") if item["subjects"] else "no_eligible_representative"
         except (OSError, ValueError, KeyError) as exc:
             item.update(status="failed" if isinstance(exc, ValueError) or task.exists() else "not_run",
                         reason=f"{type(exc).__name__}: {exc}")
+        if patterns:
+            item["structure_patterns"] = _run_patterns(item, methods, assessed)
         results.append(item)
     for family in families.values():
         family.update(n=len(set(family["run_ids"])), denominator=len(results),
@@ -452,6 +521,8 @@ def compare_stability(experiment, *, run_dir):
         "final_accessed": False}
     if manifest.get("fit_source") is not None:
         result["fit_source"] = deepcopy(manifest["fit_source"])
+    if patterns:
+        result["structure_patterns"] = _pattern_frequencies(plan, results)
     _validate_stability_result(result)
     write_json(output / "result.json", result)
     write_json(output / "manifest.json", {"schema_version": 1, "kind": "stability_result",
@@ -516,3 +587,39 @@ def _validate_stability_result(result):
                     or roles.get("evidence_fit") != "train" or roles.get("comparison") != "selection"
                     or not isinstance(usage.get("data_kind"), str)):
                 raise ValueError("Stability actual child use differs from its frozen scheduled draw")
+    if "structure_patterns" in plan:
+        _validate_pattern_frequencies(result, plan)
+    elif "structure_patterns" in result or any("structure_patterns" in run for run in runs):
+        raise ValueError("Stability has pattern evidence without a declared request")
+
+
+def _validate_pattern_frequencies(result, plan):
+    from .expression_graph import validate_structure_pattern_evidence, validate_structure_patterns
+
+    patterns = plan["structure_patterns"]
+    validate_structure_patterns(patterns, {variable["column"] for variable in result["columns"]})
+    methods = plan.get("engines")
+    if (not isinstance(methods, list) or not methods or any(not isinstance(method, str) for method in methods)
+            or len(set(methods)) != len(methods)):
+        raise ValueError("Stability structure frequencies require frozen scheduled methods")
+    assessed = []
+    for run in result["runs"]:
+        subjects = {item["id"]: item["method"] for item in run["subjects"]}
+        entries = run.get("structure_patterns")
+        if (not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries)
+                or [entry.get("method") for entry in entries] != methods):
+            raise ValueError("Stability structure evidence differs from the scheduled methods")
+        for entry in entries:
+            status, subject = entry["status"], entry["subject_id"]
+            if status in {"assessed", "unknown"}:
+                evidence = entry.get("evidence", {})
+                if subjects.get(subject) != entry["method"] or evidence.get("status") != (
+                        "ok" if status == "assessed" else "unavailable") or entry.get("reason") != evidence.get("reason"):
+                    raise ValueError("Stability pattern evidence differs from its saved representative")
+                assessed.append({"public_structure": evidence})
+            elif (status not in {"failed", "not_run", "no_eligible_representative"} or subject is not None
+                  or "evidence" in entry or not entry.get("reason")):
+                raise ValueError("Invalid unavailable stability pattern evidence")
+    validate_structure_pattern_evidence({"options": {"structure_patterns": patterns}, "results": assessed}, patterns)
+    if result.get("structure_patterns") != _pattern_frequencies(plan, result["runs"]):
+        raise ValueError("Stability structure frequencies differ from their saved run evidence")

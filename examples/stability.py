@@ -34,6 +34,7 @@ def main():
     prepare_problem(config, run_dir=root / "parent")
     write_json(root / "stability-plan.json", {"mode": "resample", "unit": "group",
         "resample_seeds": [21, 22, 23], "search_seeds": [11], "engines": ["dictionary"],
+        "structure_patterns": [{"id": "input_x", "label": "Input x", "pattern": {"var": "x"}}],
         "operation": "discover", "study_plan": {"final_history": "unknown",
             "data_kind": "Constructed repeated linear response with Gaussian noise; group bootstrap, fixed original Selection"}})
     print({"prepared": str(root / "parent"), "plan": str(root / "stability-plan.json")})

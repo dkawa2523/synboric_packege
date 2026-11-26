@@ -7,7 +7,7 @@ import pytest
 from ml_platform_symbolic.data import read_json
 from ml_platform_symbolic.expressions import parse_expression
 from ml_platform_symbolic.figure_output import build_plot_data
-from ml_platform_symbolic.report_data import _declaration_card, _eiv_measurement_tables, _metrics, project_report_view
+from ml_platform_symbolic.report_data import REPORT_SCHEMA, _declaration_card, _eiv_measurement_tables, _metrics, project_report_view
 from ml_platform_symbolic.reporting import export_output_data, load_report_view
 
 
@@ -432,7 +432,7 @@ def test_subject_identity_requests_and_rows_have_one_presentation_owner():
     original = deepcopy(owner)
     expected_scatter = deepcopy(card["prediction_scatter"])
     view = project_report_view(independent(owner, candidates=[card]))
-    assert view["schema_version"] == 10 and "candidates" not in view and "readout_summary" not in view
+    assert view["schema_version"] == REPORT_SCHEMA and "candidates" not in view and "readout_summary" not in view
     subject, = view["subjects"]
     assert "prediction_scatter" not in subject and "interpretations" not in subject
     evidence = next(a["result"] for a in view["attachments"] if a["id"] == subject["evidence_id"])
@@ -475,7 +475,7 @@ def test_analysis_result_file_uses_its_existing_owner_reader(tmp_path, monkeypat
     monkeypatch.setattr(report_data, "_evaluation_artifact_view", existing_reader)
     view = report_data.build_statistical_view(source)
     assert called == [(source.resolve(), owner)]
-    assert view["artifact_kind"] == owner and view["schema_version"] == 10
+    assert view["artifact_kind"] == owner and view["schema_version"] == REPORT_SCHEMA
 
 
 def test_unknown_analysis_file_never_falls_back_to_an_eiv_fit(tmp_path, monkeypatch):

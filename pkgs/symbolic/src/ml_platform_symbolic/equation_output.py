@@ -253,42 +253,65 @@ def _readable_equation(equation, variables, context, *, coordinates, residual=Fa
             return mantissa + r"\times 10^{" + str(int(exponent)) + "}"
         return shown
 
-    def operation(op, args):
+    precedence = {"add": 1, "sub": 1, "mul": 2, "neg": 3, "pow": 4, "pow_int": 4}
+
+    def parenthesize(text):
+        return r"\left(" + text + r"\right)"
+
+    def operation(op, args, ranks):
+        rank = precedence.get(op, 5)
         if op in {"add", "sub", "mul"}:
             sign = {"add": "+", "sub": "-", "mul": r"\cdot"}[op]
-            return r"\left(" + args[0] + " " + sign + " " + args[1] + r"\right)"
+            left = parenthesize(args[0]) if ranks[0] < rank else args[0]
+            # Retain right nesting at equal precedence. For example, a + (b + c)
+            # is distinct from (a + b) + c in the frozen floating evaluation.
+            right = parenthesize(args[1]) if ranks[1] <= rank or args[1].startswith("-") else args[1]
+            return left + " " + sign + " " + right
         if op == "div":
             return r"\frac{" + args[0] + "}{" + args[1] + "}"
-        if op == "pow_int":
-            return r"\left(" + args[0] + r"\right)^{" + args[1] + "}"
+        if op in {"pow", "pow_int"}:
+            base = parenthesize(args[0]) if ranks[0] <= rank or args[0].startswith(r"\frac{") else args[0]
+            return base + "^{" + args[1] + "}"
         if op == "neg":
-            return r"-\left(" + args[0] + r"\right)"
+            return "-" + (parenthesize(args[0]) if ranks[0] <= rank else args[0])
         if op == "abs":
             return r"\left|" + args[0] + r"\right|"
         if op == "sqrt":
             return r"\sqrt{" + args[0] + "}"
         return r"\operatorname{" + op + r"}\left(" + ", ".join(args) + r"\right)"
 
+    def atom(symbolic, approximate):
+        def rank(text):
+            if r"\times 10^{" in text:
+                return 2
+            return 3 if text.startswith("-") else 5
+
+        return (symbolic, approximate), (rank(symbolic), rank(approximate))
+
     def visit(node):
         if "var" in node:
-            return names[node["var"]], names[node["var"]]
+            name = names[node["var"]]
+            return atom(name, name)
         if "const" in node:
-            return number(node["const"], False), number(node["const"], True)
+            return atom(number(node["const"], False), number(node["const"], True))
         if "param" in node:
-            return aliases[node["param"]], (number(equation["parameters"][node["param"]]["value"], True)
-                                               if equation["parameters"][node["param"]].get("value") is not None
-                                               else aliases[node["param"]])
+            name = aliases[node["param"]]
+            value = equation["parameters"][node["param"]].get("value")
+            return atom(name, number(value, True) if value is not None else name)
         children = [visit(child) for child in node["args"]]
-        texts = tuple(operation(node["op"], [child[index] for child in children]) for index in (0, 1))
+        op = node["op"]
+        texts = tuple(operation(op, [text[index] for text, _ in children], [rank[index] for _, rank in children])
+                      for index in (0, 1))
         # Both views use exactly the same display subtrees and names. No
         # repeated subtree is merged and no operation or domain hole cancels.
         if max(map(len, texts)) > 180:
             alias = rf"s_{{{len(definitions) + 1}}}"
             definitions.append(tuple(alias + " = " + text for text in texts))
-            return alias, alias
-        return texts
+            return atom(alias, alias)
+        rank = precedence.get(op, 5)
+        return texts, (rank, rank)
 
-    expressions = visit(equation["ast"])
+    expressions, _ = visit(equation["ast"])
     symbolic, approximate = (
         [(expressions[index] + relation + "0") if residual else ((latex_name(context["target"]["column"]) if output_symbol == "y" else output_symbol) + relation + expressions[index]),
          *(definition[index] for definition in definitions)]

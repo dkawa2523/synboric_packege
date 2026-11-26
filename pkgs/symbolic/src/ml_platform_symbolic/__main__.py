@@ -121,6 +121,8 @@ def main():
                 item.add_argument("--options", help="JSON units and predeclared conditions; no recalibration")
             if name == "compare":
                 item.add_argument("--evaluation", action="append", default=[])
+                item.add_argument("--cross-method-pareto", action="store_true",
+                                  help="Save an exploratory Pareto front across comparable discovery candidates")
                 subjects = item.add_mutually_exclusive_group()
                 subjects.add_argument("--by-method", action="store_true", help="Compare every fixed method/seed representative")
                 subjects.add_argument("--individual-only", action="store_true", help="Read all individual subjects without computing pairs")
@@ -242,6 +244,7 @@ def main():
             result = compare_equations(
                 args.input, run_dir=args.run_dir, evaluations=args.evaluation,
                 pair_ids=[] if args.individual_only else args.pair_id, by_method=args.by_method,
+                cross_method_pareto=args.cross_method_pareto,
             )
         elif args.command == "choose":
             result = choose_hypothesis(

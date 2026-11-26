@@ -64,13 +64,38 @@ def _axis_notation(figure, target):
 
 
 def prepare_axes(figures, view):
-    """Typeset plot quantities once with the same formatter as the saved equations."""
+    """Typeset plot quantities and comparison labels from the saved display formulas."""
     from .equation_output import latex_name
+    from .figure_equations import equation_lines, equation_references
     from .math_render import render_math_equations, svg_dimensions
 
     name = ((view.get("context") or {}).get("target") or {}).get("column")
     target = name if isinstance(name, str) and len(name) == 1 and name.isascii() and name.isalpha() else latex_name(name or "y")
     specifications = {figure["id"]: _axis_notation(figure, target) for figure in figures}
+    subjects = {subject["id"]: subject for subject in view.get("subjects", [])}
+    for figure in figures:
+        labels = specifications[figure["id"]]
+        if figure.get("value_latex"):
+            labels["color"] = figure["value_latex"]
+        matrix_ticks = any(tick.get("subject_id") for key in ("x_ticks", "y_ticks") for tick in figure.get(key, []))
+        if figure["collection"] != "comparison" and not matrix_ticks:
+            continue
+        if figure["kind"] == "prediction_distance_matrix":
+            distance = r"\mathrm{RMS}(f_i-f_j)"
+            unit = figure["rows"][0].get("unit")
+            if figure.get("normalization"):
+                distance += r"/\tau"
+            labels["color"] = distance + (r"\;[" + latex_name(unit) + "]" if unit else "")
+        for identifier, index in equation_references(figure):
+            if identifier not in subjects:
+                continue
+            symbol = rf"f_{{{index}}}"
+            labels[f"ref:f{index}"] = symbol
+            if figure["kind"] not in {"selection_tradeoff", "prediction_distance_matrix"}:
+                continue
+            lines = equation_lines(subjects[identifier])
+            if len(lines) == 1:
+                labels[f"inline:f{index}"] = symbol + r"\colon\;" + lines[0]
     keys = {tex: f"quantity-{index}" for index, tex in enumerate(dict.fromkeys(
         tex for axes in specifications.values() for tex in axes.values()))}
     images = render_math_equations([{"id": key, "latex": tex} for tex, key in keys.items()], width_px=960)
@@ -83,7 +108,8 @@ def prepare_axes(figures, view):
             for identifier, axes in specifications.items() if axes}
 
 
-def render_figure(figure, csv_name, csv_sha256, *, width=1000, axes=None, equation_ids=()):
+def render_figure(figure, csv_name, csv_sha256, *, width=1000, axes=None, equation_ids=(), equation_header=0):
     svg = call_renderer({"figure": figure, "font": glyph_atlas([figure]),
-        "options": {"width": width, "csv": csv_name, "sha": csv_sha256, "axisMath": axes, "equationIds": equation_ids}})
+        "options": {"width": width, "csv": csv_name, "sha": csv_sha256, "axisMath": axes,
+                    "equationIds": equation_ids, "equationHeader": equation_header}})
     return validate_math_svg(svg, "figure-" + figure["id"])

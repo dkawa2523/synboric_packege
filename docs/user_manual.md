@@ -152,15 +152,21 @@ py -3.13 scripts/run_linux.py --config examples/input/input_demo.json --run-dir 
 
 **Method results** では、手法・seed・評価条件・適用schemaが同じ候補を一群として読みます。横軸は元入力ASTの複雑度です。Selection誤差との関係、群内のPareto、固定代表を見比べ、例えば数節点小さい式に替えたときの誤差増分を確認できます。図に置けない候補や不適格候補にも台帳の行があります。候補を選ぶと、そのSelection観測対予測と残差に進みます。
 
+保存件数と有限座標を持つ件数を見比べると、候補がParetoに集中した場合と、比較に置ける候補が少ない場合を区別できます。取得範囲は実行時の手法設定に従います。代表的な範囲は、PySRのHall of Fame、ParFamの完了族、TorchSISSOの疎モデル、E2Eの返却式と係数状態、PhySOの複雑度別返却です。保存した座標が重なるときは、同じ位置から各候補を選べます。
+
 **Equation comparison** では固定代表または明示式を比較します。区画とペアを選び、左右の式・係数・条件、共通尺度の観測対予測と残差、同じ観測行での左式−右式の予測差を読みます。監査が保存されていれば区画を切り替え、既露出・履歴不明・未使用の区別も確認します。各式が有限な行数、共同で有限な行数、差が計算できた行数を確認してください。一部に無効行があれば、その理由と比較に使えた行を全値表で読みます。
 
-観測残差は、指定した表示式について予測水準別と公開入力別で読めます。式を説明する図では共同の式記号・数式対応を使います。数式、係数状態、元条件と保存行は対応するHTMLの式欄・表にあります。
+観測残差は、指定した表示式について予測水準別と公開入力別で読めます。固定比較では、散布図、診断、差分図、距離行列で同じ式記号を使います。誤差の差が大きい散布図では、軸の尺度表示を確認します。HTMLでペアを選ぶと、左右の式、その順に並べた観測対予測と残差、最後に予測差が続きます。ペアの数式欄から元の記号式、保存精度の係数とguardを開きます。静的画像では、収まる式を診断図・差分図のタイトル直下で読み、長い式は図下で部分式の定義まで読めます。静的画像の丸め表示に対応する全精度の係数と元条件は、条件TXTの保存IDを手掛かりに `equations.txt` または `tables/equations.csv` で読みます。
 
-指定経路の共通応答と感度は、`interpretation` の `ids`・`paths` と `candidate_band: true` を宣言します。`paths[].analytic_orders: [1, 2]` は一入力を動かす断面上の解析偏微分、`derivative_step` は指定方向の数値微分です。局所指数には公開座標の原点を指定し、原点からの差が正の点に限ります。`horizontal_scale: "log"` は掃引入力の正の値を対数表示します。灰色はその入力のTrain範囲、候補範囲の帯は同じ全指定式の最小・最大です。元の条件で式が無効な点は帯を切ります。 [共通応答・外挿の例](../examples/evaluation_figures.py)
+**Cross-method candidate Pareto** は `compare --cross-method-pareto` を指定した場合に開けます。同じ評価・制約条件の保存候補を複数手法にまたがって調べる入口です。異なる条件の候補は別群として読み、各手法の予算と併せて比較してください。図は `figures/comparison/candidates/` に発行します。 [通常CLIでの再比較](../benchmarks/README.md#保存した実行を読む)
+
+指定経路の共通応答と感度は `interpretation` の `ids` と `paths` に宣言します。`paths[].analytic_orders: [1, 2]` は一入力を動かす断面上の解析偏微分で、値・一階・二階のパネルは同じ横軸を使います。`derivative_step` は指定方向の数値微分です。局所指数は公開座標の原点からの入出力差が正の点を使います。`horizontal_scale: "log"` は掃引入力の正の値を対数表示します。灰色はその入力のTrain観測範囲です。候補の最小・最大も調べる場合は `candidate_band: true` を指定し、全対象が有効な点の帯を読みます。 [共通応答・外挿の例](../examples/evaluation_figures.py)
 
 構造ヒートマップは `structure_patterns` の宣言を、保存式の公開座標ASTで照合します。1は一致、0は照合した式に一致なし、空欄は未判定です。予測距離は登録した固定式の同じSelectionの予測を比較し、共通の工学許容幅が保存されていれば、その値で割った無次元RMSを表示します。元のRMSと単位は表に残ります。
 
-`surfaces[].derivatives: [["P"], ["P","T"]]` は指定格子での一階偏微分と混合偏微分です。格子の値、単位、各式の無効点を確認できます。尤度図では縦軸を `−2Δ log L` とし、基準fitと同じ尺度に換算した保存閾値・端点を参照します。Sobolの `options.sobol` には、全入力の独立一様分布の範囲と公開単位、標本数、seedを明示します。 [指定格子と局所指数](../examples/evaluation_formula_details.py) [尤度走査](../examples/evaluation_profile.py) [Sobol感度](../examples/sobol.py)
+`surfaces[].derivatives: [["P"], ["P","T"]]` は指定格子での一階偏微分と混合偏微分です。格子の値、単位、各式の無効点と、同じ格子での式間差を確認できます。`distance` の `domains` に経路・格子を指定すると、各域で全式に共通する有効点上の距離を比べられます。`sensitivity_fingerprint` は無次元化した偏微分のRMS、`disagreement` は明示した候補の重み付き予測標準偏差です。距離の支持行と尺度、標準偏差の候補集合と重みを対応表で確認します。 [明示要求の例](../examples/evaluation_figures.py)
+
+尤度図は (−2\Delta\log L) と同じ尺度に換算した保存閾値・端点を示します。SobolはStudyの `interpretation.sobol`、式のみの場合は `options.sobol` に、全入力の独立一様分布の範囲と公開単位、標本数、seedを明示します。反復計画に `structure_patterns` を指定したときは、手法ごとの固定代表での一致数と予定run数、失敗・未判定数を確認できます。 [指定格子と局所指数](../examples/evaluation_formula_details.py) [尤度走査](../examples/evaluation_profile.py) [Sobol感度](../examples/sobol.py)
 
 評価指標のriskでは、行・独立群・層など、何に重みを置いたかを確認します。行で平均した誤差と群ごとの平均に等しい重みを置いた誤差では、異なる観測設計を重視します。元の代表規則と用途別の評価を確認してから誤差を比較してください。[比較riskの例](../examples/comparison_risk.py)
 

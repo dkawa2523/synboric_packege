@@ -332,17 +332,21 @@ def _path_comparisons(analyses, pair_subjects, schema):
             if item["id"] not in pair_subjects:
                 continue
             for index, path in enumerate(item.get("paths", [])):
+                if path.get("outcome") == "unavailable":
+                    continue
                 if (path.get("output_schema_sha256") != output_schema
                         or path.get("working_unit") != schema["target"].get("unit")
                         or path.get("working_coordinate_role") != schema["target"].get("coordinate_role")
                         or path.get("unit") != public_unit(schema, schema["target"])):
                     raise ValueError("Saved path target units, quantity role or frozen output coordinates differ from this Study")
                 identity = path["path_identity"]
-                signature = value_digest({"candidate": item["id"], "path_identity": identity,
+                signature = value_digest({"candidate": item["id"], "path_identity": identity, "path_id": path["id"],
                                           "prediction": path["prediction"], "valid": path["valid"],
                                           "working_prediction": path["working_prediction"], "working_valid": path["working_valid"],
                                           "output_schema_sha256": output_schema,
-                                          "derivative": path.get("derivative")})
+                                          "derivative": path.get("derivative"), "secants": path.get("secants"),
+                                          "horizontal_scale": path.get("horizontal_scale"),
+                                          "analytic_derivatives": path.get("analytic_derivatives")})
                 entry = saved.setdefault(signature, {"id": item["id"], "path": path, "sources": []})
                 entry["sources"].append({"analysis_path": analysis["path"], "analysis_sha256": analysis["sha256"],
                                          "path_index": index, "path_id": path["id"]})
@@ -350,6 +354,9 @@ def _path_comparisons(analyses, pair_subjects, schema):
     for left, right in combinations(saved.values(), 2):
         a, b = left["path"], right["path"]
         if left["id"] == right["id"] or a["path_identity"] != b["path_identity"]:
+            continue
+        shared = {source["analysis_sha256"] for source in left["sources"]} & {source["analysis_sha256"] for source in right["sources"]}
+        if shared and a["id"] != b["id"]:
             continue
         av, bv = (np.asarray([np.nan if value is None else value for value in path["working_prediction"]], dtype=float) for path in (a, b))
         working_difference, joint, working_valid = _difference(av, bv, np.asarray(a["working_valid"]), np.asarray(b["working_valid"]))
@@ -361,7 +368,6 @@ def _path_comparisons(analyses, pair_subjects, schema):
                 continue
         valid = working_valid & np.isfinite(difference)
         index = int(np.nanargmax(abs(difference))) if valid.any() and np.array_equal(joint, valid) else None
-        shared = {source["analysis_sha256"] for source in left["sources"]} & {source["analysis_sha256"] for source in right["sources"]}
         result = {
             "axis": "path_response_difference", "left": left["id"], "right": right["id"],
             "path_identity": a["path_identity"], "path_id": a["id"],
@@ -391,8 +397,27 @@ def _path_comparisons(analyses, pair_subjects, schema):
                 "valid": finite.tolist(), "joint_valid": both.tolist(), "unit": first["unit"],
                 "definition": "left minus right at identical saved path coordinates and numerical settings",
             }
+        result["analytic_differences"] = _analytic_differences(a.get("analytic_derivatives", []), b.get("analytic_derivatives", []))
         output.append(result)
     return output
+
+
+def _analytic_differences(left, right):
+    rates = {(tuple(rate["columns"]), rate["unit"]): rate for rate in right}
+    results = []
+    for a in left:
+        columns, unit = a["columns"], a["unit"]
+        b = rates.get((tuple(columns), unit))
+        if b is None:
+            continue
+        x, y = (np.asarray(rate["values"], dtype=float) for rate in (a, b))
+        delta, both, finite = _difference(x, y, np.asarray(a["valid"]), np.asarray(b["valid"]))
+        results.append({"columns": columns, "unit": unit, "left": a, "right": b,
+                        "values": [float(value) if ok else None for value, ok in zip(delta, finite, strict=True)],
+                        "valid": finite.tolist(), "joint_valid": both.tolist(),
+                        "definition": "Left minus right of saved analytic partial derivatives at identical public coordinates"})
+    return results
+
 
 def _labeled_members(labels):
     names, ordinal, sizes = np.unique(labels, return_inverse=True, return_counts=True)
@@ -410,16 +435,22 @@ def _surface_comparisons(analyses, pair_subjects, schema):
         for item in analysis["result"].get("results", []):
             if item["id"] not in pair_subjects:
                 continue
-            for index, surface in enumerate((item.get("math") or {}).get("surfaces", [])):
-                if (surface.get("output_schema_sha256") != output_schema
-                        or surface.get("working_unit") != schema["target"].get("unit")
-                        or surface.get("working_coordinate_role") != schema["target"].get("coordinate_role")
-                        or surface.get("unit") != public_unit(schema, schema["target"])):
-                    raise ValueError("Saved surface target units, role or frozen output coordinates differ from this Study")
-                saved.append((item["id"], surface, {"analysis_sha256": analysis["sha256"], "surface_index": index}))
+            for branch, owner in (("interpretation", item), ("math", item.get("math") or {})):
+                for index, surface in enumerate(owner.get("surfaces", [])):
+                    if surface.get("outcome") == "unavailable":
+                        continue
+                    if (surface.get("output_schema_sha256") != output_schema
+                            or surface.get("working_unit") != schema["target"].get("unit")
+                            or surface.get("working_coordinate_role") != schema["target"].get("coordinate_role")
+                            or surface.get("unit") != public_unit(schema, schema["target"])):
+                        raise ValueError("Saved surface target units, role or frozen output coordinates differ from this Study")
+                    saved.append((item["id"], surface, {"analysis_sha256": analysis["sha256"], "surface_index": index, "branch": branch}))
     results = []
     for (left, a, left_source), (right, b, right_source) in combinations(saved, 2):
         if left == right or a["surface_identity"] != b["surface_identity"]:
+            continue
+        if left_source["analysis_sha256"] == right_source["analysis_sha256"] and (
+                a["id"] != b["id"] or left_source["branch"] != right_source["branch"]):
             continue
         first, second = (np.asarray([np.nan if v is None else v for v in s["working_prediction"]]) for s in (a, b))
         delta, joint, working_valid = _difference(first, second, np.asarray(a["working_valid"]), np.asarray(b["working_valid"]))
@@ -432,10 +463,14 @@ def _surface_comparisons(analyses, pair_subjects, schema):
         valid = working_valid & np.isfinite(public)
         results.append({"axis": "surface_response_difference", "left": left, "right": right,
                         "surface_identity": a["surface_identity"], "surface_id": a["id"],
-                        "axes": a["axes"], "at": a["at"], "source_columns": a["source_columns"],
+                        "axes": a["axes"], "at": a["at"], "source_columns": a["source_columns"], "input_units": a.get("input_units"),
                         "source_points": a["source_points"], "grid_shape": a["grid_shape"],
                         "unit": a["unit"], "difference": [float(v) if ok else None for v, ok in zip(public, valid, strict=True)],
                         "valid": valid.tolist(), "joint_prediction_valid": joint.tolist(),
+                        "joint_public_prediction_valid": (np.asarray(a["valid"]) & np.asarray(b["valid"])).tolist(),
+                        "left_prediction": a["prediction"], "right_prediction": b["prediction"],
+                        "left_prediction_valid": a["valid"], "right_prediction_valid": b["valid"],
+                        "analytic_differences": _analytic_differences(a.get("derivatives", []), b.get("derivatives", [])),
                         "working_difference_valid": working_valid.tolist(),
                         "left_source": left_source, "right_source": right_source,
                         "output_schema_sha256": output_schema,
@@ -596,8 +631,11 @@ def _method_groups(context, records, candidates, representatives):
         fingerprint = value_digest([schema, evaluation, conditions])
         group_key = (method, seed, fingerprint)
         state = {key: summary[key] for key in (
-            "status", "native_execution_status", "reason", "termination_reason",
+            "status", "native_execution_status", "reason", "termination_reason", "portable_status",
+            "exported_candidates", "selection_candidates",
         ) if key in summary}
+        if isinstance(summary.get("native_outputs"), list):
+            state["native_output_records"] = len(summary["native_outputs"])
         if schema is None and attempt:
             unbound.append((attempt, group_key, candidate, state, conditions))
         else:
@@ -623,6 +661,70 @@ def _method_groups(context, records, candidates, representatives):
             "pareto_ids": [row["id"] for row in cohort if row["pareto"]],
             "execution_states": list({value_digest(state): state for state in states if state}.values())})
     return result
+
+
+def _cross_method_pareto(context, records, candidates, representatives):
+    """Compare discovery candidates on the same Selection conditions and prepared plan."""
+    batches, excluded = {}, []
+    evaluation = {key: context.get(key) for key in ("data_sha256", "split_sha256", "comparison_risk", "purpose")}
+    evaluation.update(requirements=context.get("config", {}).get("constraints"),
+                      additional_conditions=context.get("constraint_application", {}).get("additional", {}))
+    representative_ids = {record["id"] for record, _ in representatives.values()}
+    for record, candidate in zip(records, candidates, strict=True):
+        origin = record.get("origin", {})
+        method, seed, summary = origin.get("engine"), origin.get("seed"), origin.get("summary", {})
+        prepared = summary.get("prepared_sha256")
+        if method is None or seed is None or not prepared:
+            excluded.append({"candidate_id": record["id"], "reason": "No frozen method, seed and prepared discovery plan"})
+            continue
+        conditions = {key: origin.get(key) for key in ("search_requirements_ref", "search_response_mode")}
+        key = (prepared, seed, value_digest(conditions))
+        schemas, unbound, _ = batches.setdefault(key, ({}, [], conditions))
+        binding = (candidate, method, summary)
+        schema = candidate.get("applicable_schema")
+        if schema is None:
+            unbound.append(binding)
+            continue
+        # The prepared plan freezes input and target unit maps. Extra unit
+        # definitions introduced by an equation's coefficients are not axes.
+        coordinates = {key: value for key, value in schema.get("unit_coordinates", {}).items()
+                       if key != "unit_definitions"}
+        schema_sha256 = value_digest({**schema, "unit_coordinates": coordinates})
+        schemas.setdefault(schema_sha256, []).append(binding)
+
+    fronts = []
+    for (prepared, seed, _), (schemas, unbound, conditions) in batches.items():
+        if len(schemas) != 1:
+            excluded.extend({"candidate_id": row["id"], "reason": "No unique evaluated schema for this discovery plan and seed"}
+                            for row, _, _ in unbound)
+        for schema_sha256, bound in schemas.items():
+            members = [*bound, *unbound] if len(schemas) == 1 else bound
+            methods = list(dict.fromkeys(method for _, method, _ in members))
+            scored_methods = {method for candidate, method, _ in bound if all(
+                candidate[key] is not None and np.isfinite(candidate[key]) for key in ("rmse", "n_nodes")
+            )}
+            if len(scored_methods) < 2:
+                excluded.extend({"candidate_id": row["id"], "reason": "Fewer than two methods have comparable finite Selection scores"}
+                                for row, _, _ in members)
+                continue
+            members.sort(key=lambda item: item[0]["index"])
+            cohort = [{key: candidate[key] for key in ("id", "eligible", "rmse", "n_nodes")}
+                      for candidate, _, _ in members]
+            _mark_pareto(cohort)
+            attempts = {value_digest([method, summary.get("job_sha256")]): {
+                "method": method, **{key: summary[key] for key in (
+                    "status", "native_execution_status", "reason", "termination_reason", "job_sha256",
+                    "resolved_native_profile", "exported_candidates", "selection_candidates",
+                ) if key in summary},
+            } for _, method, summary in members}
+            fronts.append({"id": f"cross_method_{len(fronts) + 1}", "seed": seed,
+                           "prepared_sha256": prepared, "applicable_schema_sha256": schema_sha256,
+                           "evaluation": evaluation, "conditions": conditions, "attempts": list(attempts.values()),
+                           "methods": methods, "candidate_ids": [row["id"] for row in cohort],
+                           "pareto_ids": [row["id"] for row in cohort if row["pareto"]],
+                           "representative_ids": [row["id"] for row in cohort if row["id"] in representative_ids]})
+    return {"fronts": fronts, "excluded": excluded,
+            "reason": None if fronts else "No two methods have comparable finite scores in the same frozen discovery plan, seed and Selection conditions"}
 
 
 def _method_summaries(context, records, rows, representatives, alternatives, arrays):
@@ -698,11 +800,13 @@ def _method_summaries(context, records, rows, representatives, alternatives, arr
     return summaries
 
 
-def compare_equations(study_dir, *, run_dir, evaluations=(), pair_ids=None, by_method=False):
+def compare_equations(study_dir, *, run_dir, evaluations=(), pair_ids=None, by_method=False, cross_method_pareto=False):
     """Store one display set. In normal runs, freeze one Selection representative per engine/seed."""
     from .equation_evaluation.api import read_evaluation_result
     from .selection import select_representatives
 
+    if not isinstance(cross_method_pareto, bool):
+        raise ValueError("cross_method_pareto requires true or false")
     context, records, rows, arrays = load_study(study_dir)
     known = {record["id"] for record in records}
     method_representatives = select_representatives(records, rows)
@@ -911,6 +1015,8 @@ def compare_equations(study_dir, *, run_dir, evaluations=(), pair_ids=None, by_m
         if not prediction_equations(a) or not prediction_equations(b)
     ]
     result["scientific_hypotheses"] = context.get("hypothesis_groups", {})
+    if cross_method_pareto:
+        result["cross_method_pareto"] = _cross_method_pareto(context, records, candidates, method_representatives)
     if by_method and (prediction_comparison := frozen_prediction_comparison(context, method_representatives)):
         result["prediction_comparison"] = prediction_comparison
     result["method_summaries"] = _method_summaries(

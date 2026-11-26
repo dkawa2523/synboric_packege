@@ -27,6 +27,27 @@ source exportの `build/documentation-check-20261126-084537-verified-source/` �
 
 ## 図と固定式比較
 
+### 横断候補、追加解析、大容量出力
+
+- 比較資料のA〜Dを基準域 `[0.8, 1.2]` と外挿域 `[2, 5]` の各101点で照合した。A–Cの無次元予測RMS距離はそれぞれ0.004611506、0.791592475。A/Dの有限予測差、異なる公開AST、同じ点での一階・二階偏微分を別々に照合した。重みゼロの式のguard違反と正の重みの式の違反、共通支持、Studyと式単独のSobolも回帰試験に含めた。 [A〜Dの距離行列](../results/attached-equations-a-d/output/figures/requests/analysis_001_distance_5c44286b7fef_panels.png) [比較解析の試験](../tests/test_comparative_interpretation.py)
+- 共通の固定分割でdictionaryとlinearを新規実行し、横断の9有限点、適格Pareto 4点、支配された適格4点、不適格1点を入力と図で照合した。反復の試験では固定代表のASTの一致、失敗、未実行を予定runの分母へ結び付けた。 [横断図](../results/cross-method-pareto-preview/output-reviewed/figures/comparison/candidates/cross_method_1_tradeoff.png) [反復の試験](../tests/test_stability_patterns.py)
+- 先行Yachtの全1,015候補から、全1,094図と1,074科学表の復元行、式状態の順序、証拠ownerのSHAを照合した。自己完結HTMLは85,103,131 bytes、report JSONは91,415,832 bytes。HTTP(S)を遮断したChromeの1280pxと430pxで、ParFamのPareto外候補の選択、保存native台帳の復元、固定比較から元のSelection 56行への参照を確認した。 [全件再読込](../results/graph-capacity-proof/roundtrip.json) [ブラウザー検証](../results/graph-capacity-proof/chrome-offline.json)
+- 描画はNodeとブラウザーで同じ共有幾何22項目とオフラインHTML 25項目を確認した。指定領域の行列と応答・偏微分の組図は、共通軸、式参照、PNG/SVGと元CSVのSHAを結ぶ試験で確認した。Chromeで1120pxと428pxを使い、隣のパネルを閉じても行列、共通の式、可視パネルの尺度を読めることを確認した。 [公開例のレポート](../results/comparative-figures-workflow-v2/reviewed/report.html) [ブラウザー検証](../results/comparative-figures-workflow-v2/chrome-offline.json) [図出力の試験](../tests/test_figure_output.py)
+
+### 固定比較の数式の対応
+
+2026年11月26日。Yachtのmean、linear、PySR、PhySO、TorchSISSO、ParFam、E2Eの固定代表と共通Selection 56行から、誤差対式サイズ、距離行列、観測対予測7枚、残差7枚、予測差21枚を再描画した。図37枚のPNG/SVG、行CSVとSVGのSHA、条件TXTの式記号と保存IDを確認した。概要2図のCSVは変更前とバイト単位で一致した。ParFamとE2Eの差は両式の番号を $f_6$ と $f_7$ として共有し、距離行列の両軸14目盛と色尺度を組版した。 [図と元データの索引](../results/spec-graphs-yacht/tex-comparison/metadata/figure_index.json)
+
+この先行実行では7手法の全候補を含むHTMLが100 MBの保存上限に達し、保存証拠を使って比較図を発行した。短い式を収める凡例と、長い式を参照する欄は、固定coreでYachtの3式を使った通常 `outputs` でも確認した。全候補の通常HTMLの再確認は前節に記した。 [3式のレポート](../results/spec-graphs-yacht/tex-baselines-final/report.html)
+
+固定coreの関連45件、Nodeの共有描画21項目とオフラインHTML24項目が通過した。 [比較と組版の試験結果](../results/spec-graphs-yacht/tex-label-final.xml)
+
+続く数式欄の改訂では、同じYachtの保存比較から37枚を再出力した。全図のCSVが直前の版とバイト単位で一致し、各SVGの組版行が元の表示式と式ごとに一致した。概要図には7式の計33行を収録し、ParFamの14行とE2Eの9行を差分図でも確認した。3手法の通常HTMLでは、図に付く丸め表示と記号式の全行が自己完結の組版データとして存在することを確認した。 [7手法の図と元データ](../results/spec-graphs-yacht/full-equation-comparison/metadata/figure_index.json) · [3手法の通常HTML](../results/spec-graphs-yacht/full-equation-baselines/report.html)
+
+個別手法のレイアウトを反映した版でも、37図のCSV、元行索引、式と部分式の組版行を直前の版と照合した。14図でタイトル直下に式、23図で図下に式を置き、数式欄と描画枠が重ならないことを確認した。7手法のRMSE概要図は対数目盛を使用し、予測差の共通尺度は線形で保持した。3手法の通常HTMLをChromeの1280px・430pxで開き、ペア切替、完全式2件と対応する診断5図、横並びと縦積みを確認した。固定coreの関連52件とNodeの共有描画21項目・HTML24項目が通過した。 [7手法の図と元データ](../results/spec-graphs-yacht/method-layout/metadata/figure_index.json) · [3手法の通常HTML](../results/spec-graphs-yacht/method-layout-html/report.html) · [ブラウザ確認](../results/spec-graphs-yacht/method-layout-html-run/browser-layout.json) · [試験結果](../results/spec-graphs-yacht/method-layout-tests.xml)
+
+### 先行実行の記録
+
 添付の図1–9を、現物の軸、量、系列と保存根拠に対応させて発行した。図1は凍結したYacht/PySR結果の再出力、図2・4・5・8は4式と合成観測の公開例、図3・7・9は宣言式、図6は既知の観測誤差を持つ合成Trainでの公式CICO走査（`equation-evidence`）を使った。
 
 | 図 | 確認した量と出力 |
@@ -51,7 +72,7 @@ source exportの `build/documentation-check-20261126-084537-verified-source/` �
 - 保存済み比較と監査から [固定比較のレポート](../results/fixed-equation-comparison/final/package/report.html) を再発行した。Chromeの1120px・428pxでペア・区画切替、TeX軸、元行への遷移、手法側の選択保持を確認し、`chrome-check.json` に記録した。並行編集で通常launcherが不一致を検知した再発行とは分け、既存coreに固定ソースを載せた確認の指紋を `final/source-identity.json` に残した。
 - 公開例 `response/result/report.html` で別の観測元のExternalと二つの指定経路の応答・差・微分を確認した。名前付きpackageで行IDとともに計算した3行の予測は保存値と一致した。Nodeを外したTXT/CSV発行も確認した。
 - 固定coreの式・解析境界86件、比較・監査・出力・持出し143件、NodeのオフラインHTML24項目・共通描画20項目が通過した。各バッチの実行範囲を区別し、途中でcheckoutとの相違を検出した先行実行は通過数に含めていない。
-- 比較図から完全式キーを除いた現行の経路について、静的発行、条件付き距離行列、二式経路の照合を3件再確認した。`final/current-comparison.xml` に結果を保存した。パッケージの比較診断と差の18件は元のCSV SHAと一致し、受け取った式の3行の予測も保存値と一致した。
+- 比較図の完全式キーを省いた当時の経路について、静的発行、条件付き距離行列、二式経路の照合を3件再確認した。`final/current-comparison.xml` に結果を保存した。パッケージの比較診断と差の18件は元のCSV SHAと一致し、受け取った式の3行の予測も保存値と一致した。
 
 固定比較に使ったcoreの3手法と、PySR単独の候補確認から、主5手法の性能を評価することはできない。追加案の図や計算は[設計判断](analysis_product_design.md#詳細グラフと共通デザイン)に記している。
 

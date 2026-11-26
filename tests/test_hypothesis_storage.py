@@ -91,8 +91,12 @@ def test_report_storage_keeps_all_rows_types_and_shared_owners():
                                   "parameters": [{"name": "a", "value": float(i)}]}}
              for i in range(2)]
     model = {"candidate_id": "0", "parameters": cards[0]["equation_output"]["parameters"]}
+    condition = rows[0]["condition"]
+    other_condition = dict(reversed(list(condition.items())))
     view = {"schema_version": REPORT_SCHEMA, "subjects": cards, "requests": [], "hypotheses": pack_hypotheses(records),
-            "sections": [{"id": "saved", "tables": [{"id": "observations", "rows": rows}]}],
+            "sections": [{"id": "saved", "tables": [{"id": "observations", "rows": rows},
+                {"id": "conditions", "rows": [{"condition": condition}]},
+                {"id": "condition_fields", "rows": [{"condition": other_condition}]}]}],
             "plots": {"models": [model], "figures": [{"id": "all", "kind": "residual",
                 "source_table": "observations", "rows": rows, "models": [model]}]}}
     before = deepcopy(view)
@@ -103,9 +107,13 @@ def test_report_storage_keeps_all_rows_types_and_shared_owners():
     assert packed["subjects"][0]["equation_output"]["equation_record_path"] == [0, "equation"]
     assert "rows" not in packed["plots"]["figures"][0]
     assert len(packed["sections"][0]["tables"][0]["row_storage"]["chunks"]) == 3
+    assert packed["shared_table_values"] == [condition]
+    assert packed["sections"][0]["tables"][1]["row_storage"]["shared_values"] == [[0, 0]]
+    assert "shared_values" not in packed["sections"][0]["tables"][2]["row_storage"]
     assert len(json.dumps(packed).encode()) < len(json.dumps(view).encode()) / 2
     restored = resolve_report_view(json.loads(json.dumps(packed)))
     assert restored == view
+    assert list(restored["sections"][0]["tables"][2]["rows"][0]["condition"]) == list(other_condition)
     restored_rows = restored["sections"][0]["tables"][0]["rows"]
     assert "value" not in restored_rows[0]
     assert [type(restored_rows[i]["value"]) for i in (1, 2, 3, 4, 5, 6)] == [int, float, float, float, type(None), bool]
@@ -116,6 +124,14 @@ def test_report_storage_keeps_all_rows_types_and_shared_owners():
     wrong_state["subjects"][0]["equation_output"]["equation_record_path"] = [1, "equation"]
     with pytest.raises(ValueError, match="record reference"):
         resolve_report_view(wrong_state)
+    invalid_shared = deepcopy(packed)
+    invalid_shared["sections"][0]["tables"][1]["row_storage"]["shared_values"][0][1] = 1
+    with pytest.raises(ValueError, match="shared scientific table"):
+        resolve_report_view(invalid_shared)
+    invalid_value = deepcopy(packed)
+    invalid_value["shared_table_values"][0]["stage"] = "another fit"
+    with pytest.raises(ValueError, match="checksum"):
+        resolve_report_view(invalid_value)
     packed["sections"][0]["tables"][0]["row_storage"]["chunks"][1]["offset"] = 0
     with pytest.raises(ValueError, match="chunk"):
         resolve_report_view(packed)
@@ -250,3 +266,23 @@ def test_saved_ast_origin_is_data_only_without_importing_discovery(tmp_path, mon
     np.testing.assert_array_equal(valid, expected_valid)
     assert valid.tolist() == [True, True, False]
     assert path.read_bytes() == before
+
+
+def test_large_embedded_evidence_owner_is_lossless_and_deterministic():
+    import base64
+    import gzip
+
+    from ml_platform_symbolic.reporting import _write_html_chunk
+
+    content = {"evidence": "観測値 </script> & 変数 " * 12_000, "signed_zero": -0.0, "invalid": None}
+    encoded = []
+    _write_html_chunk("saved-owner-0", content, encoded.append, json.JSONEncoder())
+    assert 'data-saved-encoding="gzip"' in encoded[0]
+    assert len("".join(encoded).encode("utf-8")) < 10_000
+    original = json.loads(gzip.decompress(base64.b64decode(encoded[1], validate=True)))
+    assert original == content
+    assert np.signbit(original["signed_zero"])
+
+    repeated = []
+    _write_html_chunk("saved-owner-0", content, repeated.append, json.JSONEncoder())
+    assert repeated == encoded

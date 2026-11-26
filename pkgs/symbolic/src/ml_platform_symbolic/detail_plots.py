@@ -104,12 +104,13 @@ def _cohort_path(rows, target, group):
     axis = {"x": x_tex, "y": _tex(symbol, first.get("unit"))}
     ylabel = _axis(f"Predicted {target}", first.get("unit"))
     yield "cohort_response", ("Conditional response" + path, x_label, ylabel, response,
-                              {**options, "axis_latex": axis, "panel_group": group})
-    bands = [{**point, "band_valid": point["valid"] and row["valid"],
-              "band_lower": row["lower"], "band_upper": row["upper"]}
-             for point, row in zip(response[:len(rows)], rows, strict=True)]
-    yield "candidate_band", ("Candidate prediction range" + path, x_label, ylabel, bands + response[len(rows):],
-                             {**options, "axis_latex": axis})
+                              {**options, "axis_latex": axis, "panel_group": group, "panel_layout": "vertical"})
+    if first.get("show_band", True):
+        bands = [{**point, "band_valid": point["valid"] and row["valid"],
+                  "band_lower": row["lower"], "band_upper": row["upper"]}
+                 for point, row in zip(response[:len(rows)], rows, strict=True)]
+        yield "candidate_band", ("Candidate prediction range" + path, x_label, ylabel, bands + response[len(rows):],
+                                 {**options, "axis_latex": axis})
     specs = [(d["columns"], d["order"], d["unit"]) for d in first["members"][0]["analytic_derivatives"]]
     for columns, order, unit in specs:
         points = []
@@ -124,7 +125,7 @@ def _cohort_path(rows, target, group):
         yield f"cohort_partial_{order}", (f"{'First' if order == 1 else 'Second'} partial derivative" + path,
             x_label, _axis(f"Derivative of {target}", unit), points,
             {**options, "axis_latex": {"x": x_tex, "y": _tex(_partial_tex(target, columns), unit)}, "reference": "zero",
-             **({"panel_group": group} if order == 1 else {})})
+             "panel_group": group, "panel_layout": "vertical"})
 
 
 def _structure_chart(rows):
@@ -151,6 +152,70 @@ def _sobol_chart(rows):
     return ("Sobol sensitivity", "Public input", "Sobol index [1]", points,
             {"geometry": "category", "bar_axis": "y", "series_order": list(series.values()),
              "x_ticks": [{"value": i, "label": row["column"]} for i, row in enumerate(saved, 1)]})
+
+
+def _equation_ticks(subjects):
+    return [{"value": i, "label": f"f{i}", "subject_id": identifier} for i, identifier in enumerate(subjects, 1)]
+
+
+def _distance_chart(rows, upper, panel):
+    first = rows[0]
+    subjects = first["subject_ids"]
+    position = {identifier: i for i, identifier in enumerate(subjects, 1)}
+    points = [_point(row, position[left], len(subjects) + 1 - position[right], _number(row["value"]), z=row["value"],
+                     x_subject_id=left, y_subject_id=right,
+                     cell_label=format(row["value"], ".3g") if _number(row["value"]) else None)
+              for row in rows for left, right in ([(row["left"], row["right"])] if row["left"] == row["right"] else
+                    [(row["left"], row["right"]), (row["right"], row["left"])])]
+    name = {"semantic": "Prediction RMS distance", "derivative": "Analytic partial RMS distance", "structure": "Ordered AST edit distance"}[first["metric"]]
+    domain = (first.get("domain_id") or "").replace("_", " ")
+    title = " · ".join(filter(None, [name, " × ".join(first.get("derivative_columns") or []), domain]))
+    ticks = _equation_ticks(subjects)
+    reverse_ticks = [{**entry, "value": len(subjects) + 1 - entry["value"]} for entry in reversed(ticks)]
+    return title, "Equation", "Equation", points, {"geometry": "grid", "x_ticks": ticks, "y_ticks": reverse_ticks,
+            "label_cells": True, "value_label": name + " [1]", "color_range": [0, upper], "panel_group": panel,
+            "panel_layout": "horizontal", "share_color_key": True}
+
+
+def _fingerprint_chart(rows, upper):
+    subjects = rows[0]["subject_ids"]
+    measures = list(dict.fromkeys(tuple(row["derivative_columns"]) for row in rows))
+    index = {quantity: len(measures) - i for i, quantity in enumerate(measures)}
+    positions = {identifier: i for i, identifier in enumerate(subjects, 1)}
+    points = [_point(row, positions[row["subject_id"]], index[tuple(row["derivative_columns"])],
+                     _number(row["value"]), z=row["value"]) for row in rows]
+    labels = [{"value": value, "label": " × ".join(columns)} for columns, value in index.items()]
+    return ("RMS sensitivity and interaction · " + rows[0]["domain_id"], "Equation", "Input for analytic partial",
+            points, {"geometry": "grid", "x_ticks": _equation_ticks(subjects), "y_ticks": labels,
+                     "label_cells": True, "value_label": "Dimensionless RMS [1]", "color_range": [0, upper]})
+
+
+def _frequency_chart(rows):
+    methods = list(dict.fromkeys(row["method"] for row in rows))
+    labels = {row["pattern_id"]: row["label"] for row in rows}
+    patterns = {key: i for i, key in enumerate(reversed(labels), 1)}
+    points = [_point(row, methods.index(row["method"]) + 1, patterns[row["pattern_id"]], row["n_assessed"] > 0,
+                     z=row["rate_lower"], cell_label=f"{row['n_present']}/{row['n_scheduled']}") for row in rows]
+    mode = {"search": "search seed", "resample": "Train resampling", "crossed": "search seed × Train resampling"}[rows[0]["mode"]]
+    return ("Structure frequency · " + mode, "Method", "Declared AST pattern", points,
+            {"geometry": "grid", "label_cells": True, "value_label": "Confirmed fraction of scheduled runs", "color_range": [0, 1],
+             "x_ticks": [{"value": i, "label": method} for i, method in enumerate(methods, 1)],
+             "y_ticks": [{"value": i, "label": labels[key]} for key, i in patterns.items()]})
+
+
+def _physical_consistency(rows):
+    categories = {"Not evaluated": ("—", "#e8edf1", False), "Unresolved": ("?", "#dac4a4", False),
+                  "Invalid rows": ("I", "#8f4d19", True), "Violation": ("×", "#a62829", True),
+                  "Finite check": ("F", "#9cc5e0", False), "Verified": ("V", "#166497", True), "Proved": ("P", "#006d60", True)}
+    shown = {key: value for key, value in categories.items() if any(row["status"] == key for row in rows)}
+    subjects = rows[0]["subject_ids"]
+    checks = {row["check"]: row["label"] for row in rows}
+    points = [_point(row, subjects.index(row["subject_id"]) + 1, len(checks) + 1 - row["check"], True,
+                     z=list(shown).index(row["status"]), cell_label=shown[row["status"]][0]) for row in rows]
+    return "Physical consistency", "Equation", "Saved check", points, {
+        "geometry": "grid", "label_cells": True, "x_ticks": _equation_ticks(subjects),
+        "y_ticks": [{"value": len(checks) + 1 - i, "label": f"{i} · {label}"} for i, label in checks.items()],
+        "color_categories": [{"label": label, "color": value[1], "light_text": value[2]} for label, value in shown.items()]}
 
 
 def _path_plot(kind, rows, target):
@@ -184,12 +249,13 @@ def _path_plot(kind, rows, target):
         title, y_label = "Conditional prediction difference", _axis(f"Δ{target} (left − right)", unit)
         y_tex = r"\Delta " + symbol + r"\;" + latex_name("(left − right)")
         points = [_point(row, coordinate(row), row.get("difference"), row.get("valid"),
-                         series=f"{row['left']} − {row['right']}") for row in rows]
+                         series="Left − right") for row in rows]
     path_id = first.get("path_id")
     return (title + (f" · {path_id}" if path_id else ""), x_label, y_label, points,
             {"geometry": "line", "axis_latex": {"x": x_tex, "y": _tex(y_tex, unit)},
              **_path_range(points),
              **(_physical_path_options(first) if kind not in {"derivative", "secants"} else {}),
+             **({"title_subject_ids": [first["left"], first["right"]]} if kind == "path_difference" else {}),
              **({"reference": "zero"} if kind in {"path_difference", "derivative", "secants", "analytic_partial"} else {})})
 
 
@@ -221,13 +287,15 @@ def _declared_slice(rows, target):
 
 
 def _matched_path(rows, target):
-    if rows[0]["quantity"] == "derivative":
+    if rows[0]["quantity"] in {"derivative", "analytic_partial"}:
         first = rows[0]
         x_label, x_tex, coordinate = _path_axis(first)
         path = first.get("path_id")
-        title = "Numerical path derivatives" + (f" · {path}" if path else "")
-        y_label = _axis(f"d{target} / dt", first.get("unit"))
-        y_tex = _tex(r"\frac{d\widehat{" + latex_name(target) + r"}}{dt}", first.get("unit"))
+        columns = first.get("derivative_columns")
+        kind = "Matched analytic partials" if columns else "Numerical path derivatives"
+        title = kind + (f" · {path}" if path else "")
+        y_label = _axis(f"Partial derivative of {target}" if columns else f"d{target} / dt", first.get("unit"))
+        y_tex = _tex(_partial_tex(target, columns) if columns else r"\frac{d\widehat{" + latex_name(target) + r"}}{dt}", first.get("unit"))
         points = [
             _point({**row, "reason": row[side + "_derivative_reason"]}, coordinate(row),
                    row[side + "_derivative"], row[side + "_derivative_valid"],
@@ -235,7 +303,14 @@ def _matched_path(rows, target):
             for side in ("left", "right") for row in rows
         ]
         yield "path_derivatives", (title, x_label, y_label, points,
-            {"geometry": "line", "reference": "zero", "axis_latex": {"x": x_tex, "y": y_tex}, **_path_range(points)})
+            {"geometry": "line", "reference": "zero", "axis_latex": {"x": x_tex, "y": y_tex},
+             **_physical_path_options(first), **_path_range(points)})
+        if columns:
+            yield "path_partial_difference", ("Difference of analytic partials" + (f" · {path}" if path else ""), x_label,
+                _axis("Left − right", first.get("unit")),
+                [_point(row, coordinate(row), row["difference"], row["valid"], series="Left − right") for row in rows],
+                {"geometry": "line", "reference": "zero", "axis_latex": {"x": x_tex},
+                 "title_subject_ids": [first["left"], first["right"]], **_physical_path_options(first), **_path_range(points)})
         return
     binding = [{**row, "pair_left": row["left"], "pair_right": row["right"],
         "left": row["left_prediction"], "right": row["right_prediction"],
@@ -257,6 +332,7 @@ def _surface_plot(kind, rows, target):
     field, mask, unit_key, title, label = {
         "surface": ("prediction", "valid", "unit", "Conditional response surface", f"Predicted {target}"),
         "surface_difference": ("difference", "valid", "unit", "Conditional difference surface", f"Δ{target} (left − right)"),
+        "disagreement": ("spread", "valid", "unit", "Model disagreement", "Weighted prediction SD"),
         "finite_contrast": ("contrast", "contrast_valid", "contrast_unit", "Finite four-point contrast", f"Four-point Δ{target}"),
         "surface_partial": ("value", "valid", "unit",
                             "Mixed partial derivative" if len(set(first.get("derivative_columns", []))) > 1 else "Local sensitivity",
@@ -264,19 +340,27 @@ def _surface_plot(kind, rows, target):
     }[kind]
     if field not in first:
         return None
-    series = f"{first['left']} − {first['right']}" if kind == "surface_difference" else None
+    series = "Left − right" if kind == "surface_difference" else None
     points = [_point(row, _named_coordinates(row).get(x_name), _named_coordinates(row).get(y_name), row.get(mask),
                      series=series, z=row.get(field), source_prediction_valid=row.get("valid")) for row in rows]
     surface = first.get("surface_id")
     columns = first.get("derivative_columns")
     if columns:
-        title += " · " + " × ".join(columns)
-        label = ("∂" if len(columns) == 1 else "∂²") + target + "/" + "".join("∂" + column for column in columns)
+        derivative = ("∂" if len(columns) == 1 else "∂²") + target + "/" + "".join("∂" + column for column in columns)
+        title = ("Difference of analytic partials" if kind == "surface_difference" else title) + " · " + " × ".join(columns)
+        label = f"Δ({derivative})" if kind == "surface_difference" else derivative
+    quantity = _partial_tex(target, columns) if columns else None
+    if quantity and kind == "surface_difference":
+        quantity = r"\Delta\left(" + quantity + r"\right)"
+    context = ({"title_subject_ids": [first["left"], first["right"]]} if kind == "surface_difference" else
+               {"title_subject_ids": [first["subject_id"]], "series_order": first.get("surface_subject_order", [])}
+               if first.get("subject_id") else {})
     return (title + (f" · {surface}" if surface else ""), _axis(x_name, x_unit), _axis(y_name, y_unit), points,
             {"geometry": "grid", "value_label": _axis(label, first.get(unit_key)),
+             **context,
              "axis_latex": {"x": _tex(latex_name(x_name), x_unit), "y": _tex(latex_name(y_name), y_unit)},
-             **({"value_latex": _tex(_partial_tex(target, columns), first.get(unit_key)), "zero_guide": True} if columns else {}),
-             **({"color_center": 0} if kind != "surface" else {})})
+             **({"value_latex": _tex(quantity, first.get(unit_key)), "zero_guide": True} if columns else {}),
+             **({"color_center": 0} if kind in {"surface_difference", "surface_partial", "finite_contrast"} else {})})
 
 
 def _effect_plot(kind, rows, target):
@@ -349,7 +433,7 @@ def _roundoff(rows):
             {"geometry": "line", "reference": "zero", "axis_latex": {"x": x_tex}})
 
 
-def project_detail_plots(view, cards, add):
+def project_detail_plots(view, cards, add, unavailable):
     """Link plotted rows back to their original table and requested condition."""
     tables = {table["id"]: table for section in view.get("sections", []) for table in section["tables"]}
     schema = view.get("context") or {}
@@ -363,8 +447,6 @@ def project_detail_plots(view, cards, add):
         if spec is None:
             return
         title, x_label, y_label, rows, options = spec
-        if not any(row["plotted"] for row in rows):
-            return
         ids = list(dict.fromkeys(identifier for row in rows for identifier in
             (row.get("candidate_id"), row.get("fit_subject_id"), row.get("left"), row.get("right"), *(row.get("subject_ids") or ()))
             if isinstance(identifier, str) and identifier in cards))
@@ -372,12 +454,31 @@ def project_detail_plots(view, cards, add):
         if rate_rows:
             refs.append({"table_id": "path_rate_points", "row_indices": [index for index, _ in rate_rows]})
         pair = [{"subject_ids": [rows[0]["left"], rows[0]["right"]]}] if all(rows[0].get(side) in cards for side in ("left", "right")) else []
-        if kind == "structure_patterns" or kind == "candidate_band" or kind.startswith("cohort_"):
+        if kind in {"structure_patterns", "candidate_band", "distance", "sensitivity_fingerprint", "disagreement", "physical_consistency"} or kind.startswith("cohort_"):
             pair = [{"subject_ids": ids}]
+        if not any(row["plotted"] for row in rows):
+            reasons = list(dict.fromkeys(row["plot_reason"] for row in rows if row.get("plot_reason")))
+            unavailable.append({"collection": "request", "kind": kind, "title": title, "source_table": table["id"],
+                                "subject_ids": ids, "reason": "; ".join(reasons) or "No drawable saved values"})
+            if options.get("geometry") != "grid" or not any(_number(row["x"]) and _number(row["y"]) for row in rows):
+                return
         scope = (rows[0].get("scope") if rate_rows else None) or table.get("scope") or rows[0].get("meaning") or "Saved values at the declared conditions. See evidence rows for conditions and validity."
+        collection = "comparison" if kind == "physical_consistency" else "request"
         add(f"{table['id']}_{kind}_{serial}", "detail", title, x_label, y_label, rows,
-            detail_kind=kind, collection="request", subject_ids=ids, comparison_groups=pair, scope=scope,
+            detail_kind=kind, collection=collection, subject_ids=ids, comparison_groups=pair, scope=scope,
             source_table=table["id"], answer_refs=refs, answer=table.get("role") == "answer", **options)
+
+    surface_limits = {}
+    cohort_paths = set()
+    for table in tables.values():
+        if table.get("detail") == "surface_partial":
+            for row in table["rows"]:
+                key = _digest(row, "surface_id", "condition", "derivative_columns", "unit")
+                if row["valid"] and _number(row["value"]):
+                    surface_limits[key] = max(surface_limits.get(key, 0), abs(row["value"]))
+        elif table.get("detail") == "candidate_band":
+            cohort_paths.update((row["analysis_sha256"], row["path_id"], row["path_identity"]) for row in table["rows"]
+                                if row.get("analysis_sha256") and row.get("status") == "ok")
 
     for table in tables.values():
         kind = table.get("detail")
@@ -386,9 +487,11 @@ def project_detail_plots(view, cards, add):
         key = {
             "path": _path_key,
             "declared_slice": lambda row: _digest(row, "left", "right", "slice", "unit"),
-            "path_difference": lambda row: _digest(row, "left", "right", "path_identity", "path_id", "left_sources", "right_sources", "unit", "quantity"),
-            "surface_difference": lambda row: _digest(row, "left", "right", "surface_identity", "surface_id", "left_source", "right_source", "unit", "quantity"),
+            "path_difference": lambda row: _digest(row, "left", "right", "path_identity", "path_id", "left_sources", "right_sources", "unit", "quantity", "derivative_columns"),
+            "surface_difference": lambda row: _digest(row, "left", "right", "surface_identity", "surface_id", "left_source", "right_source", "unit", "quantity", "derivative_columns"),
             "surface_partial": lambda row: _digest(row, "subject_id", "surface_id", "derivative_columns", "unit"),
+            "distance": lambda row: _digest(row, "metric", "domain_kind", "domain_id", "derivative_columns"),
+            "sensitivity_fingerprint": lambda row: _digest(row, "domain_kind", "domain_id"),
             "bootstrap": lambda row: _digest(row, "subject_id", "question_id", "quantity", "unit"),
             "rival_refit": lambda row: _digest(row, "subject_id", "rival", "request_id", "baseline_subject", "rival_baseline_subject"),
             "ambient_information_proxy": lambda row: _digest(row, "subject_id", "request_id", "quantity_id", "quantity_definition", "proxy_unit", "baseline_subject"),
@@ -398,13 +501,14 @@ def project_detail_plots(view, cards, add):
             rows = [row for _, row in indexed]
             if not rows:
                 continue
-            if kind == "surface_difference" and rows[0].get("quantity", "prediction") != "prediction":
-                continue
+            shared_path = (rows[0].get("analysis_sha256"), rows[0].get("path_id"), rows[0].get("path_identity")) in cohort_paths
             if kind == "path_difference" and rows[0].get("quantity", "prediction") != "prediction":
-                if rows[0]["quantity"] == "derivative" and all(
+                if rows[0]["quantity"] in {"derivative", "analytic_partial"} and all(
                     "left_derivative" in row and "right_derivative" in row for row in rows
                 ):
                     for name, spec in _matched_path(rows, target):
+                        if shared_path and name == "path_derivatives" and rows[0]["quantity"] == "analytic_partial":
+                            continue
                         emit(table, serial, name, indexed, spec)
                 continue
             if kind == "candidate_band":
@@ -414,6 +518,19 @@ def project_detail_plots(view, cards, add):
                 emit(table, serial, kind, indexed, _structure_chart(rows))
             elif kind == "sobol":
                 emit(table, serial, kind, indexed, _sobol_chart(rows))
+            elif kind == "distance":
+                first = rows[0]
+                upper = max((r["value"] for r in table["rows"] if r["metric"] == first["metric"]
+                             and r.get("derivative_columns") == first.get("derivative_columns") and _number(r["value"])), default=0)
+                panel = None if first["metric"] == "structure" else table["id"] + "_" + _digest(first, "metric", "derivative_columns")[:12]
+                emit(table, serial, kind, indexed, _distance_chart(rows, upper, panel))
+            elif kind == "sensitivity_fingerprint":
+                upper = max((r["value"] for r in table["rows"] if _number(r["value"])), default=0)
+                emit(table, serial, kind, indexed, _fingerprint_chart(rows, upper))
+            elif kind == "structure_frequency":
+                emit(table, serial, kind, indexed, _frequency_chart(rows))
+            elif kind == "physical_consistency":
+                emit(table, serial, kind, indexed, _physical_consistency(rows))
             elif kind == "sampled_comparison":
                 if rows[0].get("pair_left") not in cards or rows[0].get("pair_right") not in cards:
                     continue
@@ -424,9 +541,12 @@ def project_detail_plots(view, cards, add):
                     emit(table, serial, name, indexed, spec)
             elif kind == "path_difference" and all("left_prediction" in row and "right_prediction" in row for row in rows):
                 for name, spec in _matched_path(rows, target):
+                    if shared_path and name == "sampled_response":
+                        continue
                     emit(table, serial, name, indexed, spec)
             elif kind in {"path", "path_difference"}:
-                emit(table, serial, kind, indexed, _path_plot(kind, rows, target))
+                if kind != "path" or not shared_path:
+                    emit(table, serial, kind, indexed, _path_plot(kind, rows, target))
                 if kind != "path" or not rows[0].get("analysis_sha256"):
                     continue
                 binding = _digest(rows[0], "subject_id", "analysis_sha256", "path_identity", "path_id")
@@ -436,12 +556,16 @@ def project_detail_plots(view, cards, add):
                     if saved:
                         emit(table, serial, quantity, indexed, _path_plot(quantity, [row for _, row in saved], target), rate_rows=saved)
                 analytic = [(index, row) for index, row in rates if row["quantity"] == "analytic_partial"]
-                for order, subset in enumerate(_groups(analytic, lambda item: tuple(item[1]["derivative_columns"])), 1):
+                for order, subset in enumerate(_groups(analytic if not shared_path else [], lambda item: tuple(item[1]["derivative_columns"])), 1):
                     saved = [item for _, item in subset]
                     emit(table, f"{serial}_{order}", "analytic_partial", indexed,
                          _path_plot("analytic_partial", [row for _, row in saved], target), rate_rows=saved)
-            elif kind in {"surface", "surface_difference", "surface_partial"}:
-                emit(table, serial, kind, indexed, _surface_plot(kind, rows, target))
+            elif kind in {"surface", "surface_difference", "surface_partial", "disagreement"}:
+                spec = _surface_plot(kind, rows, target)
+                if kind == "surface_partial" and spec:
+                    limit = surface_limits.get(_digest(rows[0], "surface_id", "condition", "derivative_columns", "unit"), 0)
+                    spec[-1]["color_range"] = [-limit, limit]
+                emit(table, serial, kind, indexed, spec)
                 if kind == "surface":
                     emit(table, serial, "finite_contrast", indexed, _surface_plot("finite_contrast", rows, target))
             elif kind in {"effect", "effect_variance", "effect_support"}:

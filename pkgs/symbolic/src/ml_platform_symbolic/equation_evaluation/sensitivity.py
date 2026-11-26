@@ -1,6 +1,7 @@
 """Variance decomposition under a declared independent input distribution."""
 
 from math import isfinite
+from sys import float_info
 
 import numpy as np
 
@@ -8,11 +9,8 @@ from ..data import input_variables, public_unit
 from .numerical import public_points, public_prediction
 
 
-def sobol_indices(request, prediction, schema):
-    """Jansen S1 and ST with a scrambled Sobol A/B design and no missing-row substitution."""
-    from scipy import __version__ as scipy_version
-    from scipy.stats import qmc
-
+def validate_sobol_request(request, schema):
+    """Validate distribution ranges against the public coordinate declaration."""
     if not isinstance(request, dict) or set(request) != {"independent_uniform", "base_size", "seed"}:
         raise ValueError("Sobol requires independent_uniform bounds in public units, base_size, and seed")
     variables = input_variables(schema)
@@ -32,11 +30,21 @@ def sobol_indices(request, prediction, schema):
             raise ValueError("Sobol uniform bounds need the declared public input unit")
         bounds = entry["bounds"]
         if (not isinstance(bounds, list) or len(bounds) != 2
-                or any(type(value) not in (int, float) or not isfinite(value) for value in bounds)
+                or any(type(value) not in (int, float) or abs(value) > float_info.max or not isfinite(value) for value in bounds)
                 or not bounds[0] < bounds[1]):
             raise ValueError("Sobol uniform lower and upper bounds must be finite and distinct")
         lower.append(bounds[0])
         upper.append(bounds[1])
+    return columns, lower, upper
+
+
+def sobol_indices(request, prediction, schema):
+    """Jansen S1 and ST with a scrambled Sobol A/B design and no missing-row substitution."""
+    from scipy import __version__ as scipy_version
+    from scipy.stats import qmc
+
+    columns, lower, upper = validate_sobol_request(request, schema)
+    count, seed = request["base_size"], request["seed"]
     result = {"request": request, "columns": columns, "method": "Jansen first- and total-order",
               "design": "SciPy scrambled Sobol, independent uniform transform of 2d coordinates",
               "scipy_version": scipy_version, "base_size": count, "seed": seed, "rows": [],
@@ -75,7 +83,9 @@ def sobol_indices(request, prediction, schema):
         from_b = float(np.mean(np.square(yb / scale - y / scale)) / 2)
         from_a = float(np.mean(np.square(ya / scale - y / scale)) / 2)
         first, total = 1.0 - from_b / variance, from_a / variance
-        result["rows"].append({"column": column, "index": i, "first_order": first if isfinite(first) else None,
-                               "total_order": total if isfinite(total) else None,
+        if not isfinite(first) or not isfinite(total):
+            return {**result, "outcome": "unavailable", "rows": [],
+                    "reason": "At least one index is not numerically representable"}
+        result["rows"].append({"column": column, "index": i, "first_order": first, "total_order": total,
                                "normalized_first_complement": from_b, "normalized_total_numerator": from_a})
     return result

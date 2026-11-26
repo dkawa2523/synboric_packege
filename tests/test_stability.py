@@ -13,7 +13,7 @@ from ml_platform_symbolic.stability import (
 )
 
 
-def problem(tmp_path, *, identity_columns=False):
+def problem(tmp_path, *, identity_columns=False, engines=("linear",)):
     x = np.arange(1, 13, dtype=float)
     frame = pd.DataFrame({"sample_id": [f"s{i}" for i in range(12)], "group": np.repeat(np.arange(6), 2),
                           "condition": ["edge", "routine"]*6, "x": x, "y": 2*x+1})
@@ -25,7 +25,7 @@ def problem(tmp_path, *, identity_columns=False):
     cfg = {"data": {"local_path": str(table), "feature_columns": ["x"], "target_column": "y",
                      "units": {"x": "1", "y": "1"}},
            "split": {"file": str(split), "group_column": "group"},
-           "search": {"engines": ["linear"], "seeds": [7]}, "requirements": {"max_nodes": 20}}
+           "search": {"engines": list(engines), "seeds": [7]}, "requirements": {"max_nodes": 20}}
     if identity_columns:
         cfg["data"]["id_columns"] = ["sample_id", "group"]
     return prepare_problem(cfg, run_dir=tmp_path / "prepared")

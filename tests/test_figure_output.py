@@ -8,8 +8,9 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 
 import pytest
-from ml_platform_symbolic import compare_equations, create_study, export_outputs
+from ml_platform_symbolic import compare_equations, create_study, evaluate_equations, export_outputs
 from ml_platform_symbolic.data import digest, read_json
+from ml_platform_symbolic.figure_equations import equation_lines
 from ml_platform_symbolic.figure_output import _csv_bytes, build_plot_data, write_figures
 from ml_platform_symbolic.reporting import OUTPUT_LAYOUT, load_report_view, render_report
 
@@ -18,6 +19,8 @@ from current_flow import study_flow
 
 def embedded_report(html):
     """Resolve the actual data-only HTML assets through the public codec."""
+    import base64
+    import gzip
     import re
 
     from ml_platform_symbolic.math_render import materialize_math_asset
@@ -25,6 +28,10 @@ def embedded_report(html):
 
     elements = {name: json.loads(value) for name, value in re.findall(
         r'<script id="([^"]+)" type="application/json">(.*?)</script>', html, re.S)}
+    elements.update({name: json.loads(gzip.decompress(base64.b64decode(value, validate=True)))
+                     for name, value in re.findall(
+                         r'<script id="([^"]+)" type="application/octet-stream" data-saved-encoding="gzip">(.*?)</script>',
+                         html, re.S)})
     view = elements["report-data"]
     math = view.pop("math_assets")
     glyphs = elements[view.pop("math_glyphs_element")]
@@ -45,6 +52,79 @@ def embedded_report(html):
         return [restore(item) for item in value] if isinstance(value, list) else value
 
     return resolve_report_view(restore(view))
+
+
+def test_declared_regions_and_derivatives_publish_linked_panels(synthetic_problem, tmp_path):
+    synthetic_problem["search"]["engines"] = []
+    study = create_study({"problem": synthetic_problem, "question": "Separate two responses on shared points",
+                          "sources": [{"manual": {"id": key, "expression": formula}}
+                                      for key, formula in (("linear", "x+x"), ("quadratic", "x*x"))]},
+                         run_dir=tmp_path / "study")
+    ids = ["linear@manual", "quadratic@manual"]
+    paths = [{"id": key, "at": {"x": 0}, "direction": {"x": 1}, "steps": steps, "path_unit": "1", "analytic_orders": [1, 2]}
+             for key, steps in (("reference", [.8, 1, 1.2]), ("extrapolation", [2, 2.5, 3]))]
+    analysis = evaluate_equations(study, {"kind": "interpretation", "ids": ids, "paths": paths,
+        "distance": {"domains": [{"kind": "path", "id": path["id"]} for path in paths], "output_scale": {"value": 1, "unit": "1"}}},
+        run_dir=tmp_path / "analysis")
+    comparison = compare_equations(study, pair_ids=ids, evaluations=[analysis], run_dir=tmp_path / "comparison")
+    view = load_report_view(comparison)
+    figures = view["plots"]["figures"]
+    cohorts = [figure for figure in figures if figure.get("detail_kind", "").startswith("cohort_")]
+    assert {figure["detail_kind"] for figure in cohorts} == {"cohort_response", "cohort_partial_1", "cohort_partial_2"}
+    assert all(sum(other["panel_group"] == figure["panel_group"] for other in cohorts) == 3 for figure in cohorts)
+    assert not any(figure.get("detail_kind") in {"candidate_band", "path", "analytic_partial"} for figure in figures)
+    distance = [figure for figure in figures if figure.get("detail_kind") == "distance"]
+    assert len(distance) == 2 and distance[0]["color_range"] == distance[1]["color_range"]
+    assert all(len(figure["rows"]) == 4 for figure in distance)
+    output = export_outputs(comparison, output_dir=tmp_path / "report")
+    index = read_json(output / "metadata/output_index.json")["figures"]
+    files = [index[figure["id"]]["files"] for figure in distance]
+    assert files[0]["panel_png"] == files[1]["panel_png"]
+    assert (output / files[0]["panel_png"]).is_file()
+    chart = ET.parse(output / files[0]["panel_svg"]).getroot()
+    panels = [element for element in chart if element.tag.endswith("}svg")]
+    assert len(panels) == 2 and {panel.get("data-source-sha256") for panel in panels} == {
+        index[figure["id"]]["csv_sha256"] for figure in distance}
+    assert sum(element.get("data-colorbar-label") == "true" for element in chart.iter()) == 1
+
+
+@pytest.mark.parametrize("with_band", [False, True])
+def test_identical_path_coordinates_keep_each_requested_derivative(synthetic_problem, tmp_path, with_band):
+    synthetic_problem["search"]["engines"] = []
+    ids = ["linear@manual", "quadratic@manual"]
+    study = create_study({"problem": synthetic_problem, "sources": [
+        {"manual": {"id": "linear", "expression": "x"}}, {"manual": {"id": "quadratic", "expression": "x*x"}}]},
+        run_dir=tmp_path / "study")
+    path = {"at": {"x": 0}, "direction": {"x": 1}, "steps": [1, 2], "path_unit": "1"}
+    analysis = evaluate_equations(study, {"kind": "interpretation", "ids": ids, "candidate_band": with_band,
+        "paths": [{**path, "id": "slope", "analytic_orders": [1]}, {**path, "id": "curvature", "analytic_orders": [2]}]},
+        run_dir=tmp_path / "analysis")
+    comparison = compare_equations(study, pair_ids=ids, evaluations=[analysis], run_dir=tmp_path / "comparison")
+    saved = read_json(comparison / "comparison.json")["analysis_comparisons"]
+    assert [(row["path_id"], row["analytic_differences"][0]["columns"]) for row in saved] == [
+        ("slope", ["x"]), ("curvature", ["x", "x"])]
+    result = load_report_view(comparison)
+    slopes = [figure for figure in result["plots"]["figures"] if figure.get("detail_kind") in {"cohort_partial_1", "cohort_partial_2"}]
+    assert [(figure["detail_kind"], figure["rows"][0]["path_id"]) for figure in slopes] == [
+        ("cohort_partial_1", "slope"), ("cohort_partial_2", "curvature")]
+
+
+def test_physical_consistency_distinguishes_check_strength_and_missing_evidence():
+    from ml_platform_symbolic.report_data import _consistency_table
+
+    unit = {"name": "units", "required": True}
+    response = {"name": "increasing", "point_origin": "additional_study", "points": [{"x": 1}], "order": 1}
+    interval = {"request": {"feature": "x", "interval": [0, 2]}}
+    table = _consistency_table({"comparison_subject_ids": ["A", "B"]}, {
+        "constraints": [{**unit, "subject_id": "A", "status": "pass"}, {**unit, "subject_id": "B", "status": "unknown"}],
+        "response_checks": [{**response, "subject_id": "A", "status": "pass"},
+                            {**response, "subject_id": "B", "status": "fail", "n_invalid": 1, "n_violating": 0}],
+        "domain_intervals": [{**interval, "subject_id": "A", "status": "safe"}],
+    })
+    assert [row["status"] for row in table["rows"]] == [
+        "Verified", "Unresolved", "Finite check", "Invalid rows", "Proved", "Not evaluated"]
+    assert table["rows"][2]["assessments"][0]["condition"]["points"] == response["points"]
+    assert table["rows"][4]["assessments"][0]["source_table"] == "domain_intervals"
 
 
 @pytest.fixture
@@ -76,6 +156,8 @@ def test_static_method_and_comparison_exports_bind_complete_rows(comparison, tmp
     assert [g["candidate_ids"] for g in saved_plots["method_groups"]] == [
         g["candidate_ids"] for g in frozen["method_groups"]]
     figures_by_id = {figure["id"]: figure for figure in saved_plots["figures"]}
+    subject_by_id = {subject["id"]: subject for subject in view["subjects"]}
+    embedded_by_id = {subject["id"]: subject for subject in embedded["subjects"]}
     assert len(saved_plots["method_groups"]) == 2
     for group in saved_plots["method_groups"]:
         figure = figures_by_id[group["figure_id"]]
@@ -101,6 +183,8 @@ def test_static_method_and_comparison_exports_bind_complete_rows(comparison, tmp
         assert all(figure["series_order"] == frozen["display_ids"] for figure in plotted)
     pairs = [f for f in saved_plots["figures"] if f["kind"] == "selection_pair_difference"]
     assert [(p["left"], p["right"]) for p in pairs] == [(p["left"], p["right"]) for p in frozen["pairs"]]
+    assert all(p["series_order"] == frozen["display_ids"] for p in pairs)
+    comparison_positions = set()
     for figure in saved_plots["figures"]:
         reference = index["figures"][figure["id"]]
         files = reference["files"]
@@ -130,12 +214,34 @@ def test_static_method_and_comparison_exports_bind_complete_rows(comparison, tmp
         else:
             assert {node.get("data-chart-equation") for node in formula_nodes} == set(figure["subject_ids"])
             assert all(any(glyph.get("data-mml-node") for glyph in node.iter()) for node in formula_nodes)
-            bottom = max(float(frame.get("data-plot-bottom")) for frame in chart.iter() if frame.get("data-plot-bottom"))
-            assert all(float(node.get("y")) > bottom for node in formula_nodes)
+            frame = next(element for element in chart.iter() if element.get("data-plot-bottom"))
+            key = next(element for element in chart.iter() if element.get("data-equation-key") == "true")
+            position = key.get("data-equation-position")
+            if figure["collection"] == "comparison":
+                comparison_positions.add(position)
+            if position == "header":
+                top = float(frame.get("data-plot-top"))
+                background = key[0]
+                assert float(background.get("y")) + float(background.get("height")) < top
+                assert all(float(node.get("y")) + float(node.get("height").removesuffix("px")) < top
+                           for node in formula_nodes)
+            else:
+                assert all(float(node.get("y")) > float(frame.get("data-plot-bottom")) for node in formula_nodes)
+        if figure["collection"] == "comparison":
+            for subject_id in figure["subject_ids"]:
+                subject = subject_by_id[subject_id]
+                lines = equation_lines(subject)
+                nodes = [node for node in formula_nodes if node.get("data-chart-equation") == subject_id]
+                assert [node.get("data-equation-line") for node in nodes] == [str(i) for i in range(len(lines))]
+                assert all(float(node.get("x")) + float(node.get("width").removesuffix("px")) <= float(chart.get("width"))
+                           for node in nodes)
+                equation = embedded_by_id[subject_id]["equation_output"]
+                if equation.get("parameters"):
+                    assert len(equation["readable"]["approximate_svg"]) == len(lines)
         if figure["id"] in {item["id"] for item in diagnostics}:
             assert {element.get("data-math-axis") for element in chart.iter()
                     if element.get("data-math-axis")} == {"x", "y"}
-            assert set(embedded["presentation"]["figures"][figure["id"]]["axis_math"]) == {"x", "y"}
+            assert {"x", "y"} <= set(embedded["presentation"]["figures"][figure["id"]]["axis_math"])
         assert (svg.parent / chart.get("data-source-csv")).resolve() == table.resolve()
         assert chart.get("data-source-sha256") == digest(table)
         assert json.loads(chart.get("data-source-row-indices")) == list(range(len(rows)))
@@ -151,6 +257,7 @@ def test_static_method_and_comparison_exports_bind_complete_rows(comparison, tmp
                 assert float(point.get("data-y")) == row["y"]
         if figure["collection"] == "method" and figure["kind"] == "selection_tradeoff":
             assert plotted_rows == {i for i, row in enumerate(figure["rows"]) if row["plotted"]}
+    assert comparison_positions == {"header", "below"}
 
 
 def test_no_images_and_standalone_report_keep_exact_figure_values(comparison, tmp_path):
@@ -211,7 +318,18 @@ def test_prediction_distance_matrix_reuses_only_saved_same_observation_pairs(syn
         row["z"] for row in matrix["rows"]]
     assert {element.get("data-chart-equation") for element in chart.iter()
             if element.get("data-chart-equation") is not None} == set(ids)
-    assert [element.get("data-text") for element in chart.iter() if element.get("data-axis") == "x"] == ["f1", "f2", "f3"]
+    for axis, order in (("x", ["f1", "f2", "f3"]), ("y", ["f3", "f2", "f1"])):
+        ticks = [element for element in chart.iter()
+                 if element.get("data-axis") == axis and element.get("data-math-tick") == "true"]
+        assert [tick.get("aria-label") for tick in ticks] == order
+        assert all(any(glyph.get("data-mml-node") for glyph in tick.iter()) for tick in ticks)
+        assert any(glyph.get("data-mml-node") == "mo" for tick in ticks for glyph in tick.iter())
+    assert any(element.get("data-math-axis") == "color" for element in chart.iter())
+    later_pair = next(figure for figure in view["plots"]["figures"] if figure["kind"] == "selection_pair_difference"
+                      and {figure["left"], figure["right"]} == set(ids[1:]))
+    pair_svg = read_json(output / "metadata/output_index.json")["figures"][later_pair["id"]]["files"]["svg"]
+    pair_chart = ET.parse(output / pair_svg).getroot()
+    assert any("f2 − f3" in (node.text or "") for node in pair_chart.iter() if node.tag.endswith("}title"))
 
     point_table = next(table for section in view["sections"] for table in section["tables"]
                        if table["id"] == "observation_pair_points")

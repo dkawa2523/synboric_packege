@@ -1,6 +1,8 @@
 """Readable files and optional interactive reports from saved calculation evidence."""
 
+import base64
 import csv
+import gzip
 import html
 import json
 import math
@@ -11,7 +13,7 @@ from pathlib import Path
 
 from .report_data import REPORT_SCHEMA, build_formula_view, build_report_view, build_statistical_view
 
-OUTPUT_LAYOUT = 12
+OUTPUT_LAYOUT = 13
 
 
 def load_report_view(
@@ -180,6 +182,28 @@ def _html_json(value):
         "<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
+def _write_html_chunk(identifier, value, write, encoder):
+    if identifier.startswith("saved-owner-"):
+        text = _html_json(value)
+        data = text.encode("utf-8")
+        # Keep small owners directly readable. Compress only substantial raw
+        # evidence, preserving the separate lazy JSON owners in the report.
+        if len(data) >= 256_000:
+            compressed = base64.b64encode(gzip.compress(data, compresslevel=6, mtime=0))
+            if len(compressed) < len(data):
+                write('<script id="' + identifier + '" type="application/octet-stream" data-saved-encoding="gzip">')
+                write(compressed.decode("ascii"))
+                write('</script>\n')
+                return
+        write('<script id="' + identifier + '" type="application/json">')
+        write(text)
+    else:
+        write('<script id="' + identifier + '" type="application/json">')
+        for piece in encoder.iterencode(value):
+            write(piece.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+    write('</script>\n')
+
+
 def _html_assets(view, axes=None):
     """Store equation SVG and table payloads once, parsed only when requested."""
     assets, asset_index, chunks = {}, {}, []
@@ -210,6 +234,8 @@ def _html_assets(view, axes=None):
             owner[key] = [embed(item) for item in owner[key]]
     if "sources" in view:
         view["sources"] = [embed(item) for item in view["sources"]]
+    if "shared_table_values" in view:
+        view["shared_table_values"] = embed(view["shared_table_values"])
 
     memo = {}
 
@@ -220,7 +246,7 @@ def _html_assets(view, axes=None):
             result = {}
             memo[id(value)] = result
             for key, item in value.items():
-                if key == "symbolic_svg":
+                if key in {"symbolic_svg", "approximate_svg"}:
                     result[key.removesuffix("_svg") + "_asset_ids"] = [register_asset(svg) for svg in item]
                 elif key == "row_storage":
                     result[key] = {name: content for name, content in item.items() if name not in {"values", "chunks"}}
@@ -266,12 +292,15 @@ def render_report_data(view, *, output, plots=None, figure_inventory=None, axes=
         raise ValueError("Report output already exists; preserve earlier readout")
     # Data cannot terminate the script element or inject markup.
 
-    payload_view = prepare_math_view(view)
+    from .figure_equations import equation_references
     from .figure_output import build_plot_data
     from .figure_render import glyph_atlas, prepare_axes, renderer_source
     from .report_data import pack_report_view
 
     plot_data = build_plot_data(view) if plots is None else plots
+    comparison_ids = {identifier for figure in plot_data["figures"] if figure["collection"] == "comparison"
+                      for identifier, _ in equation_references(figure)}
+    payload_view = prepare_math_view(view, comparison_ids=comparison_ids)
     if axes is None:
         axes = prepare_axes(plot_data["figures"], view)
     inventory = {} if figure_inventory is None else figure_inventory
@@ -314,10 +343,7 @@ def render_report_data(view, *, output, plots=None, figure_inventory=None, axes=
             for part in re.split(r"(@@(?:QUESTION|DATA|CHUNKS|FIGURE_RENDERER)@@)", template):
                 if part == "@@CHUNKS@@":
                     for identifier, value in chunks:
-                        write('<script id="' + identifier + '" type="application/json">')
-                        for piece in encoder.iterencode(value):
-                            write(piece.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
-                        write('</script>\n')
+                        _write_html_chunk(identifier, value, write, encoder)
                 else:
                     write(replacements.get(part, part))
         except BaseException:
@@ -328,45 +354,49 @@ def render_report_data(view, *, output, plots=None, figure_inventory=None, axes=
     return output
 
 
-def prepare_math_view(view):
+def prepare_math_view(view, *, comparison_ids=()):
     """Typeset saved equations only; the returned view is independent of the source."""
     view = normalize_report_data(view)
     outputs = []
     for card in view.get("subjects", []):
-        outputs.append(card.get("equation_output"))
-        outputs.append((card.get("residual") or {}).get("equation_output"))
-        outputs.extend(member.get("equation_output") for member in card.get("members", []))
+        fitted = card.get("id") in comparison_ids
+        outputs.append((card.get("equation_output"), fitted))
+        outputs.append(((card.get("residual") or {}).get("equation_output"), fitted))
+        outputs.extend((member.get("equation_output"), fitted) for member in card.get("members", []))
     items, assignments, keys_by_latex = [], [], {}
-    for index, output in enumerate(outputs):
+    for index, (output, fitted) in enumerate(outputs):
         readable = (output or {}).get("readable")
         if not readable:
             continue
-        lines = readable.get("symbolic_lines", [])
-        if "symbolic_svg" in readable:
-            from .math_render import validate_math_svg
+        formats = ("symbolic", "approximate") if fitted and output.get("parameters") else ("symbolic",)
+        for kind in formats:
+            lines = readable.get(kind + "_lines", [])
+            field = kind + "_svg"
+            if field in readable:
+                from .math_render import validate_math_svg
 
-            saved = readable["symbolic_svg"]
-            if not isinstance(saved, list) or len(saved) != len(lines):
-                raise ValueError("Saved equation SVG lines differ from the complete display equation")
-            readable["symbolic_svg"] = [
-                validate_math_svg(svg, f"saved-{index}-symbolic-{line}") for line, svg in enumerate(saved)]
-            continue
-        keys = []
-        for latex in lines:
-            if latex not in keys_by_latex:
-                key = f"equation-{len(items)}"
-                keys_by_latex[latex] = key
-                items.append({"id": key, "latex": latex})
-            keys.append(keys_by_latex[latex])
-        assignments.append((readable, keys))
+                saved = readable[field]
+                if not isinstance(saved, list) or len(saved) != len(lines):
+                    raise ValueError("Saved equation SVG lines differ from the complete display equation")
+                readable[field] = [
+                    validate_math_svg(svg, f"saved-{index}-{kind}-{line}") for line, svg in enumerate(saved)]
+                continue
+            keys = []
+            for latex in lines:
+                if latex not in keys_by_latex:
+                    key = f"equation-{len(items)}"
+                    keys_by_latex[latex] = key
+                    items.append({"id": key, "latex": latex})
+                keys.append(keys_by_latex[latex])
+            if keys:
+                assignments.append((readable, field, keys))
     if items:
         from .math_render import render_math_equations
 
         rendered = render_math_equations(items, width_px=960)
-        for readable, keys in assignments:
-            readable["symbolic_svg"] = [rendered[key]["svg"] for key in keys]
-            if keys:
-                readable["renderer"] = rendered[keys[0]]["renderer"]
+        for readable, field, keys in assignments:
+            readable[field] = [rendered[key]["svg"] for key in keys]
+            readable["renderer"] = rendered[keys[0]]["renderer"]
     return view
 
 

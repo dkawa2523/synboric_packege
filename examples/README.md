@@ -54,6 +54,8 @@ py -3.13 scripts/run_linux.py --profile equation-evidence -- python examples/eva
 py -3.13 scripts/run_linux.py --profile core -- python examples/sobol.py --run-dir results/evaluation-sobol
 ```
 
+`evaluation_figures.py` は一つのStudyから、観測上の固定比較、共通掃引での応答と二階までの偏微分、基準域・外挿域の対の距離行列、感度、2D候補標準偏差を発行します。`output/report.html` から元の要求と固定式を確認し、同じ内容を `output/figures/requests/` の複数パネルPNG/SVGでも読めます。
+
 ```powershell
 py -3.13 scripts/run_linux.py --profile equation-analysis --build -- python examples/support.py --effects rhale --output results/support-effects
 ```

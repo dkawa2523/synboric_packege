@@ -61,6 +61,25 @@ def test_public_numeric_view_keeps_frozen_conversion_and_full_equation():
     assert next(s for s in math["symbols"] if s["kind"] == "target")["unit"] == "degC"
 
 
+def test_readable_power_math_keeps_precedence_and_real_power_guard():
+    variables = [{"id": "x", "column": "x", "unit": "1"}, {"id": "z", "column": "z", "unit": "1"}]
+    context = {"variables": variables, "target": {"column": "y", "unit": "1"}}
+    equation = parse_expression("(-x)**1.4 + (x**2)**3 + (x + (z - x))", variables, trainable=False)
+    output = equation_outputs(equation, context)
+    standard = output["readable"]["symbolic_latex"]
+    assert standard == (r"\text{y} = \left(-\text{x}\right)^{1.4} + \left(\text{x}^{2}\right)^{3}"
+                        r" + \left(\text{x} + \left(\text{z} - \text{x}\right)\right)")
+    assert output["equation"] == equation
+    assert "pow(" in output["public_text"]
+    np.testing.assert_allclose(evaluate(equation, np.array([[-1., 2.], [1., 2.]]), variables), [4., np.nan])
+
+    fitted = parse_expression("-x**2 + (x + z)*a**2", variables, trainable=False,
+                              parameters={"a": {"value": -2., "unit": "1", "trainable": False}})
+    shown = equation_outputs(fitted, context)["readable"]
+    assert r"-\text{x}^{2} + \left(\text{x} + \text{z}\right) \cdot \text{a}^{2}" in shown["symbolic_latex"]
+    assert r"\left(-2\right)^{2}" in shown["approximate_latex"]
+
+
 def test_long_display_names_every_subtree_without_losing_operations():
     equation, context = equation_example()
     equation = parse_expression("+".join(["x0/(x0+1)"] * 60), context["variables"], trainable=False)

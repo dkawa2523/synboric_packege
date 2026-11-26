@@ -51,6 +51,15 @@ NOAAの計画は、絶対RMSE 3 Kと、指定入力領域でlinearよりRMSEが0
 
 手法群のPNG/SVGは `figures/methods/`、固定式比較は `figures/comparison/` に発行します。元行CSV、条件TXT、画像の対応はHTMLまたは `metadata/output_index.json` で確認します。[グラフと結果を読む](../docs/user_manual.md#6-グラフと結果を読む)
 
+保存したStudyで複数手法の候補を同じ評価条件ごとに見比べる場合は、横断診断を指定して別の比較を保存します。
+
+```powershell
+py -3.13 scripts/run_linux.py --profile core -- python -m ml_platform_symbolic compare results/yacht-current/calculation/study --by-method --cross-method-pareto --run-dir results/yacht-cross-comparison
+py -3.13 scripts/run_linux.py --profile core -- python -m ml_platform_symbolic outputs results/yacht-cross-comparison --output results/yacht-cross-readout
+```
+
+横断図は `figures/comparison/candidates/` に発行します。図の条件、手法ごとの取得範囲、適格性、探索予算は同じ出力から確認できます。
+
 完了した監査の再出力は、元の比較とともに `--audit` へ保存済み監査を指定します。元の式・係数・監査値を再利用します。
 
 ```powershell
