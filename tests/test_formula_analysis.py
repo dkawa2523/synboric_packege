@@ -1,5 +1,6 @@
 """Public formula analyses retain domains, coefficients and frozen execution."""
 
+import json
 from copy import deepcopy
 
 import numpy as np
@@ -458,6 +459,35 @@ def test_declared_reduction_uses_part_identity_and_retains_removed_log_guard(tmp
     assert answers[0]["conditions"] == "0.0 < (x)" and "x" in answers[0]["equation"]
     assert answers[0]["source_subject_id"] == "law" and answers[0]["subject_role"] == "保存された派生式"
     assert all(answer["status"] == "unavailable" and answer["reason"] and answer["equation"] is None for answer in answers[1:])
+
+    from ml_platform_symbolic.figure_output import write_figures
+
+    subjects = {card["id"]: card for card in view["subjects"]}
+    original, derived = "law", answers[0]["subject_id"]
+    origin = subjects[derived]["figure_origin"]
+    [removed] = origin["removed_parts"]
+    assert origin["subject_id"] == original and origin["fixed_parameters"] == {"a": 2}
+    assert removed["id"] == reduced["removed_parts"][0]["id"] and removed["ast_path"] == [1]
+    plots = view["plots"]
+    assert plots["equation_symbols"] == {original: 1, derived: 2}
+    [figure] = [figure for figure in plots["figures"]
+                if figure.get("detail_kind") == "path" and figure["subject_ids"] == [derived]]
+    assert figure["equation_symbols"] == {derived: 2}
+    assert not any(row["plotted"] for row in figure["rows"] if row["x"] == -1)
+    output = tmp_path / "reduced_figure"
+    [entry] = write_figures({"figures": [figure], "equation_symbols": plots["equation_symbols"]},
+                            output, table_rows={}, display_ids=[derived], images=True, subjects=subjects).values()
+    files = entry["files"]
+    assert (output / files["png"]).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    svg = (output / files["svg"]).read_text(encoding="utf-8")
+    assert 'data-original-equation="law"' in svg and f'data-derived-equation="{derived}"' in svg
+    text = (output / files["txt"]).read_text(encoding="utf-8")
+    [reference] = json.loads(text[text.index("\n{") + 1:])["equation_references"]
+    assert reference["figure_symbol"] == "f2"
+    saved_origin = reference["original_equation"]
+    assert saved_origin["figure_symbol"] == "f1"
+    assert saved_origin["public_equation"] == subjects[original]["equation_output"]["public_text"]
+    assert saved_origin["removed_parts"] == [removed]
 
 
 def test_explicit_scales_restore_physical_output_and_do_not_invent_origin(tmp_path):

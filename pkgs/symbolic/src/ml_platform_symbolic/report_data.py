@@ -1467,13 +1467,19 @@ def _complete_requested_answers(view, result, section, request, analysis_sha256)
     if kind in {"formula", "interpretation"}:
         paths = []
         owners = [(targets[0] if targets else None, result)] if kind == "formula" else list(results.items())
+        original_id = owners[0][0] if kind == "formula" else None
+        if original_id is not None and analysis_sha256:
+            owners.extend((card["id"], saved) for card in view["candidates"]
+                if (card.get("figure_origin") or {}).get("subject_id") == original_id
+                for saved in card.get("interpretations", []) if saved.get("analysis_sha256") == analysis_sha256)
         requested_paths = options.get("paths") or []
         for identifier, owner in owners:
             saved = {path.get("id"): path for path in owner.get("paths", [])}
             for index, declaration in enumerate(requested_paths):
                 path = saved.get(declaration.get("id"))
                 if path is None:
-                    record_missing(identifier, "paths/" + str(index), declaration)
+                    if kind != "formula" or identifier == original_id:
+                        record_missing(identifier, "paths/" + str(index), declaration)
                     continue
                 for point_index, value in enumerate(path.get("prediction", [])):
                     paths.append({"subject_id": identifier, "path_id": path.get("id"), "point_index": point_index,
@@ -1929,6 +1935,18 @@ def _project_analysis(view, item, index):
                      or c.get("applicable_schema") or view.get("context") or {}) == transformation_schema
                 and any(saved.get("analysis_sha256") == transformation_owner and saved.get("equation") == value.get("equation")
                         for saved in c.get("interpretations", []))), None)
+            if card is not None and source_card and card is not source_card and value.get("outcome") == "ok":
+                origin = {"subject_id": identifier, "kind": value["kind"]}
+                if value.get("parent_equation_sha256"):
+                    origin["parent_equation_sha256"] = value["parent_equation_sha256"]
+                if value.get("removed_parts"):
+                    origin["removed_parts"] = [{key: deepcopy(part[key]) for key in
+                        ("id", "name", "formula", "role", "sign", "unit", "ast_path") if key in part}
+                        for part in value["removed_parts"]]
+                    origin["removed_parts_coordinates"] = "working"
+                if value.get("fixed_parameters"):
+                    origin["fixed_parameters"] = deepcopy(value["fixed_parameters"])
+                card.setdefault("figure_origin", origin)
             output = (equation_outputs(value["equation"], transformation_schema, declaration=True, include_parts=False)
                       if value.get("equation") else {})
             transformed.append({"kind": value.get("kind"), "status": value.get("outcome"),
@@ -5148,8 +5166,17 @@ def _project_plot_data(view):
         pair["detail_table_ids"] = list(dict.fromkeys([*pair.get("detail_table_ids", []),
                     *(figure["source_table"] for figure in figures_for_pair)]))
 
+    # Preserve comparison numbers and assign the remaining symbols from the
+    # full subject catalog before any candidate or figure filtering.
+    from .figure_equations import equation_references
+
+    ordered = dict.fromkeys([*comparison["labels"], *cards])
+    equation_symbols = {identifier: index for index, identifier in enumerate(ordered, 1)}
+    for figure in figures:
+        figure["equation_symbols"] = {identifier: equation_symbols[identifier]
+            for identifier, _ in equation_references(figure) if identifier in cards}
     return _clean(dict(schema_version=2, figures=figures, method_groups=groups, comparison=comparison,
-                       unavailable=unavailable, models=list(models.values()),
+                       equation_symbols=equation_symbols, unavailable=unavailable, models=list(models.values()),
                        provenance={key: view.get(key) for key in
                            ("study_sha256", "comparison_sha256", "decision_sha256", "purpose", "unit", "display_units", "display_unit_scope")},
                        scope="Frozen evidence only; no prediction, fit, score, selection or Final access.",

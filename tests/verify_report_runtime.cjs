@@ -44,6 +44,24 @@ test('cross-table owner restores observed values without replacing a saved null'
 test('unselected equation components resolve once with private mutable coefficients',()=>{const r=fixture();r.equation_display={schema_version:1,texts:{id:'equation_display_texts',row_storage:{keys:['value'],values_element:'equation-texts',chunks_element:'equation-text-rows',row_count:1}},parameters:{id:'equation_display_parameters',rows:[{name:'a',value:-0,bounds:[-1,1]}]}};for(const card of r.subjects.slice(1))card.equation_output={display_fields:{public_display_text:0},parameters_refs:[0]};const o=open(r);o.get('equation-texts').textContent='["y=a*x"]';o.get('equation-text-rows').textContent='[{"offset":0,"count":1,"rows":[[0]]}]';assert.equal(evaluate(o,'byId.get("b").equation_output.public_display_text'),'y=a*x');evaluate(o,'byId.get("b").equation_output.parameters[0].bounds[0]=-7');assert.equal(evaluate(o,'byId.get("c").equation_output.parameters[0].bounds[0]'),-1);assert.equal(evaluate(o,'byId.get("b").equation_output.parameters[0].bounds[0]'),-7);});
 test('ordered equation lines and native admission resolve their exact saved owners',()=>{const r=fixture();r.equation_display={schema_version:1,texts:{id:'equation_display_texts',rows:[{value:'first line'},{value:'second line'}]}};Object.assign(r.subjects[1],{record_index:0,record_sha256:'state',native_result:{native_output_id:'native',native_snapshot_sha256:'snapshot',admission_output_ref:0},equation_output:{readable:{display_fields:{symbolic_lines:[1,0,1]}}}});r.hypotheses.records=[{record:{id:'b'},context:0,sha256:'state'}];r.hypotheses.contexts=[{origin:{summary:{native_outputs:[{native_output_id:'native',native_snapshot_sha256:'snapshot',admission:{status:'rejected',details:{signed:-0}}}]}}}];const o=open(r);assert.equal(JSON.stringify(evaluate(o,'byId.get("b").equation_output.readable.symbolic_lines')),JSON.stringify(['second line','first line','second line']));assert.equal(evaluate(o,'byId.get("b").native_result.admission.status'),'rejected');evaluate(o,'byId.get("b").native_result.admission.details.signed=7');assert.equal(evaluate(o,'report.hypotheses.contexts[0].origin.summary.native_outputs[0].admission.details.signed'),0);});
 test('unselected equations stay folded without rendering every formula',()=>{const o=open(fixture());assert(o.get('subject-list').innerHTML.includes('data-lazy-subject="b"'));assert(o.get('subject-list').innerHTML.includes('元ID: b'));assert(!o.get('subject-list').innerHTML.includes('y=b*x'));assert(o.get('purpose').innerHTML.includes('y=a*x'));});
+test('shared panels keep each fixed symbol and explain a saved change to the original equation',()=>{
+  const r=fixture(),f=r.plots.figures[0];
+  f.panel_group='response';f.subject_ids=['a'];f.equation_symbols={a:2};
+  r.plots.figures.push({...f,id:'derived',subject_ids:['b'],equation_symbols:{b:14}});
+  r.presentation.figures.derived={...r.presentation.figures.curve};
+  r.plots.equation_symbols={a:2,b:14};
+  r.subjects[0].equation_output.public_display_text='y=a*x-log(x)';
+  r.subjects[0].equation_output.readable={exact_text:'a*x-log(x)',subexpressions:[
+    {symbol:'s1',ast_path:[1],parent_operator:'sub',argument_role:'right operand'}],parts:[
+    {id:'first',role:'additive_term',symbol:'A1'},{id:'removed',role:'additive_term',symbol:'A2',public_formula:'-log(x)'}]};
+  r.subjects[1].figure_origin={subject_id:'a',removed_parts:[{id:'removed',ast_path:[1],name:'term2',formula:'-log(x)'}]};
+  const o=open(r);
+  const panels=evaluate(o,'figurePanels(report.plots.figures,["a","b"])');
+  assert(panels.includes('data-panel-equations="[[&quot;a&quot;,&quot;f2&quot;],[&quot;b&quot;,&quot;f14&quot;]]"'));
+  const derived=evaluate(o,'figureEquationKey(figureEquationLabels(plotById.get("derived"),["b"]),false)');
+  for(const value of ['data-equation-symbol="f14"','y=b*x','y=a*x-log(x)','Original equation','A1 + A2','Removed A2 = -log(x)',
+                      'working AST path 1','s1 · right operand of sub · display AST path 1'])assert(derived.includes(value),value);
+});
 test('equation details link to fitted slots in their archived coordinates',()=>{
   const r=fixture(), table={id:'subject_structure',title:'Saved fitted slots',role:'evidence',
     columns:['subject_id','coordinates','formula','arguments','parameters'].map(key=>({key,label:key})),

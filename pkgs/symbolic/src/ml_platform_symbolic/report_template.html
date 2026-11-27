@@ -6,13 +6,11 @@
 </style>
 <style>
 .figure-block>summary>.hide-figure{display:none}.figure-block[open]>summary>.show-figure{display:none}.figure-block[open]>summary>.hide-figure{display:inline}
-.figure-equation-key{max-height:360px;overflow:auto}.figure-equation-key>article+article{border-top:1px solid #d6e0e6}.figure-equation-key .formula{padding:2px 0 8px}.figure-equation-key .formula svg{max-width:none}
-.comparison-figure-layout{container-type:inline-size}.comparison-figure-workspace>*{min-width:0}.comparison-figure-workspace>.plot{width:100%}
-.comparison-equation-key{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,365px),1fr));gap:8px;align-items:start;max-height:min(36rem,72vh);overflow:auto;border:1px solid #d6e0e6;border-radius:4px;padding:8px}
-.comparison-equation-key>article{min-width:0;padding:8px;background:#f7fafb;border:1px solid #d6e0e6;border-radius:4px}
-.comparison-equation-key h5{margin:0;font-size:.95rem}.comparison-equation-key h5 a{display:inline-flex;align-items:center;gap:8px}
-.comparison-equation-key h5 svg{display:block}.comparison-equation-key .formula{padding:2px 0 8px}.comparison-equation-key .formula svg{display:block;max-width:none}
-@container (min-width:850px){.comparison-figure-workspace{display:grid;grid-template-columns:minmax(0,2fr) minmax(285px,1fr);gap:12px;align-items:start}.comparison-figure-workspace>[data-figure-equations]{margin-top:12px}.comparison-equation-key{grid-template-columns:minmax(0,1fr)}}
+.figure-equation-key{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,365px),1fr));gap:8px;align-items:start;margin:8px 0}
+.figure-equation-key>article{min-width:0;padding:8px 12px;background:#f7fafb;border:1px solid #d6e0e6;border-radius:4px}
+.figure-equation-key h5{margin:0;font-size:.95rem}.figure-equation-key h5 a{display:inline-flex;align-items:center;gap:8px}
+.figure-equation-key .formula{padding:2px 0 8px}.figure-equation-key .formula svg{display:block;max-width:none}
+.figure-origin{border-top:1px solid #d6e0e6;margin-top:8px;padding-top:4px}.figure-origin p{font-size:.9rem}
 .comparison-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
 .comparison-equation{border:1px solid #d6e0e6;border-top:3px solid #35718a;border-radius:4px;padding:12px;min-width:0}
 .comparison-equation h4{margin:0;font-size:1rem}.comparison-equation .formula{max-height:min(25rem,55vh)}.comparison-equation .formula svg{display:block;max-width:none}
@@ -211,7 +209,7 @@ function comparisonEquation(id,label,side){
  const target=subject.equation_output?.readable?.symbols?.find(symbol=>symbol.kind==='target');
  const guards=byTable.get('subject_conditions');
  return '<article class="comparison-equation" data-comparison-subject="'+esc(id)+'"><h4>'+esc(side?side+' · '+label:label)+'</h4>'
-  +comparisonFormula(subject)
+  +comparisonFormula(subject)+figureOrigin(subject)
   +'<p>'+subjectLink(id)+(state?' · '+esc(state):'')+'</p>'
   +'<p class="muted">'+esc(id)+(target?(' · '+esc(target.name)+' ['+esc(target.unit||'unknown unit')+']'):'')+'</p>'
   +(subject.residual&&!subject.equation_output?'<p>Implicit relation · '+esc(subject.residual.prediction_unavailable_reason)+'</p>':'')
@@ -292,10 +290,8 @@ function comparisonReadout(comparison){
  const pairs=comparison.pairs.filter(item=>item.partition===(partition?.partition??null));
  const pair=pairs.find(item=>comparisonPairKey(item)===graphSelection.pair)
   ||pairs.find(item=>item.left===comparison.reference_id||item.right===comparison.reference_id)||pairs[0];
- const symbols=new Map();
- for(const figure of report.plots.figures)if(figure.collection==='comparison'&&figure.series_order?.length)
-  for(const [id,symbol] of SymbolicFigures.equationLabels(figure))if(!symbols.has(id))symbols.set(id,symbol);
- const labels=id=>symbols.get(id)||(Object.hasOwn(comparison.labels,id)?comparison.labels[id]:alias(id));
+ const symbols=report.plots.equation_symbols||{};
+ const labels=id=>Object.hasOwn(symbols,id)?'f'+symbols[id]:(Object.hasOwn(comparison.labels,id)?comparison.labels[id]:alias(id));
  const compareIds=pair?[pair.left,pair.right]:comparison.subject_ids;
  const cross=crossMethodReadout(comparison.cross_method_pareto);
  if(cross&&!compareIds.length&&!partitions.length)return cross;
@@ -390,6 +386,13 @@ function formula(output,fitted=false){
  const assets=fitted&&readable?.approximate_asset_ids?.length?readable.approximate_asset_ids:readable?.symbolic_asset_ids;
  return '<div class="formula">'+(assets?.length?assets.map(mathSvg).join(''):esc(output?.public_display_text||output?.public_text||output?.text||'数値実行できる陽関数式はありません'))+'</div>';
 }
+function expandedEquation(output){
+ const readable=output?.readable,parts=readable?.subexpressions||[];
+ if(!parts.length)return '';
+ return '<details><summary>Expanded equation and subexpression positions</summary><pre>'+esc(readable.exact_text||output.public_text)+'</pre><ul>'
+  +parts.map(part=>'<li>'+esc(part.symbol+' · '+part.argument_role+' of '+part.parent_operator+' · display AST path '+part.ast_path.join('.'))+'</li>').join('')+'</ul></details>';
+}
+function partAssembly(parts){return parts.length&&parts.every(p=>p.role==='additive_term')?parts.map(p=>p.symbol).join(' + '):parts[0]?.role==='numerator'?'N / D':'';}
 function definitionGuard(s){return s?.conditions?.length?'<p class="condition">式の実行guard ['+esc(s.guard_coordinates||'保存座標')+']: '+esc(s.guard_summary||s.conditions.join('; '))+' · <a href="#conditions">元の条件と入力域</a></p>':'';}
 function ensembleMembersHtml(s){return (s.members||[]).map(m=>'<details data-member="'+esc(m.index)+'"><summary>member '+fmt(m.index)+' · 保存重み '+fmt(m.weight)+'</summary>'+targetFormula(m)+'</details>').join('');}
 function targetFormula(s,showLong=false){
@@ -416,7 +419,11 @@ function subjectHtml(s,loaded=false){
  const pars=s.parameters||[];
  body+=parameterTable(pars);
  const parts=s.equation_output?.readable?.parts||[];
- if(parts.length)body+='<details><summary>式の構文上の部分・係数の全条件</summary>'+parts.map(p=>'<p data-component="'+esc(p.id)+'">'+esc(p.symbol)+' = '+esc(p.public_formula||p.formula)+' ['+esc(p.unit||'単位はschema参照')+']</p>').join('')+'<pre>'+json(pars)+'</pre></details>';
+ if(parts.length){
+  const assembly=partAssembly(parts);
+  body+='<details><summary>式の構文上の部分・係数の全条件</summary>'+(assembly?'<p>Working expression · '+esc(assembly)+'</p>':'')
+   +parts.map(p=>'<p data-component="'+esc(p.id)+'">'+esc(p.symbol)+' = '+esc(p.public_formula||p.formula)+' ['+esc(p.unit||'単位はschema参照')+']</p>').join('')+'<pre>'+json(pars)+'</pre></details>';
+ }
  if(byTable.get('subject_structure')?.rows.some(row=>row.subject_id===s.id))body+='<p><a href="#condition-table-subject_structure" onclick="openCondition(this.hash.slice(1))">既知外枠・共有関数・保存した局所式</a></p>';
  body+='<p class="muted">元ID: '+esc(s.id)+' · 状態識別: '+esc(s.label)+'</p><details><summary data-record="'+esc(s.record_index)+'" onclick="loadRecord(this)">元の式記録・共有出典への参照</summary><pre></pre></details></details>';
  return body;
@@ -457,39 +464,53 @@ function figureEvidence(f,ids){
 }
 function comparisonFormula(subject){
  const own=subject.equation_output?subject:subject.residual,output=own?.equation_output;
- const rounded=Boolean(output?.readable?.approximate_asset_ids?.length);
+ const rounded=Boolean(output?.readable?.approximate_asset_ids?.length&&!output.readable.subexpressions?.length);
  const parameters=subject.parameters||output?.parameters||[];
  const precision=rounded?lazyDetails('Exact symbolic form and saved coefficients',()=>formula(output)+parameterTable(parameters,true)+definitionGuard(own))
    :parameters.length?'<div class="comparison-coefficients">'+parameterTable(parameters,true)+'</div>':'';
- return (rounded?'<p class="muted">Fitted equation · rounded for display</p>'+formula(output,true):targetFormula(subject,true))+precision;
+ return (rounded?'<p class="muted">Fitted equation · rounded for display</p>'+formula(output,true):targetFormula(subject,true))+expandedEquation(output)+precision;
 }
-function figureEquationKey(ids,labels,comparison,math){
- if(comparison)return '<div class="comparison-equation-key" role="region" aria-label="Equations for this figure" tabindex="0">'+ids.map(id=>{
-  const subject=byId.get(id),label=labels.get(id)||alias(id),symbol=math['ref:'+label];
-  const mode=subject.method||subject.state_role||'Equation';
-  return '<article data-equation-subject="'+esc(id)+'"><h5><a href="#subject-'+esc(id)+'" title="'+esc(label+' · '+mode)+'">'
-   +(symbol?symbol.svg:esc(label))+'<span>'+esc(mode)+'</span></a></h5>'
-   +comparisonFormula(subject)+'</article>';
- }).join('')+'</div>';
- return '<div class="figure-equation-key">'+ids.map(id=>{
-  const subject=byId.get(id),label=labels.get(id)||alias(id);
+function figureOrigin(subject){
+ const origin=subject.figure_origin,source=byId.get(origin?.subject_id);
+ if(!source)return '';
+ const output=source.equation_output||source.residual?.equation_output,parts=output?.readable?.parts||[];
+ const assembly=origin.removed_parts?.length&&partAssembly(parts);
+ const removed=(origin.removed_parts||[]).map(item=>{
+  const part=parts.find(p=>p.id===item.id),position=item.ast_path?.join('.')||'root';
+  return '<p>'+esc('Removed '+(part?.symbol||item.name)+' = '+(part?.public_formula||item.formula)
+   +' · working AST path '+position+((part?.unit||item.unit)?' · working unit '+(part?.unit||item.unit):''))+'</p>';
+ }).join('');
+ const fixed=Object.entries(origin.fixed_parameters||{}).map(([name,value])=>'<p>Fixed coefficient '+esc(name)+' = '+fmt(value)+'</p>').join('');
+ const index=report.plots.equation_symbols?.[source.id];
+ return '<div class="figure-origin" data-original-equation="'+esc(source.id)+'"><p>Original equation · '
+  +(index?'<i>f<sub>'+esc(index)+'</sub></i> · ':'')+subjectLink(source.id)+'</p>'
+  +(output?formula(output)+expandedEquation(output):targetFormula(source,true))
+  +(assembly?'<p>Working expression · '+esc(assembly)+'</p>':'')+removed+fixed+'</div>';
+}
+function figureEquationLabels(f,ids){
+ const visible=new Set(f.formula_subject_ids||figureContext(f,ids));
+ return [...SymbolicFigures.equationLabels(f)].filter(([id])=>knownIds.has(id)&&visible.has(id));
+}
+function figureEquationKey(labels,comparison){
+ if(!labels.length)return '';
+ return '<div class="figure-equation-key" role="region" aria-label="Equations for this figure">'+labels.map(([id,label])=>{
+  const subject=byId.get(id),mode=subject.method||subject.state_role||'Equation';
   const output=subject.equation_output||subject.residual?.equation_output;
-  const body=output?formula(output):targetFormula(subject,true);
-  return '<article><p><a href="#subject-'+esc(id)+'"><strong>'+esc(label)+'</strong></a>'
-   +(subject.state_role?' · '+esc(subject.state_role):'')+'</p>'+body+'</article>';
+  const body=comparison?comparisonFormula(subject):output?formula(output)+expandedEquation(output):targetFormula(subject,true);
+  return '<article data-equation-subject="'+esc(id)+'" data-equation-symbol="'+esc(label)+'"><h5><a href="#subject-'+esc(id)+'">'
+   +'<i>f<sub>'+esc(label.slice(1))+'</sub></i><span>'+esc(mode)+'</span></a></h5>'+body+figureOrigin(subject)+'</article>';
  }).join('')+'</div>';
 }
 function figureHtml(f,ids,{equationsInContext=false}={}){
  const entry=presentation.figures[f.id];
  if(!entry)return '';
  const files=Object.entries(entry.files||{}).filter(([,path])=>path).map(([format,path])=>'<a href="'+esc(path)+'" download>'+esc(format.toUpperCase())+'</a>');
- const subjectIds=(f.formula_subject_ids||figureContext(f,ids)).filter(id=>knownIds.has(id));
- const labels=SymbolicFigures.equationLabels(f),title=SymbolicFigures.equationTitle(f,labels);
- const showKey=!equationsInContext&&subjectIds.length&&!(f.collection==='method'&&f.kind==='selection_tradeoff');
- const key=showKey?'<div data-figure-equations></div>':'', comparison=f.collection==='comparison';
+ const labels=figureEquationLabels(f,ids),title=SymbolicFigures.equationTitle(f,new Map(labels));
+ const showKey=!equationsInContext&&labels.length;
+ const key=showKey?'<div data-figure-equations></div>':'';
  const plot='<div class="plot" data-lazy-plot="'+esc(f.id)+'" data-plot-focus="'+esc(JSON.stringify(ids))+'">Loading saved figure</div>';
  return '<details'+(f.collection==='request'&&f.supplementary?'':' open')+' class="figure-block" id="figure-'+esc(f.id)+'"><summary aria-label="'+esc(title)+'"><span class="show-figure">'+esc(title)+'</span><span class="hide-figure" aria-hidden="true">Hide figure</span></summary>'
-   +(comparison&&showKey?'<div class="comparison-figure-layout"><div class="comparison-figure-workspace">'+plot+key+'</div></div>':key+plot)
+   +plot+key
    +(files.length?'<p class="plot-links">'+files.join('')+'</p>':'')
    +lazyDetails('Conditions and all saved rows',()=>figureEvidence(f,ids))+'</details>';
 }
@@ -502,8 +523,9 @@ function figurePanels(figures,ids){
   for(const panel of panels)consumed.add(panel.id);
   if(panels.length===1)return figureHtml(f,ids);
   const width=f.panel_layout==='vertical'?'':'comparison-grid';
-  return '<div data-figure-panel-group><div data-panel-equations></div><div class="'+width+'">'
-   +panels.map(panel=>figureHtml(panel,ids,{equationsInContext:true})).join('')+'</div></div>';
+  const labels=[...new Map(panels.flatMap(panel=>figureEquationLabels(panel,ids)))];
+  return '<div data-figure-panel-group>'+(labels.length?'<div data-panel-equations="'+esc(JSON.stringify(labels))+'"></div>':'')
+   +'<div class="'+width+'">'+panels.map(panel=>figureHtml(panel,ids,{equationsInContext:true})).join('')+'</div></div>';
  }).join('');
 }
 function chartMathAsset(id){
@@ -522,11 +544,11 @@ function drawPlot(element){
   const width=plotWidth(element),instanceId='chart-'+(++svgInstance);
   const figure={...f,rows:f.rows,models:f.models.filter(m=>saved.subject_ids.includes(m.candidate_id)),visible_subject_ids:saved.subject_ids};
   const axisMath=Object.fromEntries(Object.entries(entry.axis_math||{}).map(([axis,id])=>[axis,chartMathAsset(id)]));
-  const keyIds=(f.formula_subject_ids||saved.subject_ids).filter(id=>knownIds.has(id)),comparison=f.collection==='comparison';
+  const labels=figureEquationLabels(f,ids),comparison=f.collection==='comparison';
   const shared=element.closest('[data-figure-panel-group]')?.querySelector('[data-panel-equations]');
-  const panel=shared||(comparison?element.nextElementSibling:element.previousElementSibling);
-  if((shared||panel?.hasAttribute('data-figure-equations'))&&!panel.firstElementChild)panel.innerHTML=figureEquationKey(keyIds,SymbolicFigures.equationLabels(f),comparison,axisMath);
-  const equationIds=comparison?keyIds:keyIds.filter(id=>byId.get(id)?.equation_output||byId.get(id)?.residual?.equation_output);
+  const panel=shared||element.nextElementSibling;
+  if((shared||panel?.hasAttribute('data-figure-equations'))&&!panel.firstElementChild)panel.innerHTML=figureEquationKey(shared?JSON.parse(shared.dataset.panelEquations):labels,comparison);
+  const equationIds=labels.map(([subjectId])=>subjectId);
   element.innerHTML=SymbolicFigures.renderFigure(figure,glyphs,{width,instanceId,rowIndices:saved.indices,csv:entry.csv,sha:entry.sha,axisMath,equationIds});
   element.dataset.rendered='true';
   element.onclick=event=>inspectPoint(element,event);

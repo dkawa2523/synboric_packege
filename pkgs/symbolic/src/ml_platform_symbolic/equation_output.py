@@ -244,7 +244,11 @@ def _readable_equation(equation, variables, context, *, coordinates, residual=Fa
                         kind="parameter", id=parameter["name"], **parameter)
                    for index, parameter in enumerate(parameters, 1))
 
-    definitions = []
+    definitions, subexpressions = [], {}
+    line_limit = 180
+    argument_roles = {"div": ("numerator", "denominator"), "pow": ("base", "exponent"),
+                      "pow_int": ("base", "exponent"), "rootn": ("radicand", "root index"),
+                      **dict.fromkeys(("add", "sub", "mul"), ("left operand", "right operand"))}
 
     def number(value, approximate):
         shown = format(value, ".6g") if approximate else repr(value)
@@ -288,7 +292,21 @@ def _readable_equation(equation, variables, context, *, coordinates, residual=Fa
 
         return (symbolic, approximate), (rank(symbolic), rank(approximate))
 
-    def visit(node):
+    def define(texts, path, parent_operator):
+        index = path[-1]
+        position = len(definitions) + 1
+        symbol = rf"s_{{{position}}}"
+        roles = argument_roles.get(parent_operator)
+        definitions.append(tuple(symbol + " = " + text for text in texts))
+        subexpressions[path] = dict(symbol=f"s{position}", ast_path=list(path), parent_operator=parent_operator,
+                                    argument_role=roles[index] if roles else f"argument {index + 1}")
+        return atom(symbol, symbol)
+
+    def render(op, children):
+        return tuple(operation(op, [text[index] for text, _ in children], [rank[index] for _, rank in children])
+                     for index in (0, 1))
+
+    def visit(node, path=(), parent_operator=None):
         if "var" in node:
             name = names[node["var"]]
             return atom(name, name)
@@ -298,16 +316,23 @@ def _readable_equation(equation, variables, context, *, coordinates, residual=Fa
             name = aliases[node["param"]]
             value = equation["parameters"][node["param"]].get("value")
             return atom(name, number(value, True) if value is not None else name)
-        children = [visit(child) for child in node["args"]]
         op = node["op"]
-        texts = tuple(operation(op, [text[index] for text, _ in children], [rank[index] for _, rank in children])
-                      for index in (0, 1))
+        children = [visit(child, (*path, index), op) for index, child in enumerate(node["args"])]
+        texts = render(op, children)
         # Both views use exactly the same display subtrees and names. No
         # repeated subtree is merged and no operation or domain hole cancels.
-        if max(map(len, texts)) > 180:
-            alias = rf"s_{{{len(definitions) + 1}}}"
-            definitions.append(tuple(alias + " = " + text for text in texts))
-            return atom(alias, alias)
+        if max(map(len, texts)) > line_limit:
+            if path:
+                return define(texts, path, parent_operator)
+            # Keep the outer operation visible in the main equation. Move
+            # its widest operands to definitions only as needed to fit.
+            root_operands = (i for i in range(len(children)) if (i,) not in subexpressions)
+            for index in sorted(root_operands, key=lambda i: max(map(len, children[i][0])), reverse=True):
+                child_texts, _ = children[index]
+                children[index] = define(child_texts, (index,), op)
+                texts = render(op, children)
+                if max(map(len, texts)) <= line_limit:
+                    break
         rank = precedence.get(op, 5)
         return texts, (rank, rank)
 
@@ -319,10 +344,11 @@ def _readable_equation(equation, variables, context, *, coordinates, residual=Fa
     )
     return dict(coordinates=coordinates, symbolic_latex=symbolic[0], approximate_latex=approximate[0] if numeric else None,
                 symbolic_lines=symbolic, approximate_lines=approximate if numeric else [], symbols=symbols, precision=6,
+                subexpressions=list(subexpressions.values()),
                 numeric_status="available" if numeric else "missing coefficient values",
                 notes=["Display symbols map one-to-one to the saved names and units; tied coefficients remain tied.",
                        "Numeric view is rounded to six significant digits for reading only; never use it for prediction.",
-                       "s_i names are display-only subtrees; A_i component identities are separately bound to the original AST."])
+                       "s_i names identify subexpressions in the displayed equation; their paths index its coordinate-expanded AST."])
 
 
 def equation_outputs(equation, context, *, residual=False, n_nodes=None, declaration=False, include_parts=True):

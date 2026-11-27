@@ -107,3 +107,9 @@ source exportの `build/documentation-check-20261126-084537-verified-source/` �
 RMSEの単位は無次元 `1`。meanは微小ridge付き、linearはL2正規化・ridge・逐次項選択を伴う。元ASTの独立計算で全可搬式の保存値・maskと代表の監査値を照合した。代表・式・係数とSelectionの証拠はFinal採点の前後で同じだった。実行は `yacht/calculation/container_execution.json`、独立照合は `independent-yacht-selection.json` と `independent-yacht-final.json`、全精度の集計は `yacht-readout/summary.json` にある。
 
 これは1seedで、既露出の観測を使った開発時監査である。用途閾値を設定していないため、工学用途の採用や物理機構の妥当性を判定していない。費用は共有VMで他の作業と一部重なった実測で、隔離環境での手法間速度比較には使えない。各代表ケースの評価用途は[データの記録](../data/README.md)に置く。以後の表示確認から、現在の全ベンチマーク設定の実行済み範囲は推定しない。
+
+## 図をまたぐ式記号と元式の確認
+
+構成観測上の4式比較、長い分数式、項の削減と固定係数を宣言した式を保存してから発行した。比較の概要と一部の式だけを描く図で記号が同じであり、予測差図の縦軸は保存された左式から右式を引く順序と一致した。長い分数式は分数の形を主行に残し、表示用 `s1` が分子であることをHTMLから確認した。項の削減例では、元式 `f1` の `A2 = 0.8 log(x)` と固定係数 `a = 1.5` が応答図および条件TXTに対応する。元の `x > 0` のguardは派生式の有効性にも反映された。
+
+固定coreの環境に現行ソースをマウントし、関連182件を確認した。最後に削減式の保存状態とPNG/SVG/TXTを含む重点2件を再確認した。共有描画23項目、HTML動作26項目が通過した。Chromeの1280pxと430pxで、式カード、展開式、式記号、外部通信の有無を確認した。 [静的出力の照合](../results/figure-equation-identities/static-validation.json) · [オフラインHTMLの確認](../results/figure-equation-identities/offline-browser-final.json)

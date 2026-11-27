@@ -44,22 +44,33 @@ def _csv_bytes(rows):
     return stream.getvalue().encode("utf-8")
 
 
-def _figure_text(figure, csv_file, method_conditions, subjects):
+def _figure_text(figure, csv_file, method_conditions, subjects, symbols):
     """Keep figure-specific conditions and refer to the single exact row table."""
-    from .figure_equations import equation_references
+    from .figure_equations import equation_output, equation_references
 
     metadata = {key: value for key, value in figure.items() if key not in {"rows", "models"}}
     if method_conditions is not None:
         metadata["method_conditions"] = method_conditions
-    if not (figure["kind"] == "selection_tradeoff" and figure["collection"] == "method"):
-        labels = figure.get("series_labels", {})
-        metadata["equation_references"] = [
-            {"id": identifier, "label": labels.get(identifier, subjects[identifier].get("label")),
-             "figure_symbol": f"f{index}", "method": subjects[identifier].get("method"),
-             "state_role": subjects[identifier].get("state_role"),
-             "equations_table": "tables/equations.csv"}
-            for identifier, index in equation_references(figure) if identifier in subjects
-        ]
+    references = []
+    for identifier, index in equation_references(figure):
+        if identifier not in subjects:
+            continue
+        subject = subjects[identifier]
+        output = equation_output(subject)
+        reference = {"id": identifier, "label": figure.get("series_labels", {}).get(identifier, subject.get("label")),
+                     "figure_symbol": f"f{index}", "method": subject.get("method"), "state_role": subject.get("state_role"),
+                     "equations_table": "tables/equations.csv"}
+        if output:
+            reference["public_equation"] = output.get("public_text")
+            reference["subexpressions"] = output.get("readable", {}).get("subexpressions", [])
+        if origin := subject.get("figure_origin"):
+            source = equation_output(subjects[origin["subject_id"]])
+            index = symbols.get(origin["subject_id"])
+            reference["original_equation"] = {**origin, "public_equation": source.get("public_text"),
+                                             "figure_symbol": f"f{index}" if index is not None else None}
+        references.append(reference)
+    if references:
+        metadata["equation_references"] = references
     return "\n".join([
         figure["title"], "", f"All saved rows are in {csv_file}.",
         "Complete equations and conditions are in equations.txt and tables/equations.csv.",
@@ -108,14 +119,17 @@ def _write_panels(groups, directory, axes, keys, inventory):
         combined = ET.Element(svg_ns + "svg", {"width": str(width * columns), "role": "img", "data-figure-id": group})
         ET.SubElement(combined, svg_ns + "title").text = " · ".join(figure["title"] for figure in panels)
         ET.SubElement(combined, svg_ns + "rect", {"width": "100%", "height": "100%", "fill": "white"})
+        group_keys = {}
         for index, figure in enumerate(panels):
             selected = keys.get(figure["id"], [])
+            for card in selected:
+                group_keys.setdefault(card.identifier, card)
             files = inventory[figure["id"]]
             csv_path = Path(os.path.relpath(files["files"]["csv"], entry)).as_posix()
             shown = {**figure, "hide_color_key": len(panels) == 2 and first.get("share_color_key") and index == 0,
                      "panel_heading_lines": 2 if across else 1}
             svg = render_figure(shown, csv_path, files["csv_sha256"], width=width, axes=axes.get(figure["id"]),
-                                equation_ids=[row[0] for row in selected])
+                                equation_ids=[card.identifier for card in selected])
             node = ET.fromstring(svg)
             node.attrib.update(x=str(x), y=str(y))
             combined.append(node)
@@ -125,7 +139,7 @@ def _write_panels(groups, directory, axes, keys, inventory):
                 y += row_height
                 x = row_height = 0
         combined.attrib.update(height=str(y), viewBox=f"0 0 {width * columns} {y}")
-        svg = attach_equation_key(ET.tostring(combined, encoding="unicode"), keys.get(first["id"], []))
+        svg = attach_equation_key(ET.tostring(combined, encoding="unicode"), list(group_keys.values()))
         svg_path = entry / (_file_id(group) + "_panels.svg")
         png_path = svg_path.with_suffix(".png")
         (directory / svg_path).parent.mkdir(parents=True, exist_ok=True)
@@ -141,13 +155,14 @@ def write_figures(plot_data, directory, *, table_rows, display_ids, images, axes
 
     display_ids = set(display_ids)
     subjects = subjects or {}
+    symbols = plot_data.get("equation_symbols", {})
     equation_keys = {}
     if images and subjects:
         from .figure_equations import prepare_equation_keys
 
         shown = [figure for figure in plot_data["figures"]
                  if figure["collection"] in {"comparison", "request"} or display_ids.intersection(figure.get("subject_ids", []))]
-        equation_keys = prepare_equation_keys(shown, subjects)
+        equation_keys = prepare_equation_keys(shown, subjects, symbols)
     group_conditions = {group["id"]: {key: group[key] for key in ("method", "seed", "condition_sha256",
                                                                     "evaluation", "conditions")}
                         for group in plot_data.get("method_groups", [])}
@@ -177,7 +192,7 @@ def write_figures(plot_data, directory, *, table_rows, display_ids, images, axes
         files = {"csv": csv_file.as_posix(), "txt": text_file.as_posix()}
         (directory / text_file).parent.mkdir(parents=True, exist_ok=True)
         conditions = group_conditions.get(figure.get("method_group_id"))
-        (directory / text_file).write_text(_figure_text(figure, files["csv"], conditions, subjects), encoding="utf-8")
+        (directory / text_file).write_text(_figure_text(figure, files["csv"], conditions, subjects, symbols), encoding="utf-8")
         subject_ids = figure.get("subject_ids") or []
         candidate_chart = collection == "individual" or collection == "method" and not method_candidates
         image_requested = images and (not candidate_chart or bool(display_ids.intersection(subject_ids)))
@@ -196,8 +211,8 @@ def write_figures(plot_data, directory, *, table_rows, display_ids, images, axes
             diagnostics = kind in {"observed_prediction", "residual", "selection_pair_difference"}
             header = comparison_header_height(key, width) if comparison and diagnostics else 0
             svg = render_figure(figure, csv_link, sha, width=width, axes=(axes or {}).get(identifier),
-                                equation_ids=[entry[0] for entry in key], equation_header=header)
-            svg = attach_equation_key(svg, key, comparison=comparison)
+                                equation_ids=[card.identifier for card in key], equation_header=header)
+            svg = attach_equation_key(svg, key)
             (directory / image_dir).mkdir(parents=True, exist_ok=True)
             svg_path = image_dir / (identifier + ".svg")
             png_path = image_dir / (identifier + ".png")

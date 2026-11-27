@@ -173,6 +173,9 @@ def test_static_method_and_comparison_exports_bind_complete_rows(comparison, tmp
                 if item.get("method_group_id") == group_id and item["kind"] == "selection_tradeoff"] == [figure["id"]]
 
     assert saved_plots["comparison"]["subject_ids"] == frozen["display_ids"]
+    symbols = saved_plots["equation_symbols"]
+    assert symbols == embedded["plots"]["equation_symbols"]
+    assert [symbols[identifier] for identifier in frozen["display_ids"]] == list(range(1, len(frozen["display_ids"]) + 1))
     diagnostics = [figure for figure in saved_plots["figures"]
                    if figure["collection"] == "comparison" and figure["kind"] in {"observed_prediction", "residual"}]
     assert len(diagnostics) == 2 * len(frozen["display_ids"])
@@ -195,6 +198,11 @@ def test_static_method_and_comparison_exports_bind_complete_rows(comparison, tmp
         assert reference["csv_sha256"] == digest(table)
         note = (output / files["txt"]).read_text(encoding="utf-8")
         assert figure["title"] in note and files["csv"] in note
+        metadata = json.loads(note[note.index("\n{\n"):])
+        assert {row["id"]: row["figure_symbol"] for row in metadata.get("equation_references", [])} == {
+            identifier: f"f{symbols[identifier]}" for identifier in figure["equation_symbols"]}
+        assert all(row["public_equation"] == subject_by_id[row["id"]]["equation_output"]["public_text"]
+                   for row in metadata.get("equation_references", []))
         if figure["collection"] == "comparison":
             assert files["svg"].startswith("figures/comparison/")
         if figure["kind"] in {"observed_prediction", "residual"}:
@@ -208,6 +216,9 @@ def test_static_method_and_comparison_exports_bind_complete_rows(comparison, tmp
             continue
         svg = output / files["svg"]
         chart = ET.parse(svg).getroot()
+        assert {node.get("data-equation-subject"): node.get("data-equation-symbol")
+                for node in chart.iter() if node.get("data-equation-symbol")} == {
+            identifier: f"f{number}" for identifier, number in figure["equation_symbols"].items()}
         formula_nodes = [element for element in chart.iter() if element.get("data-chart-equation") is not None]
         if figure["kind"] == "selection_tradeoff" and figure["collection"] == "method":
             assert not formula_nodes
@@ -289,9 +300,17 @@ def test_prediction_distance_matrix_reuses_only_saved_same_observation_pairs(syn
         for name, formula in (("a", "x"), ("b", "2*x"), ("c", "3*x"))
     ]}, run_dir=tmp_path / "study")
     ids = ["c@manual", "a@manual", "b@manual"]
-    comparison = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=ids)
+    analysis = evaluate_equations(study, {"kind": "interpretation", "ids": [ids[2], ids[0]], "paths": [
+        {"id": "subset", "at": {"x": 0}, "direction": {"x": 1}, "steps": [1, 2], "path_unit": "1",
+         "analytic_orders": [1]}]}, run_dir=tmp_path / "subset")
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=ids, evaluations=[analysis])
     output = export_outputs(comparison, output_dir=tmp_path / "view")
     view = load_report_view(output)
+    plots = view["plots"]
+    assert plots["equation_symbols"] == dict(zip(ids, [1, 2, 3], strict=True))
+    cohort = [figure for figure in plots["figures"] if figure.get("detail_kind") in {"cohort_response", "cohort_partial_1"}]
+    assert len(cohort) == 2
+    assert all(figure["equation_symbols"] == {ids[0]: 1, ids[2]: 3} for figure in cohort)
     [matrix] = [f for f in view["plots"]["figures"] if f["kind"] == "prediction_distance_matrix"]
     saved = read_json(comparison / "comparison.json")
     values = {frozenset((pair["left"], pair["right"])): pair for pair in saved["pairs"]}

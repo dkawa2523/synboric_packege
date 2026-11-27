@@ -235,6 +235,8 @@
     if(f.kind==='selection_tradeoff'&&f.collection==='method')return new Map();
     const ids=new Set(f.formula_subject_ids||f.subject_ids||[]);
     const ordered=[...new Set([...(f.series_order||[]),...ids])];
+    if(f.equation_symbols)return new Map(ordered.filter(id=>ids.has(id)&&Object.hasOwn(f.equation_symbols,id))
+      .map(id=>[id,'f'+f.equation_symbols[id]]));
     return new Map(ordered.map((id,i)=>[id,'f'+(i+1)]).filter(([id])=>ids.has(id)));
   }
   function replacedLabels(f,labels){
@@ -244,7 +246,9 @@
   }
   function equationTitle(f,labels){
     const related=(f.title_subject_ids||[]).map(id=>labels.get(id));
-    return related.length&&related.every(Boolean)?`${f.title} · ${related.join(' − ')}`:f.title;
+    const difference=related.length===2&&(f.kind==='selection_pair_difference'||
+      ['path_difference','path_partial_difference','surface_difference'].includes(f.detail_kind));
+    return related.length&&related.every(Boolean)?`${f.title} · ${related.join(difference?' − ':', ')}`:f.title;
   }
   function legendSample(item,x,y){
     if(item.fill)return `<rect${attrs({x,y:y-5,width:20,height:10,fill:item.fill,stroke:gridColor})}/>`;
@@ -393,7 +397,7 @@
     const grouped=(f.collection==='method'&&kind==='selection_tradeoff')||cross, paired=kind==='selection_pair_difference', profile=kind==='profile';
     const grid=f.geometry==='grid', bars=f.geometry==='category'&&['x','y'].includes(f.bar_axis), line=profile||f.geometry==='line';
     const comparison=f.collection==='comparison', math=options.axisMath||{};
-    const labels=equationLabels(f), active=new Set(options.equationIds||[]);
+    const symbols=f.equation_symbols, labels=equationLabels(f), active=new Set(options.equationIds||[]);
     for(const id of labels.keys())if(!active.has(id))labels.delete(id);
     const previousLabels=replacedLabels(f,labels), chartTitle=equationTitle(f,labels);
     if(f.x_ticks||f.y_ticks){
@@ -409,13 +413,18 @@
     for(const [index,s]of seriesOrder.entries()){
       const row=seriesRows.get(s);
       if(!row)continue;
-      const model=models.get(row.candidate_id||s);
+      const model=models.get(s)||models.get(row.candidate_id);
       const aliases=f.series_labels||{};
-      const title=cross?visibleMethod(s):(Object.hasOwn(aliases,s)&&aliases[s])||row.series_label||model?.label||model?.display_name||String(s??'Saved values');
-      const color=f.series_colors?.[s]||colors[(index+Math.floor(index/shapes.length))%colors.length];
-      const label=labels.get(s)||previousLabels.get(title)||title;
+      const subject=symbols&&Object.hasOwn(symbols,s)?s:
+        symbols&&Object.hasOwn(symbols,row.candidate_id)&&!row.series_label&&
+          (s===model?.label||s===aliases[row.candidate_id])?row.candidate_id:null;
+      const title=cross?visibleMethod(s):(Object.hasOwn(aliases,s)&&aliases[s])||row.series_label||
+        ((subject!=null||!symbols)&&(model?.label||model?.display_name))||String(s??'Saved values');
+      const styleIndex=subject==null?index:symbols[subject]-1;
+      const color=f.series_colors?.[s]||colors[(styleIndex+Math.floor(styleIndex/shapes.length))%colors.length];
+      const label=labels.get(subject)||labels.get(s)||(!symbols&&previousLabels.get(title))||title;
       const name=comparison?visibleMethod(model?.method||row.method):'';
-      styles.set(s,{label,shape:shapes[index%shapes.length],color,line,dash:[null,'8 5','3 4','12 5 2 5'][index%4],
+      styles.set(s,{label,shape:shapes[styleIndex%shapes.length],color,line,dash:[null,'8 5','3 4','12 5 2 5'][styleIndex%4],
         reference:math['ref:'+label],inline:math['inline:'+label],name});
     }
     const role = r => grouped ? r.eligible===false?'ineligible':r.representative?'representative':r.pareto?'pareto':r.eligible===true?'candidate':'unknown'
@@ -649,7 +658,7 @@
     });
     if(outside)body+=legend(T,box,{x:left+(right-left-box.width)/2,y:axisHeight},prefix);
     const context={font:font.identity};
-    for(const key of ['conditions','part_conditions','comparison_domain','comparison_domain_summary','input_domain_label','input_domain_summary','input_domain_coordinates','formula_input_coordinates','coefficient_role','analysis_sources','inference_conditions','inference_contexts','interval_context','observation_role','observation_history','subject_ids','method_group_id','axes','axis_ranges','series_order','series_labels'])if(f[key]!==undefined)context[key]=f[key];
+    for(const key of ['conditions','part_conditions','comparison_domain','comparison_domain_summary','input_domain_label','input_domain_summary','input_domain_coordinates','formula_input_coordinates','coefficient_role','analysis_sources','inference_conditions','inference_contexts','interval_context','observation_role','observation_history','subject_ids','method_group_id','axes','axis_ranges','series_order','series_labels','equation_symbols'])if(f[key]!==undefined)context[key]=f[key];
     context.models=(f.models||[]).map(m=>{
       const out={};
       for(const key of ['candidate_id','label','parameters','guard_coordinates','conditions','condition_ids','part_conditions','input_domains','input_domain_coordinates','input_domain_summary','input_domain_label','declared_input_domain','execution_domain','execution_domain_summary','execution_domain_label','execution_domain_relation','execution_domain_coordinates','formula_input_coordinates','formula_input_summary','target_domain','target_domain_coordinates'])if(m[key]!==undefined)out[key]=m[key];

@@ -258,6 +258,35 @@ test('comparison points preserve cohort axis ranges and equation markers across 
   }
   assert.throws(()=>render({...comparison,rows:points('a',11)}),/axis range does not contain/);
 });
+test('report equation symbols survive a subset, reversed operands and axis order',()=>{
+  const equation_symbols={a:2,b:14}, options={equationIds:['b','a']};
+  const individual=figure({title:'Candidate diagnostic',subject_ids:['b'],title_subject_ids:['b'],equation_symbols:{b:14},
+    models:[{candidate_id:'b',label:'Saved B'}], rows:[{x:1,y:2,series:'b',plotted:true}]});
+  const diagnostic=render(individual,{equationIds:['b']});
+  assert(visible(diagnostic).includes('Candidate diagnostic · f14'));
+  const renamed=render({...individual,rows:[{...individual.rows[0],series:'Saved B',candidate_id:'b'}]},{equationIds:['b']});
+  const style=svg=>svg.match(/<[^<>]+ data-row="0"[^<>]+>/)[0].match(/^<\w+|\b(?:fill|stroke|data-marker-shape)="[^"]+"/g);
+  assert.deepEqual(style(diagnostic),style(renamed));
+  const overlay=figure({title:'Observed vs predicted change',subject_ids:['a','b'],title_subject_ids:['a','b'],equation_symbols,
+    models:individual.models,rows:[{x:1,y:2,series:'b',plotted:true},{x:2,y:1,series:'Baseline',series_label:'Baseline',candidate_id:'b',plotted:true}]});
+  const overlaySVG=render(overlay,options);
+  assert(visible(overlaySVG).includes('Observed vs predicted change · f2, f14'));
+  assert(visible(overlaySVG).includes('Baseline'));
+  assert.deepEqual(style(diagnostic),style(overlaySVG));
+  const reversed=figure({kind:'selection_pair_difference',collection:'comparison',reference:'zero',
+    title:'Prediction difference',subject_ids:['b','a'],title_subject_ids:['b','a'],equation_symbols,
+    rows:[{x:1,y:2,series:'difference',plotted:true}]});
+  assert(visible(render(reversed,options)).includes('Prediction difference · f14 − f2'));
+  const matrix=figure({kind:'prediction_distance_matrix',collection:'comparison',reference:null,geometry:'grid',
+    subject_ids:['a','b'],equation_symbols,
+    x_ticks:[{value:1,label:'Saved A',subject_id:'a'},{value:2,label:'Saved B',subject_id:'b'}],
+    y_ticks:[{value:1,label:'Saved B',subject_id:'b'},{value:2,label:'Saved A',subject_id:'a'}],
+    rows:[{x:1,y:1,z:.1,plotted:true},{x:1,y:2,z:0,plotted:true},
+      {x:2,y:1,z:0,plotted:true},{x:2,y:2,z:.1,plotted:true}]});
+  const grid=render(matrix,options);
+  assert(visible(grid).includes('f2')&&visible(grid).includes('f14')&&!visible(grid).includes('Saved A'));
+  assert.match(grid,/&quot;equation_symbols&quot;:\{&quot;a&quot;:2,&quot;b&quot;:14\}/);
+});
 test('saved figure contexts retain signed zero and do not change the caller data',()=>{
   const f=figure({models:[{candidate_id:'a',parameters:[{name:'p',value:-0},{name:'q',value:0}]}]});
   const svg=render(f),raw=svg.match(/<metadata[^>]*>(.*?)<\/metadata>/s)[1]

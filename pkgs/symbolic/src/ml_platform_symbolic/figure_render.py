@@ -53,6 +53,9 @@ def _axis_notation(figure, target):
         "predicted_change": r"\Delta " + predicted,
         "prediction_difference": predicted + r"_{\mathrm{left}}-" + predicted + r"_{\mathrm{right}}",
     }
+    symbols = figure.get("equation_symbols", {})
+    if figure["kind"] == "selection_pair_difference" and all(figure.get(side) in symbols for side in ("left", "right")):
+        quantities["prediction_difference"] = "-".join(rf"f_{{{symbols[figure[side]]}}}" for side in ("left", "right"))
     labels = {}
     for axis in ("x", "y"):
         specification = (figure.get("axes") or {}).get(axis, {})

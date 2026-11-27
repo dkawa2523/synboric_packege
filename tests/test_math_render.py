@@ -86,10 +86,36 @@ def test_long_display_names_every_subtree_without_losing_operations():
     output = equation_outputs(equation, context)
     lines = output["readable"]["symbolic_lines"]
     assert len(lines) > 10
+    assert " + " in lines[0]
     assert sum(line.count(r"\frac") for line in lines) == 60
     assert sum(line.count(" + ") for line in lines) == 119
     assert max(map(len, lines)) < 260
     assert output["equation"] == equation
+    locations = output["readable"]["subexpressions"]
+    assert [line.split(" = ")[0] for line in lines[1:]] == [rf"s_{{{location['symbol'][1:]}}}" for location in locations]
+    assert len({tuple(location["ast_path"]) for location in locations}) == len(locations)
+    for location in locations:
+        *parent_path, index = location["ast_path"]
+        parent = equation["ast"]
+        for step in parent_path:
+            parent = parent["args"][step]
+        assert location["parent_operator"] == parent["op"] == "add"
+        assert location["argument_role"] == ("left operand", "right operand")[index]
+
+    # The complete quotient is wide even though its operands individually fit.
+    numerator = "+".join(["x0/(x0+1)"] * 3)
+    denominator = "+".join(["x0/(x0+2)"] * 3)
+    quotient = parse_expression(f"({numerator})/({denominator})", context["variables"], trainable=False)
+    shown = equation_outputs(quotient, context)
+    symbolic = shown["readable"]["symbolic_latex"]
+    assert symbolic.startswith(r"\text{応答} = \frac{") and "s_{" in symbolic
+    assert shown["readable"]["subexpressions"]
+    for location in shown["readable"]["subexpressions"]:
+        operand, = location["ast_path"]
+        assert location["parent_operator"] == "div"
+        assert location["argument_role"] == ("numerator", "denominator")[operand]
+    assert shown["readable"]["exact_text"] == shown["public_text"] and "s_" not in shown["public_text"]
+
     repeated = parse_expression("+".join(["係数_a*x0/(x0+共有)"] * 24), context["variables"],
                                 parameters=equation_example()[0]["parameters"])
     readable = equation_outputs(repeated, context)["readable"]

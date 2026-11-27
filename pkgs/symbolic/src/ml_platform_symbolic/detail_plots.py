@@ -251,11 +251,11 @@ def _path_plot(kind, rows, target):
         points = [_point(row, coordinate(row), row.get("difference"), row.get("valid"),
                          series="Left − right") for row in rows]
     path_id = first.get("path_id")
+    equation_ids = [first["left"], first["right"]] if kind == "path_difference" else [first["subject_id"]]
     return (title + (f" · {path_id}" if path_id else ""), x_label, y_label, points,
-            {"geometry": "line", "axis_latex": {"x": x_tex, "y": _tex(y_tex, unit)},
+            {"geometry": "line", "title_subject_ids": equation_ids, "axis_latex": {"x": x_tex, "y": _tex(y_tex, unit)},
              **_path_range(points),
              **(_physical_path_options(first) if kind not in {"derivative", "secants"} else {}),
-             **({"title_subject_ids": [first["left"], first["right"]]} if kind == "path_difference" else {}),
              **({"reference": "zero"} if kind in {"path_difference", "derivative", "secants", "analytic_partial"} else {})})
 
 
