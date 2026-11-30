@@ -859,19 +859,17 @@ def invoke(runtime, name, command, *, runtime_probe=False):
         return captured
 
 
-def run_task(runtime, config, plan_argument, container_dir, extension_arguments):
+def run_task(runtime, source, plan_argument, container_dir, extension_arguments):
     args = runtime["args"]
     directory = runtime["directory"]
     execution = runtime["execution"]
     images = runtime["images"]
     profiles = runtime["profiles"]
-    project = runtime["project"]
     common = ["python", "scripts/container_stage.py"]
     with execution_scope(runtime, "prepare"):
         try:
-            preparing = (["prepared", "--prepared", "/work/" + config.relative_to(project).as_posix()]
-                         if getattr(args, "prepared", None) else ["prepare", "--config", "/work/" + config.relative_to(project).as_posix(),
-                                                *plan_argument])
+            preparing = (["prepared", "--prepared", source] if args.prepared
+                         else ["prepare", "--config", source, *plan_argument])
             invoke(runtime, "core", [*common, *preparing, "--run-dir", container_dir, *extension_arguments])
             state = json.loads((directory / "state.json").read_text(encoding="utf-8"))
             search = state["search"]
@@ -1021,21 +1019,36 @@ def run_task(runtime, config, plan_argument, container_dir, extension_arguments)
                 status="discovery_finished",
                 phase="awaiting_explicit_scientific_comparison",
             )
+            interpretation_failed = False
             if args.compare:
                 execution["phase"] = "compare"
                 persist_execution(runtime)
-                invoke(runtime, "core", [*common, "compare", "--run-dir", container_dir, *extension_arguments])
+                interpretation = ["--interpretation"] if args.interpretation else []
+                invoke(runtime, "core", [*common, "compare", "--run-dir", container_dir,
+                                         *interpretation, *extension_arguments])
+                if args.interpretation:
+                    summary = json.loads((directory / "comparison_summary.json").read_text(encoding="utf-8"))
+                    analysis = summary["interpretation"]
+                    execution["interpretation"] = analysis
+                    interpretation_failed = (analysis["outcome"] == "failed"
+                                             or analysis["worker_exit_code"] not in (None, 0))
+                execution.update(status="comparison_finished", phase="publish", comparison_complete=True)
+                persist_execution(runtime)
+                invoke(runtime, "core", [*common, "publish", "--run-dir", container_dir, *extension_arguments])
                 execution.update(
-                    status="comparison_finished",
-                    phase="selection_comparison",
+                    status=("comparison_finished_with_analysis_failure" if interpretation_failed else "comparison_finished"),
+                    phase="published",
                 )
+                if interpretation_failed:
+                    print(f"Interpretation failed: {analysis['reason'] or analysis['worker_exit_code']}", file=sys.stderr)
             persist_execution(runtime)
-            return
+            return int(interpretation_failed)
         except BaseException as exc:
             cleanup = execution.get("container_cleanup", {})
             if (
                 isinstance(exc, Exception)
                 and (directory / "state.json").exists()
+                and not execution.get("comparison_complete")
                 and not cleanup_unconfirmed(cleanup)
             ):
                 try:
@@ -1074,6 +1087,8 @@ def main():
         "--study-plan",
         help="Optional JSON for --compare, using the prepared problem and discoveries from this run",
     )
+    parser.add_argument("--interpretation", action="store_true",
+                        help="Also analyze the fixed representatives' behavior before publishing")
     parser.add_argument(
         "--runtime-extensions",
         help="Explicit trusted installed module/version JSON list for this task; never read from a model",
@@ -1082,7 +1097,7 @@ def main():
         "--config",
         help="Run all configured engines using their runtime families and shared stages",
     )
-    parser.add_argument("--prepared", help="Run the same stages from an existing frozen preparation without preparing again")
+    parser.add_argument("--prepared", help="Run from a frozen preparation directory or its run.json")
     parser.add_argument(
         "--run-dir",
         help="New task or command-record directory; project-relative normally, output-root-relative externally; command cwd is unchanged",
@@ -1112,15 +1127,16 @@ def main():
     args = parser.parse_args()
     if args.config and args.prepared:
         parser.error("Choose --config or --prepared")
-    if args.prepared:
-        args.config = args.prepared
-        if args.study_plan:
-            parser.error("--prepared uses its frozen study plan")
-    if args.compare and not args.config:
+    if args.prepared and args.study_plan:
+        parser.error("--prepared uses its frozen study plan")
+    task_source = args.prepared or args.config
+    if args.compare and not task_source:
         parser.error("--compare requires --config or --prepared")
     if args.study_plan and not args.compare:
         parser.error("--study-plan requires --compare")
-    if args.runtime_extensions and not args.config:
+    if args.interpretation and not args.compare:
+        parser.error("--interpretation requires --compare")
+    if args.runtime_extensions and not task_source:
         parser.error("--runtime-extensions requires --config or --prepared; command mode forwards its own CLI arguments")
     args.memory = args.memory.lower()
     if re.fullmatch(r"[1-9][0-9]*[kmg]?", args.memory) is None:
@@ -1134,7 +1150,7 @@ def main():
         1024 ** ({"k": 1, "m": 2, "g": 3}.get(reserve_text[-1], 0))
     )
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    if args.config:
+    if task_source:
         if args.setup_network:
             raise ValueError(
                 "Discovery/evaluation task mode always has networking disabled"
@@ -1144,7 +1160,7 @@ def main():
     elif not command:
         parser.error("Provide a command after --")
     output, mounted_output = output_path(
-        project, args.output_root, setup=args.setup_network and not args.config
+        project, args.output_root, setup=args.setup_network and not task_source
     )
     capacity_roots = list(
         dict.fromkeys((project / value).resolve() for value in args.storage_check_root)
@@ -1187,11 +1203,23 @@ def main():
     ]
     # Computation and its readable output share one result tree. Development
     # checks use an explicitly selected build tree; inputs remain read-only.
+    if not args.setup_network:
+        history, _ = output_path(project, "results/.observation-history")
+        history.mkdir(parents=True, exist_ok=True)
+        if history.is_relative_to(output):
+            mounted_history = f"{mounted_output}/{history.relative_to(output).as_posix()}"
+        else:
+            mounted_history = "/observation-history"
+            mount_arguments.extend(["--mount", f"type=bind,source={history},target={mounted_history}"])
+        mount_arguments.extend([
+            "--env", f"SYMBOLIC_OBSERVATION_HISTORY={mounted_history}/observations.sqlite3",
+            "--env", f"SYMBOLIC_OBSERVATION_ROOTS=/work:{mounted_output}",
+        ])
     mount_arguments.extend(
         ["--mount", f"type=bind,source={output},target={mounted_output}"]
     )
     images, image_refs = {}, {}
-    run_tag = f"symbolic-handoff:run-{uuid4().hex}" if args.config else None
+    run_tag = f"symbolic-handoff:run-{uuid4().hex}" if task_source else None
     execution_file = directory / "container_execution.json"
     extensions = None
     extension_arguments = []
@@ -1208,10 +1236,10 @@ def main():
         "memory_limit": args.memory,
         "network": "bridge" if args.setup_network else "none",
         "status": "starting",
-        "invocation": "task" if args.config else "command",
+        "invocation": "task" if task_source else "command",
         "command": command or None,
         "command_returncode": None,
-        "profile": None if args.config else args.profile,
+        "profile": None if task_source else args.profile,
         "output_mount": {"host": str(output), "container": mounted_output},
         "storage": {
             "reserve_bytes": reserve,
@@ -1249,20 +1277,19 @@ def main():
         'run_tag': run_tag,
     }
 
-    if not args.config:
+    if not task_source:
         with execution_scope(runtime, "command"):
             invoke(runtime, args.profile, command)
             execution.update(status="command_finished")
         return
-    config = (project / args.config).resolve()
-    if (
-        not config.is_relative_to(project)
-        or not config.is_file()
-        or not directory.is_relative_to(output)
-    ):
-        raise ValueError(
-            "Config must be a project file and run-dir must remain within output-root"
-        )
+    source = (project / task_source).resolve()
+    if args.prepared:
+        if source.is_dir():
+            source = (source / "run.json").resolve()
+        if not source.is_file() or not (source.is_relative_to(project) or source.is_relative_to(output)):
+            raise ValueError("Prepared run.json must be within the project or the declared output-root")
+    elif not source.is_relative_to(project) or not source.is_file():
+        raise ValueError("Config must be an existing project file")
     plan_argument = []
     if args.study_plan:
         study_plan = (project / args.study_plan).resolve()
@@ -1273,8 +1300,9 @@ def main():
             "/work/" + study_plan.relative_to(project).as_posix(),
         ]
     container_dir = container_path(directory, project, output, mounted_output)
-    run_task(runtime, config, plan_argument, container_dir, extension_arguments)
+    return run_task(runtime, container_path(source, project, output, mounted_output),
+                    plan_argument, container_dir, extension_arguments)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -4,7 +4,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from .data import digest, read_json, value_digest
-from .problem import problem_document, requirement_reference
+from .problem import constraint_limits, requirement_reference
 from .response_search import requested_response_constraints, response_enforcement
 
 
@@ -23,7 +23,7 @@ def native_output_evidence(record):
     if existing is not None:
         evidence = deepcopy(existing)
     else:
-        summary = record.get("origin", {}).get("summary", record.get("native_payload", {}))
+        summary = record.get("origin", {}).get("summary", {})
         outputs = [item for item in summary.get("native_outputs", []) if item["native_output_id"] == identifier]
         if len(outputs) != 1:
             raise ValueError("Native output reference must resolve to exactly one original returned state")
@@ -64,10 +64,12 @@ def profile_evidence(summary_path):
         "native_effective_work": summary.get("native_work"),
         "engine": summary["engine"],
         "seed": summary["seed"],
+        "fit_risk": job["fit_risk"],
         "summary_path": str(path.resolve()),
         "summary_sha256": digest(path),
         "profile": {**{key: job[key] for key in ("options", "operators", "limits", "device")},
-                    "max_wall_seconds": job["limits"]["max_wall_seconds"]},
+                    "max_wall_seconds": job["limits"]["max_wall_seconds"],
+                    "constraint_plan": (summary.get("resolved_native_profile") or {}).get("constraint_application")},
         "native_execution_status": summary["native_execution_status"],
         "status": summary["status"],
         "reason": summary.get("reason"),
@@ -98,19 +100,28 @@ def constraint_application(record, checks, context):
     origin = record.get("origin", {})
     summary = origin.get("summary", {})
     native = summary.get("constraint_support") or summary.get("capability_declaration", {}).get("constraints", {})
-    candidate_response = {}
-    if record["native_check"].get("response_fit_applied") is False:
+    actual_response = summary.get("response_enforcement")
+    candidate_response = ({"response_enforcement": actual_response}
+                          if actual_response and actual_response["effective"] != "not_requested" else {})
+    fit_applied = record.get("native_check", {}).get("response_fit_applied")
+    if fit_applied is not None:
+        planned = (summary.get("resolved_native_profile", {}).get("constraint_application", {})
+                   .get("response_enforcement") or summary.get("response_enforcement") or {})
         candidate_response["response_enforcement"] = {
-            **(summary.get("response_enforcement") or {}),
-            "effective": "not_applied",
-            "stage": "native candidate saved before response-constrained coefficient fitting",
+            "requested": planned.get("requested"),
+            **({"effective": planned.get("effective"), "stage": "response evaluation in this coefficient variant",
+                "execution": {"evaluated": True, "unit": "returned response-constrained coefficient variant"}} if fit_applied else {
+                "effective": "not_applied",
+                "stage": None, "reason": "Native candidate saved before response-constrained coefficient fitting",
+            }),
         }
     return {
-        "requirements_ref": requirement_reference(problem_document(context["config"])),
+        "requirements_ref": requirement_reference(context),
         "search_requirements_ref": origin.get("search_requirements_ref", summary.get("requirements_ref")),
         "search_response_mode": origin.get("search_response_mode", summary.get("response_mode")),
         "search_conditions_match": origin.get("search_conditions_match"),
-        "requested": context["config"]["constraints"],
+        "requested": constraint_limits(context["requirements"]),
+        "search_plan": (summary.get("resolved_native_profile") or {}).get("constraint_application"),
         "search_application": summary.get("constraint_application"),
         "additional_evaluation_conditions": context.get("constraint_application", {}).get("additional", {}),
         "evaluation_scope": "Selection-stage checks; additions do not establish independent final validation if used to choose candidates",
@@ -122,12 +133,70 @@ def constraint_application(record, checks, context):
 
 
 
+def observed_search_application(planned, summary):
+    """Describe search activity supported by the saved adapter result."""
+    status = summary.get("native_execution_status")
+    observed = {"native_execution_status": status}
+    activity = summary.get("constraint_activity", {})
+    work = activity.get("required_responses")
+    response = planned.get("response_enforcement")
+    if response:
+        effective = response["effective"]
+        if effective == "post_filter":
+            observed["response_enforcement"] = {
+                "requested": None, "effective": "not_applied", "stage": None,
+                "reason": "Postcheck requested; actual checks are recorded by Study",
+            }
+        elif work is not None and work["evaluated"] is True:
+            observed["response_enforcement"] = {
+                "requested": response.get("requested"), "effective": effective,
+                "stage": work.get("stage", work["unit"]), "execution": work,
+                "scope": "Observed finite-point activity; candidate feasibility and convergence are separate",
+            }
+        else:
+            not_applied = status == "not_started" or (status == "completed" and work is not None and work["evaluated"] is False)
+            observed["response_enforcement"] = {
+                "requested": response.get("requested"),
+                "effective": "not_applied" if not_applied else "not_established",
+                "stage": None,
+                "reason": (summary.get("reason") if status == "not_started" else
+                           "No response evaluation in the reported complete attempt" if not_applied else
+                           "No saved evidence establishes execution of the response condition"),
+                **({"execution": work} if work is not None else {}),
+            }
+    if "search_target_domain" in planned:
+        support = activity.get("search_target_domain")
+        applied = support is not None and support["evaluated"] is True
+        observed["search_target_domain"] = {
+            "stage": "finite target-support objective" if applied else None,
+            "status": "observed" if applied else "not_applied" if status == "not_started" else "not_established",
+            **({"execution": support} if support is not None else {}),
+        }
+    if "template_guards" in planned:
+        support = activity.get("template_guards")
+        observed["template_guards"] = {
+            "status": "observed" if support and support["evaluated"] is True else
+                      "not_applied" if status == "not_started" else "not_established",
+            **({"execution": support} if support is not None else {}),
+        }
+    return observed
+
+
 def search_application(job, capabilities):
-    """Describe each requested condition without implying all use search."""
+    """Resolve planned applicability before any native search activity."""
     limits = job["limits"]
     declared = capabilities.get("constraints", {})
     result = {"operators": declared.get("operators", "not declared"),
               "max_nodes": declared.get("max_nodes", "post-filtered")}
+    if job.get("fit_risk") == "equal_groups":
+        result["fit_risk"] = ("Equal total Train squared-error mass per frozen group"
+                              if "equal_groups" in capabilities.get("fit_risks", []) else "unsupported; execution blocked")
+    if limits.get("search_target_domain"):
+        result["search_target_domain"] = {
+            "stage": "search", "enforcement": "hard", "n_points": len(limits.get("domain_probes", [])),
+            "supported": "search_target_domain" in capabilities.get("search_constraints", []),
+            "scope": "Finite support points generated from the frozen Train problem",
+        }
     if requested_response_constraints(limits):
         try:
             result["response_enforcement"] = response_enforcement(limits, capabilities)
@@ -138,6 +207,11 @@ def search_application(job, capabilities):
         if limits.get(key) is not None:
             result[key] = declared.get(key, "post-filtered only; no declared native variable restriction"
                                        if key == "allowed_variables" else "post-filtered")
+    if (template := limits.get("equation_template")) and template.get("slots"):
+        from .equation_templates import has_finite_template_guards
+
+        if has_finite_template_guards(template):
+            result["template_guards"] = capabilities.get("template_guards", "unsupported during search; execution blocked")
     if limits.get("require_units") or limits.get("unit_search"):
         result["units"] = declared.get("units", "post-filtered")
     if limits.get("unit_search"):
@@ -149,15 +223,16 @@ def search_application(job, capabilities):
         quantity_definitions = [*definitions, *job.get("fixed_constants", {}).values()]
         quantities = [unit_spec(item.get("unit")) for item in quantity_definitions]
         kinds_ignored = (any(spec is not None and (spec.angle or spec.cycle) for spec in quantities)
-                         or any(quantity_role(item) is not None for item in quantity_definitions))
+                         or any(quantity_role(item) is not None or item.get("quantity_kind") is not None
+                                for item in quantity_definitions))
         dimensionless = all(not any(spec.dimensions) for spec in specs) if all(spec is not None for spec in specs) else None
         result["unit_search"] = {
             "requested": True, "supported": support is not None,
             "all_input_target_basic_dimensions_dimensionless": dimensionless,
-            "warning": ("Angle/cycle quantity kinds and point/value-difference roles are not enforced during native search; post-checks are not a complete physical-kind proof. "
+            "warning": ("Native basic dimensions do not enforce declared quantity kinds, angle/cycle semantics or value/difference roles. Portable checks have their own scope. "
                         + ("All input/target basic dimensions are zero; native dimensions cannot distinguish these quantities." if dimensionless else "")) if kinds_ignored else None,
             "native_options": {key: options.get(key) for key in (support or {}).get("defaults", {})},
-            "scope": "native SI7 basic dimensions (m/kg/s/K/mol/A/cd) used during search; angle/cycle quantity kinds and point/value-difference roles remain portable post-checks; not an identical hard guarantee across methods",
+            "scope": "SI7 basic dimensions (m/kg/s/K/mol/A/cd) are projected into the selected native search stage. Declared quantity kinds, angle/cycle semantics and value/difference roles remain in the common equation and decision records.",
         }
     if job.get("fixed_constants"):
         result["fixed_constants"] = str(capabilities.get("fixed_constants", "unsupported"))

@@ -20,7 +20,8 @@ from ..expressions import parse_expression
 def native_methods():
     module = import_module("TorchSisso.FeatureSpaceConstruction")
     data = Path(module.__file__).read_bytes()
-    if hashlib.sha256(data).hexdigest() != "26b33ff4eb469f8e3823ce8062db4ec0906680119fa83bfd3de02f89b238d7c9":
+    from .torchsisso_budget import FEATURE_PATCHED_HASHES
+    if hashlib.sha256(data).hexdigest() != FEATURE_PATCHED_HASHES["FeatureSpaceConstruction.py"]:
         raise ValueError("Descriptor oracle requires reviewed TorchSisso 0.1.8 feature source")
     source = data.decode("utf-8")
     anchor = "nan_or_inf_columns = nan_columns | inf_columns"

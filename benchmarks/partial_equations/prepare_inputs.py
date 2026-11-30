@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from ml_platform_symbolic.data import digest, read_json, write_json
+from ml_platform_symbolic.data import digest, write_json
 from ml_platform_symbolic.domains import region_mask
 
 
@@ -60,9 +60,8 @@ def prepare_inputs(root, cases, engines, seconds, structures):
         frame.to_csv(folder / "data.csv", index=False)
         split.to_csv(folder / "split.csv", index=False)
         template = definitions.template(case)
-        for slot in template["slots"].values():
-            slot["max_nodes"] = 7
-        cfg = {"data": {"local_path": str(folder / "data.csv"), "feature_columns": ["x", "z"],
+        cfg = {"data": {"local_path": str(folder / "data.csv"), "source_metadata": str(folder / "metadata.json"),
+                        "feature_columns": ["x", "z"],
                         "target_column": "y", "units": {"x": "1", "z": "1", "y": "1"},
                         "domain": {"x": [-1., 2.], "z": [-1., 2.]}},
                "split": {"file": str(folder / "split.csv")},

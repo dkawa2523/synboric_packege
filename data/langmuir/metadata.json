@@ -37,9 +37,7 @@
     "purpose": "Interpolation on the published pressure curve; both pressure endpoints remain in Train."
   },
   "final_history": "known_exposed",
-  "derived": {
-    "table.csv": "44cb3e8c785e616e12a5c301fd2999e717ec81761e628e9a51b4dcfeaaf4d90d",
-    "split.csv": "43eddb9a1a9c46cd879fede9f69122c04e92e3a1f06c7e5fca9dabcac7dc326a",
-    "prepare.py": "dcde061489be8c641ddeda04f56f59e530730cd06df88d04061a6f3d427b7c0c"
-  }
+  "table_sha256": "44cb3e8c785e616e12a5c301fd2999e717ec81761e628e9a51b4dcfeaaf4d90d",
+  "split_sha256": "43eddb9a1a9c46cd879fede9f69122c04e92e3a1f06c7e5fca9dabcac7dc326a",
+  "prepare_sha256": "2ff5d259abf8b56350553b3cfa7933c34c05c5ce7e6247866fbee279f80935fb"
 }

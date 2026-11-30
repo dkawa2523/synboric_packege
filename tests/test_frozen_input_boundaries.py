@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from ml_platform_symbolic import create_study
-from ml_platform_symbolic.config import _resolve_config as resolve_config
+from ml_platform_symbolic.config import resolve_config
 from ml_platform_symbolic.coordinates import freeze_input_geometry, map_input_values, source_input_values
 from ml_platform_symbolic.data import prepare, read_json, read_observations, write_json
 from ml_platform_symbolic.domains import region_mask
@@ -43,26 +43,26 @@ def _stored_prediction(path, equation, schema):
                              "record": record, "metadata": {}})
 
 
-@pytest.mark.parametrize("units,source,roles", [
-    ({"x": "delta_K", "y": "delta_K"}, {"x": "delta_degC", "y": "delta_K"}, {}),
-    ({"x": "K", "y": "K"}, {"x": "delta_degC", "y": "delta_K"}, {}),
-    ({"x": "m", "y": "m"}, {"x": "cm", "y": "cm"}, {"x": "difference", "y": "difference"}),
+@pytest.mark.parametrize("units,roles", [
+    ({"x": "delta_degC", "y": "delta_K"}, {}),
+    ({"x": "degC", "y": "K"}, {"x": "difference", "y": "difference"}),
+    ({"x": "cm", "y": "cm"}, {"x": "difference", "y": "difference"}),
 ])
-def test_explicit_source_resolves_quantity_roles_before_preparation(synthetic_config, tmp_path, units, source, roles):
-    synthetic_config["data"].update(units=units, source_units=source, coordinate_roles=roles)
-    resolved = resolve_config(synthetic_config)
+def test_csv_units_resolve_quantity_roles_before_preparation(synthetic_problem, tmp_path, units, roles):
+    synthetic_problem["data"].update(units=units, coordinate_roles=roles)
+    resolved = resolve_config(synthetic_problem)
     assert resolved["data"]["coordinate_roles"] == {"x": "difference", "y": "difference"}
     refs = prepare(resolved, tmp_path / "prepared")
     saved = read_json(refs["run"])
     assert saved["variables"][0]["coordinate_role"] == saved["target"]["coordinate_role"] == "difference"
-    assert resolve_config(resolved) == resolved
+    assert saved["config"]["data"]["source_units"] == resolved["data"]["source_units"]
 
 
-def test_source_difference_unit_cannot_override_a_declared_absolute_quantity(synthetic_config):
-    synthetic_config["data"].update(units={"x": "K", "y": "K"}, source_units={"x": "delta_degC"},
+def test_source_difference_unit_cannot_override_a_declared_absolute_quantity(synthetic_problem):
+    synthetic_problem["data"].update(units={"x": "delta_degC", "y": "K"},
                                     coordinate_roles={"x": "value"})
     with pytest.raises(ValueError, match="coordinate role conflicts"):
-        resolve_config(synthetic_config)
+        resolve_config(synthetic_problem)
 
 
 def test_tolerance_band_is_not_a_lower_dimensional_manifold(synthetic_problem, tmp_path):
@@ -382,7 +382,6 @@ def test_saved_prediction_reimports_without_reinterpreting_its_coordinates(synth
             key = f"c0_{partition}_{suffix}"
             assert replay[key].tobytes() == arrays[key].tobytes()
     assert saved.read_bytes() == before
-    assert not list(tmp_path.rglob("final_access.json"))
 
 
 def test_independent_execution_domain_survives_study_import_and_detached_resave(synthetic_problem, tmp_path):
@@ -432,11 +431,10 @@ def test_independent_execution_domain_survives_study_import_and_detached_resave(
     widened["execution_domain"] = None
     with pytest.raises(ValueError, match="cannot be redeclared"):
         Prediction.bind(detached.record, widened)
-    assert not list(tmp_path.rglob("final_access.json"))
 
 
 @pytest.mark.parametrize("column,scale,offset", [("x", 2., 0.), ("x", 1., .5), ("y", 2., 0.), ("y", 1., .5)])
-def test_saved_bundle_rejects_reassigned_bare_numeric_calibration_before_evaluation(
+def test_saved_bundle_rejects_reassigned_explicit_calibration_before_evaluation(
     synthetic_problem, tmp_path, monkeypatch, column, scale, offset,
 ):
     from ml_platform_symbolic.equation_evaluation import api
@@ -444,8 +442,9 @@ def test_saved_bundle_rejects_reassigned_bare_numeric_calibration_before_evaluat
     variables = [{"id": "x0", "column": "x", "unit": "1", "coordinate_role": "value"}]
     target = {"column": "y", "unit": "1", "coordinate_role": "value"}
     equation = parse_expression("x0", variables, trainable=False)
-    maps = {name: {"source_unit": "1", "problem_unit": "1", "scale": 1., "offset": 0.} for name in ("x", "y")}
-    maps[column].update(scale=scale, offset=offset)
+    maps = {name: {"origin": "unit", "source_unit": "1", "problem_unit": "1", "scale": 1., "offset": 0.}
+            for name in ("x", "y")}
+    maps[column].update(origin="calibration", scale=scale, offset=offset)
     schema = {"variables": variables, "target": target, "unit_coordinates": {"columns": maps}}
     bundle = save_prediction(tmp_path / "calibrated.json", Prediction.bind(
         {"id": "calibrated", "kind": "explicit", "equation": equation}, schema))

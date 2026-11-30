@@ -49,7 +49,7 @@ def test_public_prediction_quantity_endpoint_uses_frozen_unit_and_role(tmp_path,
             "requirements": {"allowed_operators": ["add", "mul"], "require_units": True,
                              "required_responses": {"points": [{"x": 0.}], "bounds": response_bounds}},
             "evaluation": {"mode": "exploratory"}}, "sources": [{"manual": {"id": "line", "expression": "p+q*x", "parameters": parameters}}]}, run_dir=tmp_path / "study")
-    before = (study / "hypotheses.json").read_bytes()
+    before = (study / "evidence.zip").read_bytes()
     run = evaluate_equations(study, interval_request(analysis_1_quantities, analysis_1_inference, [{"id": "interval", "range": point_range}], max_wall_seconds=45, maxiters=1000), run_dir=tmp_path / "profile")
     result = read_json(run / "result.json")
     assert result["outcome"] == "ok", result
@@ -64,7 +64,7 @@ def test_public_prediction_quantity_endpoint_uses_frozen_unit_and_role(tmp_path,
         assert curve["coordinate_role"] == "value"
     assert curve["definition"] == {"prediction_at": {"x": 0.}, "input_units": {"x": "1"}}
     assert row["native"]["source_fidelity"]["passed"]
-    assert (study / "hypotheses.json").read_bytes() == before
+    assert (study / "evidence.zip").read_bytes() == before
 
 
 def test_independent_endpoint_check_preserves_the_prediction_guard():

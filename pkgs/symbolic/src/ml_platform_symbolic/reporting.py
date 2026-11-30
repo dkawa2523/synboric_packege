@@ -3,17 +3,250 @@
 import base64
 import csv
 import gzip
+import hashlib
 import html
 import json
 import math
 import re
 import tempfile
 from collections import defaultdict
+from functools import cache
 from pathlib import Path
+from types import SimpleNamespace
 
-from .report_data import REPORT_SCHEMA, build_formula_view, build_report_view, build_statistical_view
+from .report_data import ANALYSIS_MEMBER_NAMES, REPORT_SCHEMA, build_report_view, build_statistical_view
+from .report_storage import (
+    EVIDENCE_DIRECTORY, EVIDENCE_GROUPS, INDEX_NAME, OUTPUT_LAYOUT, REPORT_INDEX_BYTES, REPORT_NAME, TABLE_GROUPS,
+    ReportDocument, _report_inventory, report_entry_limit, write_report_document,
+)
 
-OUTPUT_LAYOUT = 13
+
+def read_report_evidence(output, *, subjects=(), tables=(), answers=(), figures=(), attachments=()):
+    """Read the saved catalog or the evidence needed for explicitly chosen items.
+
+    Named tables return all their rows. Answer-linked tables carry the original
+    row indices of the selected rows. Figures keep their saved points and model
+    references. A named attachment retrieves the original saved analysis payload.
+    """
+    from .report_data import (
+        _check_report_storage, _display_rows, _report_source, _report_table_resolver, _resolve_plot_figure,
+        _report_record_resolver, _resolve_plot_model, _resolve_report_card, _resolve_request_subject_attachment,
+        _row_subject_ids, _saved_owner,
+    )
+
+    requested = dict(zip(EVIDENCE_GROUPS, (subjects, tables, answers, figures, attachments), strict=True))
+    for ids in requested.values():
+        if (not isinstance(ids, (list, tuple)) or any(not isinstance(identity, str) for identity in ids)
+                or len(set(ids)) != len(ids)):
+            raise ValueError("Evidence IDs within each group must be distinct strings")
+
+    directory, inventory, manifest = _report_inventory(output)
+    report = ReportDocument(directory, inventory, manifest)
+    _check_report_storage(report.document)
+    _display_rows(report.document.get("equation_display"))
+    identity = {key: report.document[key] for key in ("comparison_sha256", "study_sha256", "artifact_kind")
+                if key in report.document}
+    if not any(requested.values()):
+        catalog = {key: list(report.index[key]) for key in requested}
+        catalog["answers"] = [{"id": identifier, "title": item["title"], "request_item": item["request_item"]}
+                              for identifier, item in report.index["answers"].items()]
+        return {**identity, "integrity_scope": "catalog", "catalog": catalog}
+    for key, ids in requested.items():
+        if unknown := set(ids) - report.index[key].keys():
+            raise ValueError(f"Unknown saved {key} IDs: {sorted(unknown)}")
+
+    def indexed(group, identifier, path, *, descendants=True):
+        value = report.get(path, descendants=descendants)
+        if not isinstance(value, dict) or value.get("id") != identifier:
+            raise ValueError(f"Saved {group} identity differs from its index: {identifier}")
+        return value
+
+    def position(group, identifier):
+        index = report.index[group].get(identifier)
+        if type(index) is not int or index < 0:
+            raise ValueError(f"Invalid saved {group} location: {identifier}")
+        return index
+
+    @cache
+    def table_path(identity):
+        if identity not in report.index["tables"]:
+            return None
+        path = report.index["tables"][identity]
+        if (not isinstance(path, list) or len(path) != 4 or path[0] not in TABLE_GROUPS
+                or path[2] != "tables" or any(type(path[i]) is not int or path[i] < 0 for i in (1, 3))):
+            raise ValueError("Invalid saved table location: " + identity)
+        return tuple(path)
+
+    def table(identity):
+        path = table_path(identity)
+        return None if path is None else indexed("table", identity, path, descendants=False)
+
+    def table_chunk(identity, block):
+        return report.get((*table_path(identity), "row_storage", "chunks", block))
+
+    def card(identity):
+        return indexed("subject", identity, ("subjects", position("subjects", identity)))
+
+    def context(reference):
+        return report.get(("hypotheses", "contexts", reference))
+
+    def source(reference):
+        saved = _saved_owner(lambda i: report.get(("sources", i)), reference, "Invalid shared report source reference")
+        return _report_source(saved, context)
+
+    def display(kind, reference):
+        return report.get(("equation_display", kind, reference))
+
+    record = _report_record_resolver(lambda i: report.get(("hypotheses", "records", i)), context,
+                                     lambda i: report.get(("hypotheses", "context_sha256s", i)))
+
+    def shared(reference):
+        return report.get(("shared_table_values", reference))
+
+    def source_by_subject(identity):
+        if identity in report.index["subjects"] and "source_ref" in (owner := card(identity)):
+            return source(owner["source_ref"])
+        return {}
+
+    @cache
+    def resolve_card(identity):
+        item = _resolve_report_card(card(identity), source, record, display)
+        item_source = item.get("source") or {}
+        if item_source.get("source_complexity_budget_ref"):
+            item_source["source_complexity_budget"] = _source_budget(item_source, source_by_subject)
+        return item
+
+    resolve_table = _report_table_resolver(table, shared, source, table_chunk=table_chunk)
+
+    @cache
+    def checked_table(identifier, indices=None):
+        value = table(identifier)
+        if value is None:
+            raise ValueError("Missing saved scientific table: " + identifier)
+        return resolve_table(value, indices)
+
+    resolved_subjects = {identifier: resolve_card(identifier) for identifier in subjects}
+    def include_subject(identifier):
+        resolved_subjects.setdefault(identifier, resolve_card(identifier))
+        return resolved_subjects[identifier]
+
+    @cache
+    def model(identifier):
+        if not isinstance(identifier, str):
+            raise ValueError("Invalid saved figure model reference")
+        value = report.get(("plots", "models", identifier))
+        return _resolve_plot_model(value, include_subject)
+
+    selected_figures = dict.fromkeys(figures)
+    resolved_answers, required_rows = {}, {}
+    condition_subjects, related_sources = defaultdict(set), {}
+    for identifier in answers:
+        location = report.index["answers"][identifier]
+        path = location.get("path") if isinstance(location, dict) else None
+        if not isinstance(path, list) or len(path) != 2 or any(type(step) is not int or step < 0 for step in path):
+            raise ValueError("Invalid saved answer location: " + identifier)
+        item = indexed("answer", identifier, ("sections", path[0], "answer_items", path[1]))
+        if any(location.get(key) != item[key] for key in ("title", "request_item")):
+            raise ValueError("Saved answer description differs from its index: " + identifier)
+        scope = set(item["subject_ids"]) | set(item.get("comparison_subject_ids", ())) | set(item["target_subject_ids"])
+        if scope - report.index["subjects"].keys():
+            raise ValueError("Saved answer references a missing subject: " + identifier)
+        for linked in (*item["answer_refs"], *item["detail_refs"]):
+            key, indices = linked["table_id"], linked["row_indices"]
+            rows = checked_table(key, tuple(indices))["rows"]
+            required_rows.setdefault(key, set()).update(indices)
+            for row in rows:
+                scope.update(_row_subject_ids(row, report.index["subjects"]))
+        for identifier_in_scope in sorted(scope, key=report.index["subjects"].__getitem__):
+            include_subject(identifier_in_scope)
+        for key in item["condition_table_ids"]:
+            condition_subjects[key].update(scope)
+        selected_figures.update(dict.fromkeys(item["figure_ids"]))
+        resolved_answers[identifier] = item
+        for evidence_id in item["evidence_ids"]:
+            index = position("attachments", evidence_id)
+            metadata = _saved_owner(report.document["attachments"].__getitem__, index, "Invalid saved answer source location")
+            if metadata["id"] != evidence_id:
+                raise ValueError("Saved answer source differs from its index: " + evidence_id)
+            related_sources[evidence_id] = {key: val for key, val in metadata.items() if key != "result"}
+
+    resolved_figures = {}
+    for identifier in selected_figures:
+        saved = indexed("figure", identifier, ("plots", "figures", position("figures", identifier)))
+        resolved_figures[identifier] = _resolve_plot_figure(saved, model, lambda tid: checked_table(tid)["rows"], shared)
+    for key, scope in condition_subjects.items():
+        selected = required_rows.setdefault(key, set())
+        for index, row in enumerate(checked_table(key)["rows"]):
+            involved = set(_row_subject_ids(row, report.index["subjects"]))
+            if not involved or involved & scope:
+                selected.add(index)
+
+    resolved_tables = {identifier: checked_table(identifier) for identifier in tables}
+    for key, indices in required_rows.items():
+        if key not in resolved_tables:
+            ordered = sorted(indices)
+            resolved_tables[key] = {**checked_table(key, tuple(ordered)), "row_indices": ordered}
+    resolved_attachments = {}
+    for identifier in attachments:
+        saved = indexed("attachment", identifier, ("attachments", position("attachments", identifier)))
+        resolved_attachments[identifier] = _resolve_request_subject_attachment(saved, record)
+    execution = _report_execution(directory, manifest, report, resolved_subjects, resolved_answers)
+    return {**identity, "integrity_scope": "selected_evidence", "subjects": resolved_subjects, "tables": resolved_tables,
+            "answers": resolved_answers, "figures": resolved_figures, "answer_sources": related_sources,
+            "attachments": resolved_attachments, "execution": execution}
+
+
+def _report_execution(directory, manifest, report, subjects, answers):
+    if manifest is None:
+        return {}
+    from .portable_results import _entry_limit, _execution_entry_limits, _subject_entry, _verify_entry
+
+    members = {}
+    for alias, stored in manifest["subjects"].items():
+        if stored["source_id"] in subjects:
+            item = _subject_entry(manifest["subjects"], alias)
+            _verify_entry(directory, manifest["execution_files"], item["file"], _entry_limit(item["kind"]))
+            members[alias] = item
+    selected_rows = {(ref["table_id"], index) for answer in answers.values() for ref in answer["answer_refs"]
+                     for index in ref["row_indices"]}
+    actions = []
+    if selected_rows:
+        for action in report.get(("reuse", "quantity_actions")):
+            ref = action["answer_ref"]
+            if (ref["table_id"], ref["row_index"]) in selected_rows:
+                if action.get("included_alias") is not None:
+                    item = members.get(action["included_alias"])
+                    if item is None or item["file"] != action["file"] or item["source_id"] != action["target_subject_id"]:
+                        raise ValueError("Saved answer references a different packaged execution state")
+                actions.append(action)
+    result = {"subjects": members, "quantity_actions": actions}
+    chosen = (manifest["execution"]["decision"] or {}).get("selected_id")
+    if manifest.get("interval") and chosen in subjects:
+        interval = report.get(("reuse", "interval_artifact"))
+        entries = _execution_entry_limits({}, interval=True)
+        if (interval["subject_id"] != chosen
+                or {interval["file"], interval["prediction_file"], interval["coverage_observations_file"]} != entries.keys()):
+            raise ValueError("Saved interval guide differs from its frozen subject and packaged files")
+        for name, limit in entries.items():
+            _verify_entry(directory, manifest["execution_files"], name, limit)
+        result["interval"] = interval
+    return result
+
+
+def verify_report(output):
+    """Check all published file bytes and the report inventory without loading every answer."""
+    from .portable_results import _result_file_limits, _verify_entry
+    from .report_data import _check_report_storage
+
+    directory, inventory, manifest = _report_inventory(output)
+    report = ReportDocument(directory, inventory, manifest)
+    _check_report_storage(report.document)
+    limits = {} if manifest is None else _result_file_limits(directory, manifest, inventory)
+    for name in report.files:
+        if name != REPORT_NAME:
+            _verify_entry(directory, report.files, name, limits.get(name, report_entry_limit(name)))
+    return {"integrity_scope": "complete_inventory_bytes", "files_checked": len(report.files),
+            "artifact_kind": report.document.get("artifact_kind")}
 
 
 def load_report_view(
@@ -25,12 +258,11 @@ def load_report_view(
     coverage=None,
     audit_dir=None,
     supplemental_comparison=None,
-    display_units=None,
 ):
     """Read the existing evidence boundary, without loading predictor runtimes."""
     if Path(comparison_dir).is_file():
         if any(value is not None for value in (decision_dir, prediction_interval, coverage,
-                                               audit_dir, supplemental_comparison, display_units)):
+                                               audit_dir, supplemental_comparison)):
             raise ValueError("An analysis file keeps its frozen subjects and conditions")
         return _show_analysis(build_statistical_view(comparison_dir), show_ids)
     root = Path(comparison_dir).resolve()
@@ -38,57 +270,45 @@ def load_report_view(
         from .data import read_json
 
         kind = read_json(root / "manifest.json").get("kind")
-        if kind in {"formula_analysis", "formula_binding", "stability_result", "equation_evaluation", "finite_measurement_plan"}:
+        if kind in ANALYSIS_MEMBER_NAMES:
             if any(value is not None for value in (decision_dir, prediction_interval, coverage,
-                                                   audit_dir, supplemental_comparison, display_units)):
+                                                   audit_dir, supplemental_comparison)):
                 raise ValueError("A saved analysis keeps its frozen subjects/conditions; request a new analysis to change them")
-            view = build_formula_view(root) if kind.startswith("formula_") else build_statistical_view(root)
-            return _show_analysis(view, show_ids)
-    if (Path(comparison_dir) / "result_manifest.json").is_file():
+            return _show_analysis(build_statistical_view(root), show_ids)
+    if (root / "result_manifest.json").is_file():
         if any(
             value is not None
             for value in (
                 decision_dir,
+                prediction_interval,
                 coverage,
                 audit_dir,
                 supplemental_comparison,
-                display_units,
             )
         ):
-            raise ValueError("A detached result keeps its frozen evidence; do not mix new decision/audit sources")
+            raise ValueError("A detached result keeps its frozen evidence; it accepts only display options")
         from .portable_results import load_result
 
         received = load_result(root, load_predictors=False)
-        if prediction_interval is not None and (received["manifest"].get("interval") != "interval"
-                or Path(prediction_interval).resolve() != root / "interval"):
-            raise ValueError("A detached result accepts only its owned calibrated interval; do not mix another calibration")
         return _show_analysis(received["view"], show_ids)
     # Presentation bundles are replayable without loading original data or runtimes.
-    root = Path(comparison_dir).resolve()
-    index_name, report_name = "metadata/output_index.json", "metadata/report.json"
-    if (root / index_name).is_file():
+    index_path = root / INDEX_NAME
+    if index_path.is_file() or index_path.is_symlink():
         if any(value is not None for value in (decision_dir, prediction_interval,
-                                               coverage, audit_dir, supplemental_comparison, display_units)):
+                                               coverage, audit_dir, supplemental_comparison)):
             raise ValueError("A saved output keeps its frozen evidence; do not mix new decision/audit sources")
-        from .data import digest, read_json
-
-        index = read_json(root / index_name)
-        if index.get("layout_version") != OUTPUT_LAYOUT or report_name not in index.get("files", {}):
-            raise ValueError("Saved output index does not identify its report data")
-        for name, expected in index["files"].items():
-            path = (root / name).resolve()
-            if not path.is_relative_to(root) or not path.is_file() or digest(path) != expected:
-                raise ValueError(f"Saved output artifact changed or missing: {name}")
-        report_path = root / report_name
-        if report_path.stat().st_size > 100_000_000:
-            raise ValueError(f"Report entry {report_path}: {report_path.stat().st_size} bytes exceeds 100000000 bytes")
-        view = read_json(report_path)
-        if view.get("schema_version") != REPORT_SCHEMA:
-            raise ValueError("Unsupported saved report format; generate a fresh output")
+        from .data import digest
         from .report_data import resolve_report_view
 
-        view = resolve_report_view(view)
-        return _show_analysis(view, show_ids)
+        directory, inventory, manifest = _report_inventory(root)
+        report = ReportDocument(directory, inventory, manifest)
+        for name, expected in report.files.items():
+            if name == REPORT_NAME or name.startswith(EVIDENCE_DIRECTORY):
+                continue  # The report reader verifies these bytes while reading the evidence.
+            path = (directory / name).resolve()
+            if not path.is_relative_to(directory) or not path.is_file() or digest(path) != expected:
+                raise ValueError(f"Saved output artifact changed or missing: {name}")
+        return _show_analysis(resolve_report_view(report.get(())), show_ids)
     return build_report_view(
         comparison_dir,
         decision_dir=decision_dir,
@@ -97,7 +317,6 @@ def load_report_view(
         coverage=coverage,
         audit_dir=audit_dir,
         supplemental_comparison=supplemental_comparison,
-        display_units=display_units,
     )
 
 
@@ -138,13 +357,11 @@ def normalize_report_data(value, _memo=None):
 
 def _figure_presentation(figure, known, saved_files):
     """One saved-row index; no target/viewport SVG cross product."""
-    from hashlib import sha256
-
-    from .figure_output import _csv_bytes
+    from .figure_output import _figure_csv_digest
 
     files = saved_files.get("files", {})
     source = files.get("csv", "embedded:" + figure["id"])
-    sha = saved_files.get("csv_sha256") or sha256(_csv_bytes(figure["rows"])).hexdigest()
+    sha = saved_files.get("csv_sha256") or _figure_csv_digest(figure["rows"])
     presentation = {"csv": source, "sha": sha, "row_count": len(figure["rows"]), "files": files}
     if figure["collection"] != "request":
         return presentation
@@ -183,24 +400,40 @@ def _html_json(value):
 
 
 def _write_html_chunk(identifier, value, write, encoder):
+    def parts():
+        for piece in encoder.iterencode(value):
+            yield piece.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
     if identifier.startswith("saved-owner-"):
-        text = _html_json(value)
-        data = text.encode("utf-8")
-        # Keep small owners directly readable. Compress only substantial raw
-        # evidence, preserving the separate lazy JSON owners in the report.
-        if len(data) >= 256_000:
-            compressed = base64.b64encode(gzip.compress(data, compresslevel=6, mtime=0))
-            if len(compressed) < len(data):
+        pieces, prefix = iter(parts()), bytearray()
+        for piece in pieces:
+            prefix.extend(piece.encode("utf-8"))
+            if len(prefix) >= 256_000:
+                break
+        else:
+            write('<script id="' + identifier + '" type="application/json">')
+            write(prefix.decode("utf-8"))
+            write('</script>\n')
+            return
+        # Keep the compressor and Base64 writer bounded even for a large owner.
+        count = len(prefix)
+        with tempfile.SpooledTemporaryFile(max_size=4_000_000) as archive:
+            with gzip.GzipFile(fileobj=archive, mode="wb", compresslevel=6, mtime=0) as compressed:
+                compressed.write(prefix)
+                for piece in pieces:
+                    packet = piece.encode("utf-8")
+                    count += len(packet)
+                    compressed.write(packet)
+            if 4 * ((archive.tell() + 2) // 3) < count:
                 write('<script id="' + identifier + '" type="application/octet-stream" data-saved-encoding="gzip">')
-                write(compressed.decode("ascii"))
+                archive.seek(0)
+                for block in iter(lambda: archive.read(3 * 65_536), b""):
+                    write(base64.b64encode(block).decode("ascii"))
                 write('</script>\n')
                 return
-        write('<script id="' + identifier + '" type="application/json">')
-        write(text)
-    else:
-        write('<script id="' + identifier + '" type="application/json">')
-        for piece in encoder.iterencode(value):
-            write(piece.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+    write('<script id="' + identifier + '" type="application/json">')
+    for piece in parts():
+        write(piece)
     write('</script>\n')
 
 
@@ -235,7 +468,12 @@ def _html_assets(view, axes=None):
     if "sources" in view:
         view["sources"] = [embed(item) for item in view["sources"]]
     if "shared_table_values" in view:
-        view["shared_table_values"] = embed(view["shared_table_values"])
+        view["shared_table_values"] = [embed(item) for item in view["shared_table_values"]]
+    for field in ("audit", "analysis_comparisons"):
+        if field in view:
+            view[field] = embed(view[field])
+    if "equation_display" in view:
+        view["equation_display"] = {kind: embed(rows) for kind, rows in view["equation_display"].items()}
 
     memo = {}
 
@@ -249,12 +487,7 @@ def _html_assets(view, axes=None):
                 if key in {"symbolic_svg", "approximate_svg"}:
                     result[key.removesuffix("_svg") + "_asset_ids"] = [register_asset(svg) for svg in item]
                 elif key == "row_storage":
-                    result[key] = {name: content for name, content in item.items() if name not in {"values", "chunks"}}
-                    for field in ("values", "chunks"):
-                        if field in item:
-                            identity = "saved-table-" + str(len(chunks))
-                            chunks.append((identity, item[field]))
-                            result[key][field + "_element"] = identity
+                    result[key] = {**item, "chunks": [embed(chunk) for chunk in item["chunks"]]}
                 else:
                     result[key] = visit(item)
             return result
@@ -283,7 +516,7 @@ def _html_assets(view, axes=None):
     return view, chunks
 
 
-def render_report_data(view, *, output, plots=None, figure_inventory=None, axes=None):
+def render_report_data(view, *, output, figure_inventory=None, axes=None, figure_font=None, packed=None):
     """Render an already materialized view without opening data/model sources."""
     if view.get("schema_version") != REPORT_SCHEMA:
         raise ValueError("Unsupported report view; generate the current saved readout")
@@ -293,14 +526,15 @@ def render_report_data(view, *, output, plots=None, figure_inventory=None, axes=
     # Data cannot terminate the script element or inject markup.
 
     from .figure_equations import equation_references
-    from .figure_output import build_plot_data
     from .figure_render import glyph_atlas, prepare_axes, renderer_source
     from .report_data import pack_report_view
 
-    plot_data = build_plot_data(view) if plots is None else plots
+    plot_data = view["plots"]
     comparison_ids = {identifier for figure in plot_data["figures"] if figure["collection"] == "comparison"
                       for identifier, _ in equation_references(figure)}
-    payload_view = prepare_math_view(view, comparison_ids=comparison_ids)
+    if packed is None:
+        packed = pack_report_view(normalize_report_data(view))
+    payload_view = prepare_math_view(packed, comparison_ids=comparison_ids)
     if axes is None:
         axes = prepare_axes(plot_data["figures"], view)
     inventory = {} if figure_inventory is None else figure_inventory
@@ -316,29 +550,23 @@ def render_report_data(view, *, output, plots=None, figure_inventory=None, axes=
     interval = (payload_view.get("reuse") or {}).get("interval_artifact")
     presentation["reuse_interval_available"] = bool(interval) and all(
         (path := (output.parent / interval[key]).resolve()).is_relative_to(output.parent.resolve()) and path.is_file()
-        for key in ("file", "prediction_file"))
+        for key in ("file", "prediction_file", "coverage_observations_file"))
     payload_view["presentation"] = presentation
-    payload_view = pack_report_view(payload_view)
     payload_view, chunks = _html_assets(payload_view, axes)
-    font = glyph_atlas(plot_data["figures"]) if plot_data["figures"] else {}
-    chunks.append(("figure-glyphs", font))
+    if figure_font is None:
+        figure_font = glyph_atlas(plot_data["figures"]) if plot_data["figures"] else {}
+    chunks.append(("figure-glyphs", figure_font))
     payload = _html_json(payload_view)
     template = Path(__file__).with_name("report_template.html").read_text(encoding="utf-8")
     replacements = {"@@QUESTION@@": html.escape(view["question"]), "@@DATA@@": payload,
                     "@@FIGURE_RENDERER@@": renderer_source()}
     output.parent.mkdir(parents=True, exist_ok=True)
-    written = 0
     encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".html-", suffix=".tmp", delete=False) as stream:
         staged = Path(stream.name)
         try:
             def write(value):
-                nonlocal written
-                content = value.encode("utf-8")
-                written += len(content)
-                if written > 100_000_000:
-                    raise ValueError(f"Report entry {output}: {written} bytes exceeds 100000000 bytes")
-                stream.write(content)
+                stream.write(value.encode("utf-8"))
 
             for part in re.split(r"(@@(?:QUESTION|DATA|CHUNKS|FIGURE_RENDERER)@@)", template):
                 if part == "@@CHUNKS@@":
@@ -355,22 +583,33 @@ def render_report_data(view, *, output, plots=None, figure_inventory=None, axes=
 
 
 def prepare_math_view(view, *, comparison_ids=()):
-    """Typeset saved equations only; the returned view is independent of the source."""
-    view = normalize_report_data(view)
+    """Copy and typeset the equation display without walking the scientific evidence."""
+    texts = (view.get("equation_display") or {}).get("texts", [])
     outputs = []
-    for card in view.get("subjects", []):
-        fitted = card.get("id") in comparison_ids
-        outputs.append((card.get("equation_output"), fitted))
-        outputs.append(((card.get("residual") or {}).get("equation_output"), fitted))
-        outputs.extend((member.get("equation_output"), fitted) for member in card.get("members", []))
+
+    def copy_card(card, fitted):
+        item = dict(card)
+        if output := card.get("equation_output"):
+            item["equation_output"] = {**output}
+            if readable := output.get("readable"):
+                display = dict(readable)
+                item["equation_output"]["readable"] = display
+                outputs.append((display, fitted and bool(output.get("parameters_refs", output.get("parameters")))))
+        if card.get("residual"):
+            item["residual"] = copy_card(card["residual"], fitted)
+        if card.get("members"):
+            item["members"] = [copy_card(member, fitted) for member in card["members"]]
+        return item
+
+    view = {**view, "subjects": [copy_card(card, card.get("id") in comparison_ids)
+                                 for card in view.get("subjects", [])]}
     items, assignments, keys_by_latex = [], [], {}
-    for index, (output, fitted) in enumerate(outputs):
-        readable = (output or {}).get("readable")
-        if not readable:
-            continue
-        formats = ("symbolic", "approximate") if fitted and output.get("parameters") else ("symbolic",)
+    for index, (readable, fitted) in enumerate(outputs):
+        formats = ("symbolic", "approximate") if fitted else ("symbolic",)
         for kind in formats:
-            lines = readable.get(kind + "_lines", [])
+            key = kind + "_lines"
+            refs = readable.get("display_fields", {}).get(key)
+            lines = [texts[i]["value"] for i in refs] if refs is not None else readable.get(key, [])
             field = kind + "_svg"
             if field in readable:
                 from .math_render import validate_math_svg
@@ -410,76 +649,68 @@ def csv_cell(value):
     return value
 
 
-def _write_csv(path, rows, fields):
+def _encode_csv(stream, rows, fields):
     """Nested evidence stays JSON; blanks mean missing, never numeric zero."""
-    with path.open("x", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({key: csv_cell(value) for key, value in row.items()})
+    writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({key: csv_cell(value) for key, value in row.items()})
+
+
+def _write_csv(path, rows, fields):
+    checksum = hashlib.sha256()
+    with path.open("xb") as stream:
+        def write(line):
+            data = line.encode("utf-8")
+            stream.write(data)
+            checksum.update(data)
+
+        _encode_csv(SimpleNamespace(write=write), rows, fields)
+    return checksum.hexdigest()
 
 
 
 
-def _source_budget(card, cards):
+def _source_budget(source, source_by_subject):
     """Resolve the saved owner or its shared presentation reference."""
-    source = card.get("source") or {}
     if reference := source.get("source_complexity_budget_ref"):
-        owner = cards.get(reference)
-        if owner is None or "source_complexity_budget" not in (owner.get("source") or {}):
+        owner = source_by_subject(reference)
+        if "source_complexity_budget" not in owner:
             raise ValueError("Saved source-family evidence reference is missing")
-        return owner["source"]["source_complexity_budget"] or {}
+        return owner["source_complexity_budget"] or {}
     return source.get("source_complexity_budget") or {}
 
 
 def export_output_data(view, *, output_dir, figures=True, include_html=True):
-    """Publish views beside an existing calculation, without changing its evidence.
-
-    A calculation-only directory is allowed. Existing presentation files are never
-    overwritten. All rendering finishes first; failed publication rolls back only
-    the newly published files, leaving calculation records untouched.
-    """
+    """Render a complete view in private and publish one new result directory."""
     if view.get("schema_version") != REPORT_SCHEMA:
         raise ValueError("Unsupported report view; generate the current saved readout")
     directory = Path(output_dir)
-    def check_destination():
-        if directory.exists() and (not directory.is_dir() or directory.is_symlink() or
-                                   any(p.name not in {"calculation", "comparisons"} or
-                                       not p.is_dir() or p.is_symlink() for p in directory.iterdir())):
-            raise ValueError("Output directory already exists with result files; preserve earlier readout")
-    check_destination()
+    if directory.exists() or directory.is_symlink():
+        raise ValueError("Output directory already exists; choose a new readout directory")
     directory.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".result-", dir=directory.parent) as temporary:
         staged = Path(temporary) / "result"
-        _write_output_data(view, output_dir=staged, figures=figures, include_html=include_html,
-                           readout_directory=directory)
-        check_destination()
-        if not directory.exists():
-            staged.rename(directory)
-        else:
-            published = []
-            try:
-                for path in staged.iterdir():
-                    target = directory / path.name
-                    if target.exists():
-                        raise ValueError("Output file already exists; preserve earlier readout")
-                    path.rename(target)
-                    published.append(target)
-            except BaseException:
-                for path in reversed(published):
-                    path.rename(staged / path.name)
-                raise
+        _write_output_data(view, output_dir=staged, figures=figures, include_html=include_html)
+        if directory.exists() or directory.is_symlink():
+            raise ValueError("Output directory already exists; choose a new readout directory")
+        staged.rename(directory)
     return directory
 
 
-def _write_equation_tables(view, equations, candidate_numbers, card_by_id, tables):
+def _write_equation_tables(view, equations, candidate_numbers, card_by_id, tables, file_hashes):
     """Project saved equation, coefficient, family and quantity rows."""
     identity_fields = ["candidate_id", "method", "kind", "component", "member_index", "member_id", "weight", "eligible"]
     equation_fields = list(dict.fromkeys([*identity_fields, *(key for row in equations for key in row)]))
-    _write_csv(tables / "equations.csv", [{**row, "candidate_number": candidate_numbers[row["candidate_id"]]} for row in equations], [*equation_fields, "candidate_number"])
+    identified = [{**row, "candidate_number": candidate_numbers[row["candidate_id"]]} for row in equations]
+    file_hashes["tables/equations.csv"] = _write_csv(tables / "equations.csv", identified, [*equation_fields, "candidate_number"])
     search_rows, seen_searches = [], set()
+
+    def source_by_subject(identity):
+        return card_by_id.get(identity, {}).get("source") or {}
+
     for card in view["subjects"]:
-        budget = _source_budget(card, card_by_id)
+        budget = _source_budget(card.get("source") or {}, source_by_subject)
         key = (card.get("method"), card.get("seed"), json.dumps(budget, sort_keys=True))
         if key in seen_searches:
             continue
@@ -503,17 +734,17 @@ def _write_equation_tables(view, equations, candidate_numbers, card_by_id, table
                                 "native_internal_validation_loss": family.get("native_internal_validation_loss"),
                                 "native_evaluations": family.get("native_evaluations")})
     if search_rows:
-        _write_csv(tables / "search_families.csv", search_rows, list(search_rows[0]))
+        file_hashes["tables/search_families.csv"] = _write_csv(tables / "search_families.csv", search_rows, list(search_rows[0]))
     parameters = [{**{key: row.get(key) for key in identity_fields}, **parameter,
                    "dimensionally_implied_unit": (row.get("coefficient_unit_inference") or {}).get("units", {}).get(parameter["name"]),
                    "unit_inference_status": (row.get("coefficient_unit_inference") or {}).get("status"),
                    "unit_inference_basis": (row.get("coefficient_unit_inference") or {}).get("basis")}
                   for row in equations for parameter in row["parameters"]]
-    _write_csv(tables / "parameters.csv", parameters,
-               [*identity_fields, "name", "value", "value_status", "unit", "unit_origin", "coordinate_role", "role",
-                "tied_to", "bounds", "origin", "native_value", "normalization_group", "normalization_norm", "normalization_target",
-                "referenced_in_value", "referenced_in_domain", "referenced_in_quantity", "referenced_in_feasible_set", "numeric_free",
-                "dimensionally_implied_unit", "unit_inference_status", "unit_inference_basis"])
+    parameter_fields = [*identity_fields, "name", "value", "value_status", "unit", "unit_origin", "coordinate_role", "role",
+                        "tied_to", "bounds", "origin", "native_value", "normalization_group", "normalization_norm", "normalization_target",
+                        "referenced_in_value", "referenced_in_domain", "referenced_in_quantity", "referenced_in_feasible_set", "numeric_free",
+                        "dimensionally_implied_unit", "unit_inference_status", "unit_inference_basis"]
+    file_hashes["tables/parameters.csv"] = _write_csv(tables / "parameters.csv", parameters, parameter_fields)
     parts = []
     for row in equations:
         readable = row.get("readable") or {}
@@ -524,8 +755,8 @@ def _write_equation_tables(view, equations, candidate_numbers, card_by_id, table
         parts.extend({"candidate_id": row["candidate_id"], "component": row["component"], "member_index": row["member_index"], **part}
                      for part in readable.get("parts", []))
     if parts:
-        _write_csv(tables / "parts.csv", parts, list(dict.fromkeys(key for row in parts for key in row)))
-    return parameters
+        file_hashes["tables/parts.csv"] = _write_csv(tables / "parts.csv", parts,
+                                                   list(dict.fromkeys(key for row in parts for key in row)))
 
 
 def _write_equation_details(view, equations, templates, directory):
@@ -637,10 +868,8 @@ def _operation_lines(operation, subject):
     return lines
 
 
-def _readout_reuse_lines(view, directory):
-    """Explain readout-only reuse from saved subjects and verified local artifacts."""
-    from .data import digest
-
+def _readout_reuse_lines(view):
+    """Explain how to return to the saved calculation to package an interval."""
     table_ids = {table["id"] for section in view["sections"] for table in section["tables"]}
     lines = ["この出力は読解資料です。名前付き実行ファイルを同梱したpackageではありません。",
              "prediction_availableは保存した式状態の数値実行可能性で、実行ファイルの同梱判定ではありません。",
@@ -655,43 +884,20 @@ def _readout_reuse_lines(view, directory):
         lines.append("元guardと係数条件: tables/subject_conditions.csv")
     interval = view.get("interval")
     if interval:
-        decision = view.get("decision") or {}
-        interval_path = decision.get("interval_path")
-        if isinstance(interval_path, str):
-            artifact = Path(interval_path).resolve()
-            root = directory.resolve()
-            interval_file = artifact / "interval.json"
-            if (artifact.is_relative_to(root) and interval_file.is_file()
-                    and (artifact / "prediction.json").is_file()
-                    and digest(interval_file) == interval.get("artifact_sha256")):
-                relative = artifact.relative_to(root).as_posix()
-                inputs = [row for section in view["sections"] for table in section["tables"]
-                          if table["id"] == "subject_inputs" for row in table["rows"]]
-                units = {row["column"]: row["public_unit"] for row in inputs
-                         if row["subject_id"] == interval["candidate_id"]}
-                lines.extend(["", "この出力内に実在する、表示した校正と同じ利用物: " + relative,
-                    "読み込む単位はinterval.jsonとprediction.jsonのあるdirectory全体です。2fileを一組で保持します。",
-                    "公開入力と実単位: " + json.dumps(units, ensure_ascii=False),
-                    "このREADMEのあるdirectoryを作業場所にし、新CSVと未作成の保存先を指定する例:",
-                    "from ml_platform_symbolic import predict_csv",
-                    "predict_csv(" + repr(relative) + ", 'new-input.csv', interval=True, units=" + repr(units)
-                    + ", output_unit=" + repr(view.get("unit")) + ", run_dir='new-interval-predictions')",
-                    "新結果のREADME.txt・inputs.csv・predictions.csv・prediction_info.jsonを一組で渡します。",
-                    "この計算は元校正を保持した新入力の実行で、新観測の被覆監査ではありません。"])
-        decision_name = "ASSESSED_DECISION" if decision.get("interval_sha256") else "SAVED_DECISION"
-        arguments = ["              decision_dir=" + repr(decision_name), "prediction_interval='SAVED_INTERVAL'"]
+        arguments = ["prediction_interval='SAVED_INTERVAL'"]
+        if view.get("decision"):
+            arguments.append("decision_dir='SAVED_DECISION'")
         if interval.get("heldout"):
             arguments.append("coverage='SAVED_COVERAGE.json'")
         if (view.get("audit") or {}).get("provided"):
             arguments.append("audit_dir='FINALIZED_RESULT'")
         lines.extend(["", "校正物も含む完全packageを作る場合は、送信者が次の元保存対象を指定します:",
-            "元比較directory、表示した判断に対応するdecision directory、同じinterval directoryの2file。",
-            "被覆監査とFinalも引き継ぐ場合は、対応するcoverage JSONとfinalized result directoryも必要です。",
+            "元の比較と、校正の3ファイルがそろったフォルダーを使います。",
+            "判断・被覆監査・Finalを引き継ぐ場合は、それぞれ表示した根拠の保存先を使います。",
             "下の大文字の保存先を実際の元保存対象へ、対象IDをtables/subjects.csvから選んで置き換えます。",
             "from ml_platform_symbolic import export_result",
             "export_result('SAVED_COMPARISON', subjects={'chosen': 'SUBJECT_ID'}, run_dir='NEW_PACKAGE',",
-            ", ".join(arguments) + ")",
-            "校正済み判断に別校正を混ぜたり、読む資料だけから校正2fileを再構成したりしません。"])
+            "              " + ", ".join(arguments) + ")"])
     else:
         lines.extend(["", "保存した対象をpackageとして渡す操作（native実行記録は読取のみ。このREADMEのあるdirectoryを作業場所にする）:",
             "SUBJECT_IDをtables/subjects.csvの対象IDへ置き換え、subjectsに受取名と対象を明示します。",
@@ -722,11 +928,11 @@ def _primary_table_lines(table, row_indices, shown_conditions):
     return lines
 
 
-def _write_output_data(view, *, output_dir, figures=True, include_html=True, readout_directory=None):
+def _write_output_data(view, *, output_dir, figures=True, include_html=True):
     """Publish the single materialized answer projection and its complete evidence."""
     from .data import digest, value_digest, write_json
     from .equation_output import equation_rows
-    from .figure_output import build_plot_data, write_figures
+    from .figure_output import write_figures
     from .report_data import pack_report_view
 
     directory = Path(output_dir)
@@ -742,16 +948,16 @@ def _write_output_data(view, *, output_dir, figures=True, include_html=True, rea
     tables, metadata = directory / "tables", directory / "metadata"
     tables.mkdir()
     metadata.mkdir()
+    files = {}
     saved_report = pack_report_view(view)
-    write_json(metadata / "report.json", saved_report, indent=None, max_bytes=100_000_000)
-    report_reference = {"artifact": "metadata/report.json", "sha256": digest(metadata / "report.json")}
-    write_json(metadata / "analysis_evidence.json", view["attachments"], indent=None)
-    (metadata / "analysis_evidence.txt").write_text(json.dumps(view["attachments"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    report_path = write_report_document(directory, saved_report, file_hashes=files)
+    report_reference = {"artifact": REPORT_NAME, "sha256": digest(report_path)}
+    files[REPORT_NAME] = report_reference["sha256"]
     equations = equation_rows(view, report_reference=report_reference)
     write_json(metadata / "equations.json", equations, indent=None)
     by_id = {subject["id"]: subject for subject in view["subjects"]}
     numbers = {subject["id"]: i for i, subject in enumerate(view["subjects"], 1)}
-    _write_equation_tables(view, equations, numbers, by_id, tables)
+    _write_equation_tables(view, equations, numbers, by_id, tables, files)
     _write_equation_details(view, equations, {s["id"]: s.get("template") for s in view["subjects"]}, directory)
     catalog = [{"id": subject["id"], "label": subject["label"], "display_name": subject["display_name"], "state_role": subject["state_role"], "kind": subject["kind"],
                 "formula": subject.get("formula_display"), "method": subject.get("method"),
@@ -761,9 +967,9 @@ def _write_output_data(view, *, output_dir, figures=True, include_html=True, rea
                 "evidence_id": subject.get("evidence_id"),
                 "run_status": (subject.get("source") or {}).get("status"),
                 "run_wall_seconds": (subject.get("source") or {}).get("wall_seconds")} for subject in view["subjects"]]
-    _write_csv(tables / "subjects.csv", catalog, list(catalog[0]) if catalog else ["id", "label", "kind", "formula"])
+    files["tables/subjects.csv"] = _write_csv(tables / "subjects.csv", catalog, list(catalog[0]) if catalog else ["id", "label", "kind", "formula"])
     table_inventory = []
-    exported_table_rows = {}
+    exported_tables = {}
     for section in [*view["sections"], *[{"id": request["id"], "tables": request.get("tables", [])} for request in view.get("requests", [])]]:
         for table in section["tables"]:
             rows = table["rows"]
@@ -785,47 +991,63 @@ def _write_output_data(view, *, output_dir, figures=True, include_html=True, rea
                             owner = saved_report["hypotheses"]["contexts"][context_index]["origin"]["summary"][field]
                         if value_digest(owner) != value_digest(row[field]):
                             raise ValueError("Execution evidence differs from its saved report owner")
-                        row[field] = {**report_reference, "reader": "read_json", "path": path,
+                        row[field] = {**report_reference, "reader": "read_report_document", "path": path,
                                       "value_sha256": value_digest(row[field])}
                     rows.append(row)
             fields = list(dict.fromkeys([column["key"] for column in table["columns"]] +
                                        [key for row in rows for key in row]))
-            _write_csv(tables / (table["id"] + ".csv"), rows, fields)
-            exported_table_rows[table["id"]] = rows
-            text = [table["title"], "条件: " + str(table.get("scope") or "保存した解析要求を参照"), ""]
-            for row in rows:
-                text.extend(key + ": " + json.dumps(row.get(key), ensure_ascii=False, allow_nan=False) for key in fields)
-                text.append("")
-            (metadata / (table["id"] + ".txt")).write_text("\n".join(text) + "\n", encoding="utf-8")
+            csv_path = Path("tables", table["id"] + ".csv")
+            checksum = _write_csv(directory / csv_path, rows, fields)
+            files[csv_path.as_posix()] = checksum
+            if rows is table["rows"]:
+                exported_tables[table["id"]] = (csv_path, checksum)
+            table_files = {"csv": csv_path.as_posix()}
+            if table["role"] != "figure_rows":
+                text_path = Path("metadata", table["id"] + ".txt")
+                with (directory / text_path).open("w", encoding="utf-8", newline="\n") as text:
+                    text.write(table["title"] + "\n条件: " + str(table.get("scope") or "保存した解析要求を参照") + "\n\n")
+                    for row in rows:
+                        for key in fields:
+                            text.write(key + ": " + json.dumps(row.get(key), ensure_ascii=False, allow_nan=False) + "\n")
+                        text.write("\n")
+                table_files["txt"] = text_path.as_posix()
             table_inventory.append({"id": table["id"], "section": section["id"], "title": table["title"],
                                     "rows": len(table["rows"]), "columns": fields, "primary_columns": table.get("primary_columns", []),
                                     "role": table["role"], "request_ids": section.get("request_ids", []),
-                                    "evidence_id": section.get("evidence_id")})
+                                    "evidence_id": section.get("evidence_id"), "files": table_files})
     write_json(metadata / "tables.json", table_inventory)
-    plot_data = build_plot_data(view)
+    plot_data = view["plots"]
     axes = {}
+    figure_font = None
     if include_html or figures and plot_data["figures"]:
-        from .figure_render import prepare_axes
+        from .figure_render import glyph_atlas, prepare_axes
 
         axes = prepare_axes(plot_data["figures"], view)
-    figure_inventory = write_figures(plot_data, directory, table_rows=exported_table_rows,
+        if include_html and plot_data["figures"]:
+            figure_font = glyph_atlas(plot_data["figures"])
+    figure_sources = {figure["id"]: exported_tables[figure["source_table"]]
+                      for figure in saved_report["plots"]["figures"]
+                      if "row_storage" not in figure and figure.get("source_table") in exported_tables}
+    figure_inventory = write_figures(plot_data, directory, source_tables=figure_sources, file_hashes=files,
                                      display_ids=view.get("display_ids", []), images=figures, axes=axes,
-                                     subjects={subject["id"]: subject for subject in view["subjects"]})
+                                     subjects={subject["id"]: subject for subject in view["subjects"]}, font=figure_font)
     if include_html:
-        render_report_data(view, output=directory / "report.html", plots=plot_data, figure_inventory=figure_inventory,
-                           axes=axes)
+        render_report_data(view, output=directory / "report.html", figure_inventory=figure_inventory, axes=axes,
+                           figure_font=figure_font, packed=saved_report)
     lines = [view["question"], "", "report.html: 今回の問い、対象式・数量、条件、答え、根拠。" if include_html else
              "HTML: この出力では省略。主回答と完全値はtables/、式と条件はequations.txtを参照。",
              "tables/: HTMLと同じ主表および全保存列。metadata/: 完全な根拠・数式・条件。",
+             "保存した回答・表・図は python -m ml_platform_symbolic evidence OUTPUT で選び、照合できます。",
              "表示は探索・予測・fit・採点・採用を実行しません。式の同梱・表示と運用採用は別です。", "", "対象式:"]
     if figure_inventory:
-        lines[3:3] = ["手法内と式間比較の図・元データはmetadata/output_index.jsonのfiguresを参照。",
+        lines[3:3] = ["手法内と式間比較の図・完全値CSV・条件TXTはmetadata/output_index.jsonのfiguresを参照。",
                       "別の式の画像発行はoutputs --showにその式のIDを指定して再出力します。" if figures else
                       "独立PNG/SVGは省略されています。図の元CSVと条件TXTを参照。"]
     lines.extend(s["display_name"] + " | " + s["state_role"] + " | " + s["id"] + " | " + str(s.get("formula_display") or s["kind"]) for s in view["subjects"])
     lines.extend(["", "問いと保存された答え:"])
     all_tables = {table["id"]: table for section in [*view["sections"], *view.get("requests", [])]
                   for table in section.get("tables", [])}
+    published_tables = {table["id"]: table["files"] for table in table_inventory}
     for identifier in view["reading_order"]:
         section = next(section for section in view["sections"] if section["id"] == identifier)
         for item in section["answer_items"]:
@@ -836,12 +1058,11 @@ def _write_output_data(view, *, output_dir, figures=True, include_html=True, rea
                 lines.extend(_primary_table_lines(table, reference["row_indices"], shown_conditions))
             for identifier in item["condition_table_ids"]:
                 table = all_tables[identifier]
-                lines.append("関連する元の条件: " + table["title"] + " | tables/" + identifier
-                             + ".csv | metadata/" + identifier + ".txt")
+                lines.append("関連する元の条件: " + " | ".join([table["title"], *published_tables[identifier].values()]))
     lines.extend(["", "保存と次の利用:"])
     reuse = view.get("reuse") or {}
     if not reuse:
-        lines.extend(_readout_reuse_lines(view, Path(readout_directory) if readout_directory is not None else directory))
+        lines.extend(_readout_reuse_lines(view))
     elif (reuse.get("subjects") or reuse.get("interval_artifact")) and not any(
             (directory / entry["file"]).is_file() for entry in reuse.get("subjects", {}).values()) and not all(
             (directory / "interval" / name).is_file() for name in ("interval.json", "prediction.json")):
@@ -856,6 +1077,11 @@ def _write_output_data(view, *, output_dir, figures=True, include_html=True, rea
     if reuse.get("operations"):
         lines.extend(["", "操作ごとに必要なもの:"])
         lines.extend(str(name) + ": " + str(requirement) for name, requirement in reuse["operations"].items())
+        for item in view.get("requests", []):
+            request = item["request"]
+            if extension := request.get("runtime_extension"):
+                lines.extend(["", "解析再実行の拡張: " + request["kind"],
+                              "信頼する実装を受取側で明示登録: " + json.dumps(extension, ensure_ascii=False)])
     if reuse.get("quantity_actions"):
         lines.extend(["", "回答した数量と同じ式状態を使う操作:"])
         for action in reuse["quantity_actions"]:
@@ -870,10 +1096,13 @@ def _write_output_data(view, *, output_dir, figures=True, include_html=True, rea
                 lines.extend(["同じ状態で数量の点値を解析する操作:", action["next_action"]])
     interval_artifact = reuse.get("interval_artifact")
     if interval_artifact:
-        available = all((directory / "interval" / name).is_file() for name in ("interval.json", "prediction.json"))
+        keys = ("file", "prediction_file", "coverage_observations_file")
+        available = all((directory / interval_artifact[key]).is_file() for key in keys)
         lines.extend(["", ("同梱した予測区間: " if available else "元の完全packageで使う予測区間: ") + interval_artifact["file"],
                       "元の校正条件: " + json.dumps(interval_artifact.get("conditions"), ensure_ascii=False),
                       "区間の実行依存: " + json.dumps(interval_artifact.get("runtime"), ensure_ascii=False)])
+        lines.append("被覆監査の観測履歴は " + interval_artifact["coverage_observations_file"]
+                     + " に保存しています。校正結果・凍結式・この履歴を同じフォルダーに置きます。")
         if interval_artifact.get("operation"):
             lines.extend(_operation_lines(interval_artifact["operation"], by_id[interval_artifact["subject_id"]]))
     for alias, entry in (view.get("reuse") or {}).get("subjects", {}).items():
@@ -887,19 +1116,23 @@ def _write_output_data(view, *, output_dir, figures=True, include_html=True, rea
             lines.append("この閲覧directoryへ実行物を複製していません。元の完全packageを別に保持してください。")
         for operation in entry.get("operations", []):
             lines.extend(_operation_lines(operation, subject))
-    lines.extend(["", "全保存表:"] + [t["id"] + " | " + t["role"] + " | " + t["title"] + " | " + str(t["rows"]) + "行" for t in table_inventory])
+    lines.extend(["", "全保存表:"] + [t["id"] + " | " + t["role"] + " | " + t["title"] + " | " + str(t["rows"]) + "行 | "
+                                      + " | ".join(t["files"].values()) for t in table_inventory])
     (directory / "README.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    files = {path.relative_to(directory).as_posix(): digest(path) for path in sorted(directory.rglob("*")) if path.is_file()}
-    write_json(metadata / "output_index.json", {"layout_version": OUTPUT_LAYOUT,
+    for path in sorted(directory.rglob("*")):
+        if path.is_file() and (name := path.relative_to(directory).as_posix()) not in files:
+            files[name] = digest(path)
+    write_json(directory / INDEX_NAME, {"layout_version": OUTPUT_LAYOUT,
         "scope": "One saved answer projection; rendering executes no scientific analysis.",
         "study_sha256": view.get("study_sha256"), "comparison_sha256": view.get("comparison_sha256"),
         "files": files, "figures": figure_inventory, "unavailable": plot_data["unavailable"], "tables": table_inventory,
-        "csv_scope": "Spreadsheet formula-like strings are apostrophe-prefixed; JSON preserves exact values."})
-    return directory
+        "csv_scope": "Spreadsheet formula-like strings are apostrophe-prefixed; JSON preserves exact values."},
+        max_bytes=REPORT_INDEX_BYTES)
+    return files
 
 
 
 def export_outputs(comparison_dir, *, output_dir, figures=True, include_html=True, **view_options):
     """Comparison or verified detached result to text/LaTeX/tables/plot files."""
-    return export_output_data(load_report_view(comparison_dir, **view_options), output_dir=output_dir,
-                              figures=figures, include_html=include_html)
+    view = load_report_view(comparison_dir, **view_options)
+    return export_output_data(view, output_dir=output_dir, figures=figures, include_html=include_html)

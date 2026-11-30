@@ -40,3 +40,38 @@ def test_physo_coefficient_catalog_uses_only_allowed_input_units():
     whole,_=coefficient_unit_catalog(r)
     assert all('s' not in unit for unit in selected.values())
     assert any('s' in unit for unit in whole.values())
+
+
+@pytest.mark.parametrize("allowed,axes,expected", [
+    (["x", "z"], "mixed", ["u", "v"]),
+    (["x"], "separable", ["v"]),
+    (["x"], "mixed", None),
+])
+def test_public_review_maps_source_variable_usage_to_proven_axes(synthetic_problem, allowed, axes, expected):
+    import pandas as pd
+    from ml_platform_symbolic.input_review import review_inputs
+
+    data = synthetic_problem["data"]
+    training = pd.read_csv(data["local_path"])
+    training["z"] = training.x ** 2
+    training.to_csv(data["local_path"], index=False)
+    data["feature_columns"] = ["x", "z"]
+    data["units"] = {"x": "1", "z": "1", "y": "1"}
+    synthetic_problem["search"]["engines"] = ["pysr", "parfam"]
+    synthetic_problem["requirements"]["allowed_variables"] = allowed
+    forward, inverse = ([[0, 2], [3, 0]], [[0, 1 / 3], [1 / 2, 0]]) if axes == "separable" else (
+        [[1, 1], [1, -1]], [[1 / 2, 1 / 2], [1 / 2, -1 / 2]])
+    synthetic_problem["input_map"] = {
+        "kind": "affine_chart", "target_columns": ["u", "v"], "target_units": {"u": "1", "v": "1"},
+        "forward": {"matrix": forward, "offset": [0, 0]}, "inverse": {"matrix": inverse, "offset": [0, 0]},
+    }
+    if expected is None:
+        with pytest.raises(ValueError, match="lack independent working axes"):
+            review_inputs(synthetic_problem)
+        return
+
+    review = review_inputs(synthetic_problem)
+    assert review["status"] == "inputs_valid"
+    assert review["requirements"]["allowed_variables"] == [f"x{i}" for i, name in enumerate(["x", "z"]) if name in allowed]
+    assert [variable["column"] for variable in review["working_variables"]] == ["u", "v"]
+    assert all(item["native_input_columns"] == expected for item in review["engines"].values())

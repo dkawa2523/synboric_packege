@@ -5,7 +5,7 @@ from importlib.metadata import version
 
 import numpy as np
 
-from ..domains import region_mask, within_bounds
+from ..domains import within_bounds
 from ..expressions import ARITY, evaluate, inspect_equation
 from ..fitting import fit_coefficients, fit_constraints
 from ..response_search import (
@@ -14,13 +14,14 @@ from ..response_search import (
     response_enforcement,
     response_feasible,
 )
-from .base import DiscoveryResult, checked_candidate, validate_options
+from .base import DiscoveryResult, checked_candidate, validate_options, validated_request
 
 SUPPORTED_OPTIONS = set()
 
 
 def capabilities():
     return {
+        "fit_risks": ["rows", "equal_groups"],
         "supported_options": sorted(SUPPORTED_OPTIONS),
         "operators": list(ARITY),
         "requires_assets": False,
@@ -48,7 +49,7 @@ def _response(request):
         return None
     compiled = compile_response_constraints(request)
     points = np.asarray(compiled["points"], dtype=float)
-    if not len(points) or not region_mask(points, request.domain).all():
+    if not len(points):
         raise ValueError("Known-form response fit needs finite points inside the declared input domain")
     return compiled
 
@@ -72,7 +73,7 @@ def validate_request(request, context):
 
 
 def discover(request, context):
-    equation, response = validate_request(request, context)
+    equation, response = validated_request(request, context, validate_request)
     fit_evidence = {}
     compiled = response
     support = request.target.get("domain") or [None, None]
@@ -86,11 +87,12 @@ def discover(request, context):
         }
     fitted = fit_coefficients(
         equation, request.X, request.y, request.variables, diagnostics=fit_evidence,
+        weights=request.weights,
         constraints=fit_constraints(compiled, "hard" if response is not None else "none", request.variables),
         data_scale=compiled["data_scale"] if compiled else None,
     )
     if response is not None and not response_feasible(
-        evaluate(fitted, np.asarray(response["points"]), request.variables), response,
+        evaluate(fitted, np.asarray(response["points"]), request.variables), response, equation=fitted, variables=request.variables,
     ):
         raise ValueError("Known-form fit violates original response conditions; no tolerance relaxed")
     if support != [None, None] and not within_bounds(
@@ -103,6 +105,7 @@ def discover(request, context):
     candidate.native_check["kind"] = "shared_evaluator_reference; no independent engine export oracle"
     if response is not None:
         candidate.native_check.update(finite_point_feasible=True, solver_converged=fit_evidence.get("success"))
+    activity = {"evaluated": True, "count": 1, "unit": "fixed-form coefficient fits accepted under the response conditions"}
     return DiscoveryResult(
         [candidate],
         "ok",
@@ -118,7 +121,10 @@ def discover(request, context):
                                        "n_points": len(compiled["target_support"]["points"])}}
                if support != [None, None] else {}),
             **({"response_fit": {"stage": "coefficient_optimization", "constraint_points": len(response["points"]),
-                                 "finite_point_feasible": True, "solver": fit_evidence}} if response is not None else {}),
+                                 "finite_point_feasible": True, "solver": fit_evidence,
+                                 "execution": activity},
+                "constraint_activity": {"required_responses": activity}}
+               if response is not None else {}),
             "structure_provenance": "authoritative requirements.equation_template; complete structure, no unknown-function discovery",
             "constraint_support": capabilities()["constraints"],
         },

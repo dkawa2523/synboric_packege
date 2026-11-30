@@ -29,7 +29,7 @@
 <section id="supporting"><h2>回答を支える記録</h2><details><summary>条件・全保存値・補助図</summary><div id="supporting-sections"></div></details></section>
 <section id="subjects"><h2>対象の式・係数・関係</h2><p>別名は凍結された同じ式状態に固定しています。表示対象と用途への採用は別です。注目した式を含む比較は、相手の式と条件を残します。</p><div id="subject-list"></div></section>
 <section id="conditions"><h2>成立条件・入力の単位と座標</h2><div id="condition-list"></div><details><summary>完全な凍結schema・観測の由来</summary><pre id="schema"></pre></details></section>
-<section id="reuse"><h2>保存と次の利用</h2><p>表示した丸め式を転記せず、元の凍結式・単位・guardを使います。値が未指定の式、明示枝のない関係、数値実行できるPredictionを区別してください。</p><div id="reuse-state"></div><p>tables/ のCSVとmetadata/のTXTは同じ主表の全列です。完全精度の数式と元の要求は保存根拠に残っています。</p><details><summary>すべての保存根拠・要求・未生成理由</summary><div id="evidence"></div></details></section>
+<section id="reuse"><h2>保存と次の利用</h2><p>表示した丸め式を転記せず、元の凍結式・単位・guardを使います。値が未指定の式、明示枝のない関係、数値実行できるPredictionを区別してください。</p><div id="reuse-state"></div><p>通常発行の主回答と条件の全列はCSVとTXTで読めます。図の点列は完全値CSV、図の条件と数式の対応は図のTXTで確認できます。図ごとの実ファイルは発行先の出力索引に記録します。</p><details><summary>すべての保存根拠・要求・未生成理由</summary><div id="evidence"></div></details></section>
 <footer>式の数学的性質、観測で確かめた誤差、指定点の数値差、用途への採用はそれぞれの条件で読みます。</footer></main>
 <script id="report-data" type="application/json">@@DATA@@</script>
 @@CHUNKS@@
@@ -37,31 +37,82 @@
 <script>
 const report=JSON.parse(document.getElementById('report-data').textContent);
 const presentation=report.presentation;
-const decodedChunks=new Map();
-const parseElement=id=>JSON.parse(decodedChunks.get(id)??document.getElementById(id).textContent);
+const decodedChunks=new Map(),pendingChunks=new Map();
+class SavedChunkPending extends Error{constructor(ready){super('Saved evidence is loading');this.ready=ready;}}
+function parseElement(id){
+ const element=document.getElementById(id);
+ if(!element)throw Error('Missing saved evidence '+id);
+ if(element.dataset?.savedEncoding!=='gzip')return JSON.parse(element.textContent);
+ if(decodedChunks.has(id))return decodedChunks.get(id);
+ if(!pendingChunks.has(id))pendingChunks.set(id,decodeChunk(element));
+ throw new SavedChunkPending(pendingChunks.get(id));
+}
+function withSavedChunks(action,onError){
+ try{return action();}catch(error){
+  if(error instanceof SavedChunkPending)return error.ready.then(()=>withSavedChunks(action,onError),onError);
+  if(onError)return onError(error);
+  throw error;
+ }
+}
 const ownerCache=new Map();
 function ownerValue(value){if(!value?.embedded_element)return value;const key=value.embedded_element;if(!ownerCache.has(key))ownerCache.set(key,parseElement(key));return ownerCache.get(key);}
 function sourceValue(reference){const source=ownerValue(report.sources[reference]);return source.source_complexity_budget_context===undefined?source:{...source,source_complexity_budget:ownerValue(report.hypotheses.contexts[source.source_complexity_budget_context]).origin.summary.source_complexity_budget};}
 const savedTables=[...report.sections.flatMap(s=>s.tables),...(report.requests||[]).flatMap(r=>r.tables||[])];
-function tableValues(storage){
- const values=storage.values||parseElement(storage.values_element);
- if(!storage.shared_values)return values;
- const shared=ownerValue(report.shared_table_values), restored=values.slice(), used=new Set();
- for(const [local,reference] of storage.shared_values){
+const byTable=new Map(savedTables.map(t=>[t.id,t]));
+function tableValues(chunk){
+ if(!chunk.shared_values)return chunk.values;
+ const shared=report.shared_table_values, restored=chunk.values.slice(), used=new Set();
+ for(const [local,reference] of chunk.shared_values){
   if(!Number.isInteger(local)||used.has(local)||restored[local]!==null||
      !Number.isInteger(reference)||!Array.isArray(shared)||reference<0||reference>=shared.length)
    throw Error('Invalid shared scientific table value reference');
   used.add(local);
-  restored[local]=shared[reference];
+  restored[local]=ownerValue(shared[reference]);
  }
  return restored;
 }
-function lazyRows(table){if(!table.row_storage)return;let rows;Object.defineProperty(table,'rows',{enumerable:false,get(){if(rows)return rows;const storage=table.row_storage,values=tableValues(storage),chunks=storage.chunks||parseElement(storage.chunks_element);rows=[];for(const chunk of chunks){if(chunk.offset!==rows.length)throw Error('Saved table row order changed');for(const saved of chunk.rows){const row={};storage.keys.forEach((key,i)=>{if(saved[i]!==-1)row[key]=values[saved[i]];});rows.push(table.id==='execution_states'&&row.source_ref!==undefined?{...sourceValue(row.source_ref),...row}:row);}}if(rows.length!==storage.row_count)throw Error('Saved table row count changed');return rows;}});}
-savedTables.forEach(lazyRows);
-const displayTables=report.equation_display||{};
-for(const kind of ['parameters','symbols','conditions','texts'])if(displayTables[kind])lazyRows(displayTables[kind]);
+function lazyRows(table,identifier=table.id){
+ const storage=table.row_storage;
+ const blocks=new Map();
+ let rows;
+ function rowAt(index){
+  if(!Number.isInteger(index)||index<0||index>=storage.row_count)throw Error('Saved table row is outside its declared range');
+  const block=Math.floor(index/512),offset=block*512;
+  if(!blocks.has(block)){
+   const chunk=ownerValue(storage.chunks[block]),count=Math.min(512,storage.row_count-offset);
+   if(chunk?.table_id!==identifier||chunk?.schema_sha256!==storage.schema_sha256||chunk.offset!==offset||
+      chunk.count!==count||chunk.rows?.length!==count||!Array.isArray(chunk.values))throw Error('Saved table row block differs from its owner');
+   blocks.set(block,[chunk.rows,tableValues(chunk)]);
+  }
+  const [cells,values]=blocks.get(block),saved=cells[index-offset],row={};
+  if(!Array.isArray(saved)||saved.length!==storage.keys.length)throw Error('Saved table row differs from its schema');
+  storage.keys.forEach((key,i)=>{const cell=saved[i];if(!Number.isInteger(cell)||cell< -1||cell>=values.length)throw Error('Invalid saved table cell');if(cell!==-1)row[key]=values[cell];});
+  if(table.id==='execution_states'){const {source_ref,...fields}=row;return {...sourceValue(source_ref),...fields};}
+  return row;
+ }
+ function rowsAt(indices){
+  if(indices.some(index=>!Number.isInteger(index)||index<0||index>=storage.row_count))throw Error('Saved table row is outside its declared range');
+  if(rows)return indices.map(index=>rows[index]);
+  if(storage.schema_version!==2||!Number.isInteger(storage.row_count)||storage.row_count<0||
+     !Array.isArray(storage.chunks)||storage.chunks.length!==Math.ceil(storage.row_count/512))throw Error('Saved table row count changed');
+  const decoded=indices.map(rowAt);
+  if(Object.hasOwn(table,'row_base')){
+   const base=byTable.get(table.row_base);
+   if(table.role!=='figure_rows'||base?.role!=='figure_rows'||Object.hasOwn(base,'row_base')||
+      base.row_storage.row_count!==storage.row_count||decoded.some(row=>['candidate_id','partition','sample_id','point_index'].some(key=>Object.hasOwn(row,key))))
+    throw Error('Figure table changes differ from their saved observation rows');
+   const previous=base.rowsAt(indices);
+   return decoded.map((row,index)=>({...previous[index],...row}));
+  }
+  return decoded;
+ }
+ Object.defineProperty(table,'rowsAt',{value:rowsAt});
+ Object.defineProperty(table,'rows',{get:()=>rows??=rowsAt(Array.from({length:storage.row_count},(_,i)=>i))});
+}
+savedTables.forEach(table=>lazyRows(table));
+const displayTables=report.equation_display;
 function independentValue(value){if(Array.isArray(value))return value.map(independentValue);if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([key,item])=>[key,independentValue(item)]));return value;}
-function displayRow(kind,index){const rows=displayTables[kind]?.rows;if(!Number.isInteger(index)||!rows||index<0||index>=rows.length)throw Error('Missing saved equation display '+kind);return independentValue(rows[index]);}
+function displayRow(kind,index){const rows=ownerValue(displayTables[kind]);if(!Number.isInteger(index)||!Array.isArray(rows)||index<0||index>=rows.length)throw Error('Missing saved equation display '+kind);return independentValue(rows[index]);}
 function lazyField(item,key,load){if(Object.hasOwn(item,key))throw Error('Duplicate saved equation display field '+key);let loaded=false,value;Object.defineProperty(item,key,{enumerable:true,get(){if(!loaded){value=load();loaded=true;}return value;}});}
 function displayText(index){const row=displayRow('texts',index);if(Object.keys(row).length!==1||!Object.hasOwn(row,'value'))throw Error('Invalid saved equation text');return row.value;}
 function bindDisplayText(item){for(const [key,index]of Object.entries(item.display_fields||{}))lazyField(item,key,()=>Array.isArray(index)?index.map(displayText):displayText(index));}
@@ -72,10 +123,19 @@ function subjectRecordOwner(item){const entry=ownerValue(report.hypotheses.recor
 function bindEquationFields(item){const native=item.native_result;if(native?.admission_output_ref!==undefined)lazyField(native,'admission',()=>{const output=subjectRecordOwner(item).origin.summary.native_outputs[native.admission_output_ref];if(output.native_output_id!==native.native_output_id||output.native_snapshot_sha256!==native.native_snapshot_sha256)throw Error('Native admission differs from its frozen owner');return independentValue(output.admission);});for(const key of item.record_fields||[])lazyField(item,key,()=>{const entry=ownerValue(report.hypotheses.records[item.record_index]);if(entry.sha256!==item.record_sha256)throw Error('Subject frozen record differs from its owner');const owner=Object.hasOwn(entry.record,key)?entry.record:ownerValue(report.hypotheses.contexts[entry.context]);if(!Object.hasOwn(owner,key))throw Error('Missing subject frozen record field');return independentValue(owner[key]);});const output=item.equation_output;bindOutput(output);if(output?.equation_record_path){const [index,...path]=output.equation_record_path;Object.defineProperty(output,'equation',{get:()=>path.reduce((value,step)=>value[step],ownerValue(report.hypotheses.records[index]).record)});}for(const [key,field]of Object.entries(item.output_fields||{}))Object.defineProperty(item,key,{get:()=>output[field]});for(const member of item.members||[])bindEquationFields(member);if(item.residual)bindEquationFields(item.residual);}
 report.subjects.forEach(bindEquationFields);
 const byEvidence=new Map(report.attachments.map(a=>[a.id,a]));
-const byTable=new Map(savedTables.map(t=>[t.id,t]));
+const savedAnswerItems=new Map(report.sections.flatMap(section=>section.answer_items.flatMap(item=>
+ (item.saved_answer_refs||[]).map(ref=>[ref.analysis_sha256+':'+ref.id,item.id]))));
 const plotById=new Map(report.plots.figures.map(f=>[f.id,f]));
 for(const model of Object.values(report.plots.models)){const subject=byId.get(model.candidate_id);for(const [key,path]of Object.entries(model.subject_fields||{}))Object.defineProperty(model,key,{get:()=>path.reduce((value,step)=>value[step],subject)});}
-for(const f of report.plots.figures){if(!f.models)Object.defineProperty(f,'models',{get:()=>f.model_ids.map(id=>report.plots.models[id])});lazyRows(f);if(!Object.getOwnPropertyDescriptor(f,'rows'))Object.defineProperty(f,'rows',{get(){const rows=byTable.get(f.source_table)?.rows;if(!rows)throw Error('Missing saved figure source table '+f.source_table);return f.row_indices?f.row_indices.map(i=>rows[i]):rows;}});}
+for(const f of report.plots.figures){
+ Object.defineProperty(f,'models',{get:()=>f.model_ids.map(id=>report.plots.models[id])});
+ if(f.row_storage)lazyRows(f,'figure_'+f.id);
+ else{
+  const source=()=>{const table=byTable.get(f.source_table);if(!table)throw Error('Missing saved figure source table '+f.source_table);return table;};
+  Object.defineProperty(f,'rows',{get:()=>source().rows});
+  Object.defineProperty(f,'rowsAt',{value:indices=>source().rowsAt(indices)});
+ }
+}
 let glyphs=null,svgInstance=0;
 const mathCache=new Map();
 let mathGlyphs;const installedMathGlyphs=new Set();
@@ -86,7 +146,15 @@ const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const fmt=v=>v===null||v===undefined?'—':typeof v==='number'?esc(Number.isFinite(v)?Number(v.toPrecision(7)).toString():'無効'):typeof v==='boolean'?(v?'はい':'いいえ'):typeof v==='object'?esc(JSON.stringify(v)):esc(v);
 const json=v=>esc(JSON.stringify(v,null,2));
 const alias=id=>byId.get(id)?.display_name||byId.get(id)?.label||id;
-const cell=(row,key,keys=[])=>key==='quantity_display'?fmt(row[key])+(!keys.includes('calculation_display')&&row.calculation_display&&row.calculation_display!==row.definition_display?'<p class="muted">この式では '+esc(row.calculation_display)+'</p>':''):key==='target_state_display'&&knownIds.has(row.fit_subject_id||row.subject_id)?'<a href="#subject-'+esc(row.fit_subject_id||row.subject_id)+'">'+fmt(row[key])+'</a>':['subject_id','candidate_id','fit_subject_id','left','right','left_fit_subject_id','right_fit_subject_id','rival','saved_candidate_id','representative_id','alternative_id'].includes(key)&&typeof row[key]==='string'&&knownIds.has(row[key])?'<a href="#subject-'+esc(row[key])+'">'+esc(alias(row[key]))+'</a>':fmt(row[key]);
+function savedAnswerLinks(row){
+ if(!row.matches?.length)return '—';
+ return row.matches.map(match=>{
+  const target=savedAnswerItems.get(match.analysis_sha256+':'+match.answer_id);
+  const label=esc(match.answer_id.slice(0,12));
+  return target?'<a href="#item-'+esc(target)+'" title="'+esc(match.answer_id)+'" onclick="return followSavedAnswer(this)">'+label+'</a>':esc(match.answer_id);
+ }).join(' / ');
+}
+const cell=(row,key,keys=[])=>key==='answer_ids'?savedAnswerLinks(row):key==='quantity_display'?fmt(row[key])+(!keys.includes('calculation_display')&&row.calculation_display&&row.calculation_display!==row.definition_display?'<p class="muted">この式では '+esc(row.calculation_display)+'</p>':''):key==='target_state_display'&&knownIds.has(row.fit_subject_id||row.subject_id)?'<a href="#subject-'+esc(row.fit_subject_id||row.subject_id)+'">'+fmt(row[key])+'</a>':['subject_id','candidate_id','fit_subject_id','left','right','left_fit_subject_id','right_fit_subject_id','rival','saved_candidate_id','representative_id','alternative_id'].includes(key)&&typeof row[key]==='string'&&knownIds.has(row[key])?'<a href="#subject-'+esc(row[key])+'">'+esc(alias(row[key]))+'</a>':fmt(row[key]);
 const knownIds=new Set(report.subjects.map(s=>s.id));
 const deferredContent=new Map(),deferredTargets=new Map();let deferredSequence=0;
 function lazyDetails(summary,builder,targets=[]){const key='readout-detail-'+(++deferredSequence);deferredContent.set(key,builder);for(const target of targets)deferredTargets.set(target,key);return '<details id="'+key+'" data-deferred-content="'+key+'"><summary>'+esc(summary)+'</summary><div></div></details>';}
@@ -114,8 +182,7 @@ function displayContext(ids){
 }
 function showGraphSubject(id){
  $('subject-filter').value='subject:'+id;
- render();
- watchPlots();
+ return renderReadout();
 }
 function subjectLink(id){
  return '<a href="#subject-'+esc(id)+'" data-subject="'+esc(id)+'" onclick="showGraphSubject(this.dataset.subject)">'+esc(alias(id))+'</a>';
@@ -142,8 +209,9 @@ function candidateInventory(group){
 function methodName(group){
  const method=group.method||'Method';
  const seed=group.seed==null?'':' · Seed '+group.seed;
+ const attempt=group.attempt_id?' · Run '+group.attempt_id.slice(0,10):'';
  const conditions=group.condition_label||group.condition_sha256?.slice(0,10);
- return (group.label||method+seed)+(conditions?' · Conditions '+conditions:'');
+ return (group.label||method+seed)+attempt+(conditions?' · Conditions '+conditions:'');
 }
 function comparisonRiskLabel(risk){
  if(!risk)return '';
@@ -155,10 +223,12 @@ function selectGraph(kind,value){
  if(kind==='method')graphSelection.candidate=null;
  const inMethod=kind==='method'||kind==='candidate';
  const readout=$(inMethod?'method-readout':'comparison-readout');
- for(const element of readout.querySelectorAll('[data-deferred-content]'))deferredContent.delete(element.dataset.deferredContent);
- readout.innerHTML=inMethod?methodReadout(report.plots.method_groups,activeIds()):comparisonReadout(report.plots.comparison);
- watchPlots();
- $('graph-'+kind)?.focus?.();
+ return withSavedChunks(()=>{
+  for(const element of readout.querySelectorAll('[data-deferred-content]'))deferredContent.delete(element.dataset.deferredContent);
+  readout.innerHTML=inMethod?methodReadout(report.plots.method_groups,activeIds()):comparisonReadout(report.plots.comparison);
+  watchPlots();
+  $('graph-'+kind)?.focus?.();
+ },error=>saveReadoutError(readout,error));
 }
 function graphControl(kind,label,items,selected,labelFor,idFor){
  return '<label>'+label+' <select id="graph-'+kind+'" onchange="selectGraph(this.id.slice(6),this.value)">'+items.map(item=>{
@@ -213,7 +283,7 @@ function comparisonEquation(id,label,side){
   +'<p>'+subjectLink(id)+(state?' · '+esc(state):'')+'</p>'
   +'<p class="muted">'+esc(id)+(target?(' · '+esc(target.name)+' ['+esc(target.unit||'unknown unit')+']'):'')+'</p>'
   +(subject.residual&&!subject.equation_output?'<p>Implicit relation · '+esc(subject.residual.prediction_unavailable_reason)+'</p>':'')
-  +(guards?lazyDetails('Original conditions and units',()=>comparisonTable(guards.id,row=>row.subject_id===id)):'')
+  +(guards?lazyDetails('Original conditions and units',()=>comparisonTable(guards.id,row=>row.subject_id===id||row.associated_subject_ids?.includes(id))):'')
   +'</article>';
 }
 function comparisonDiagnostics(partition,ids,labels){
@@ -245,7 +315,7 @@ function comparisonDetails(pair){
  if(!figureIds.size&&!tableIds.size)return '';
  const operands=row=>[row?.pair_left??row?.left,row?.pair_right??row?.right];
  const pairReference=ref=>tableIds.has(ref.table_id)&&ref.row_indices.some(index=>{
-  const [left,right]=operands(byTable.get(ref.table_id)?.rows[index]);
+  const [left,right]=operands(byTable.get(ref.table_id)?.rowsAt([index])[0]);
   return (left===pair.left&&right===pair.right)||(left===pair.right&&right===pair.left);
  });
  const links=new Map();
@@ -317,7 +387,7 @@ function comparisonReadout(comparison){
  const metricFields={
   observation_summary:['subject_id','method','rmse','mae','unit','n_valid','n_rows','nodes','eligible','wall_seconds','execution_status','eligibility_reason','reason'],
   method_usefulness:['method','subject_id','reference_id','rmse_improvement','unit','region','n_nodes','wall_seconds','evaluation_display'],
-  audit_metrics:['subject_id','rmse','mae','unit','n_valid','n_rows','prediction_valid_fraction','prediction_support','support_reason','reason'],
+  audit_metrics:['subject_id','rmse','mae','unit','n_valid','n_rows','prediction_valid_fraction','rmse_max','prediction_support','support_reason','reason'],
   simpler_alternatives:['representative_id','alternative_id','nodes_saved','rmse_increase','unit'],
   use_decision:['subject_id','status','reason','use_scope'],
  };
@@ -327,7 +397,7 @@ function comparisonReadout(comparison){
    const subject=row.subject_id||row.representative_id;
    return (!subject||cohort.has(subject))
     &&(row.partition||'Selection')===(partition?.partition||'Selection')&&(!row.subset||row.subset==='all');
-  },metricFields[id]);
+  },metricFields[id]||table?.primary_columns);
   if(content)out+='<h4>'+esc(table.title)+'</h4>'+content;
  }
  for(const id of comparison.details_table_ids||[]){
@@ -428,15 +498,24 @@ function subjectHtml(s,loaded=false){
  body+='<p class="muted">元ID: '+esc(s.id)+' · 状態識別: '+esc(s.label)+'</p><details><summary data-record="'+esc(s.record_index)+'" onclick="loadRecord(this)">元の式記録・共有出典への参照</summary><pre></pre></details></details>';
  return body;
 }
-function loadRecord(element){
+function loadRecord(element){return withSavedChunks(()=>showSavedRecord(element),error=>saveReadoutError(element.nextElementSibling,error));}
+function showSavedRecord(element){
  const index=Number(element.dataset.record),entry=ownerValue(report.hypotheses?.records?.[index]);
  element.nextElementSibling.textContent=entry?JSON.stringify({record_index:index,context_index:entry.context,record:entry.record},null,2):'この閲覧用fixtureには元記録を同梱していません';
 }
 const evidenceCache=new Map();
 function evidenceValue(owner){if(!owner?.request_subject_refs)return ownerValue(owner?.result);if(!evidenceCache.has(owner.id)){const saved=ownerValue(owner.result),requested={...saved.request_subjects};for(const [id,reference]of Object.entries(owner.request_subject_refs)){const entry=ownerValue(report.hypotheses.records[reference.record_index]);if(entry.sha256!==reference.record_sha256||entry.record.id!==id||Object.hasOwn(requested,id))throw Error('Saved request subject differs from its frozen owner');requested[id]=independentValue({...ownerValue(report.hypotheses.contexts[entry.context]),...entry.record});}evidenceCache.set(owner.id,{...saved,request_subjects:requested});}return evidenceCache.get(owner.id);}
-function loadEvidence(element){const owner=report.attachments.find(a=>a.id===element.dataset.evidence);element.nextElementSibling.textContent=JSON.stringify(evidenceValue(owner),null,2);}
-function loadContext(element){const value=ownerValue(report.hypotheses?.contexts?.[Number(element.dataset.context)]);element.nextElementSibling.textContent=JSON.stringify(value,null,2);}
-function openCondition(id){let element=document.getElementById(id);const attempted=new Set();while(!element&&deferredTargets.has(id)){const key=deferredTargets.get(id);if(attempted.has(key))break;attempted.add(key);materializeDetails(document.getElementById(key));element=document.getElementById(id);}while(element){if(element.tagName==='DETAILS')element.open=true;element=element.parentElement;}}
+function loadEvidence(element){return withSavedChunks(()=>{const owner=report.attachments.find(a=>a.id===element.dataset.evidence);element.nextElementSibling.textContent=JSON.stringify(evidenceValue(owner),null,2);},error=>saveReadoutError(element.nextElementSibling,error));}
+function loadContext(element){return withSavedChunks(()=>{const value=ownerValue(report.hypotheses?.contexts?.[Number(element.dataset.context)]);element.nextElementSibling.textContent=JSON.stringify(value,null,2);},error=>saveReadoutError(element.nextElementSibling,error));}
+function openCondition(id){return withSavedChunks(()=>{let element=document.getElementById(id);const attempted=new Set();while(!element&&deferredTargets.has(id)){const key=deferredTargets.get(id);if(attempted.has(key))break;attempted.add(key);materializeDetails(document.getElementById(key));element=document.getElementById(id);}while(element){if(element.tagName==='DETAILS')element.open=true;element=element.parentElement;}},error=>saveReadoutError($('condition-list'),error));}
+function followSavedAnswer(link){
+ const id=link.hash.slice(1);
+ Promise.resolve(openCondition(id)).then(()=>{
+  const target=$(id);
+  if(target){location.hash=id;target.scrollIntoView();}
+ });
+ return false;
+}
 function sectionRequests(section,context){return (section.request_ids||[]).map(id=>report.requests.find(r=>r.id===id)).filter(r=>r&&(!r.subject_ids?.length||r.subject_ids.some(id=>context.includes(id))));}
 function requestRows(table,context,item){
  const requests=item?(item.request_items||[item.request_item]):[],questions=new Set(requests.filter(key=>key.startsWith('questions/')).map(key=>key.slice(10))),quantities=new Set(requests.filter(key=>key.startsWith('quantities/')).map(key=>key.slice(11)));
@@ -450,7 +529,7 @@ function basicPointColumns(f,rows){
 }
 function figureEvidence(f,ids){
  const view=figureView(f,ids), models=f.models.filter(m=>view.subject_ids.includes(m.candidate_id));
- const rows=view.indices.map(i=>f.rows[i]), plotted=rows.filter(r=>r.plotted&&r.supported!==false).length;
+ const rows=f.rowsAt(view.indices), plotted=rows.filter(r=>r.plotted&&r.supported!==false).length;
  const fields=[...new Set(rows.flatMap(Object.keys))];
  const readable=new Map(basicPointColumns(f,rows).map(column=>[column.key,column.label]));
  const conditions=[f.condition_label,f.scope,f.observation_role||f.role,f.observation_history||f.history,f.observation_history_scope||f.history_scope,f.risk];
@@ -551,8 +630,11 @@ function drawPlot(element){
   const equationIds=labels.map(([subjectId])=>subjectId);
   element.innerHTML=SymbolicFigures.renderFigure(figure,glyphs,{width,instanceId,rowIndices:saved.indices,csv:entry.csv,sha:entry.sha,axisMath,equationIds});
   element.dataset.rendered='true';
-  element.onclick=event=>inspectPoint(element,event);
- }catch(error){element.textContent='Could not render saved figure: '+error.message;}
+  element.onclick=event=>withSavedChunks(()=>inspectPoint(element,event),error=>saveReadoutError(element,error));
+ }catch(error){
+  if(error instanceof SavedChunkPending)return error.ready.then(()=>{if(element.isConnected)drawPlot(element);},failure=>saveReadoutError(element,failure));
+  element.textContent='Could not render saved figure: '+error.message;
+ }
 }
 function inspectPoint(element,event){
  const mark=event.target.closest('[data-row],[data-source-row]');
@@ -566,7 +648,7 @@ function inspectPoint(element,event){
   indices=[...chart.querySelectorAll('[data-row][data-center-x]')].filter(point=>
    Math.hypot(Number(point.dataset.centerX)-x,Number(point.dataset.centerY)-y)<=18).map(point=>Number(point.dataset.row)).sort((a,b)=>a-b);
  }
- const rows=indices.map(i=>({point_index:i,...figure.rows[i]}));
+ const rows=figure.rowsAt(indices).map((row,i)=>({point_index:indices[i],...row}));
  const candidates=candidateCloud
   ?[...new Set(rows.map(row=>row.candidate_id))].map(id=>byId.get(id)).filter(Boolean):[];
  const equations=candidates.map(subject=>'<article><p>'+subjectLink(subject.id)+'</p>'
@@ -588,8 +670,8 @@ function answerHtml(section,ids){
   const figures=item.figure_ids.map(id=>report.plots.figures.find(f=>f.id===id)).filter(f=>f?.collection==='request'&&visibleFigure(f,focus));
   const paired=comparisonIds(item,ids);
   const local=[...new Set([...focus,...paired,...figures.flatMap(f=>figureContext(f,focus))])];
-  const refs=item.answer_refs.map(ref=>({...ref,row_indices:ref.row_indices.filter(index=>relevant(byTable.get(ref.table_id).rows[index],local))})).filter(ref=>ref.row_indices.length);
-  const answers=refs.map(ref=>({...byTable.get(ref.table_id),rows:ref.row_indices.map(index=>byTable.get(ref.table_id).rows[index])}));
+  const refs=item.answer_refs.map(ref=>{const rows=byTable.get(ref.table_id).rowsAt(ref.row_indices);return {...ref,row_indices:ref.row_indices.filter((_,i)=>relevant(rows[i],local))};}).filter(ref=>ref.row_indices.length);
+  const answers=refs.map(ref=>{const table=byTable.get(ref.table_id);return {...table,rows:table.rowsAt(ref.row_indices)};});
   body+='<article class="answer-item" id="item-'+esc(item.id)+'"><h3>'+esc(item.title)+'</h3>'+local.map(id=>'<a class="badge" href="#subject-'+esc(id)+'">'+esc(alias(id))+'</a>').join('');
   if(item.request_item==='structure')body+=item.target_subject_ids.filter(id=>local.includes(id)).map(id=>targetFormula(byId.get(id))).join('');
   const required=[...new Set(answers.filter(t=>!t.primary_columns?.includes('condition_summary')).flatMap(t=>t.rows.map(row=>row.condition_summary).filter(Boolean)))];
@@ -602,7 +684,7 @@ function answerHtml(section,ids){
   body+=quantityActionsHtml(refs);
   const details=[...refs,...item.detail_refs];
   const supplementary=figures.filter(f=>f.supplementary&&!usedFigures.has(f.id));supplementary.forEach(f=>usedFigures.add(f.id));
-  body+=lazyDetails('この答えの必要条件・根拠・全保存値',()=>{let content='';for(const ref of details){const table=byTable.get(ref.table_id),rows=ref.row_indices.map(index=>table.rows[index]).filter(row=>relevant(row,local));if(rows.length)content+='<h4>'+esc(table.title)+'</h4>'+tableHtml({...table,rows},true)+(table.scope?'<p class="scope">'+esc(table.scope)+'</p>':'');}for(const id of item.condition_table_ids)content+='<p><a href="#condition-table-'+esc(id)+'" onclick="openCondition(this.hash.slice(1))">関連する元の条件を確認</a></p>';return content+supplementary.map(f=>figureHtml(f,focus)).join('')+requestHtml(section,local,item);})+'</article>';
+  body+=lazyDetails('この答えの必要条件・根拠・全保存値',()=>{let content='';for(const ref of details){const table=byTable.get(ref.table_id),rows=table.rowsAt(ref.row_indices).filter(row=>relevant(row,local));if(rows.length)content+='<h4>'+esc(table.title)+'</h4>'+tableHtml({...table,rows},true)+(table.scope?'<p class="scope">'+esc(table.scope)+'</p>':'');}for(const id of item.condition_table_ids)content+='<p><a href="#condition-table-'+esc(id)+'" onclick="openCondition(this.hash.slice(1))">関連する元の条件を確認</a></p>';return content+supplementary.map(f=>figureHtml(f,focus)).join('')+requestHtml(section,local,item);})+'</article>';
  }
  const remaining=(section.figure_ids||[]).map(id=>report.plots.figures.find(f=>f.id===id)).filter(f=>f?.collection==='request'&&visibleFigure(f,ids)&&!usedFigures.has(f.id));
  body+=lazyDetails('解析全体の条件・全保存表・深掘り',()=>(section.condition?'<p>'+fmt(section.condition)+'</p>':'')+sectionTables(section,ids).map(t=>'<h4 id="condition-table-'+esc(t.id)+'">'+esc(t.title)+'</h4>'+tableHtml(t,true)+(t.scope?'<p class="scope">'+esc(t.scope)+'</p>':'')).join('')+remaining.map(f=>figureHtml(f,ids)).join(''),section.tables.map(t=>'condition-table-'+t.id));
@@ -624,7 +706,7 @@ function operationHtml(operation,subject){
  if(operation.missing_parameters.length)body+='<p class="notice">数値化の前に明示bindする係数: '+esc(operation.missing_parameters.join(', '))+'</p>';
  body+='<p>受け取る量: '+esc(operation.output_meaning)+'</p><p>無効値の意味: '+esc(operation.invalid_meaning)+'</p><p class="condition">'+esc(operation.support_meaning)+'</p>';
  body+='<details><summary>この操作の成立条件・入力域と元の保存根拠</summary><p>guard ['+esc(operation.guard_coordinates)+']: '+esc(operation.guard_summary)+'</p><p>'+esc(operation.domain_meaning)+'</p><p>'+esc(operation.selection_meaning)+'</p>';
- for(const ref of operation.condition_refs){const table=byTable.get(ref.table_id);if(table)body+='<h4>'+esc(table.title)+'</h4>'+tableHtml({...table,rows:ref.row_indices.map(index=>table.rows[index])},true);}
+ for(const ref of operation.condition_refs){const table=byTable.get(ref.table_id);if(table)body+='<h4>'+esc(table.title)+'</h4>'+tableHtml({...table,rows:table.rowsAt(ref.row_indices)},true);}
  if(operation.calibration)body+=tableHtml({columns:[{key:'condition',label:'校正条件'},{key:'value',label:'保存値'}],rows:Object.entries(operation.calibration).map(([condition,value])=>({condition,value}))});
  body+='</details><details><summary>この操作をフォルダー一式から実行する</summary><pre>'+esc(operation.next_action)+'</pre></details>';
  if(operation.file_next_action)body+='<details><summary>個別保存ファイルから実行する</summary><p>元の推論の再実行やpackage全体の検証とは別です。</p><pre>'+esc(operation.file_next_action)+'</pre></details>';
@@ -646,7 +728,8 @@ function reuseHtml(ids){
   body+='<h3>同梱した校正済み観測区間 → '+esc(alias(interval.subject_id))+'</h3>';
   if(presentation.reuse_interval_available)body+='<p><a download href="'+esc(interval.file)+'">校正済み観測区間の保存ファイル</a> · <a download href="'+esc(interval.prediction_file)+'">区間に対応する凍結予測式</a></p>';
   else body+='<p>区間の実行物は元の結果パッケージ内にあります。この閲覧用ディレクトリへ複製していません。実行には元の完全な結果パッケージを取得してください。</p>';
-  body+='<p>フォルダー一式の '+esc(interval.file)+' と '+esc(interval.prediction_file)+' を組で使います。個別ファイルだけを取得しても、下の手順に必要な完全なパッケージにはなりません。校正・用途判断は保存された対象と条件に限ります。</p>'+operationHtml(interval.operation,s)+'<details><summary>区間の入力単位と必要な実装</summary><pre>'+json({input_units:interval.input_units,runtime:interval.runtime})+'</pre></details>';
+  if(presentation.reuse_interval_available)body+='<p><a download href="'+esc(interval.coverage_observations_file)+'">被覆監査の観測履歴</a></p>';
+  body+='<p>'+esc(interval.file)+'、'+esc(interval.prediction_file)+'、'+esc(interval.coverage_observations_file)+' を組で使います。下の手順には完全な結果パッケージを用意します。校正・用途判断は保存された対象と条件に限ります。</p>'+operationHtml(interval.operation,s)+'<details><summary>区間の入力単位と必要な実装</summary><pre>'+json({input_units:interval.input_units,runtime:interval.runtime})+'</pre></details>';
  }
  return body+quantityActionsHtml(null,ids);
 }
@@ -665,32 +748,26 @@ function render(){
  $('supporting-sections').innerHTML=report.sections.filter(s=>!report.reading_order.includes(s.id)&&(!s.subject_ids?.length||s.subject_ids.some(id=>ids.includes(id)))).map(s=>lazyDetails(s.title,()=>answerHtml(s,ids),['answer-'+s.id,...s.answer_items.map(item=>'item-'+item.id),...s.tables.map(t=>'condition-table-'+t.id)])).join('');
  const conditionTable=report.sections.flatMap(s=>s.tables).find(t=>t.id==='subject_conditions');
  const observationTable=report.sections.flatMap(s=>s.tables).find(t=>t.id==='observation_context_summary');
- $('condition-list').innerHTML=(observationTable?'<h3>'+esc(observationTable.title)+'</h3>'+tableHtml(observationTable):'')+'<div id="condition-table-subject_conditions">'+report.subjects.filter(s=>context.includes(s.id)).map(s=>'<h3>'+esc(alias(s.id))+'</h3>'+definitionGuard(s)+(conditionTable?tableHtml({...conditionTable,rows:conditionTable.rows.filter(r=>r.subject_id===s.id)}):'<p>保存した入力域と条件は完全なschemaで確認します。</p>')).join('')+'</div>';
+ $('condition-list').innerHTML=(observationTable?'<h3>'+esc(observationTable.title)+'</h3>'+tableHtml(observationTable):'')+'<div id="condition-table-subject_conditions">'+report.subjects.filter(s=>context.includes(s.id)).map(s=>'<h3>'+esc(alias(s.id))+'</h3>'+definitionGuard(s)+(conditionTable?tableHtml({...conditionTable,rows:conditionTable.rows.filter(r=>r.subject_id===s.id||r.associated_subject_ids?.includes(s.id))}):'<p>保存した入力域と条件は完全なschemaで確認します。</p>')).join('')+'</div>';
  $('schema').textContent=JSON.stringify({schema:report.context,observation_context:report.observation_context,observations:report.observations,exposure:report.exposure},null,2);
  graphSections(ids);
  $('reuse-state').innerHTML=reuseHtml(ids);
  $('evidence').innerHTML=(report.requests||[]).map(r=>'<details><summary>元の要求 '+esc(r.id.slice(0,12))+'</summary><pre>'+json(r.request)+'</pre></details>').join('')+report.attachments.map(a=>'<details id="evidence-'+esc(a.id)+'"><summary data-evidence="'+esc(a.id)+'" onclick="loadEvidence(this)">'+esc(a.title)+'</summary><pre></pre></details>').join('')+(report.hypotheses?.contexts||[]).map((c,i)=>'<details id="shared-context-'+i+'"><summary data-context="'+i+'" onclick="loadContext(this)">共有出典・凍結schema context '+i+'</summary><pre></pre></details>').join('');
 }
+function saveReadoutError(target,error){target.textContent='保存した根拠を読み込めませんでした。'+error.message;}
+function renderReadout(){return withSavedChunks(()=>{render();watchPlots();},error=>saveReadoutError($('purpose'),error));}
 function startReport(){
  $('subject-filter').innerHTML+=[...byId.values()].map(s=>'<option value="'+esc('subject:'+s.id)+'">'+esc(alias(s.id))+' · '+esc(s.state_role||s.id)+'</option>').join('');
- $('search').addEventListener('input',()=>{render();watchPlots();});
- $('subject-filter').addEventListener('change',()=>{render();watchPlots();});
- document.addEventListener('toggle',event=>{const element=event.target;if(element.tagName!=='DETAILS'||!element.open)return;materializeDetails(element);if(element.dataset.lazySubject){const subject=byId.get(element.dataset.lazySubject),holder=document.createElement('div');holder.innerHTML=subjectHtml(subject,true);element.innerHTML=holder.firstElementChild.innerHTML;delete element.dataset.lazySubject;}for(const plot of element.querySelectorAll('[data-lazy-plot]'))drawPlot(plot);},true);
- render();
- watchPlots();
+ $('search').addEventListener('input',renderReadout);
+ $('subject-filter').addEventListener('change',renderReadout);
+ document.addEventListener('toggle',event=>{const element=event.target;if(element.tagName!=='DETAILS'||!element.open)return;withSavedChunks(()=>{if(!element.isConnected||!element.open)return;materializeDetails(element);if(element.dataset.lazySubject){const subject=byId.get(element.dataset.lazySubject),holder=document.createElement('div');holder.innerHTML=subjectHtml(subject,true);element.innerHTML=holder.firstElementChild.innerHTML;delete element.dataset.lazySubject;}for(const plot of element.querySelectorAll('[data-lazy-plot]'))drawPlot(plot);},error=>saveReadoutError(element.lastElementChild,error));},true);
+ renderReadout();
 }
 async function decodeChunk(element){
  const bytes=Uint8Array.from(atob(element.textContent.trim()),character=>character.charCodeAt(0));
  const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
- decodedChunks.set(element.id,await new Response(stream).text());
+ decodedChunks.set(element.id,JSON.parse(await new Response(stream).text()));
+ pendingChunks.delete(element.id);
 }
-const compressedChunks=[...document.querySelectorAll('script[data-saved-encoding="gzip"]')];
-if(compressedChunks.length){
- $('purpose').textContent='保存データを展開しています。';
- Promise.all(compressedChunks.map(decodeChunk)).then(startReport).catch(error=>{
-  $('purpose').textContent='保存データを読み込めませんでした。'+error.message;
- });
-}else{
- startReport();
-}
+startReport();
 </script></html>

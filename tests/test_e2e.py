@@ -15,6 +15,49 @@ def variables(width=1):
     return [{"id": f"x{i}", "column": f"x{i}", "unit": "1", "domain": [-3, 3]} for i in range(width)]
 
 
+def test_exact_identity_normalization_does_not_require_unrequested_operators(tmp_path):
+    from ml_platform_symbolic.engines.e2e import validate_request
+    from ml_platform_symbolic.expressions import inspect_equation
+
+    X = np.array([[-1.], [1.]])
+    inputs = variables()
+    request = DiscoveryRequest(X, X[:, 0], np.arange(len(X)), inputs, {"unit": "1"}, ["add", "mul"],
+                               {"max_nodes": 1}, 0, {})
+    validate_request(request, DiscoveryContext(tmp_path))
+    equation = export_candidate("x_0", inputs, [0.], [1.])
+    assert inspect_equation(equation, inputs)["n_nodes"] == 1 and equation["parameters"] == {}
+    new = np.array([[-0.], [0.], [1.5]])
+    values = evaluate(equation, new, inputs)
+    np.testing.assert_array_equal(values, new[:, 0])
+    np.testing.assert_array_equal(np.signbit(values), np.signbit(new[:, 0]))
+
+    request.X = X + 0.5
+    with pytest.raises(NotImplementedError, match="fixed Train normalization"):
+        validate_request(request, DiscoveryContext(tmp_path))
+
+    inputs[0]["unit"] = "m"
+    assert export_candidate("x_0", inputs, [0.], [1.])["ast"]["op"] == "div"
+    inputs[0]["unit"] = "1"
+    assert export_candidate("x_0", inputs, [-0.], [1.])["ast"]["op"] == "div"
+
+
+def test_e2e_limits_normalized_leaves_without_dropping_encoder_columns(tmp_path):
+    from ml_platform_symbolic.engines.e2e import VariableTokenMask, validate_request
+
+    X = np.array([[-1.0, 10.0], [1.0, 20.0]] * 2)
+    inputs = variables(width=2)
+    request = DiscoveryRequest(X, X[:, 0], np.arange(len(X)), inputs, {"unit": "1"}, ["add", "mul"],
+                               {"max_nodes": 1}, 0, {})
+    prepared, template = validate_request(request, DiscoveryContext(tmp_path))
+    assert template is None and request.X is X
+    assert prepared[2] == [0, 1]
+    allowed = prepared[4][-1]
+    mask = VariableTokenMask({"x_0": 0, "x_1": 1, "x_2": 2}, inputs, allowed)
+    assert mask.metadata()["allowed_variables"] == ["x0"]
+    assert mask.forbidden_tokens == ["x_1", "x_2"]
+    np.testing.assert_array_equal(evaluate(export_candidate("x_0", inputs, [0.0, 15.0], [1.0, 5.0]), X, inputs), X[:, 0])
+
+
 @pytest.mark.parametrize("limit", [None, 1100])
 def test_explicit_row_budget_accepts_large_data_without_subsampling(limit, tmp_path):
     from ml_platform_symbolic.engines.e2e import validate_request
@@ -82,9 +125,9 @@ def test_invalid_or_unsupported_prefix_is_never_substituted(prefix):
 
 def test_repeated_variables_share_fixed_normalization_and_invalid_rows_remain():
     v = variables()
-    equation = export_candidate("add,log,x_0,inv,x_0", v, [0], [1])
+    equation = export_candidate("add,log,x_0,inv,x_0", v, [1], [2])
     assert len(equation["parameters"]) == 2
-    result = evaluate(equation, np.array([[-1.0], [0.0], [1.0]]), v)
+    result = evaluate(equation, np.array([[-1.0], [1.0], [3.0]]), v)
     assert np.isnan(result[:2]).all() and result[2] == 1
 
 
@@ -213,14 +256,14 @@ def test_real_e2e_rejects_impossible_max_length_without_candidate_fallback(tmp_p
     assert not (tmp_path / "e2e_native.json").exists()
 
 
-def test_required_fixed_constant_is_explicitly_unsupported_without_loading_checkpoint(synthetic_config, tmp_path):
-    from ml_platform_symbolic.config import _resolve_config as resolve_config
+def test_required_fixed_constant_is_explicitly_unsupported_without_loading_checkpoint(synthetic_problem, tmp_path):
+    from ml_platform_symbolic.config import resolve_config
     from ml_platform_symbolic.data import prepare, read_json
     from ml_platform_symbolic.engines.runner import run_discovery
 
-    synthetic_config["search"].update(engines=["e2e"], allow_partial_engines=True)
-    synthetic_config["data"]["fixed_constants"] = {"g": {"value": 9.80665, "unit": "1"}}
-    cfg = resolve_config(synthetic_config)
+    synthetic_problem["search"].update(engines=["e2e"], allow_partial_engines=True)
+    synthetic_problem["requirements"]["fixed_constants"] = {"g": {"value": 9.80665, "unit": "1"}}
+    cfg = resolve_config(synthetic_problem)
     refs = prepare(cfg, tmp_path / "prepared")
     result = run_discovery(refs, "e2e", 42, tmp_path / "native")
     summary = read_json(result["summary"])

@@ -12,8 +12,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from ml_platform_symbolic import (
-    compare_discoveries,
+    freeze_discovery_comparison,
     prepare_problem,
+    publish_discovery_comparison,
     run_discovery,
 )
 
@@ -144,7 +145,8 @@ def main():
     }
     refs = prepare_problem(cfg, run_dir=root / "prepare", study_plan=plan)
     run_discovery(refs, engine, 7, root / "discover" / engine / "7")
-    report = compare_discoveries(refs, root, output_dir=output)
+    freeze_discovery_comparison(refs, root)
+    report = publish_discovery_comparison(root, output_dir=output / "outputs")
     print(
         json.dumps(
             {

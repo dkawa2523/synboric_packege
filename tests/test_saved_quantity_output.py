@@ -3,6 +3,7 @@ import csv
 import json
 from copy import deepcopy
 
+from ml_platform_symbolic.report_storage import read_report_document
 from ml_platform_symbolic import compare_equations, create_study, export_outputs
 from ml_platform_symbolic.data import read_json
 from ml_platform_symbolic.question_results import QUESTION_SCHEMA_VERSION, compile_quantity, conditional_request
@@ -94,6 +95,6 @@ def test_quantity_and_native_provenance_survive_plain_output_without_calculation
     assert (parameter["native_value"], parameter["normalization_norm"], parameter["normalization_group"]) == ("6", "3", "denominator")
     text = (replay / "metadata" / (table["id"]+".txt")).read_text(encoding="utf8")
     assert "local_numerical" in text and quantity["fit_sha256"] in text
-    saved = read_json(replay / "metadata/report.json")
+    saved = read_report_document(replay)
     assert report_subject_evidence(saved, card["id"])["questions"] == questions
     assert (replay / "report.html").is_file()

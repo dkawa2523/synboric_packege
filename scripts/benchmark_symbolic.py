@@ -16,6 +16,16 @@ def synthetic(root, case, *, data_seed=42):
     return generators[case](root, np.random.default_rng(data_seed), data_seed)
 
 
+def _write_reference(root, table, split, clean, law, unit):
+    return write_json(root / "scorer-reference.json", {
+        "source": {"generator_sha256": digest(__file__), "law": law},
+        "source_table_sha256": digest(table), "source_split_sha256": digest(split),
+        "values": {"table": clean.name, "sha256": digest(clean), "column": "clean", "unit": unit,
+                   "region_column": "region"},
+        "scope": "Noise-free response on frozen Final rows after representative selection",
+    })
+
+
 def nonlinear_noisy_ood(root, rng, seed):
     """Fresh points/coefficients do not prove absence from pretraining corpora."""
     count = 360
@@ -28,9 +38,10 @@ def nonlinear_noisy_ood(root, rng, seed):
     table, split = root / "table.csv", root / "split.csv"
     pd.DataFrame({"sample_id": ids, "x": x, "z": z, "y": clean + rng.normal(0, 0.05, count)}).to_csv(table, index=False)
     pd.DataFrame({"sample_id": ids, "partition": labels}).to_csv(split, index=False)
-    # Scorer-only labels are outside the prepared numeric files supplied to discovery.
-    pd.DataFrame({"sample_id": ids, "region": regions, "clean": clean}).to_csv(root / "scorer_only.csv", index=False)
-    write_json(
+    reference = root / "scorer_only.csv"
+    pd.DataFrame({"sample_id": ids, "region": regions, "clean": clean}).to_csv(reference, index=False)
+    _write_reference(root, table, split, reference, "(0.37+1.43*exp(-0.81*x))/(1+0.62*z*z)+0.19*x*z", "1")
+    metadata = write_json(
         root / "metadata.json",
         {
             "source": "generated locally, no external dataset",
@@ -39,16 +50,16 @@ def nonlinear_noisy_ood(root, rng, seed):
             "generator_sha256": digest(__file__),
             "table_sha256": digest(table),
             "split_sha256": digest(split),
-            "law": "(0.37+1.43*exp(-0.81*x))/(1+0.62*z*z)+0.19*x*z",
             "noise": "independent Gaussian sigma=0.05 in all partitions",
             "counts": {"train": 192, "selection": 48, "final_id": 60, "final_ood": 60},
-            "scope": "law/clean labels/region are scoring metadata; never passed to adapters",
+            "scope": "Noisy observations and fixed partitions",
             "pretraining_overlap": "unknown; new coefficients/points do not imply structural novelty",
         },
     )
     return {
         "data": {
             "local_path": str(table),
+            "source_metadata": str(metadata),
             "target_column": "y",
             "feature_columns": ["x", "z"],
             "units": {key: "1" for key in ("x", "z", "y")},
@@ -75,10 +86,11 @@ def dimensional_sparse(root, rng, seed):
     frame[["sample_id"]].assign(partition=["train"] * 120 + ["selection"] * 40 + ["final"] * 140).to_csv(
         split, index=False
     )
+    reference = root / "scorer_only.csv"
     pd.DataFrame({"sample_id": frame.sample_id, "clean": clean, "region": ["id"] * 240 + ["ood"] * 60}).to_csv(
-        root / "scorer_only.csv", index=False
-    )
-    write_json(
+        reference, index=False)
+    _write_reference(root, table, split, reference, ".37[m]+1.43*speed[m/s]*duration[s]-.81*offset[m]", "m")
+    metadata = write_json(
         root / "metadata.json",
         {
             "source": "generated locally",
@@ -87,15 +99,15 @@ def dimensional_sparse(root, rng, seed):
             "generator_sha256": digest(__file__),
             "table_sha256": digest(table),
             "split_sha256": digest(split),
-            "law": ".37[m]+1.43*speed[m/s]*duration[s]-.81*offset[m]",
             "noise_sigma": noise,
             "counts": {"train": 120, "selection": 40, "final_id": 80, "final_ood": 60},
-            "scope": f"all{len(columns)}columns provided; law/relevant-feature identity/clean labels are scorer-only",
+            "scope": "Noisy observations, all six input columns, and fixed partitions",
         },
     )
     return {
         "data": {
             "local_path": str(table),
+            "source_metadata": str(metadata),
             "target_column": "response",
             "feature_columns": columns,
             "units": {**units, "response": "m"},

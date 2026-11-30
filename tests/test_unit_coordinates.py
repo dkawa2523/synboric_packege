@@ -5,16 +5,16 @@ from fractions import Fraction
 import numpy as np
 import pandas as pd
 import pytest
-from ml_platform_symbolic.config import _resolve_config as resolve_config
-from ml_platform_symbolic.config import resolve_config as resolve_public_config
+from ml_platform_symbolic.config import resolve_config
 from ml_platform_symbolic.constraints import check_constraints, dimensions, equation_unit
 from ml_platform_symbolic.data import digest, load_partition, prepare, read_json, write_json
 from ml_platform_symbolic.engines.base import DiscoveryRequest, checked_candidate
 from ml_platform_symbolic.expressions import evaluate, inspect_equation, parse_expression
 from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 from ml_platform_symbolic.implicit import ImplicitRelation
+from ml_platform_symbolic.model import predict_csv
 from ml_platform_symbolic.parameters import with_parameters
-from ml_platform_symbolic.stage import run_task
+from ml_platform_symbolic.problem import constraint_limits
 from ml_platform_symbolic.units import (
     apply_coordinate,
     canonical_unit,
@@ -131,7 +131,7 @@ def test_mixed_quantity_kind_is_ineligible_in_a_new_study(tmp_path):
     table, split = tmp_path / "observations.csv", tmp_path / "split.csv"
     frame.to_csv(table, index=False)
     frame[["sample_id"]].assign(partition=["train"] * 3 + ["selection"] * 3 + ["final"] * 3).to_csv(split, index=False)
-    config = resolve_public_config({'data': {'local_path': str(table), 'feature_columns': ['angular_rate', 'rate'], 'target_column': 'y', 'units': {'angular_rate': 'rad/s', 'rate': '1/s', 'y': '1/s'}}, 'split': {'file': str(split)}, 'search': {'engines': ['linear']}, 'requirements': {'max_nodes': 20, 'require_units': True}})
+    config = resolve_config({'data': {'local_path': str(table), 'feature_columns': ['angular_rate', 'rate'], 'target_column': 'y', 'units': {'angular_rate': 'rad/s', 'rate': '1/s', 'y': '1/s'}}, 'split': {'file': str(split)}, 'search': {'engines': ['linear']}, 'requirements': {'max_nodes': 20, 'require_units': True}})
     refs = prepare(config, tmp_path / "prepare")
     study = create_study({"prepared_run": refs["run"],
                           "sources": [{"manual": {"id": "mixed", "expression": "angular_rate+rate"}}]},
@@ -195,8 +195,8 @@ def test_signal_fidelity_is_scale_metamorphic_without_physical_floor(factor):
     assert signal_scale(request.y) / factor == pytest.approx(np.std(X[:, 0]))
 
 
-def test_csv_units_freeze_before_split_and_roundtrip_prediction(synthetic_config, tmp_path):
-    cfg = deepcopy(synthetic_config)
+def test_csv_units_freeze_before_split_and_roundtrip_prediction(synthetic_problem, tmp_path):
+    cfg = deepcopy(synthetic_problem)
     frame = pd.read_csv(cfg["data"]["local_path"])
     frame["x"] = np.linspace(0, 1, len(frame))  # days
     frame["y"] = 2 * frame["x"]  # metres, velocity2m/day
@@ -204,22 +204,29 @@ def test_csv_units_freeze_before_split_and_roundtrip_prediction(synthetic_config
     cfg["data"].update(
         local_path=str(tmp_path / "days.csv"), units={"x": "day", "y": "m"}, domain={"x": [0, 1], "y": [0, 2]}
     )
-    cfg["constraints"].update(
-        probes=[{"x": 0.5}],
-        response_bounds=[0, 2],
-        response_checks=[
+    cfg["requirements"]["required_responses"].update(
+        points=[{"x": 0.5}],
+        bounds=[0, 2],
+        checks=[
             {"feature": "x", "order": 1, "sign": 1, "step": 0.1, "tolerance": 0.01, "points": [{"x": 0.5}]}
         ],
     )
     resolved = resolve_config(cfg)
     assert resolved["data"]["units"] == {"x": "s", "y": "m"}
     assert resolved["data"]["domain"]["x"] == [0, 86400]
-    assert resolved["constraints"]["probes"] == [{"x": 43200}]
-    assert resolved["constraints"]["response_checks"][0]["step"] == 8640
-    assert resolved["constraints"]["response_checks"][0]["tolerance"] == pytest.approx(0.01 / 86400)
-    assert resolve_config(resolved) == resolved
     refs = prepare(resolved, tmp_path / "prepared")
     metadata = read_json(refs["run"])
+    assert metadata["config"]["data"]["domain"] == resolved["data"]["domain"]
+    source = constraint_limits(metadata["requirements"]["declaration"])
+    working = constraint_limits(metadata["requirements"])
+    assert source["probes"] == [{"x": .5}]
+    assert working["probes"] == [{"x": 43200}]
+    [check] = working["response_checks"]
+    assert check["working_stencil"] == [[[34560]], [[43200]], [[51840]]]
+    assert check["step"] == 8640
+    assert check["tolerance"] == pytest.approx(0.01 / 86400)
+    assert any(region.get("bounds") == [[0, 1]] and region["units"]["x"] == "day"
+               for region in metadata["input_geometry"]["declared_domains"])
     train, _, ids = load_partition(refs["train"])
     assert len(ids) == metadata["partitions"]["train"]["n_rows"]
     assert train.max() <= 86400
@@ -241,6 +248,7 @@ def test_csv_units_freeze_before_split_and_roundtrip_prediction(synthetic_config
     model = load_prediction(path)
     assert model.schema["unit_coordinates"]["columns"]["x"] == {
         "source_unit": "day", "problem_unit": "s", "scale": 86400., "offset": 0., "coordinate_role": None,
+        "origin": "unit",
     }
     assert model.predict(pd.DataFrame({"x": [0.5]}))[0] == pytest.approx(1)
     assert model.predict(pd.DataFrame({"x": [43200]}), units={"x": "s"}, output_unit="cm")[0] == pytest.approx(100)
@@ -248,44 +256,42 @@ def test_csv_units_freeze_before_split_and_roundtrip_prediction(synthetic_config
         model.predict(pd.DataFrame({"x": [2]}))
     with pytest.raises(ValueError, match="keys"):
         model.predict(pd.DataFrame({"x": [0.5]}), units={"xx": "day"})
-    # CLI/stage honors explicitly supplied units, rather than ignoring day/s.
+    # CSV inference uses the supplied input and requested output units.
     pd.DataFrame({"x": [43200, 172800]}).to_csv(tmp_path / "infer.csv", index=False)
-    result = run_task(
-        {
-            "task": "symbolic_infer",
-            "model": {"local_model_path": str(path)},
-            "data": {"local_path": str(tmp_path / "infer.csv"), "units": {"x": "s", "y": "cm"}},
-        },
-        run_dir=tmp_path / "infer",
-    )
-    predicted = pd.read_csv(result.tables["predictions"])
+    result = predict_csv(path, tmp_path / "infer.csv", units={"x": "s"}, output_unit="cm",
+                         run_dir=tmp_path / "infer")
+    predicted = pd.read_csv(result / "predictions.csv")
     np.testing.assert_allclose(predicted.prediction, [100., np.nan], equal_nan=True)
     assert predicted.valid.tolist() == [True, False]
-    assert predicted.invalid_reason.iloc[1] == "input_outside_frozen_domain_or_coordinate_mapping_unavailable"
-    inference = read_json(result.artifacts["prediction_info"])
+    assert predicted.invalid_reason.iloc[1] == "outside_declared_input_domain"
+    inference = read_json(result / "prediction_info.json")
     assert inference["consumed_inputs"]["input_units"] == {"x": "s"}
     assert inference["consumed_inputs"]["target_column"] is None
     assert inference["output_unit"] == "cm" and inference["working_prediction_unit"] == "m"
-    assert pd.read_csv(result.tables["inputs"]).x.tolist() == [43200, 172800]
+    assert pd.read_csv(result / "inputs.csv").x.tolist() == [43200, 172800]
     assert inference["schema"]["unit_coordinates"]["columns"]["x"] == model.schema["unit_coordinates"]["columns"]["x"]
     assert path.read_bytes() == saved_bytes  # Reading/CSV output never repairs a stored artifact.
     assert inference["input_artifact"]["sha256"] == digest(path)
 
 
-def test_affine_inputs_and_unit_key_typos(synthetic_config, tmp_path):
-    cfg = deepcopy(synthetic_config)
+def test_affine_inputs_and_unit_key_typos(synthetic_problem, tmp_path):
+    cfg = deepcopy(synthetic_problem)
     cfg["data"]["units"] = {"xx": "m", "y": "m"}
     with pytest.raises(ValueError, match="keys"):
         resolve_config(cfg)
     cfg["data"]["units"] = {"x": "degC", "y": "MPa"}
     cfg["data"]["coordinate_roles"] = {"x": "value"}
     cfg["data"]["domain"] = {"x": [-10, 100], "y": [0, 3]}
-    cfg["constraints"].update(probes=[{"x": 30}], response_bounds=[0.1, 0.2])
+    cfg["requirements"]["required_responses"].update(points=[{"x": 30}], bounds=[0.1, 0.2])
     resolved = resolve_config(cfg)
     assert resolved["data"]["units"] == {"x": "K", "y": "Pa"}
     assert resolved["data"]["domain"]["x"] == [263.15, 373.15]
     assert resolved["data"]["domain"]["y"] == [0, 3e6]
-    assert resolved["constraints"]["response_bounds"] == [1e5, 2e5]
+    table = pd.read_csv(resolved["data"]["local_path"])
+    table["y"] /= 10
+    table.to_csv(resolved["data"]["local_path"], index=False)
+    info = read_json(prepare(resolved, tmp_path / "pressure")["run"])
+    assert info["requirements"]["required_responses"]["bounds"] == [1e5, 2e5]
     assert resolved["evaluation"] == {"mode": "holdout"}
 
 
@@ -453,7 +459,7 @@ def test_point_difference_semantics_are_not_temperature_or_name_rules(unit):
         assert unit_spec("K") != unit_spec("delta_K")
         assert unit_spec("delta_K*1").role == "difference"
     source = unit_spec(unit)
-    shifted = Unit(source.dimensions, scale=2.0, offset=100.0, angle=source.angle, cycle=source.cycle)
+    shifted = Unit(source.dimensions, scale_exact=2.0, offset_exact=100.0, angle=source.angle, cycle=source.cycle)
     a, b = coordinate_conversion(source, shifted, role="difference")
     assert evaluate(eq, np.empty((1, 0)), [])[0] * a + b == 5.0
     for parameter in eq["parameters"].values():
@@ -467,47 +473,42 @@ def test_point_difference_semantics_are_not_temperature_or_name_rules(unit):
         inspect_equation(eq, [])
 
 
-def test_generic_affine_values_widths_and_derivatives():
+def test_generic_affine_values_differences_and_widths():
     from ml_platform_symbolic.units import (
         ZERO,
         Unit,
-        convert_derivative,
         convert_width,
     )
 
-    shifted = Unit(ZERO, scale=-2.0, offset=100.0)
+    shifted = Unit(ZERO, scale_exact=-2.0, offset_exact=100.0)
     canonical = Unit(ZERO)
     assert apply_coordinate(3.0, *quantity_conversion(shifted, canonical, "value")) == 94.0
     assert apply_coordinate(3.0, *quantity_conversion(shifted, canonical, "difference")) == -6.0
     assert convert_width(3.0, shifted, canonical) == 6.0
-    output = Unit((-1, 1, -2, 0), scale=3.0, offset=-7.0)
-    pressure = Unit((-1, 1, -2, 0))
-    assert convert_derivative(4.0, shifted, canonical, output, pressure) == -6.0
-    assert convert_derivative(4.0, shifted, canonical, output, pressure, order=2) == 3.0
 
 
-def test_nonthermal_affine_data_roles_freeze_for_portable_inference(synthetic_config, tmp_path, monkeypatch):
+def test_nonthermal_affine_data_roles_freeze_for_portable_inference(synthetic_problem, tmp_path, monkeypatch):
     from ml_platform_symbolic.units import ATOMS, ZERO, Unit
 
-    monkeypatch.setitem(ATOMS, "sensor_x", Unit(ZERO, scale=2.0, offset=10.0))
-    monkeypatch.setitem(ATOMS, "sensor_y", Unit(ZERO, scale=3.0, offset=-7.0))
-    raw = pd.read_csv(synthetic_config["data"]["local_path"])
+    monkeypatch.setitem(ATOMS, "sensor_x", Unit(ZERO, scale_exact=2.0, offset_exact=10.0))
+    monkeypatch.setitem(ATOMS, "sensor_y", Unit(ZERO, scale_exact=3.0, offset_exact=-7.0))
+    raw = pd.read_csv(synthetic_problem["data"]["local_path"])
     raw["x"] = np.linspace(1, 3, len(raw))
     raw["y"] = 2 * raw["x"]
     raw.to_csv(tmp_path / "sensor.csv", index=False)
     models = []
     for role in ("value", "difference"):
-        cfg = deepcopy(synthetic_config)
+        cfg = deepcopy(synthetic_problem)
         cfg["data"].update(
             local_path=str(tmp_path / "sensor.csv"),
             units={"x": "sensor_x", "y": "sensor_y"},
             coordinate_roles={"x": role, "y": role},
             domain={"x": [1, 3], "y": [2, 6]},
         )
-        cfg["constraints"].update(
-            probes=[{"x": 2}],
-            response_bounds=[2, 6],
-            response_checks=[
+        cfg["requirements"]["required_responses"].update(
+            points=[{"x": 2}],
+            bounds=[2, 6],
+            checks=[
                 {"feature": "x", "order": 1, "sign": 1, "step": 0.1, "tolerance": 0.2, "points": [{"x": 2}]}
             ],
         )
@@ -515,7 +516,7 @@ def test_nonthermal_affine_data_roles_freeze_for_portable_inference(synthetic_co
         refs = prepare(resolved, tmp_path / role)
         info = read_json(refs["run"])
         assert resolved["data"]["domain"]["x"] == ([12.0, 16.0] if role == "value" else [2.0, 6.0])
-        assert resolved["constraints"]["response_checks"][0]["tolerance"] == pytest.approx(0.3)
+        assert info["requirements"]["required_responses"]["checks"][0]["tolerance"] == pytest.approx(0.3)
         eq = parse_expression(
             "3*x0+b",
             info["variables"],

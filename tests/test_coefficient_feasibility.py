@@ -42,18 +42,18 @@ def test_measurement_information_uses_regular_coefficient_directions_after_nuisa
     from ml_platform_symbolic.measurement_design import _feasible_information
 
     record = {"equation": equation()}
-    before = np.diag([4., 9.])
-    after = before + np.array([[1., 2.], [2., 4.]])
-    evidence = _feasible_information(record, ["a", "b"], np.ones(2), before, after)
+    before = np.diag([2., 3.])
+    added = np.array([[1., 2.]])
+    evidence = _feasible_information(record, ["a", "b"], np.ones(2), before, added, (0., 0.))
     assert evidence["status"] == "computed" and evidence["dimension"] == 1
     basis = np.asarray(evidence["basis"])
     np.testing.assert_allclose(np.array([[.6, .8]]) @ basis, 0., atol=1e-15)
-    np.testing.assert_allclose(evidence["before"]["matrix"], basis.T @ before @ basis)
-    np.testing.assert_allclose(evidence["after"]["matrix"], basis.T @ after @ basis)
-    assert _feasible_information(record, ["a", "b"], np.ones(2), before, after,
+    np.testing.assert_allclose(evidence["before"]["matrix"], basis.T @ (before.T @ before) @ basis)
+    np.testing.assert_allclose(evidence["after"]["matrix"], basis.T @ (before.T @ before + added.T @ added) @ basis)
+    assert _feasible_information(record, ["a", "b"], np.ones(2), before, added, (0., 0.),
                                  extra_constraints=True)["status"] == "unavailable"
     at_bound = {"equation": equation(a={"bounds": [.6, 2.]})}
-    withheld = _feasible_information(at_bound, ["a", "b"], np.ones(2), before, after)
+    withheld = _feasible_information(at_bound, ["a", "b"], np.ones(2), before, added, (0., 0.))
     assert withheld["status"] == "unavailable" and "cone" in withheld["reason"]
 
 
@@ -70,9 +70,10 @@ def test_public_measurement_quantity_proxy_preserves_normalized_family_and_saved
         target_only=True, measurement_requests=request, parameter_overrides=changes,
         quantity_expressions={"slope": "a"}, infer_quantities=False)
     run = evaluate_equations(study, eiv_request(study, 'measurement', **dict(max_wall_seconds=60, max_evaluations=20000, tolerance=1e-6)), run_dir=tmp_path / "information")
-    row = read_measurement_result(run)["results"][0]
+    data = read_measurement_result(run)
+    row = data["results"][0]
     assert row["outcome"] == "ok", row
-    saved = row["real_fit"]
+    saved = data["real_fits"][row["candidate_id"]]
     assert saved["normalization_validation"]["circle"]["independently_verified"]
     evidence = row["feasible_directions"]
     assert evidence["status"] == "computed", evidence
@@ -215,7 +216,7 @@ def test_public_profile_keeps_circle_and_matches_independent_profile(tmp_path):
     expected = [brentq(lambda a: nll(a)-nll(center)-increment, .5, center),
                 brentq(lambda a: nll(a)-nll(center)-increment, center, .999)]
     np.testing.assert_allclose(question["endpoints"], expected, atol=2e-6)
-    saved = read_json(item["fit_artifact"])
+    saved = read_json(result / item["fit_artifact"])
     validate_coefficient_values(saved["equation"])
     assert saved["coefficient_validation"]["circle"]["independently_verified"]
     curves = item["native"]["profiles"] + item["native"]["quantities"]

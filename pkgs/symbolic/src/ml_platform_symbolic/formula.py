@@ -5,12 +5,14 @@ numerical value uses the ordinary frozen Prediction boundary.
 """
 
 from copy import deepcopy
+from decimal import Decimal
 from fractions import Fraction
 from functools import reduce
 from pathlib import Path
 
 import numpy as np
 
+from .coordinates import exact_chart, execution_region, source_axis_bounds, target_axis_bounds, validate_quantity_kinds
 from .data import digest, input_variables, public_unit, read_json, validate_model_coordinates, value_digest, write_json
 from .expression_graph import compact_equation, expanded_equation
 from .expressions import (
@@ -34,9 +36,54 @@ from .parameters import (
     parameter_coordinate_role,
     with_parameters,
 )
-from .units import apply_coordinate, frozen_coordinate, output_difference, quantity_conversion, unit_policy, unit_spec
+from .units import (
+    UnresolvedUnitConversion, apply_coordinate, apply_quantity_map, authored_calibration, convert_quantity, frozen_coordinate,
+    output_difference, public_to_working_coefficients, quantity_coefficients, quantity_conversion, quantity_role,
+    _decimal_fraction, read_quantity_map, resolve_unit_definitions, unit_policy, unit_spec,
+)
 
 _MAX_FORMULA_BYTES = 20_000_000
+_COMPARISON_SETTINGS = ("tolerance", "domain", "coefficients")
+
+
+def _decimal_data(value, *, exact=False):
+    if isinstance(value, Decimal):
+        numeric = float(value)
+        return str(value) if exact and value != Decimal(str(numeric)) else numeric
+    if isinstance(value, dict):
+        return {key: _decimal_data(item, exact=exact) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_decimal_data(item, exact=exact) for item in value]
+    return value
+
+
+def formula_math_options(options):
+    """Preserve exact input literals where the mathematical request consumes them."""
+    if not isinstance(options, dict):
+        return _decimal_data(options)
+    result = _decimal_data(options)
+    for field, exact_fields in (("properties", {"domain", "at", "bounds"}), ("compare", {"domain"}),
+                                ("paths", {"at", "direction", "steps", "derivative_step", "local_exponent"}),
+                                ("surfaces", {"axes", "at", "reference"})):
+        if isinstance(options.get(field), list):
+            result[field] = [
+                {key: _decimal_data(value, exact=key in exact_fields) for key, value in item.items()}
+                if isinstance(item, dict) else _decimal_data(item)
+                for item in options[field]
+            ]
+    if "reference" in options:
+        result["reference"] = _decimal_data(options["reference"], exact=True)
+    return result
+
+
+def _formula_plan_file(path):
+    plan = read_json(path, parse_float=Decimal)
+    if not isinstance(plan, dict):
+        raise ValueError("Formula input must be an object")
+    result = _decimal_data(plan)
+    if "options" in plan:
+        result["options"] = formula_math_options(plan["options"])
+    return result
 
 
 def _editable(value):
@@ -56,6 +103,43 @@ def _clean(value):
     if isinstance(value, (tuple, list)):
         return [_clean(item) for item in value]
     return value
+
+
+def _formula_answers(result, request):
+    from .question_results import saved_answer
+
+    fields = (
+        ("quantities", "quantities", "quantity_point", "quantity_id"),
+        ("properties", "properties", "formula_property", None),
+        ("compare", "equivalence", "formula_equivalence", None),
+        ("forms", "transformations", "formula_transformation", None),
+        ("paths", "paths", "formula_path", "id"),
+        ("surfaces", "surfaces", "formula_surface", "id"),
+        ("boundaries", "boundaries", "formula_boundary", None),
+    )
+    reason = "The requested formula result was not produced"
+    state = {"formula_sha256": result["formula_sha256"]}
+    answers = []
+    for field, saved_field, kind, identity in fields:
+        specs = request.get(field, {})
+        declarations = specs.items() if isinstance(specs, dict) else enumerate(specs)
+        rows = result.get(saved_field, [])
+        indices = {row[identity]: i for i, row in enumerate(rows)} if identity else {}
+        for name, spec in declarations:
+            index = indices.get(name if field == "quantities" else spec["id"]) if identity else name
+            reference = [saved_field, index] if index is not None and index < len(rows) else None
+            evidence = rows[index] if reference is not None else None
+            answers.append(saved_answer(kind, f"{field}/{name}", spec, result["id"], state, reference, evidence, reason))
+            if field == "paths":
+                for transformed_index, transformed in enumerate(result["transformations"]):
+                    for path_index, path in enumerate(transformed.get("paths", [])):
+                        if path["id"] == spec["id"]:
+                            reference = ["transformations", transformed_index, "paths", path_index]
+                            identifier = result["id"] + "/" + transformed["kind"] + f"-{transformed_index}"
+                            transformed_state = {**state, "transformation_index": transformed_index}
+                            answers.append(saved_answer(kind, f"{field}/{name}", spec, identifier, transformed_state,
+                                                        reference, path, reason))
+    return answers
 
 
 def _manifest(directory, kind):
@@ -111,6 +195,8 @@ def _read_formula_data(path):
             _validate_point_response(quantity, declaration)
         for answer in result.get("properties", []):
             _property_counterexample(answer, declaration, reading=True)
+        if result.get("answers") != _formula_answers(result, request):
+            raise ValueError("Saved formula answers differ from their frozen requests or evidence")
     return declaration, result, request
 
 
@@ -129,7 +215,7 @@ def read_formula_request(path):
     if "compare" in options:
         declarations = unpack_hypotheses(result["comparison_formulas"])
         options["compare"] = [{"source": deepcopy(declarations[entry["right_index"]]),
-                               **{key: deepcopy(entry[key]) for key in ("tolerance", "domain") if key in entry}}
+                               **{key: deepcopy(entry[key]) for key in _COMPARISON_SETTINGS if key in entry}}
                               for entry in request["compare"]]
     return options
 
@@ -149,22 +235,34 @@ def _validate_comparison_formulas(declaration, result, request):
         raise ValueError("Formula comparisons differ from the complete frozen request")
     used = set()
     for entry, reference in zip(entries, request.get("compare", []), strict=True):
-        if (not isinstance(reference, dict) or set(reference) - {"right_index", "tolerance", "domain"}
+        if (not isinstance(reference, dict) or set(reference) - {"right_index", *_COMPARISON_SETTINGS}
                 or type(reference.get("right_index")) is not int
                 or not 0 <= reference["right_index"] < len(declarations)):
             raise ValueError("Formula comparison has an invalid frozen right index")
-        if "tolerance" in reference:
-            _validate_comparison_tolerance(reference["tolerance"])
+        _validate_comparison_settings(reference, declaration["schema"])
         index = reference["right_index"]
         right = declarations[index]
-        if "domain" in reference:
-            _validate_comparison_domain(reference["domain"], declaration["schema"])
         if (not isinstance(entry, dict) or type(entry.get("right_index")) is not int or entry["right_index"] != index
                 or entry.get("right") != right["id"] or entry.get("left_binding") != _formula_binding(declaration)
                 or entry.get("right_binding") != _formula_binding(right)
                 or entry.get("request") != reference
-                or entry.get("coefficient_scope") != ("fixed" if not _missing(declaration["equation"]) and not _missing(right["equation"]) else "family")):
+                or entry.get("coefficient_scope") != _comparison_scope(declaration["equation"], right["equation"], reference)):
             raise ValueError("Formula comparison binding differs from its frozen left/right declaration")
+        left_schema, right_schema = declaration["schema"], right["schema"]
+        if entry["outcome"] == "ok" and (left_schema != right_schema or "domain" in reference):
+            _, _, alignment, conversion_error, scope_error = _comparison_coordinates(
+                left_schema, right_schema, reference.get("domain"),
+                finite=entry["coefficient_scope"] == "fixed" and bool(request.get("paths")),
+            )
+            expected = (None if alignment is None else
+                        _comparison_alignment_evidence(left_schema, right_schema, alignment, conversion_error, scope_error))
+            if (entry.get("coordinate_alignment") != expected
+                    or entry.get("domain_evidence", {}).get("coordinate_alignment") != expected):
+                raise ValueError("Comparison coordinate alignment differs from its frozen declarations")
+            if (conversion_error is not None or scope_error is not None) and (entry.get("equality_status") != "unknown"
+                    or entry.get("mathematical_equality") is not None
+                    or entry.get("whole_domain_substitution", {}).get("status", "unknown") != "unknown"):
+                raise ValueError("Finite coordinate alignment cannot establish a whole-domain comparison")
         _comparison_counterexamples(entry, declaration, right, reading=True)
         used.add(index)
     if used != set(range(len(declarations))):
@@ -173,12 +271,31 @@ def _validate_comparison_formulas(declaration, result, request):
 
 def _validate_comparison_tolerance(value):
     if (not isinstance(value, dict) or set(value) != {"absolute", "relative", "unit"}
+            or value["unit"] is not None and (not isinstance(value["unit"], str) or not value["unit"].strip())
             or any(type(value[name]) not in (int, float) or not np.isfinite(value[name]) or value[name] < 0
                    for name in ("absolute", "relative"))):
         raise ValueError("Numerical comparison tolerance needs finite nonnegative absolute/relative values and a unit")
 
 
-def _freeze_comparisons(requested):
+def _validate_comparison_settings(settings, schema):
+    if "coefficients" in settings and settings["coefficients"] not in ("fixed", "family"):
+        raise ValueError("Comparison coefficients must be fixed or family")
+    if "tolerance" in settings:
+        _validate_comparison_tolerance(settings["tolerance"])
+        if settings.get("coefficients") == "family":
+            raise ValueError("A numerical tolerance applies to a separate fixed coefficient comparison")
+        with unit_policy(schema):
+            _comparison_tolerance_coordinates(settings["tolerance"], schema["target"])
+    if "domain" in settings:
+        _validate_comparison_domain(settings["domain"], schema)
+
+
+def _comparison_scope(left, right, reference):
+    default = "fixed" if not _missing(left) and not _missing(right) else "family"
+    return reference.get("coefficients", default)
+
+
+def _freeze_comparisons(requested, schema):
     if not isinstance(requested, list):
         raise ValueError("Formula comparisons must be an explicit list")
     declarations, indices, paths, references = [], {}, {}, []
@@ -188,11 +305,10 @@ def _freeze_comparisons(requested):
             # ``source`` here is frozen provenance, not a settings wrapper.
             source = other
         elif isinstance(other, dict) and "source" in other:
-            if set(other) - {"source", "tolerance", "domain"}:
-                raise ValueError("Comparison settings are source, tolerance and an explicit public domain")
-            settings = {key: deepcopy(other[key]) for key in ("tolerance", "domain") if key in other}
-            if "tolerance" in settings:
-                _validate_comparison_tolerance(settings["tolerance"])
+            if set(other) - {"source", *_COMPARISON_SETTINGS}:
+                raise ValueError("Comparison settings are source, tolerance, coefficients and an explicit public domain")
+            settings = {key: deepcopy(other[key]) for key in _COMPARISON_SETTINGS if key in other}
+            _validate_comparison_settings(settings, schema)
             source = other["source"]
         else:
             source = other
@@ -292,9 +408,7 @@ def _native_formal_source(output):
     admission = output["admission"]
     return {
         "native_admission": {key: deepcopy(admission[key]) for key in ("status", "stage", "reason") if key in admission},
-        "numerical_availability": deepcopy(output.get("numerical_availability") or {
-            "status": "unavailable", "stage": admission["stage"],
-            "reason": admission.get("reason", "Native mathematical record has no supplied numerical execution subject")}),
+        "numerical_availability": deepcopy(output["numerical_availability"]),
         "formal_semantics": deepcopy(output["formal_semantics"]),
     }
 
@@ -306,6 +420,12 @@ def _validate_declaration(item):
         raise ValueError("Unsupported formula declaration")
     schema, equation = item["schema"], item["equation"]
     validate_model_coordinates(schema)
+    source_variables = (schema.get("input_geometry") or {}).get("source_variables", [])
+    definitions = [*source_variables, *schema["variables"], schema["target"]]
+    for definition in definitions:
+        if "quantity_kind" in definition:
+            column = definition["column"]
+            validate_quantity_kinds({column: definition["quantity_kind"]}, [column], "Formula quantity kinds")
     if not isinstance(item.get("id"), str) or not item["id"]:
         raise ValueError("Formula needs a nonempty id")
     if "unit" not in schema.get("target", {}):
@@ -356,6 +476,10 @@ def _validate_declaration(item):
 
 def mathematical_declaration(record, schema=None):
     """Read an explicit mathematical subject without constructing a Prediction."""
+    from .execution_views import execution_group
+
+    if execution_group(record):
+        raise ValueError("Group-bound Prediction needs its literal experiment at execution; analyze the original common equation as a formula")
     if record.get("kind") == "formula_declaration":
         return _validate_declaration(deepcopy(record))
     if record.get("kind") == "native_result":
@@ -398,8 +522,10 @@ def native_declaration(output, schema, *, identifier, source_constraints=None, s
     if "formal_equation" not in output or "formal_semantics" not in output:
         raise ValueError(output.get("formal_unavailable_reason", "Native output has no reviewed formal real interpretation"))
     admission = output["admission"]
-    declaration = _declaration({"id": identifier, "schema": deepcopy(schema),
-                                "equation": deepcopy(output["formal_equation"])})
+    schema = _editable(schema)
+    with unit_policy(schema):
+        declaration = _inline_declaration({"id": identifier, "equation": output["formal_equation"]},
+                                          schema, reading=False)
     declaration["source"] = {
         "native_output_id": output["native_output_id"], "summary_sha256": summary_sha256,
         "native_snapshot_sha256": output["native_snapshot_sha256"],
@@ -422,6 +548,13 @@ def _declaration(source, *, reading=False):
         if set(source) - {"source", "options"}:
             raise ValueError("A saved-source plan contains source and options only")
         return _declaration(source["source"], reading=reading)
+    if isinstance(source, dict) and set(source) == {"package", "subject"}:
+        from .portable_results import _result_formula_subject
+
+        member, origin = _result_formula_subject(source["package"], source["subject"])
+        declaration = _declaration(member, reading=reading)
+        declaration["source"] = {**(declaration.get("source") or {}), "result_member": origin}
+        return declaration
     if isinstance(source, (str, Path)):
         path = Path(source)
         if path.is_dir():
@@ -438,7 +571,7 @@ def _declaration(source, *, reading=False):
             return declaration
         if path.stat().st_size > 100_000_000:
             raise ValueError("Saved formula/native source exceeds its 100000000-byte input boundary")
-        payload = read_json(path)
+        payload = _formula_plan_file(path)
         if payload.get("kind") == "evaluated_prediction":
             source = load_prediction(path)
         elif payload.get("kind") == "hypothesis_pool":
@@ -456,6 +589,10 @@ def _declaration(source, *, reading=False):
                 raise ValueError("Formula declaration exceeds its 20000000-byte read/write boundary")
             source = payload
     if isinstance(source, Prediction):
+        from .execution_views import execution_group
+
+        if execution_group(source.record):
+            raise ValueError("Group-bound Prediction needs its literal experiment at execution; analyze the original common equation as a formula")
         if source.record["kind"] != "explicit":
             raise ValueError("A formula declaration requires an explicit scalar equation")
         return {
@@ -473,19 +610,34 @@ def _declaration(source, *, reading=False):
         declaration = deepcopy(source)
         declaration.pop("options", None)
         return _validate_declaration(declaration)
-    allowed = {"id", "schema", "expression", "equation", "parameters", "options",
-               "variables", "target", "public_units", "input_geometry"}
+    allowed = {"id", "schema", "expression", "equation", "parameters", "options"}
     if set(source) - allowed:
         raise ValueError("Unknown formula input setting; analysis requests belong under options")
-    if "schema" in source and set(source) & {"variables", "target", "public_units", "input_geometry"}:
-        raise ValueError("Formula coordinates must be declared once, under schema or as top-level coordinates")
     if ("expression" in source) == ("equation" in source):
         raise ValueError("Formula input needs exactly one expression or equation")
-    schema = _editable(source.get("schema") or {
-        key: source[key] for key in ("variables", "target", "public_units", "input_geometry") if key in source
-    })
-    if not {"variables", "target"} <= schema.keys():
-        raise ValueError("Formula input needs variables and target quantity declarations")
+    schema = _editable(source.get("schema"))
+    if not isinstance(schema, dict) or not {"variables", "target"} <= schema.keys():
+        raise ValueError("Formula schema must declare variables and the target quantity")
+    coordinates = schema.get("unit_coordinates", {})
+    if not isinstance(coordinates, dict):
+        raise ValueError("Formula unit_coordinates must be a mapping")
+    if not reading and "unit_definitions" in coordinates:
+        raise ValueError("Declare new formula units through schema.unit_definitions; replay frozen definitions from a saved formula")
+    if "unit_definitions" in schema:
+        with unit_policy({}):
+            schema.setdefault("unit_coordinates", {})["unit_definitions"] = resolve_unit_definitions(
+                schema.pop("unit_definitions"))
+    geometry = schema.get("input_geometry") or {}
+    mapping = geometry.get("map")
+    if not reading and mapping is not None and "declared_map" not in geometry:
+        # Inline charts are authored in the provided source/working coordinates.
+        geometry["declared_map"] = {key: deepcopy(mapping[key])
+                                    for key in ("source_units", "target_units", "forward", "inverse")}
+    with unit_policy(schema):
+        return _inline_declaration(source, schema, reading=reading)
+
+
+def _inline_declaration(source, schema, *, reading):
     variables = schema["variables"]
     if len({v["id"] for v in variables}) != len(variables) or len({v["column"] for v in variables}) != len(variables):
         raise ValueError("Formula variable ids and columns must be unique")
@@ -528,9 +680,10 @@ def _declaration(source, *, reading=False):
             column = definition["column"]
             if column not in coordinates:
                 public = schema.get("public_units", {}).get(column, definition.get("unit"))
-                a, b = quantity_conversion(public, definition.get("unit"), definition.get("coordinate_role"))
+                role = quantity_role(definition)
+                a, b = quantity_conversion(public, definition.get("unit"), role)
                 coordinates[column] = {"source_unit": public, "problem_unit": definition.get("unit"), "scale": a, "offset": b,
-                                       "coordinate_role": definition.get("coordinate_role")}
+                                       "coordinate_role": role}
     schema = _bound_schema({}, schema, [equation], reading=reading)
     result = {"schema_version": 1, "kind": "formula_declaration", "id": source.get("id", "formula"),
               "schema": schema, "equation": equation, "coordinates": "working equation; public numerical inputs"}
@@ -624,20 +777,46 @@ def _symbol_names(equation, variables):
     return names
 
 
-def _sympy_context(equation, variables):
+def _exact_number(value):
+    import sympy as sp
+
+    return value if isinstance(value, sp.Expr) else sp.Rational(Fraction(value))
+
+
+def _declared_number(value):
+    """Lift a declared bound or query coordinate from its decimal spelling."""
+    return _exact_number(Fraction(str(value)))
+
+
+def _public_real(value):
+    if type(value) not in (int, float, str):
+        raise ValueError("A declared real value needs a finite decimal")
+    return _exact_number(_decimal_fraction(value))
+
+
+def _public_bounds(bounds):
+    if not isinstance(bounds, list) or len(bounds) != 2:
+        raise ValueError("Expected two declared endpoints")
+    limits = [None if value is None else _public_real(value) for value in bounds]
+    if None not in limits and limits[0] > limits[1]:
+        raise ValueError("Declared endpoints must be ordered")
+    return limits
+
+
+def _sympy_context(equation, variables, *, source_map=None):
     import sympy as sp
 
     names = {name: sp.Symbol(symbol, real=True) for name, symbol in _symbol_names(equation, variables).items()}
 
-    def convert(node):
+    def convert(node, inputs=None):
         if "var" in node:
-            return names[node["var"]]
+            name = node["var"]
+            return inputs[name] if inputs is not None else names[name]
         if "param" in node:
             return names[node["param"]]
         if "const" in node:
-            q = Fraction(node["const"])
-            return sp.Rational(q.numerator, q.denominator)
-        args = [convert(child) for child in node["args"]]
+            return _declared_number(node["literal"]) if "literal" in node else _exact_number(node["const"])
+        args = [convert(child, inputs) for child in node["args"]]
         op = node["op"]
         if op == "add":
             return args[0] + args[1]
@@ -658,39 +837,48 @@ def _sympy_context(equation, variables):
             "asinh", "acosh", "atanh")}}[op](*args)
 
     tree = expanded_equation(equation)
+    if source_map is not None:
+        substitutions, _, scale, offset = source_map
+        inputs = {name: convert(node) for name, node in substitutions.items()}
+
+        def public_operand(node):
+            return convert(node, inputs)
+
+        return (public_operand(tree["ast"]) - _exact_number(offset)) / _exact_number(scale), names, public_operand
     return convert(tree["ast"]), names, convert
 
 
-def _exact_coordinate_values(value, schema, definition, coordinates, *, difference=False):
-    """Describe an exact witness through the frozen affine map, never Float it."""
+def _affine_exact_text(value, scale, offset, *, inverse=False):
     if not isinstance(value, str) or not value.strip():
         raise ValueError("Exact counterexample values must retain their exact expression strings")
+    if scale == 1 and offset == 0:
+        return value
+    try:
+        exact = Fraction(value)
+    except ValueError:
+        # An exact owner can return an algebraic or transcendental expression.
+        # Keep its affine image verbatim without executing saved expression text.
+        return (f"(({value}) - ({offset})) / ({scale})" if inverse else
+                f"(({value}) * ({scale})) + ({offset})")
+    scale, offset = _exact_number(scale), _exact_number(offset)
+    return str((exact - offset) / scale if inverse else exact * scale + offset)
+
+
+def _exact_coordinate_values(value, schema, definition, coordinates, *, difference=False):
+    """Describe an exact witness through the frozen affine map."""
     result = {"working_exact": value if coordinates == "working" else None,
               "public_exact": value if coordinates == "public" else None,
               "working_unit": definition.get("unit"), "public_unit": public_unit(schema, definition),
               "coordinate_role": "difference" if difference else definition.get("coordinate_role"),
               "conversion_reason": None}
     try:
-        record = frozen_coordinate(schema, definition)
-        if record is None and result["working_unit"] != result["public_unit"]:
-            raise ValueError("No frozen public-to-working coordinate map")
-        scale = Fraction(record["scale"]) if record else Fraction(1)
-        offset = Fraction(record["offset"]) if record and not difference else Fraction(0)
-        if scale == 1 and offset == 0:
-            result["public_exact" if coordinates == "working" else "working_exact"] = value
-            return result
-        try:
-            exact = Fraction(value)
-            converted = str((exact - offset) / scale if coordinates == "working" else exact * scale + offset)
-        except ValueError:
-            # The exact owner can return finite algebraic/transcendental real
-            # expressions. Retain their affine image as an unevaluated exact
-            # expression; the reader need not parse or execute that expression.
-            converted = (f"(({value}) - ({offset})) / ({scale})" if coordinates == "working" else
-                         f"(({value}) * ({scale})) + ({offset})")
-        result["public_exact" if coordinates == "working" else "working_exact"] = converted
+        scale, offset = public_to_working_coefficients(schema, definition, require_exact=True)
+        if difference:
+            offset = 0
+        result["public_exact" if coordinates == "working" else "working_exact"] = _affine_exact_text(
+            value, scale, offset, inverse=coordinates == "working")
     except (ValueError, TypeError, ZeroDivisionError) as error:
-        result["conversion_reason"] = "Frozen exact affine conversion unavailable; original exact value retained: " + str(error)
+        result["conversion_reason"] = "Exact affine conversion unavailable; original exact value retained: " + str(error)
     return result
 
 
@@ -706,7 +894,7 @@ def _counterexample_bindings(witness, declaration, *, right=None, coordinates="w
     inputs, coefficients = [], {side: [] for side in declarations}
     for point_name, point in points.items():
         values = dict(point.get("coordinates", {}))
-        fixed = {"v" + str(index): str(Fraction(fixed_inputs[variable["column"]]))
+        fixed = {"v" + str(index): str(_declared_number(fixed_inputs[variable["column"]]))
                  for index, variable in enumerate(variables) if variable["column"] in (fixed_inputs or {})}
         if any(symbol in values and values[symbol] != value for symbol, value in fixed.items()):
             raise ValueError("Exact counterexample conflicts with a fixed requested input")
@@ -716,9 +904,8 @@ def _counterexample_bindings(witness, declaration, *, right=None, coordinates="w
         if set(values) - known:
             raise ValueError("Exact counterexample has an unbound input/coefficient symbol")
         for value in values.values():
-            if not isinstance(value, str):
-                raise ValueError("Exact counterexample coordinates must be rational strings")
-            Fraction(value)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("Exact counterexample coordinates must retain their exact expression strings")
         for index, variable in enumerate(variables):
             symbol = "v" + str(index)
             if symbol not in values:
@@ -768,7 +955,7 @@ def _counterexample_bindings(witness, declaration, *, right=None, coordinates="w
                 "original_guards": {side: "violated" if witness.get("guards") else "satisfied" for side in declarations},
                 "coefficient_admissibility": {side: item["status"] for side, item in admissibility.items()},
                 "membership_scope": "Recorded requested-domain input/coefficient state(s); original-guard satisfaction or violation is stated separately. Not every outer-box state, Float execution or observational/physical support"},
-            "arithmetic": "Exact real expressions and rational frozen affine maps; no Float approximation introduced"}
+            "arithmetic": "Exact real expressions with exact unit maps and stored calibration coefficients"}
 
 
 def _comparison_counterexamples(entry, declaration, right, *, reading=False):
@@ -787,6 +974,21 @@ def _comparison_counterexamples(entry, declaration, right, *, reading=False):
         witness = owner.get("counterexample")
         if witness is None:
             continue
+        if other is not None and "coordinate_alignment" in entry:
+            if entry["coordinate_alignment"].get("basis") == "nominal":
+                raise ValueError("Nominal coordinate alignment cannot support an exact comparison witness")
+            input_maps, target = _comparison_units(left["schema"], other["schema"])
+            comparable = witness["right_comparison_exact"]
+            try:
+                consistent_difference = (Fraction(witness["left_exact"]) - Fraction(comparable)
+                                         == Fraction(witness["difference_exact"]))
+            except ValueError:
+                # The originating proof already owns exact nonrational values.
+                consistent_difference = True
+            if (witness["right_exact"] != _affine_exact_text(comparable, *target, inverse=True)
+                    or not consistent_difference
+                    or witness["right_input_working_exact"] != _comparison_right_input(witness, other["schema"], input_maps)):
+                raise ValueError("Comparison counterexample differs from its frozen coordinate alignment")
         binding = _counterexample_bindings(witness, left, right=other, coefficient_scope=entry["coefficient_scope"],
             claim=claim, admissibility=admissibility,
             coefficient_symbols=_symbol_names(declaration["equation"], declaration["schema"]["variables"]))
@@ -825,6 +1027,8 @@ def _from_sympy(expression, symbols, parameter_names):
         if np.isfinite(value) and Fraction(value) == Fraction(int(expression.p), int(expression.q)):
             return {"const": value}
         return {"op": "div", "args": [{"const": int(expression.p)}, {"const": int(expression.q)}]}
+    if expression is sp.pi:
+        return {"op": "acos", "args": [{"const": -1}]}
     if isinstance(expression, (sp.Add, sp.Mul)):
         op = "add" if isinstance(expression, sp.Add) else "mul"
         return reduce(lambda a, b: {"op": op, "args": [a, b]},
@@ -911,7 +1115,10 @@ def _parts(equation, variables, target=None):
 
 def _mapped_equation(declaration, request):
     """Executable definitions retain the original independent coefficient set."""
-    equation, variables = declaration["equation"], declaration["schema"]["variables"]
+    from .symbolic_analysis import exact_zero, guard_preservation, rational
+
+    equation, schema = declaration["equation"], declaration["schema"]
+    variables = schema["variables"]
     definitions = request.get("definitions")
     if (not isinstance(definitions, dict) or not definitions or "expression" not in request
             or request.keys() - {"definitions", "expression", "inverse"}):
@@ -938,14 +1145,31 @@ def _mapped_equation(declaration, request):
            "parameters": deepcopy(equation["parameters"]), "guards": formula_guards(equation),
            "arithmetic": equation.get("arithmetic", "strict_real")}
     inspect_formula(new, variables)
-    import sympy as sp
-
-    before, _, _ = _sympy_context(equation, variables)
+    before, symbols, _ = _sympy_context(equation, variables)
     after, _, _ = _sympy_context(new, variables)
-    if sp.cancel(before - after) != 0:
+    substitutions = _coefficient_substitutions(equation, symbols, family=True)
+    before, after = before.subs(substitutions), after.subs(substitutions)
+    if exact_zero(before - after)[0] is not True:
         raise ValueError("Mapped definitions do not establish the same real-valued function")
     new["guards"] = formula_guards(new)
-    return new
+    axes = _working_axis_variables(schema)
+    box = _math_box(variables if axes is None else axes, symbols)
+    independent = [name for name, parameter in equation["parameters"].items() if not parameter.get("tied_to")]
+    free = [name for name in independent if equation["parameters"][name].get("trainable")]
+    for name, bounds in zip(free, free_parameter_bounds(equation, free), strict=True):
+        box[symbols[name]] = tuple(None if value is None else rational(value) for value in bounds)
+    exact_box = (axes is not None and not normalization_groups(equation) and
+                 all(name in free or symbols[name] in substitutions for name in independent) and
+                 _additional_coefficient_conditions(declaration, schema)["status"] == "proved")
+    preservation = guard_preservation(before, _converted_guards(equation, variables, substitutions),
+                                       _converted_guards(new, variables, substitutions), box=box, exact_box=exact_box)
+    detail = {"definitions": definitions, "inverse": request.get("inverse"), "domain_preservation": preservation}
+    if witness := preservation.get("counterexample"):
+        witness["bindings"] = _counterexample_bindings(witness, declaration, coefficient_scope="family",
+            claim="derived_guard_preserves_original_domain", admissibility={"left": {"status": "proved"}})
+    if preservation["status"] != "proved":
+        return None, {**detail, "reason": preservation["reason"]}
+    return new, {**detail, "scope": "Original real domain and independent coefficient coordinates/feasible set retained"}
 
 
 def _scaled_equation(declaration, request):
@@ -1046,8 +1270,8 @@ def _reduced_equation(declaration, request):
         if isinstance(value, dict):
             if set(value) != {"value", "unit"}:
                 raise ValueError("Coefficient fix contains value and unit")
-            scale, shift = quantity_conversion(value["unit"], parameter.get("unit"), parameter_coordinate_role(new["parameters"], name))
-            value = float(apply_coordinate(value["value"], scale, shift))
+            value = float(convert_quantity(value["value"], value["unit"], parameter.get("unit"),
+                                           parameter_coordinate_role(new["parameters"], name)))
         if type(value) not in (int, float) or not np.isfinite(value):
             raise ValueError("Fixed reduction coefficients must be finite")
         low, high = parameter.get("bounds", [None, None])
@@ -1075,28 +1299,31 @@ def _path_inputs(schema, options):
     if not isinstance(options.get("paths", []), list):
         raise ValueError("Formula paths must be an explicit list")
     context = {**schema, "formula_context_sha256": value_digest(schema)}
-    reference = None
+    reference = reference_admitted = None
     if options.get("reference") is not None:
         columns = [v["column"] for v in input_variables(schema)]
         if set(options["reference"]) != set(columns):
             raise ValueError("Reference must name every public input")
-        reference, _ = public_points([[options["reference"][c] for c in columns]], schema)
-    return context, reference, _paths(context, options, schema)
+        reference, evidence = public_points([[options["reference"][c] for c in columns]], schema)
+        reference_admitted = evidence["input_valid"][0]
+    return context, reference, reference_admitted, _paths(context, options, schema)
 
 
 def _sample_paths(declaration, prediction, options):
     from .equation_evaluation.backends.interpretation import add_path_rates, sample_parts
-    from .equation_evaluation.numerical import path_secants, public_prediction
+    from .equation_evaluation.numerical import path_readings, path_secants, public_prediction
 
     schema = prediction.schema
-    context, reference, inputs = _path_inputs(schema, options)
+    context, reference, reference_admitted, inputs = _path_inputs(schema, options)
     paths = []
     for index, (spec, X) in enumerate(inputs):
-        public, valid, working, input_valid, whole = public_prediction(prediction.record, X, schema)
+        public, valid, working, input_valid, whole = public_prediction(
+            prediction.record, X, schema, source_points=path_readings(spec, spec["source_columns"]))
         unit = public_unit(schema, schema["target"])
-        terms, scope, reconstruction = sample_parts(prediction.equation, prediction.record, context, X,
-                                                     [f"query:{i}" for i in range(len(X))], schema, reference,
-                                                     partition="explicit_path")
+        terms, scope, reconstruction = sample_parts(
+            prediction.equation, prediction.record, context, X, [f"query:{i}" for i in range(len(X))],
+            schema, reference, partition="explicit_path",
+            observed_admitted=input_valid, reference_admitted=reference_admitted)
         path = {**spec, "outcome": "ok", "request_index": index, "request": deepcopy(options["paths"][index]),
                 "prediction": _clean(public.tolist()), "valid": valid.tolist(), "unit": unit,
                 "input_valid": input_valid.tolist(), "whole_prediction_valid": whole.tolist(),
@@ -1118,8 +1345,7 @@ def _sample_paths(declaration, prediction, options):
 
 
 def _surface_inputs(schema, requested):
-    """Validate and map grids without evaluating an unvalued formula."""
-    from .equation_evaluation.numerical import public_points
+    """Retain authored grids separately from their display coordinates."""
 
     if not isinstance(requested, list):
         raise ValueError("Formula surfaces must be an explicit list")
@@ -1128,6 +1354,16 @@ def _surface_inputs(schema, requested):
     definitions = {v["column"]: v for v in variables}
     units = {v["column"]: public_unit(schema, v) for v in variables}
     output, identifiers = [], set()
+
+    def finite_readings(values, message):
+        try:
+            exact = [_decimal_fraction(value) for value in values]
+            if np.isfinite(np.asarray(values, dtype=float)).all():
+                return exact
+        except (TypeError, ValueError, OverflowError):
+            pass
+        raise ValueError(message)
+
     for request in requested:
         if not isinstance(request, dict) or set(request) - {"id", "axes", "at", "reference", "scope", "derivatives"}:
             raise ValueError("Surface contains id, two axes, at and optional reference, scope and derivatives")
@@ -1135,19 +1371,25 @@ def _surface_inputs(schema, requested):
         if not isinstance(identifier, str) or not identifier.strip() or identifier in identifiers:
             raise ValueError("Surface IDs must be unique nonempty strings")
         identifiers.add(identifier)
-        if set(request.get("at", {})) != set(columns) or not np.isfinite(list(request["at"].values())).all():
+        at = request.get("at")
+        if not isinstance(at, dict) or set(at) != set(columns):
             raise ValueError("Surface at explicitly fixes every public input")
+        fixed = [at[c] for c in columns]
+        finite_readings(fixed, "Surface at explicitly fixes every public input with finite values")
         axes = []
         for axis in request.get("axes", []):
-            if set(axis) != {"column", "values", "unit"} or axis["column"] not in columns:
+            if not isinstance(axis, dict) or set(axis) != {"column", "values", "unit"} or axis["column"] not in columns:
                 raise ValueError("Surface axis declares a public column, values and unit")
-            values = np.asarray(axis["values"], dtype=float)
-            if values.ndim != 1 or not 2 <= len(values) <= 101 or not np.isfinite(values).all() or not (np.diff(values) > 0).all():
-                raise ValueError("Surface axes need2..101 increasing finite values")
+            values = axis["values"]
+            axis_error = "Surface axes need 2..101 increasing finite values"
+            if not isinstance(values, (list, tuple)) or not 2 <= len(values) <= 101:
+                raise ValueError(axis_error)
+            exact = finite_readings(values, axis_error)
+            if any(a >= b for a, b in zip(exact[:-1], exact[1:], strict=True)):
+                raise ValueError(axis_error)
             column = axis["column"]
-            scale, shift = quantity_conversion(axis["unit"], units[column], definitions[column].get("coordinate_role"))
-            values = apply_coordinate(values, scale, shift)
-            axes.append({"column": column, "values": values.tolist(), "unit": units[column], "request": deepcopy(axis)})
+            display = convert_quantity(np.asarray(values, dtype=object), axis["unit"], units[column], quantity_role(definitions[column]))
+            axes.append({"column": column, "values": display.tolist(), "unit": units[column], "request": deepcopy(axis)})
         if len(axes) != 2 or axes[0]["column"] == axes[1]["column"]:
             raise ValueError("A surface needs two distinct explicit axes")
         axis_columns = {a["column"] for a in axes}
@@ -1157,59 +1399,88 @@ def _surface_inputs(schema, requested):
                 or any(not isinstance(name, str) or name not in axis_columns for name in order) for order in derivatives)
                 or len({tuple(order) for order in derivatives}) != len(derivatives)):
             raise ValueError("Surface derivatives list unique first- or second-order coordinate sequences of the two axes")
-        points = np.asarray([[request["at"][c] for c in columns]
-                             for _ in range(len(axes[0]["values"]) * len(axes[1]["values"]))], dtype=float)
+        shape = [len(axes[1]["values"]), len(axes[0]["values"])]
         indices = [columns.index(a["column"]) for a in axes]
-        first, second = np.meshgrid(axes[0]["values"], axes[1]["values"], indexing="xy")
-        points[:, indices[0]], points[:, indices[1]] = first.ravel(), second.ravel()
-        X, evidence = public_points(points, schema)
+        readings = np.tile(np.asarray(fixed, dtype=object), (shape[0] * shape[1], 1))
+        displayed = np.tile(np.asarray(fixed, dtype=float), (len(readings), 1))
+        for matrix, axis_values in ((readings, [a["request"]["values"] for a in axes]),
+                                    (displayed, [a["values"] for a in axes])):
+            first, second = np.meshgrid(*(np.asarray(values, dtype=matrix.dtype) for values in axis_values), indexing="xy")
+            matrix[:, indices[0]], matrix[:, indices[1]] = first.ravel(), second.ravel()
+        reading_units = {**units, **{a["column"]: a["request"]["unit"] for a in axes}}
         if "reference" in request:
             reference = request["reference"]
-            if not isinstance(reference, dict) or set(reference) != {a["column"] for a in axes} or not np.isfinite(list(reference.values())).all():
+            if not isinstance(reference, dict) or set(reference) != axis_columns:
                 raise ValueError("Interaction reference fixes both axes in their public units")
-        identity = {"schema_sha256": value_digest(schema), "axes": [{k: v for k, v in a.items() if k != "request"} for a in axes], "at": request["at"],
-                    "source_points": points.tolist(), "reference": request.get("reference")}
-        surface = {"id": identifier, "axes": axes, "at": deepcopy(request["at"]), **evidence,
-                   "surface_identity": value_digest(identity), "source_columns": columns, "source_points": points.tolist(),
-                   "input_units": units, "grid_shape": [len(axes[1]["values"]), len(axes[0]["values"])],
+            finite_readings(list(reference.values()), "Interaction reference fixes both axes in finite public units")
+        identity = {"schema_sha256": value_digest(schema), "at": at, "axes": request["axes"], "reference": request.get("reference")}
+        surface = {"id": identifier, "axes": axes, "at": deepcopy(at),
+                   "surface_identity": value_digest(identity), "source_columns": columns, "source_points": displayed.tolist(),
+                   "input_units": units, "input_coordinates": "source public units", "grid_shape": shape,
+                   "input_reading_units": reading_units, "input_readings": readings.tolist(),
                    "unit": public_unit(schema, schema["target"]), "working_unit": schema["target"].get("unit"),
                    "working_coordinate_role": schema["target"].get("coordinate_role"),
                    "output_schema_sha256": value_digest({key: schema.get(key) for key in ("target", "unit_coordinates", "public_units")}),
                    "scope": request.get("scope", "Explicit conditional input grid; domain checked, observational support and causal effects unverified")}
-        output.append((surface, X, points, indices, request))
+        output.append((surface, request))
     return output
 
 
 def _sample_surfaces(record, schema, prepared):
     """Frozen response, analytic derivatives and optional four-point contrasts on one grid."""
-    from .equation_evaluation.numerical import analytic_partials, public_points, public_prediction
+    import pandas as pd
+
+    from .coordinates import prediction_schema, probe_coordinates
+    from .equation_evaluation.numerical import analytic_partials
 
     output = []
-    for index, (template, X, points, indices, request) in enumerate(prepared):
+    prediction = Prediction(record, {})
+    for index, (template, request) in enumerate(prepared):
         surface = deepcopy(template)
-        public, valid, working, input_valid, whole = public_prediction(record, X, schema)
-        surface.update(outcome="ok", request_index=index, request=deepcopy(request),
-                       prediction=_clean(public.tolist()), valid=valid.tolist(),
-                       working_prediction=_clean(working.tolist()), working_valid=whole.tolist(),
-                       input_valid=input_valid.tolist(), whole_prediction_valid=whole.tolist())
+        columns = surface["source_columns"]
+        readings = np.asarray(surface["input_readings"], dtype=object)
+        reading_units = surface["input_reading_units"]
+
+        def execute(readings, units):
+            rows = prediction.evaluate_rows(pd.DataFrame(readings, columns=columns), units=units, output_unit=surface["unit"])
+            public = rows["prediction"].to_numpy()
+            working = rows["working_prediction"].to_numpy()
+            valid = rows["valid"].to_numpy(dtype=bool)
+            inputs = rows["input_valid"].to_numpy(dtype=bool)
+            return {"prediction": _clean(public.tolist()), "valid": valid.tolist(), "working_prediction": _clean(working.tolist()),
+                    "working_valid": np.isfinite(working).tolist(), "input_valid": inputs.tolist(),
+                    "input_invalid_reason": [None if ok else reason for ok, reason in zip(inputs, rows["invalid_reason"], strict=True)],
+                    "invalid_reason": rows["invalid_reason"].tolist()}
+
+        surface.update(execute(readings, reading_units), outcome="ok", request_index=index, request=deepcopy(request))
+        surface["whole_prediction_valid"] = surface["working_valid"]
         if "derivatives" in request:
-            surface["derivatives"] = analytic_partials(record, X, surface, request["derivatives"])
+            X, _, _ = probe_coordinates(readings, prediction_schema(record), [reading_units[c] for c in columns])
+            X[~np.asarray(surface["input_valid"], dtype=bool)] = np.nan
+            surface["derivatives"] = analytic_partials(record, X, surface, request["derivatives"], schema)
         if "reference" in request:
-            reference, axes = request["reference"], surface["axes"]
-            batches = [points.copy() for _ in range(3)]
-            batches[0][:, indices[0]] = reference[axes[0]["column"]]
-            batches[1][:, indices[1]] = reference[axes[1]["column"]]
-            batches[2][:, indices[0]] = reference[axes[0]["column"]]
-            batches[2][:, indices[1]] = reference[axes[1]["column"]]
-            operands = [(public, valid, working, input_valid, whole)]
-            for batch in batches:
-                mapped, _ = public_points(batch, schema)
-                operands.append(public_prediction(record, mapped, schema))
-            keep = np.logical_and.reduce([v[1] for v in operands])
+            reference = request["reference"]
+            first, second = [axis["column"] for axis in surface["axes"]]
+            point_fields = ("source_points", "input_readings", "input_reading_units", "prediction", "working_prediction",
+                            "valid", "working_valid", "input_valid", "input_invalid_reason", "invalid_reason")
+            operands = [{"label": "f(x,z)", **{key: surface[key] for key in point_fields}}]
+            for label, replaced in (("f(x0,z)", (first,)), ("f(x,z0)", (second,)), ("f(x0,z0)", (first, second))):
+                batch = readings.copy()
+                display = np.asarray(surface["source_points"], dtype=float)
+                units = dict(reading_units)
+                for column in replaced:
+                    i = columns.index(column)
+                    batch[:, i] = reference[column]
+                    display[:, i] = float(reference[column])
+                    units[column] = surface["input_units"][column]
+                operands.append({"label": label, "source_points": display.tolist(), "input_readings": batch.tolist(),
+                                 "input_reading_units": units, **execute(batch, units)})
+            keep = np.logical_and.reduce([operand["valid"] for operand in operands])
+            y, y_x0, y_z0, y_x0_z0 = (np.asarray(o["working_prediction"], dtype=float) for o in operands)
             with np.errstate(all="ignore"):
-                difference = (operands[0][2] - operands[1][2]) - (operands[2][2] - operands[3][2])
+                difference = (y - y_x0) - (y_z0 - y_x0_z0)
             keep &= np.isfinite(difference)
-            published = np.full(len(points), np.nan)
+            published = np.full(len(readings), np.nan)
             for i in np.flatnonzero(keep):
                 try:
                     published[i] = output_difference(difference[i], schema)
@@ -1219,12 +1490,7 @@ def _sample_surfaces(record, schema, prepared):
             surface["interaction"] = {
                 "reference": deepcopy(reference), "values": _clean(published.tolist()), "valid": keep.tolist(),
                 "working_values": _clean(difference.tolist()), "unit": surface["unit"],
-                "operands": [{"label": label, "source_points": batch.tolist(),
-                              "prediction": _clean(data[0].tolist()), "valid": data[1].tolist(),
-                              "working_prediction": _clean(data[2].tolist()), "working_valid": data[4].tolist(),
-                              "input_valid": data[3].tolist()}
-                             for label, batch, data in zip(("f(x,z)", "f(x0,z)", "f(x,z0)", "f(x0,z0)"),
-                                                           [points, *batches], operands, strict=True)],
+                "operands": operands,
                 "meaning": "f(x,z)-f(x0,z)-f(x,z0)+f(x0,z0); finite conditional contrast, not a mixed derivative or causal interaction",
             }
         output.append(surface)
@@ -1253,6 +1519,12 @@ def coefficient_condition_metadata(record, metadata=None):
     result = {key: deepcopy(value) for key, value in (metadata or {}).items()}
     applications, seen = [], set()
     for item in sources:
+        if "declared_response_premise" in item:
+            premise = item["declared_response_premise"]
+            if (not isinstance(premise, dict)
+                    or result.get("declared_response_premise", premise) != premise):
+                raise ValueError("Frozen response premise differs across coefficient declarations")
+            result["declared_response_premise"] = deepcopy(premise)
         inherited = item.get("inherited_constraint_applications", [])
         if not isinstance(inherited, list):
             raise ValueError("Inherited coefficient applications must be an explicit list")
@@ -1305,43 +1577,69 @@ def coefficient_condition_metadata(record, metadata=None):
 
 
 def _additional_coefficient_conditions(record, schema, context=None, *, finite_values=False):
-    """Retain unresolved original admissibility instead of replacing it by a box."""
+    """Keep the authored family conditions separate from recorded evaluation conditions."""
     context = context or {}
     source = record.get("source") if isinstance(record.get("source"), dict) else {}
-    declarations = [((context.get("requirements") or {}).get("required_responses", {}), False)]
-    application = context.get("constraint_application") or {}
-    declarations.extend([(application.get("discovery_constraints", {}), False), (application.get("additional", {}), True),
-                         (record.get("source_constraints", {}), False), (source.get("source_constraints", {}), False)])
+    declarations = [container["source_constraints"] for container in (record, source) if "source_constraints" in container]
     metadata = coefficient_condition_metadata(record)
-    applications = list(metadata.get("inherited_constraint_applications", []))
-    if "constraint_application" in metadata:
-        applications.append(metadata["constraint_application"])
+    if "declared_response_premise" in metadata:
+        declarations.append(metadata["declared_response_premise"])
+    applications = [*metadata.get("inherited_constraint_applications", []), metadata.get("constraint_application"),
+                    context.get("constraint_application")]
+    evaluation = {}
+
+    def remember(condition, stage):
+        bounds = (condition.get("bounds", condition.get("response_bounds")) or [None, None]) if isinstance(condition, dict) else []
+        if isinstance(condition, dict) and (any(condition.get(key) for key in ("points", "probes", "checks", "response_checks"))
+                                           or any(value is not None for value in bounds)):
+            evaluation[value_digest([condition, stage])] = {"condition": deepcopy(condition), "stage": stage}
+
+    remember((context.get("requirements") or {}).get("required_responses"), "prepared_request")
     for application in applications:
         if isinstance(application, dict):
-            declarations.extend([(application.get("discovery_constraints", {}), False), (application.get("additional", {}), True)])
+            remember(application.get("discovery_constraints"), "prepared_request")
+            remember(application.get("additional"), "study_postcheck")
         else:
-            declarations.append((None, False))
-    answer = {"status": "proved", "conditions": deepcopy([item for item, _ in declarations]),
+            remember(application, "recorded_application")
+    family = {}
+    for condition in declarations:
+        if isinstance(condition, dict):
+            intent = condition.get("enforcement", condition.get("response_enforcement"))
+            if condition.get("response_mode", condition.get("mode")) == "filter" or intent in ("filter", "post_filter"):
+                remember(condition, "source_postcheck")
+                continue
+            if intent == "soft":
+                remember(condition, "source_soft_objective")
+                continue
+        if condition != {}:
+            family[value_digest(condition)] = condition
+    answer = {"status": "proved", "conditions": deepcopy(list(family.values())),
+              "evaluation_conditions": list(evaluation.values()),
               "target_support": deepcopy(schema["target"].get("domain")),
-              "scope": "Original additional coefficient admissibility; no observation or Float fit certifies exact-real membership"}
+              "scope": "Declared coefficient admissibility; recorded experiment conditions retain their own application stages"}
     if source.get("subject") is not None and source.get("source_constraints") is None:
         return {**answer, "status": "unknown", "reason": "Saved predictor provenance does not establish its complete original coefficient admissibility conditions"}
     compiled = []
-    for index, (condition, public) in enumerate(declarations):
+    for index, condition in enumerate(family.values()):
         if not isinstance(condition, dict):
             return {**answer, "status": "unknown", "reason": "The source's complete additional coefficient conditions are not available as a frozen declaration"}
         enforcement = condition.get("enforcement", condition.get("response_enforcement", "hard"))
-        bounds = condition.get("bounds", condition.get("response_bounds", [None, None])) or [None, None]
-        checks = condition.get("checks", condition.get("response_checks", []))
+        declaration = condition.get("declaration") or condition
+        coordinates = declaration.get("coordinates", "working")
+        if coordinates not in ("working", "public"):
+            return {**answer, "status": "unknown", "reason": "The declared coefficient conditions lack a recognized coordinate basis"}
+        public = coordinates == "public"
+        bounds = declaration.get("bounds", declaration.get("response_bounds", [None, None])) or [None, None]
+        checks = declaration.get("checks", declaration.get("response_checks", []))
+        points = declaration.get("points", declaration.get("probes", []))
         if enforcement != "soft" and (any(value is not None for value in bounds) or checks):
-            points = condition.get("points", condition.get("probes", []))
-            if not finite_values or checks or not points or enforcement not in {None, "hard", "post_filter"}:
+            if not finite_values or checks or not points or enforcement not in {None, "hard"}:
                 return {**answer, "status": "unknown", "reason": "Additional response conditions restrict the family; exact full-family membership/nonemptiness is not established"}
             compiled.append({"condition_index": index, "points": deepcopy(points), "bounds": deepcopy(bounds),
-                             "public_coordinates": public})
-        elif finite_values and enforcement != "soft" and condition.get("points", condition.get("probes", [])):
-            compiled.append({"condition_index": index, "points": deepcopy(condition.get("points", condition.get("probes"))),
-                             "bounds": deepcopy(bounds), "public_coordinates": public})
+                             "public_coordinates": public, "source_schema": condition.get("schema")})
+        elif finite_values and enforcement != "soft" and points:
+            compiled.append({"condition_index": index, "points": deepcopy(points),
+                             "bounds": deepcopy(bounds), "public_coordinates": public, "source_schema": condition.get("schema")})
     if any(value is not None for value in (schema["target"].get("domain") or [])):
         return {**answer, "status": "unknown", "reason": "Target support may restrict the joint family; exact full-family membership/nonemptiness is not established"}
     return {**answer, **({"finite_value_conditions": compiled} if finite_values else {}),
@@ -1359,36 +1657,41 @@ def _finite_value_coefficient_guards(original, schema, conditions, symbols, conv
     """
     from .symbolic_analysis import rational
 
-    columns = {variable["column"]: variable for variable in variables}
+    def finite_value(value):
+        return isinstance(value, str) or type(value) in (int, float) and np.isfinite(value)
+
     expression, _, _ = _sympy_context(original, schema["variables"])
     operands = []
     for condition in conditions:
+        original_schema = condition.get("source_schema") or schema
+        columns = {variable["column"]: variable for variable in
+                   (input_variables(original_schema) if condition.get("source_schema") else variables)}
         bounds = condition["bounds"]
         if (not isinstance(bounds, list) or len(bounds) != 2
-                or any(value is not None and (type(value) not in (int, float) or not np.isfinite(value)) for value in bounds)):
+                or any(value is not None and not finite_value(value) for value in bounds)):
             raise ValueError("Finite value conditions require finite declared response bounds")
-        limits = [None if value is None else rational(value) for value in bounds]
+        number = _declared_number if condition["public_coordinates"] else rational
+        limits = [None if value is None else number(value) for value in bounds]
         if condition["public_coordinates"]:
-            target_map = frozen_coordinate(schema, schema["target"])
-            a, b = (target_map["scale"], target_map["offset"]) if target_map else quantity_conversion(
-                public_unit(schema, schema["target"]), schema["target"].get("unit"), schema["target"].get("coordinate_role"))
-            limits = [None if value is None else rational(a) * value + rational(b) for value in limits]
-            if a < 0:
-                limits.reverse()
+            scale, offset = public_to_working_coefficients(original_schema, original_schema["target"], require_exact=True)
+            limits = _affine_bounds(limits, scale, offset)
+        applicability = _working_axis_variables(original_schema, exact=condition["public_coordinates"])
+        if applicability is None:
+            raise ValueError("Exact finite value conditions need a chart-free original input scope")
+        axes = {variable["column"]: variable["domain"] for variable in applicability}
         for index, point in enumerate(condition["points"]):
             if (not isinstance(point, dict) or set(point) != set(columns)
-                    or any(type(value) not in (int, float) or not np.isfinite(value) for value in point.values())):
+                    or any(not finite_value(value) for value in point.values())):
                 raise ValueError("Finite value conditions require every canonical/public input at each point")
             substituted = {}
             for column, variable in columns.items():
-                value = rational(point[column])
+                value = number(point[column])
                 if condition["public_coordinates"]:
-                    coordinate = frozen_coordinate(schema, variable)
-                    a, b = (coordinate["scale"], coordinate["offset"]) if coordinate else quantity_conversion(
-                        public_unit(schema, variable), variable.get("unit"), variable.get("coordinate_role"))
-                    value = rational(a) * value + rational(b)
-                low, high = variable.get("domain") or [None, None]
-                if (low is not None and value < rational(low)) or (high is not None and value > rational(high)):
+                    scale, offset = public_to_working_coefficients(original_schema, variable, require_exact=True)
+                    value = _exact_number(scale) * value + _exact_number(offset)
+                low, high = axes[column] or [None, None]
+                low, high = (None if limit is None else _exact_number(limit) for limit in (low, high))
+                if (low is not None and value < low) or (high is not None and value > high):
                     raise ValueError("Finite value condition is outside the original axis applicability")
                 substituted[symbols[variable["id"]]] = value
             origin = {"condition_index": condition["condition_index"], "point_index": index,
@@ -1397,9 +1700,18 @@ def _finite_value_coefficient_guards(original, schema, conditions, symbols, conv
             guards = [(guard, convert(guard["expression"]).subs(substituted)) for guard in formula_guards(original)
                       if guard["relation"] != "quantity"]
             value = expression.subs(substituted)
-            guards.extend([({"relation": "finite"}, value),
-                           ({"relation": "closed", "lower": None if limits[0] is None else str(limits[0]),
-                             "upper": None if limits[1] is None else str(limits[1])}, value)])
+            guards.append(({"relation": "finite"}, value))
+            low, high = limits
+            if all(limit is None or limit.is_Rational for limit in limits):
+                guards.append(({"relation": "closed", "lower": None if low is None else str(low),
+                                "upper": None if high is None else str(high)}, value))
+            elif low == high:
+                guards.append(({"relation": "closed", "lower": "0", "upper": "0"}, value - low))
+            else:
+                if low is not None:
+                    guards.append(({"relation": "closed", "lower": "0", "upper": None}, value - low))
+                if high is not None:
+                    guards.append(({"relation": "closed", "lower": None, "upper": "0"}, value - high))
             for guard, operand in guards:
                 retained = {**deepcopy(guard), "expression": _from_sympy(operand, symbols, original["parameters"]),
                             "finite_value_origin": origin}
@@ -1422,13 +1734,16 @@ def _coefficient_admissibility(declaration, *, family):
     """
     import sympy as sp
 
-    from .symbolic_analysis import exact_zero, guard_relation, rational
+    from .symbolic_analysis import affine_substitutions, coefficient_constancy, exact_zero, guard_relation, rational
 
     original, schema = declaration["equation"], declaration["schema"]
-    result = _additional_coefficient_conditions(declaration, schema)
+    result = _additional_coefficient_conditions(declaration, schema, finite_values=True)
     result = {**result, "coefficient_scope": "family" if family else "fixed", "nonempty_status": "unknown"}
     if result["status"] != "proved":
         return result
+    finite_conditions = result.pop("finite_value_conditions")
+    if any(bounds[0] is None or bounds[0] != bounds[1] for bounds in (item["bounds"] for item in finite_conditions)):
+        return {**result, "status": "unknown", "reason": "Additional response conditions restrict the family; exact full-family membership/nonemptiness is not established"}
     names = [name for name, p in original["parameters"].items() if not p.get("tied_to")]
     free = [name for name in names if original["parameters"][name].get("trainable")]
     if any("value" not in original["parameters"][name] for name in names
@@ -1446,6 +1761,17 @@ def _coefficient_admissibility(declaration, *, family):
     _, symbols, convert = _sympy_context(original, schema["variables"])
     substitutions = {symbols[name]: rational(original["parameters"][name]["value"]) for name in names
                      if not family or name not in free}
+    finite_guards = []
+    if finite_conditions:
+        try:
+            variables = _working_axis_variables(schema)
+            if variables is None:
+                raise ValueError("Exact finite coefficient conditions require established chart-free axis applicability")
+            finite_guards = [(guard, operand.subs(substitutions)) for guard, operand in _finite_value_coefficient_guards(
+                original, schema, finite_conditions, symbols, convert, variables)]
+        except (ValueError, KeyError, NotImplementedError, TypeError) as error:
+            return {**result, "status": "unknown", "reason": "Exact finite value coefficient conditions are unresolved: " + str(error)}
+        result["finite_value_guards"] = [guard for guard, _ in finite_guards]
     if not family:
         for name, parameter in original["parameters"].items():
             value = symbols[name].subs(substitutions)
@@ -1480,6 +1806,8 @@ def _coefficient_admissibility(declaration, *, family):
         operand = convert(guard["expression"]).subs(substitutions)
         coefficient_symbols = operand.free_symbols
         if family and coefficient_symbols:
+            if finite_guards:
+                continue  # Every original operand was retained at the exact required inputs.
             return {**result, "status": "unknown", "reason": "Coefficient-only original guards restrict the family; outer-box membership/nonemptiness is insufficient",
                     "coefficient_conditions": [deepcopy(guard)]}
         relation = guard_relation(guard, operand)
@@ -1493,11 +1821,41 @@ def _coefficient_admissibility(declaration, *, family):
     # additional restriction and coefficient-dependent guard was checked above.
     if any(low is not None and high is not None and low > high for low, high in limits.values()):
         return {**result, "status": "refuted", "nonempty_status": "refuted", "reason": "Empty declared coefficient interval product"}
+    if finite_guards:
+        if not family:
+            checks = [guard_relation(guard, operand) for guard, operand in finite_guards]
+            if any(check is sp.false for check in checks):
+                return {**result, "status": "refuted", "nonempty_status": "refuted",
+                        "reason": "Supplied coefficient state violates an exact original finite value condition"}
+            if not all(check is sp.true for check in checks):
+                return {**result, "status": "unknown", "reason": "Exact membership of a finite value condition is unresolved"}
+            return {**result, "nonempty_status": "proved", "reason": "Supplied coefficient state satisfies exact original finite value conditions"}
+        box = {symbols[name]: tuple(None if value is None else rational(value) for value in limits[name]) for name in free}
+        equalities = _finite_equalities(finite_guards)
+        proof = coefficient_constancy(sp.S.Zero, box=box, equalities=equalities, guards=(), family_guards=finite_guards)
+        if proof["nonempty_status"] != "proved":
+            result.update(status=proof["nonempty_status"], nonempty_status=proof["nonempty_status"])
+            return {**result, "reason": proof["reason"]}
+        affine = affine_substitutions(equalities, list(box)) or {}
+        fixed = {symbol: value for symbol, value in affine.items() if value.is_Rational}
+        if all(guard_relation(guard, operand.xreplace(fixed)) is sp.true for guard, operand in finite_guards):
+            result["finite_fixed_coordinates"] = {name: str(fixed[symbols[name]]) for name in free if symbols[name] in fixed}
+        return {**result, "nonempty_status": "proved",
+                "finite_feasible_witness": {name: str(proof["feasible_witness"][symbols[name]]) for name in free},
+                "reason": "An exact feasible coefficient state satisfies the original finite value conditions and guards"}
     if input_conditions:
         return {**result, "status": "unknown", "unresolved_input_existence_only": True,
                 "input_guard_conditions": input_conditions,
                 "reason": "Coefficient-dependent input guards require model-input existence; outer-box witnesses alone are insufficient"}
     return {**result, "nonempty_status": "proved", "reason": "Exact independent/shared bounds and coefficient conditions have no unresolved restriction"}
+
+
+def _finite_equalities(guards):
+    from .symbolic_analysis import rational
+
+    return [operand - rational(guard["lower"]) for guard, operand in guards
+            if guard["relation"] == "closed" and guard.get("lower") is not None
+            and guard.get("lower") == guard.get("upper")]
 
 
 def _formula_binding(declaration):
@@ -1513,7 +1871,7 @@ def analyze_coefficient_family(record, context, definition):
     import sympy as sp
 
     from .coordinates import prediction_schema
-    from .symbolic_analysis import coefficient_constancy, rational
+    from .symbolic_analysis import coefficient_constancy, guard_relation, rational
 
     base = {"claim": "Quantity is defined and constant on the complete declared coefficient family",
             "status": "unknown", "definition_status": "unknown", "nonempty_status": "unknown",
@@ -1534,44 +1892,56 @@ def analyze_coefficient_family(record, context, definition):
     conditions = _additional_coefficient_conditions(record, schema, context, finite_values=True)
     if conditions["status"] != "proved":
         return {**base, "reason": conditions["reason"], "coefficient_admissibility": conditions}
-    geometry = schema.get("input_geometry") or {}
-    if geometry.get("map") is not None:
-        return {**base, "reason": "An exact model-input existence certificate for the saved chart is not established"}
-    from .domains import domain_variables
-
-    axes = []
-    for region in (geometry.get("domain"), schema.get("execution_domain")):
-        clauses = _axis_regions(region)
-        if clauses is None:
-            return {**base, "reason": "Joint model-input applicability has no exact nonempty-domain certificate"}
-        axes.extend(clauses)
-    try:
-        inputs = domain_variables(schema["variables"], {"kind": "intersection", "regions": axes})
-    except ValueError:
-        return {**base, "reason": "The original axis applicability has no nonempty intersection"}
+    prediction_at = definition["definition"].get("prediction_at")
     finite_conditions = conditions["finite_value_conditions"]
-    axis_point = {}
-    for index, variable in enumerate(inputs):
-        low, high = [None if value is None else rational(value) for value in (variable.get("domain") or [None, None])]
-        value = (rational(definition["X"][index]) if "prediction_at" in definition["definition"] else
-                 (low + high) / 2 if low is not None and high is not None else
-                 max(sp.S.Zero, low) if low is not None else min(sp.S.Zero, high) if high is not None else sp.S.Zero)
-        if (low is not None and value < low) or (high is not None and value > high):
-            return {**base, "reason": "The response point has no exact membership in the declared axis applicability"}
-        axis_point[variable["column"]] = str(value)
+    try:
+        inputs = _working_axis_variables(schema)
+        if prediction_at is not None:
+            from .question_results import _response_point, exact_response_point
+
+            _, locations = _response_point(schema, definition["definition"], "prediction_at")
+            public = [_exact_number(exact_response_point(locations[variable["column"]])) for variable in input_variables(schema)]
+            source, point = _exact_public_input_values(schema, public)
+            equalities, premises = _joint_input_premises(schema, point, source=source)
+            if equalities or not all(guard_relation(guard, operand) is sp.true for guard, operand in premises):
+                return {**base, "reason": "The response point has no exact membership in the declared input applicability"}
+        elif inputs is None:
+            from .symbolic_analysis import affine_property
+
+            symbols = [sp.Dummy(real=True) for _ in schema["variables"]]
+            equalities, premises = _joint_input_premises(schema, symbols)
+            box = {symbol: tuple(None if value is None else rational(value) for value in (variable.get("domain") or [None, None]))
+                   for symbol, variable in zip(symbols, schema["variables"], strict=True)}
+            proof = affine_property(sp.S.Zero, box=box, guards=(), premises=premises, equalities=equalities,
+                                    kind="defined", relation=None, lower=None, upper=None, domain_policy="whole")
+            if proof["status"] != "proved":
+                return {**base, "reason": proof["reason"]}
+            point = [rational(proof["nonempty_witness"][str(symbol)]) for symbol in symbols]
+        else:
+            point = []
+            for variable in inputs:
+                low, high = [None if value is None else rational(value) for value in (variable.get("domain") or [None, None])]
+                point.append((low + high) / 2 if low is not None and high is not None else
+                             max(sp.S.Zero, low) if low is not None else min(sp.S.Zero, high) if high is not None else sp.S.Zero)
+    except (ValueError, KeyError, TypeError, NotImplementedError) as error:
+        return {**base, "reason": "Exact model-input applicability is unresolved: " + str(error)}
+    if inputs is None and finite_conditions:
+        return {**base, "reason": "Joint input applicability for exact finite coefficient conditions is unresolved"}
+    axis_point = {variable["column"]: str(value) for variable, value in zip(schema["variables"], point, strict=True)}
     variables = schema["variables"] if "prediction_at" in definition["definition"] else []
     quantity = {"schema_version": 3, "ast": definition["ast"], "parameters": original["parameters"],
                 "arithmetic": original.get("arithmetic", "strict_real")}
     if variables:
-        quantity = {**original, "ast": definition["ast"]}
+        from .question_results import coefficient_quantity_equation
+
+        quantity = {**original, "ast": coefficient_quantity_equation(original, definition)["ast"]}
     guards = [guard for guard in formula_guards(quantity) if guard["relation"] != "quantity"]
     guards.extend(definition.get("response_quantity", {}).get("conditions", []))
     try:
         expression, symbols, convert = _sympy_context(quantity, variables)
     except (KeyError, NotImplementedError) as error:
         return {**base, "reason": "Quantity has no supported exact-real symbolic interpretation: " + str(error)}
-    substitutions = {symbols[variable["id"]]: rational(value)
-                     for variable, value in zip(variables, definition["X"], strict=True)}
+    substitutions = {symbols[variable["id"]]: rational(axis_point[variable["column"]]) for variable in variables}
     for name, parameter in original["parameters"].items():
         if not parameter.get("trainable") and not parameter.get("tied_to") and "value" in parameter:
             substitutions[symbols[name]] = rational(parameter["value"])
@@ -1579,7 +1949,8 @@ def analyze_coefficient_family(record, context, definition):
     operands = [(guard, convert(guard["expression"]).subs(substitutions)) for guard in guards]
     _, original_symbols, original_convert = _sympy_context(original, schema["variables"])
     try:
-        finite_guards = _finite_value_coefficient_guards(original, schema, finite_conditions, original_symbols, original_convert, inputs)
+        finite_guards = (_finite_value_coefficient_guards(original, schema, finite_conditions, original_symbols, original_convert, inputs)
+                         if finite_conditions else [])
     except (ValueError, KeyError, NotImplementedError, TypeError) as error:
         return {**base, "coefficient_admissibility": conditions,
                 "reason": "Exact finite value coefficient conditions are unresolved: " + str(error)}
@@ -1602,9 +1973,7 @@ def analyze_coefficient_family(record, context, definition):
     groups = normalization_groups(original)
     equalities = [(sum(symbols[name] ** 2 for name in group["names"]) - rational(group["norm"]) ** 2).subs(substitutions)
                   for group in groups.values()]
-    equalities.extend(operand - rational(guard["lower"]) for guard, operand in family_guards
-                      if guard["relation"] == "closed" and guard.get("lower") is not None
-                      and guard.get("lower") == guard.get("upper"))
+    equalities.extend(_finite_equalities(family_guards))
     initial = ({symbols[name]: rational(original["parameters"][name]["value"]) for name in names}
                if all("value" in original["parameters"][name] for name in names) else None)
     answer = coefficient_constancy(expression, box=box, equalities=equalities, guards=operands,
@@ -1627,7 +1996,7 @@ def analyze_coefficient_family(record, context, definition):
         "status": "proved" if existence else "unknown",
         "basis": ("Retained finite value condition supplies an original-guard-valid model input at every feasible coefficient state"
                   if finite_guards and "expression" in definition["definition"] else
-                  "Exact axis-only input point and no input-dependent original operator conditions" if "expression" in definition["definition"] else
+                  "Exact feasible input point and no input-dependent original operator conditions" if "expression" in definition["definition"] else
                   "Fixed-point prediction guards" if "prediction_at" in definition["definition"] else
                   "Original point value and requested difference-quotient approach" if "derivative_at" in definition["definition"] else
                   "Requested original-function one-sided approach; neighborhood may depend on coefficients"),
@@ -1642,10 +2011,15 @@ def analyze_coefficient_family(record, context, definition):
             answer[key] = text(answer[key])
     if "feasible_witness" in answer:
         answer["feasible_witness"] = {"coefficients_exact": point(answer["feasible_witness"])}
+    conversion_error = None
+    try:
+        quantity_scale, quantity_offset = read_quantity_map(definition["coordinate_conversion"], require_exact=True)
+    except UnresolvedUnitConversion as error:
+        conversion_error = str(error)
     if "counterexample" in answer:
-        conversion = definition["coordinate_conversion"]
         answer["counterexample"] = {side: {"coefficients_exact": point(value[0]), "quantity_source_exact": text(value[1]),
-                                           "quantity_exact": text(rational(conversion["scale"]) * value[1] + rational(conversion["offset"]))}
+                                           "quantity_exact": (text(quantity_scale * value[1] + quantity_offset)
+                                                              if conversion_error is None else None)}
                                     for side, value in answer["counterexample"].items()}
     answer["definition_checks"] = [{**check, "operand": text(check["operand"]),
                                     "reduced_operand": text(check["reduced_operand"])}
@@ -1653,10 +2027,15 @@ def analyze_coefficient_family(record, context, definition):
     if answer["status"] == "proved":
         # Keep the certified mathematical value separate from the numerical Q
         # evaluated at a particular (possibly still unbound) coefficient state.
-        conversion = definition["coordinate_conversion"]
-        constant = rational(conversion["scale"]) * certified_constant + rational(conversion["offset"])
-        answer["constant_expression"] = str(constant)
+        answer.pop("constant")
+        answer["constant_source_expression"] = text(certified_constant)
         answer["constant_value"] = None
+        if conversion_error is not None:
+            answer["constant_expression"] = None
+            answer["constant_value_reason"] = conversion_error
+            return answer
+        constant = quantity_scale * certified_constant + quantity_offset
+        answer["constant_expression"] = str(constant)
         try:
             ast_node = _from_sympy(constant, {}, {})
             answer["constant_ast"] = ast_node
@@ -1667,11 +2046,10 @@ def analyze_coefficient_family(record, context, definition):
             answer["constant_value_reason"] = None
         except (NotImplementedError, ValueError, OverflowError) as error:
             answer["constant_value_reason"] = str(error)
-        answer.pop("constant")
     return answer
 
 
-def compile_response_quantity(record, schema, definition, *, at_saved_point=False):
+def compile_response_quantity(record, schema, definition, point_coordinates, *, at_saved_point=False):
     """Derive a scalar coefficient functional from the frozen public relation.
 
     This is symbolic compilation only. The existing quantity executor owns
@@ -1680,7 +2058,6 @@ def compile_response_quantity(record, schema, definition, *, at_saved_point=Fals
     import sympy as sp
     from sympy.core.function import PoleError
 
-    from .coordinates import source_formula
     from .parameters import expression_coordinate_role
     from .symbolic_analysis import bounded_property, guard_relation, rational, response_functional
     from .units import Unit, public_unit, quantity_role
@@ -1690,26 +2067,26 @@ def compile_response_quantity(record, schema, definition, *, at_saved_point=Fals
     if record.get("kind") not in {"explicit", "formula_declaration"}:
         raise ValueError("A mathematical response quantity requires one explicit scalar equation")
     original = record["equation"]
-    guarded = {**original, "guards": formula_guards(original)}
-    equation, variables = source_formula(guarded, schema)
-    expression, symbols, convert = _sympy_context(equation, variables)
+    variables = schema["variables"]
+    expression, symbols, convert = _sympy_context(original, variables)
     columns = {variable["column"]: variable for variable in variables}
     if set(request["point"]) != set(columns) or request["column"] not in columns:
         raise ValueError("A response quantity names one public column and a point fixing every public input")
     geometry = schema.get("input_geometry") or {}
     if geometry.get("map") is not None:
         raise ValueError("Response quantity on a saved input chart needs an exact full working-domain approach certificate")
-    from .domains import domain_variables
-
-    axes = []
-    for region in (geometry.get("domain"), schema.get("execution_domain")):
-        clauses = _axis_regions(region)
-        if clauses is None:
-            raise ValueError("A response quantity on joint input geometry needs an established admissible axis approach; no box substitution")
-        axes.extend(clauses)
-    working = domain_variables(schema["variables"], {"kind": "intersection", "regions": axes})
-    source = domain_variables(input_variables(schema), {"kind": "box", "bounds": [v.get("domain") for v in working]})
-    domains = _public_input_domains({**schema, "input_geometry": {**geometry, "source_variables": source, "domain": None}})
+    public_inputs = input_variables(schema)
+    _, working_inputs = _exact_public_input_values(schema, [symbols[columns[v["column"]]["id"]] for v in public_inputs])
+    argument_map = {symbols[v["id"]]: value for v, value in zip(variables, working_inputs, strict=True)}
+    expression = expression.xreplace(argument_map)
+    target = schema["target"]
+    role = quantity_role(target) or expression_coordinate_role(original, variables)
+    source_unit = unit_spec(target.get("unit"))
+    if calibration := authored_calibration(schema, target, role):
+        expression = (expression - rational(calibration["offset"])) / rational(calibration["scale"])
+    if _working_axis_variables(schema) is None:
+        raise ValueError("A response quantity on joint input geometry needs an established admissible axis approach; no box substitution")
+    domains = _public_input_domains(schema)
     variable = columns[request["column"]]
     symbol = symbols[variable["id"]]
     substitutions = {}
@@ -1724,16 +2101,16 @@ def compile_response_quantity(record, schema, definition, *, at_saved_point=Fals
     for column, other in columns.items():
         if column == request["column"]:
             continue
-        value = rational(request["point"][column])
+        value = _exact_number(point_coordinates[column])
         low, high = domains[column]
         if low is not None and value < low or high is not None and value > high:
             raise ValueError("A fixed public input is outside the declared applicability")
         substitutions[symbols[other["id"]]] = value
     expression = expression.subs(substitutions)
-    guards = [(guard, convert(guard["expression"]).subs(substitutions))
-              for guard in equation.get("guards", []) if guard["relation"] != "quantity"]
-    location = request["point"][request["column"]]
-    point = sp.oo if location == "inf" else -sp.oo if location == "-inf" else rational(location)
+    guards = [(guard, convert(guard["expression"]).xreplace(argument_map).subs(substitutions))
+              for guard in formula_guards(original) if guard["relation"] != "quantity"]
+    location = point_coordinates[request["column"]]
+    point = sp.oo if location == "inf" else -sp.oo if location == "-inf" else _exact_number(location)
     low, high = domains[request["column"]]
     interval = sp.Interval(-sp.oo if low is None else low, sp.oo if high is None else high)
     if interval is sp.S.EmptySet or not isinstance(interval, sp.Interval):
@@ -1780,18 +2157,17 @@ def compile_response_quantity(record, schema, definition, *, at_saved_point=Fals
     family = {"status": "proved" if covered else "unknown", "conditions": checks,
               "scope": "Sufficient original-guard approach and finite-real quantity conditions on the complete declared coefficient family",
               "reason": None if covered else "Definition on the whole coefficient family is not established; no coefficient subset was silently removed"}
-    target_unit = unit_spec(public_unit(schema, schema["target"]))
-    role = quantity_role(schema["target"]) or expression_coordinate_role(original, schema["variables"])
     if kind == "derivative_at":
-        input_unit = unit_spec(public_unit(schema, input_variables(schema)[list(columns).index(request["column"])]))
-        source_unit = (Unit(target_unit.dimensions, scale=target_unit.scale, angle=target_unit.angle,
-                            cycle=target_unit.cycle, role="difference", kind_known=target_unit.kind_known).product(
-            Unit(input_unit.dimensions, scale=input_unit.scale, angle=input_unit.angle,
-                 cycle=input_unit.cycle, role="difference", kind_known=input_unit.kind_known), -1)
+        input_unit = unit_spec(public_unit(schema, next(v for v in public_inputs if v["column"] == request["column"])))
+        target_unit = source_unit
+        source_unit = (Unit(target_unit.dimensions, scale_exact=target_unit.scale_exact, angle=target_unit.angle,
+                            cycle=target_unit.cycle, role="difference", kind_known=target_unit.kind_known,
+                            scale_references=target_unit.scale_references).product(
+            Unit(input_unit.dimensions, scale_exact=input_unit.scale_exact, angle=input_unit.angle,
+                 cycle=input_unit.cycle, role="difference", kind_known=input_unit.kind_known,
+                 scale_references=input_unit.scale_references), -1)
             if target_unit is not None and input_unit is not None else None)
         role = "difference"
-    else:
-        source_unit = target_unit
     display_symbols = {symbols[variable["id"]]: sp.Symbol(variable["column"], real=True) for variable in variables}
     display_symbols.update({symbols[name]: sp.Symbol(name, real=True) for name, parameter in original["parameters"].items()
                             if not parameter.get("tied_to")})
@@ -1801,7 +2177,7 @@ def compile_response_quantity(record, schema, definition, *, at_saved_point=Fals
         "conditions": numeric_guards, "family_defined": family,
         "source_equation_sha256": value_digest(original), "source_schema_sha256": value_digest(schema),
         "symbol_bindings": {str(symbols[name]): name for name in original["parameters"]},
-        "coordinates": "Frozen public inputs and output; original coefficient coordinates",
+        "coordinates": "Frozen public inputs; output before requested-unit conversion; original coefficient coordinates",
         "meaning": ("One/two-sided difference quotient of the original point value; not a numerical stencil" if kind == "derivative_at" else
                     "Finite one-sided exact-real limit; not the value at an excluded point or an extrapolation guarantee")}
     if at_saved_point:
@@ -1825,7 +2201,8 @@ def _effective_boundary_request(request):
     return effective
 
 
-def _boundary(expression, symbols, request, equation, *, schema, variables, display_symbols=None):
+def _boundary(expression, symbols, request, equation, *, schema, variables, convert, threshold=None,
+              display_symbols=None):
     import sympy as sp
     from sympy.calculus.util import continuous_domain
 
@@ -1880,12 +2257,12 @@ def _boundary(expression, symbols, request, equation, *, schema, variables, disp
         raise ValueError("Boundary variable/at must name original public inputs")
     for name, value in request.get("at", {}).items():
         low, high = public_domains[definitions[name]["column"]]
-        exact = sp.Rational(Fraction(value))
+        exact = _declared_number(value)
         if low is not None and exact < low or high is not None and exact > high:
             raise ValueError("A fixed boundary input is outside the original declared applicability")
     low, high = public_domains[definitions[request["variable"]]["column"]]
     applicability = sp.Interval(-sp.oo if low is None else low, sp.oo if high is None else high)
-    substitutions = {symbols[k]: sp.Rational(Fraction(v)) for k, v in request.get("at", {}).items()}
+    substitutions = {symbols[k]: _declared_number(v) for k, v in request.get("at", {}).items()}
     if not _missing(equation):
         substitutions.update({symbols[k]: sp.Rational(Fraction(p["value"]))
                               for k, p in with_parameters(equation, [], [])["parameters"].items()})
@@ -1893,9 +2270,7 @@ def _boundary(expression, symbols, request, equation, *, schema, variables, disp
         substitutions.update({symbols[k]: sp.Rational(Fraction(p["value"]))
                               for k, p in equation["parameters"].items() if "value" in p})
     expr = expression.subs(substitutions)
-    _, _, convert = _sympy_context(equation, variables)
-    guards = [(guard, convert(guard["expression"]).subs(substitutions)) for guard in formula_guards(equation)
-              if guard["relation"] != "quantity"]
+    guards = _converted_guards(equation, variables, substitutions, convert=convert)
     free_inputs = {symbols[v["id"]] for v in variables if symbols[v["id"]] != symbol}
     if expr.free_symbols & free_inputs or any(operand.free_symbols & free_inputs for _, operand in guards):
         raise ValueError("A one-input boundary query must explicitly fix every other input used by the formula or retained guards")
@@ -1905,7 +2280,7 @@ def _boundary(expression, symbols, request, equation, *, schema, variables, disp
                           "original_public_applicability": str(applicability),
                           "effective_domain_scope": "Original declared public applicability and retained real guards; explicit interval restrictions only, no extrapolation or silent clipping"}
     def endpoint(value):
-        return sp.oo if value in ("inf", "+inf", "oo") else -sp.oo if value in ("-inf", "-oo") else sp.Rational(Fraction(value))
+        return sp.oo if value in ("inf", "+inf", "oo") else -sp.oo if value in ("-inf", "-oo") else _declared_number(value)
     point = endpoint(request["point"]) if kind in {"limit", "series"} else None
     approach_conditions = []
     derivative_unknown = False
@@ -1958,7 +2333,9 @@ def _boundary(expression, symbols, request, equation, *, schema, variables, disp
         interval = [endpoint(v) for v in request["interval"]]
         effective_domain = sp.Interval(*interval) & domain
         applied_conditions.update(effective_domain=str(effective_domain), display_effective_domain=displayed(effective_domain))
-        residual = expr - sp.Rational(Fraction(request["value"]))
+        threshold = _declared_number(request["value"]) if threshold is None else threshold
+        applied_conditions["threshold_public_exact"] = str(threshold)
+        residual = expr - threshold
         if residual.free_symbols - {symbol}:
             coefficient_box = {symbols[name]: tuple(None if bound is None else sp.Rational(Fraction(bound))
                 for bound in parameter.get("bounds", [None, None])) for name, parameter in equation["parameters"].items()
@@ -2037,7 +2414,7 @@ def _stability(prediction, paths, precision):
     if type(precision) is not int or not 30 <= precision <= 1000:
         raise ValueError("Reference precision must be30..1000 decimal digits")
     equation, schema = expanded_equation(prediction.equation), prediction.schema
-    from .equation_evaluation.numerical import public_points
+    from .equation_evaluation.numerical import path_readings, public_points, public_prediction
 
     def exact(value):
         fraction = Fraction(value)
@@ -2046,8 +2423,9 @@ def _stability(prediction, paths, precision):
     output = []
     with mp.workdps(precision):
         for path in paths:
-            X, _ = public_points(path["source_points"], schema)
-            floats, valid = prediction.evaluate_working(X)
+            readings = path_readings(path, path["source_columns"])
+            X, _ = public_points(readings, schema)
+            _, _, floats, _, valid = public_prediction(prediction.record, X, schema, source_points=readings)
             references, errors, reasons = [], [], []
             for point, value, ok in zip(X, floats, valid, strict=True):
                 if not np.isfinite(point).all():
@@ -2165,11 +2543,13 @@ def _stability_components(declaration, options, paths):
 
 def _perturbations(declaration, prediction, paths, options):
     """Declared finite changes; no fitted uncertainty or automatic importance."""
-    from .equation_evaluation.numerical import public_points, public_prediction
+    from .coordinates import displaced_readings, displacement_resolution, probe_coordinates, working_direction
+    from .equation_evaluation.numerical import path_readings, public_prediction
 
     schema = prediction.schema
     variables = input_variables(schema)
     columns = [v["column"] for v in variables]
+    units = [public_unit(schema, variable) for variable in variables]
     definitions = {v["column"]: v for v in variables}
     results = []
 
@@ -2193,27 +2573,25 @@ def _perturbations(declaration, prediction, paths, options):
 
     inputs = options.get("input_steps", {})
     for column, step in inputs.items():
-        scale, _ = quantity_conversion(step["unit"], public_unit(schema, definitions[column]), "difference")
-        width = abs(float(apply_coordinate(step["value"], scale)))
+        scale, _ = quantity_coefficients(step["unit"], public_unit(schema, definitions[column]), "difference")
+        width = abs(scale * _decimal_fraction(step["value"]))
+        direction = [int(name == column) for name in columns]
+        projected = working_direction(schema, direction, units)
         for path in paths:
-            points = np.asarray(path["source_points"], dtype=float)
-            X, _ = public_points(points, schema)
-            base = public_prediction(prediction.record, X, schema)
+            points = path_readings(path, columns)
+            working, _, _ = probe_coordinates(points, schema, units)
+            base = public_prediction(prediction.record, None, schema, source_points=points)
             item = {"kind": "input_finite_change", "column": column, "request": deepcopy(step), "path_id": path["id"],
-                    "path_identity": path["path_identity"], "public_step": width,
+                    "path_identity": path["path_identity"], "public_step": float(width),
                     "input_unit": public_unit(schema, definitions[column]), "changes": {}}
             for sign, label in ((-1, "minus"), (1, "plus")):
-                changed_points = points.copy()
-                with np.errstate(all="ignore"):
-                    changed_points[:, columns.index(column)] += sign * width
-                finite = np.isfinite(changed_points).all(axis=1)
-                representable = finite & (changed_points[:, columns.index(column)] != points[:, columns.index(column)])
-                mapped = np.full((len(points), len(schema["variables"])), np.nan)
-                if finite.any():
-                    mapped[finite], _ = public_points(changed_points[finite], schema)
-                changed = public_prediction(prediction.record, mapped, schema)
+                changed_points = displaced_readings(points, direction, sign * width)
+                changed_working, _, _ = probe_coordinates(changed_points, schema, units)
+                representable = displacement_resolution(working, changed_working, projected, sign * float(width))
+                changed = public_prediction(prediction.record, None, schema, source_points=changed_points)
                 changed = (changed[0], changed[1] & representable, *changed[2:])
-                item["changes"][label] = {"source_points": _clean(changed_points.tolist()), "step_representable": representable.tolist(), **contrast(base, changed)}
+                item["changes"][label] = {"source_points": _clean(np.asarray(changed_points, dtype=float).tolist()),
+                                          "step_representable": representable.tolist(), **contrast(base, changed)}
             item["meaning"] = "Explicit finite input perturbations at fixed other inputs; not a derivative, probability interval, global importance or causal effect"
             results.append(item)
     states = options.get("parameter_states", [])
@@ -2225,9 +2603,9 @@ def _perturbations(declaration, prediction, paths, options):
                 "scope": "Only independent free coordinates may change, within original bounds/shared/native feasible constraints; no refit",
                 "paths": []}
         for path in paths:
-            X, _ = public_points(path["source_points"], schema)
-            base = public_prediction(prediction.record, X, schema)
-            changed = public_prediction(changed_prediction.record, X, schema)
+            source_points = path_readings(path, columns)
+            base = public_prediction(prediction.record, None, schema, source_points=source_points)
+            changed = public_prediction(changed_prediction.record, None, schema, source_points=source_points)
             item["paths"].append({"path_id": path["id"], "path_identity": path["path_identity"], **contrast(base, changed)})
         results.append(item)
     for path in paths:
@@ -2250,9 +2628,7 @@ def _perturbations(declaration, prediction, paths, options):
 
 
 def _math_box(variables, symbols):
-    from .symbolic_analysis import rational
-
-    return {symbols[v["id"]]: tuple(None if x is None else rational(x) for x in (v.get("domain") or [None, None]))
+    return {symbols[v["id"]]: tuple(None if x is None else _exact_number(x) for x in (v.get("domain") or [None, None]))
             for v in variables}
 
 
@@ -2273,28 +2649,179 @@ def _axis_regions(region):
     return [{**region, "kind": "box"}]
 
 
-def _working_axis_variables(schema):
+def _independent_execution_regions(schema):
+    region = schema.get("execution_domain")
+    if region is None:
+        return []
+    geometry = schema.get("input_geometry")
+    derived = execution_region(geometry, schema["variables"]) if geometry else None
+
+    def collect(region):
+        if region is None or region == derived:
+            return []
+        if region["kind"] == "intersection":
+            return [part for child in region["regions"] for part in collect(child)]
+        return [region]
+
+    return collect(region)
+
+
+def _working_axis_variables(schema, *, exact=True):
     """Exact independent-axis applicability in the saved equation coordinates.
 
     Without a chart, canonical source and working axes are the same. Public
     input calibration is deliberately not applied here. Coupled/chart regions
     are not replaced by their axis hints.
     """
-    from .domains import domain_variables
+    from .domains import domain_variables, intersect_bounds
 
     geometry = schema.get("input_geometry") or {}
     if geometry.get("map") is not None:
         return None
     axes = []
-    for region in (geometry.get("domain"), schema.get("execution_domain")):
+    execution = _independent_execution_regions(schema)
+    for region in (geometry.get("domain"), *execution):
         clauses = _axis_regions(region)
         if clauses is None:
             return None
         axes.extend(clauses)
     source = geometry.get("source_variables")
-    if source is not None:
+    if not exact and source is not None:
         axes.append({"kind": "box", "bounds": [variable.get("domain") for variable in source]})
-    return domain_variables(schema["variables"], {"kind": "intersection", "regions": axes})
+    if not exact:
+        return domain_variables(schema["variables"], {"kind": "intersection", "regions": axes})
+    bounds = source_axis_bounds(schema)
+    for region in execution:
+        for i, limits in enumerate(region.get("bounds", [])):
+            if limits is not None:
+                bounds[i] = intersect_bounds(bounds[i], [None if value is None else _declared_number(value) for value in limits])
+    if any(limits is not None and None not in limits and limits[0] > limits[1] for limits in bounds):
+        raise ValueError("Exact input applicability has an empty axis intersection")
+    return [{**variable, "domain": limits} for variable, limits in zip(schema["variables"], bounds, strict=True)]
+
+
+def _exact_affine_region(region, values):
+    """Express the saved affine region in the current exact symbol coordinates."""
+    if region is None:
+        return [], []
+    kind = region["kind"]
+    if kind == "intersection":
+        parts = [_exact_affine_region(child, values) for child in region["regions"]]
+        return [eq for equalities, _ in parts for eq in equalities], [guard for _, guards in parts for guard in guards]
+    if kind == "pullback":
+        inverse = region["inverse"]
+        return _exact_affine_region(region["source_domain"], _exact_affine_values(inverse, values))
+    if kind not in {"box", "affine", "observed"}:
+        raise NotImplementedError("Joint applicability uses a region without an exact affine declaration")
+    equations, guards = [], []
+
+    def bound(operand, limits):
+        if limits and any(value is not None for value in limits):
+            low, high = [None if value is None else _declared_number(value) for value in limits]
+            if low is not None and low == high:
+                equations.append(operand - low)
+            else:
+                guards.append(({"relation": "closed", "lower": None if low is None else str(low),
+                                "upper": None if high is None else str(high)}, operand))
+
+    for value, limits in zip(values, region.get("bounds", [None] * len(values)), strict=True):
+        bound(value, limits)
+    for field in ("equalities", "inequalities"):
+        rows = region.get(field)
+        if not rows:
+            continue
+        atol = np.broadcast_to(rows.get("atol", 0), (len(rows["rhs"]),))
+        for row, rhs, tolerance in zip(rows["matrix"], rows["rhs"], atol, strict=True):
+            residual = sum(_declared_number(coefficient) * value for coefficient, value in zip(row, values, strict=True)) - _declared_number(rhs)
+            tolerance = _declared_number(tolerance)
+            bound(residual, [-tolerance if field == "equalities" else None, tolerance])
+    return equations, guards
+
+
+def _exact_affine_values(mapping, values):
+    return [sum(_exact_number(a) * value for a, value in zip(row, values, strict=True)) + _exact_number(offset)
+            for row, offset in zip(mapping["matrix"], mapping["offset"], strict=True)]
+
+
+def _exact_public_input_values(schema, public):
+    """Compose an exact public point or expression through the frozen affine maps."""
+    source = []
+    for definition, value in zip(input_variables(schema), public, strict=True):
+        scale, offset = public_to_working_coefficients(schema, definition, require_exact=True)
+        source.append(_exact_number(scale) * value + _exact_number(offset))
+    mapping = (schema.get("input_geometry") or {}).get("map")
+    return source, _exact_affine_values(exact_chart(schema, "forward"), source) if mapping is not None else source
+
+
+def _source_region_conditions(schema, values):
+    """Apply each original domain in the coordinates in which it was authored."""
+    geometry = schema["input_geometry"]
+    source = geometry["source_variables"]
+    rows, guards = [], []
+    for region in geometry.get("declared_domains", [geometry["domain"]]):
+        units = region.get("units")
+        operands = values
+        if units is not None:
+            with unit_policy(schema):
+                conversions = [quantity_coefficients(variable.get("unit"), units[variable["column"]],
+                                                      quantity_role(variable), require_exact=True)
+                               for variable in source]
+            operands = [scale * value + offset for value, (scale, offset) in zip(values, conversions, strict=True)]
+        equalities, bounds = _exact_affine_region(region, operands)
+        rows.extend(equalities)
+        guards.extend(bounds)
+    return rows, guards
+
+
+def _joint_input_premises(schema, working, *, source=None):
+    """Keep source bounds, real affine rows and the frozen execution domain."""
+    import sympy as sp
+
+    from .symbolic_analysis import affine_substitutions, exact_zero
+
+    geometry = schema.get("input_geometry")
+    equalities, guards = [], []
+    for region in _independent_execution_regions(schema):
+        rows, bounds = _exact_affine_region(region, working)
+        equalities.extend(rows)
+        guards.extend(bounds)
+    if source is not None and (geometry is None or geometry.get("map") is not None):
+        rows, bounds = _exact_affine_region({"kind": "box", "bounds": [v.get("domain") for v in schema["variables"]]}, working)
+        equalities.extend(rows)
+        guards.extend(bounds)
+    if geometry:
+        source_bounds = {"kind": "box", "bounds": [variable.get("domain") for variable in geometry["source_variables"]]}
+        mapping = geometry.get("map")
+        if mapping is not None:
+            if mapping["kind"] != "affine_chart" or max(len(working), len(geometry["source_variables"])) > 24:
+                raise NotImplementedError("Frozen coordinates are outside the supported exact affine chart scope")
+            source_symbols = [sp.Dummy(real=True) for _ in geometry["source_variables"]]
+            source_eqs, _ = _source_region_conditions(schema, source_symbols)
+            source_fixed, _ = ([], []) if "declared_domains" in geometry else _exact_affine_region(source_bounds, source_symbols)
+            solution = affine_substitutions([*source_eqs, *source_fixed], source_symbols)
+            forward, inverse = exact_chart(schema, "forward"), exact_chart(schema, "inverse")
+            forwards = _exact_affine_values(forward, source_symbols)
+            restored = _exact_affine_values(inverse, forwards)
+            recovered = _exact_affine_values(inverse, working)
+            mapped = _exact_affine_values(forward, recovered)
+            if (solution is None or not all(exact_zero((a - b).xreplace(solution))[0] is True
+                                            for a, b in zip(restored, source_symbols, strict=True))
+                    or not all(exact_zero(a - b)[0] is True for a, b in zip(mapped, working, strict=True))):
+                raise NotImplementedError("Saved affine chart is reversible numerically; exact reversibility on the declared source premises is unproved")
+        else:
+            recovered = working
+        if source is None:
+            source = recovered
+        rows, bounds = _source_region_conditions(schema, source)
+        equalities.extend(rows)
+        guards.extend(bounds)
+        if "declared_domains" not in geometry:
+            rows, bounds = _exact_affine_region(source_bounds, source)
+            equalities.extend(rows)
+            guards.extend(bounds)
+    return (list(dict.fromkeys(value for value in equalities if value != 0)),
+            list({(guard.get("lower"), guard.get("upper"), operand): (guard, operand)
+                  for guard, operand in guards}.values()))
 
 
 def _validate_comparison_domain(domain, schema):
@@ -2302,90 +2829,192 @@ def _validate_comparison_domain(domain, schema):
     if not isinstance(domain, dict) or set(domain) != columns:
         raise ValueError("Comparison domain must explicitly bound every public input column")
     for bounds in domain.values():
-        if (not isinstance(bounds, list) or len(bounds) != 2
-                or any(value is not None and (type(value) not in (int, float) or not np.isfinite(value)) for value in bounds)
-                or bounds[0] is not None and bounds[1] is not None and bounds[0] > bounds[1]):
-            raise ValueError("Comparison domain needs ordered finite-or-null public-unit bounds")
+        try:
+            _public_bounds(bounds)
+        except ValueError as error:
+            raise ValueError("Comparison domain needs ordered finite-or-null public-unit bounds") from error
+
+
+def _comparison_units(left, right, *, exact=True, source_inputs=False):
+    """Map declared right working quantities into the matching left coordinates."""
+    def quantity(schema, definition):
+        with unit_policy(schema):
+            return unit_spec(definition.get("unit")), quantity_role(definition)
+
+    def physical_conversion(schema, definition):
+        saved = frozen_coordinate(schema, definition)
+        if saved is None:
+            return True
+        with unit_policy(schema):
+            return (saved["scale"], saved["offset"]) == quantity_conversion(
+                public_unit(schema, definition), definition.get("unit"), quantity_role(definition))
+
+    def alignment(a, b):
+        if a["column"] != b["column"]:
+            raise ValueError("Comparison needs the same declared input/output quantities in the same order")
+        if (frozen_coordinate(left, a) != frozen_coordinate(right, b)
+                and not (physical_conversion(left, a) and physical_conversion(right, b))):
+            raise ValueError("Different non-unit coordinate maps need an explicit shared physical declaration")
+        left_spec, left_role = quantity(left, a)
+        right_spec, right_role = quantity(right, b)
+        if left_role != right_role:
+            raise ValueError("Comparison quantity roles differ")
+        left_kind, right_kind = a.get("quantity_kind"), b.get("quantity_kind")
+        if left_kind is not None and right_kind is not None and left_kind != right_kind:
+            raise ValueError("Comparison quantity kinds differ")
+        if left_spec == right_spec and a.get("unit") == b.get("unit"):
+            return Fraction(1), Fraction(0)
+        if left_spec is None or right_spec is None:
+            raise ValueError("Comparison requires compatible units with established meanings")
+        return quantity_coefficients(right_spec, left_spec, left_role, require_exact=exact)
+
+    left_axes, right_axes = (input_variables(left), input_variables(right)) if source_inputs else (left["variables"], right["variables"])
+    if len(left_axes) != len(right_axes):
+        raise ValueError("Comparison input quantities differ")
+    if left.get("equation_check_policy") != right.get("equation_check_policy"):
+        raise ValueError("Comparison requires the same frozen equation-check policy")
+    inputs = [alignment(a, b) for a, b in zip(left_axes, right_axes, strict=True)]
+    target = alignment(left["target"], right["target"])
+    if exact and not source_inputs and _affine_bounds(target_axis_bounds(right), *target) != target_axis_bounds(left):
+        raise ValueError("Comparison target support differs after resolving units")
+    return inputs, target
+
+
+def _comparison_alignment_evidence(left, right, alignment, conversion_error=None, scope_error=None):
+    inputs, target = alignment
+    basis = "exact" if conversion_error is None else "nominal"
+
+    def coordinates(a, b, mapping, coordinate="working"):
+        return {"column": a["column"], f"left_{coordinate}_unit": a.get("unit"), f"right_{coordinate}_unit": b.get("unit"),
+                f"right_to_left_scale_{basis}": str(mapping[0]), f"right_to_left_offset_{basis}": str(mapping[1])}
+
+    source = scope_error is not None
+    left_axes, right_axes = (input_variables(left), input_variables(right)) if source else (left["variables"], right["variables"])
+    return {"inputs": [coordinates(a, b, mapping, "source" if source else "working") for a, b, mapping in
+                       zip(left_axes, right_axes, inputs, strict=True)],
+            "target": coordinates(left["target"], right["target"], target),
+            "basis": basis,
+            "scope": ("Finite points in shared source quantities and each formula's original applicable domain" if source else
+                      "Original left and right units and applicable domains retained; compare in left working quantities"
+                      if conversion_error is None else
+                      "Finite sampled comparison in left working quantities using nominal scales from the frozen unit definitions"),
+            **({"reason": str(conversion_error or scope_error)} if conversion_error is not None or source else {})}
+
+
+def _comparison_right_input(witness, schema, input_maps):
+    return {variable["column"]: _affine_exact_text(witness["coordinates"][f"v{index}"], scale, offset, inverse=True)
+            for index, (variable, (scale, offset)) in enumerate(zip(schema["variables"], input_maps, strict=True))}
+
+
+def _affine_bounds(bounds, scale, offset):
+    result = [None if value is None else _exact_number(scale) * _exact_number(value) + _exact_number(offset)
+              for value in (bounds or [None, None])]
+    return result if scale > 0 else result[::-1]
+
+
+def _outside_bounds(bounds, declared):
+    return any(limit is not None and (value is None or (value < limit if edge == 0 else value > limit))
+               for edge, (value, limit) in enumerate(zip(bounds, declared, strict=True)))
 
 
 def _comparison_axis_domain(left, right, domain):
-    """An explicit restriction of two unchanged, equally coordinated subjects.
-
-    Only independent source axes without an input chart are handled. Removing
-    domain bounds for the structural comparison never removes a unit, role,
-    numerical map, target condition or equation-check policy.
-    """
-    from .symbolic_analysis import rational
-
-    _validate_comparison_domain(domain, left)
-    _validate_comparison_domain(domain, right)
-
-    def coordinates(schema):
-        # Shared hypothesis contexts deliberately remain immutable under
-        # deepcopy. Build only the comparison projection as ordinary mappings.
-        projected = {key: value for key, value in schema.items() if key != "execution_domain"}
-        projected["variables"] = [{key: value for key, value in variable.items() if key != "domain"}
-                                  for variable in schema["variables"]]
-        geometry = schema.get("input_geometry")
-        if geometry:
-            projected["input_geometry"] = {key: value for key, value in geometry.items() if key != "domain"}
-            if "source_variables" in geometry:
-                projected["input_geometry"]["source_variables"] = [
-                    {key: value for key, value in variable.items() if key != "domain"}
-                    for variable in geometry["source_variables"]]
-        return projected
-
-    if coordinates(left) != coordinates(right):
-        return None, "Comparison domain cannot change units, roles, coordinate maps, target conditions or policy"
+    """Resolve an explicit restriction or identical physical axis applicability."""
     axes = [_working_axis_variables(schema) for schema in (left, right)]
     if any(variables is None for variables in axes):
-        return None, "Explicit comparison domain supports only chart-free independent axis applicability"
+        raise NotImplementedError("Coordinates of distinct joint regions and explicit comparison boxes require chart-free independent axes")
+    try:
+        inputs, target = _comparison_units(left, right)
+    except UnresolvedUnitConversion:
+        raise
+    except ValueError as error:
+        raise NotImplementedError(str(error)) from error
     variables = [dict(variable) for variable in axes[0]]
     working = {}
     for index, variable in enumerate(variables):
-        low, high = [None if value is None else rational(value) for value in domain[variable["column"]]]
-        coordinate = frozen_coordinate(left, variable)
-        a, b = (coordinate["scale"], coordinate["offset"]) if coordinate else quantity_conversion(
-            public_unit(left, variable), variable.get("unit"), variable.get("coordinate_role"))
-        bounds = [None if value is None else rational(a) * value + rational(b) for value in (low, high)]
-        if a < 0:
-            bounds.reverse()
-        for side in axes:
-            declared = side[index].get("domain") or [None, None]
-            if any(limit is not None and (value is None or (value < rational(limit) if edge == 0 else value > rational(limit)))
-                   for edge, (value, limit) in enumerate(zip(bounds, declared, strict=True))):
+        left_bounds = variable.get("domain") or [None, None]
+        right_bounds = _affine_bounds(axes[1][index].get("domain"), *inputs[index])
+        if domain is None:
+            if left_bounds != right_bounds:
+                raise NotImplementedError("Coordinate/domain contexts differ; specify a common comparison domain in the left public units")
+            bounds = left_bounds
+        else:
+            scale, offset = public_to_working_coefficients(left, variable, require_exact=True)
+            requested = _public_bounds(domain[variable["column"]])
+            bounds = _affine_bounds(requested, scale, offset)
+        for declared in (left_bounds, right_bounds):
+            if _outside_bounds(bounds, declared):
                 raise ValueError("Comparison domain exceeds one original input applicability; no silent intersection")
         variable["domain"] = bounds
         working[variable["column"]] = [None if value is None else str(value) for value in bounds]
-    return variables, {"public_domain": deepcopy(domain), "working_domain_exact": working,
-                       "input_units": {v["column"]: public_unit(left, v) for v in variables},
-                       "scope": "Requested axis domain intersected with both original guards; original subjects and coefficient conditions unchanged"}
+    comparison_domain = None if domain is None else {
+        "public_domain": deepcopy(domain), "working_domain_exact": working,
+        "input_units": {v["column"]: public_unit(left, v) for v in variables},
+        "scope": "Requested axis domain in left public units, with both original guards and coefficient conditions"}
+    return variables, comparison_domain, None if left == right else (inputs, target)
 
 
-def _public_input_domains(schema):
-    """Declared source-axis bounds through the exact frozen numerical map."""
+def _comparison_coordinates(left, right, domain, *, finite=False):
+    try:
+        return (*_comparison_axis_domain(left, right, domain), None, None)
+    except UnresolvedUnitConversion as error:
+        try:
+            alignment = _comparison_units(left, right, exact=False)
+        except ValueError as incompatible:
+            raise NotImplementedError(str(incompatible)) from incompatible
+        comparison_domain = None
+        if domain is not None:
+            try:
+                declared = _public_input_domains(left)
+            except UnresolvedUnitConversion:
+                declared = {}
+            for column, limits in declared.items():
+                if _outside_bounds(_public_bounds(domain[column]), limits):
+                    raise ValueError("Comparison domain exceeds one original input applicability; no silent intersection") from error
+            comparison_domain = {"public_domain": deepcopy(domain),
+                "input_units": {v["column"]: public_unit(left, v) for v in left["variables"]},
+                "scope": "Requested public range applied to finite sampled points; exact whole-domain inclusion is unresolved"}
+        return None, comparison_domain, alignment, error, None
+    except (NotImplementedError, ValueError) as scope_error:
+        if not finite:
+            raise
+        conversion_error = None
+        try:
+            alignment = _comparison_units(left, right, source_inputs=True)
+        except UnresolvedUnitConversion as error:
+            conversion_error = error
+            alignment = _comparison_units(left, right, exact=False, source_inputs=True)
+        except ValueError as error:
+            raise NotImplementedError(str(error)) from error
+        comparison_domain = None if domain is None else {
+            "public_domain": deepcopy(domain),
+            "input_units": {v["column"]: public_unit(left, v) for v in input_variables(left)},
+            "scope": "Requested public range for finite samples; whole-domain applicability unresolved",
+        }
+        return None, comparison_domain, alignment, conversion_error, scope_error
+
+
+def _public_input_domains(schema, *, exact=True):
+    """Declared source-axis bounds in the named public coordinates."""
     from .domains import domain_variables
-    from .symbolic_analysis import rational
 
-    source = _working_axis_variables(schema)
+    source = _working_axis_variables(schema, exact=exact)
     if source is None:
         # Callers retain unknown for joint/chart proofs. Source bounds remain
         # useful for validating the declared public request without asserting
         # they describe the complete joint region.
         source = input_variables(schema)
-        axes = _axis_regions((schema.get("input_geometry") or {}).get("domain"))
-        if axes:
-            source = domain_variables(source, {"kind": "intersection", "regions": axes})
+        if exact:
+            source = [{**variable, "domain": limits} for variable, limits in zip(source, source_axis_bounds(schema), strict=True)]
+        else:
+            axes = _axis_regions((schema.get("input_geometry") or {}).get("domain"))
+            if axes:
+                source = domain_variables(source, {"kind": "intersection", "regions": axes})
     result = {}
     for definition in source:
-        coordinate = frozen_coordinate(schema, definition)
-        if coordinate is None:
-            a, b = quantity_conversion(public_unit(schema, definition), definition.get("unit"), definition.get("coordinate_role"))
-        else:
-            a, b = coordinate["scale"], coordinate["offset"]
-        bounds = [None if x is None else (rational(x) - rational(b)) / rational(a)
-                  for x in (definition.get("domain") or [None, None])]
-        result[definition["column"]] = bounds if a > 0 else bounds[::-1]
+        scale, offset = public_to_working_coefficients(schema, definition, require_exact=exact)
+        bounds = (definition.get("domain") if exact else
+                  [None if value is None else _declared_number(value) for value in (definition.get("domain") or [None, None])])
+        result[definition["column"]] = _affine_bounds(bounds, 1 / scale, -offset / scale)
     return result
 
 
@@ -2405,17 +3034,213 @@ def _domain_conditions(guards):
     return sorted(set(conditions))
 
 
-def _converted_guards(equation, variables, substitutions=None):
-    _, _, convert = _sympy_context(equation, variables)
+def _converted_guards(equation, variables, substitutions=None, *, convert=None):
+    if convert is None:
+        _, _, convert = _sympy_context(equation, variables)
     return [(guard, convert(guard["expression"]).subs(substitutions or {}))
             for guard in formula_guards(equation) if guard["relation"] != "quantity"]
+
+
+def _coefficient_family_signature(equation):
+    parameters = equation["parameters"]
+    coordinates = {
+        name: (parameter.get("trainable"), parameter.get("tied_to"), parameter.get("unit"), unit_spec(parameter.get("unit")),
+               parameter_coordinate_role(parameters, name), parameter.get("bounds") or [None, None],
+               parameter.get("value") if not parameter.get("trainable") and not parameter.get("tied_to") else None)
+        for name, parameter in parameters.items()
+    }
+    groups = {tuple(sorted(group["names"])): group["norm"] for group in normalization_groups(equation).values()}
+    return coordinates, groups
+
+
+def _coefficient_substitutions(equation, symbols, *, family):
+    """Bind declared coefficient roots; tied symbols already reference their root."""
+    from .symbolic_analysis import rational
+
+    return {symbols[name]: rational(parameter["value"])
+            for name, parameter in equation["parameters"].items()
+            if not parameter.get("tied_to") and "value" in parameter and (not family or not parameter.get("trainable"))}
+
+
+def _comparison_proof(left, right, *, axes, bounds_error, family, declarations_equal, whole_domain, alignment):
+    """Use the mathematical declarations on both sides, independently of Prediction."""
+    from .symbolic_analysis import bounded_property, compare_real, rational
+
+    schema, right_schema = left["schema"], right["schema"]
+    variables = schema["variables"]
+    right_variables = right_schema["variables"]
+    equation, other = left["equation"], right["equation"]
+    admissibility = {"left": _coefficient_admissibility(left, family=family)}
+    with unit_policy(right_schema):
+        admissibility["right"] = _coefficient_admissibility(right, family=family)
+    evidence = {"mathematical_equality": None, "equality_status": "unknown",
+                "equality_evidence": {"reason": "Different coefficient families; no feasible-family map established"}}
+    conditions_match, domain_evidence, whole = None, {}, {}
+    if bounds_error is not None:
+        evidence["equality_evidence"] = {"reason": "Exact comparison bounds or coordinates could not be established: " + str(bounds_error)}
+    elif not family or declarations_equal:
+        left_value, symbols, left_convert = _sympy_context(equation, variables)
+        right_value, right_symbols, right_convert = _sympy_context(other, right_variables)
+        left_sub = _coefficient_substitutions(equation, symbols, family=family)
+        right_sub = _coefficient_substitutions(other, right_symbols, family=family)
+        # Bind each state's values first. Align only the inputs and, for an
+        # identity family map, the remaining explicitly matching coefficients.
+        input_maps, target_map = alignment or ([(1, 0)] * len(variables), (1, 0))
+        right_to_left = {right_symbols[name]: symbols[name] for name in other["parameters"]} if family else {}
+        right_to_left.update({right_symbols[b["id"]]: (symbols[a["id"]] - offset) / scale
+                              for a, b, (scale, offset) in zip(variables, right_variables, input_maps, strict=True)})
+        left_value = left_value.subs(left_sub)
+        right_value = right_value.subs(right_sub).xreplace(right_to_left) * target_map[0] + target_map[1]
+        left_guards = _converted_guards(equation, variables, left_sub)
+        right_guards = [(guard, operand.xreplace(right_to_left))
+                        for guard, operand in _converted_guards(other, right_variables, right_sub)]
+        domain_evidence = {"left_conditions": _domain_conditions(left_guards),
+                           "right_conditions": _domain_conditions(right_guards),
+                           "coefficient_scope": "Identical declared coefficient coordinates" if family else
+                                                "Each state's independently bound values"}
+        conditions_match = domain_evidence["left_conditions"] == domain_evidence["right_conditions"]
+        box = _math_box(variables if axes is None else axes, symbols)
+        premises, equalities = [], []
+        if axes is None and bounds_error is None:
+            try:
+                equalities, premises = _joint_input_premises(schema, [symbols[var["id"]] for var in variables])
+                domain_evidence["joint_input_premises"] = {"equalities": [str(value) + " = 0" for value in equalities],
+                                                            "bounds": _domain_conditions(premises)}
+            except (ValueError, KeyError, TypeError, NotImplementedError) as error:
+                bounds_error = str(error)
+        if family:
+            free = [name for name, parameter in equation["parameters"].items()
+                    if parameter.get("trainable") and not parameter.get("tied_to")]
+            try:
+                for name, bounds in zip(free, free_parameter_bounds(equation, free), strict=True):
+                    box[symbols[name]] = tuple(None if value is None else rational(value) for value in bounds)
+            except ValueError as error:
+                bounds_error = bounds_error or str(error)
+            for side, convert, substitutions, mapping in (("left", left_convert, left_sub, {}),
+                                                            ("right", right_convert, right_sub, right_to_left)):
+                condition_terms = [(guard, convert(guard["expression"]).subs(substitutions).xreplace(mapping))
+                                   for guard in admissibility[side].get("finite_value_guards", [])]
+                if condition_terms:
+                    domain_evidence[f"{side}_coefficient_conditions"] = _domain_conditions(condition_terms)
+                    premises.extend(condition_terms)
+                    equalities.extend(_finite_equalities(condition_terms))
+            conditions_match &= domain_evidence.get("left_coefficient_conditions") == domain_evidence.get("right_coefficient_conditions")
+        if set(left_value.free_symbols | right_value.free_symbols).difference(box):
+            bounds_error = bounds_error or "A fixed coefficient has no declared value"
+        if bounds_error is None:
+            evidence = compare_real(left_value, right_value, box=box, left_guards=left_guards,
+                                    right_guards=right_guards, premises=premises, equalities=equalities)
+            evidence["equality_evidence"]["arithmetic"] = (
+                "Stored real formula constants and coefficients, exact physical-unit maps, and declared domain bounds")
+            witness = evidence["equality_evidence"].get("counterexample")
+            if witness is not None and alignment is not None:
+                witness["right_comparison_exact"] = witness["right_exact"]
+                witness["right_exact"] = _affine_exact_text(witness["right_exact"], *target_map, inverse=True)
+                witness["right_input_working_exact"] = _comparison_right_input(witness, right_schema, input_maps)
+        else:
+            evidence["equality_evidence"] = {"reason": "Exact comparison bounds could not be established: " + bounds_error}
+        if evidence.get("equality_evidence", {}).get("common_domain_nonempty"):
+            for side, item in admissibility.items():
+                if item.get("unresolved_input_existence_only"):
+                    admissibility[side] = {**item, "status": "proved", "nonempty_status": "proved",
+                        "membership_scope": "Nonempty original-guard-valid common domain; not every state in the outer coefficient box",
+                        "reason": "The exact comparison establishes original-guard-valid common model input(s) and coefficient state"}
+        if whole_domain:
+            for side, value, guards in (("left", left_value, left_guards), ("right", right_value, right_guards)):
+                state = admissibility[side]
+                if bounds_error is None and state["status"] == "proved" and not state.get("unresolved_input_existence_only"):
+                    side_box = box.copy()
+                    for name, fixed in state.get("finite_fixed_coordinates", {}).items():
+                        side_box[symbols[name]] = (rational(fixed), rational(fixed))
+                    check = bounded_property(value, box=side_box, guards=guards, kind="defined")
+                    if family and state.get("finite_value_guards") and "finite_fixed_coordinates" not in state and check["status"] != "proved":
+                        check = {"status": "unknown", "reason": "Definition on the exact coefficient family needs its coupled premises",
+                                 "outer_box_evidence": check}
+                    witness = check.get("counterexample")
+                    if side == "right" and alignment is not None and witness is not None:
+                        for a, b, (scale, offset) in zip(variables, right_variables, input_maps, strict=True):
+                            name = str(symbols[a["id"]])
+                            witness["coordinates"][str(right_symbols[b["id"]])] = _affine_exact_text(
+                                witness["coordinates"][name], scale, offset, inverse=True)
+                    whole[side] = check
+    if any(item["status"] != "proved" for item in admissibility.values()):
+        reason = "; ".join(side + ": " + item["reason"] for side, item in admissibility.items() if item["status"] != "proved")
+        evidence = {"mathematical_equality": None, "equality_status": "unknown",
+                    "equality_evidence": {"reason": reason, "outer_box_evidence": evidence,
+                        "conditional_sufficient_proof": evidence.get("mathematical_equality") is True,
+                        "scope": "Equality on an outer domain is sufficient only conditional on a nonempty admissible original family; outer-box counterexamples do not certify membership"}}
+    if whole_domain:
+        for side in ("left", "right"):
+            whole.setdefault(side, {"status": "unknown", "reason": "Complete admissible coefficient scope and exact whole-domain bounds are required"})
+    return evidence, admissibility, conditions_match, domain_evidence, whole
+
+
+def _comparison_tolerance_coordinates(tolerance, target):
+    reference = tolerance["unit"]
+    scale, offset = quantity_coefficients(reference, target.get("unit"), "difference")
+    absolute = abs(apply_quantity_map(tolerance["absolute"], scale, offset))
+    origin = None
+    if tolerance["relative"]:
+        _, origin = quantity_conversion(reference, target.get("unit"), target.get("coordinate_role"))
+    return absolute, origin
+
+
+def _numerical_comparison_agreement(tolerance, target, left, right, difference, valid):
+    """Evaluate an absolute/relative rule in its specified reference coordinate."""
+    absolute, origin = _comparison_tolerance_coordinates(tolerance, target)
+    with np.errstate(all="ignore"):
+        allowance = np.full(len(left), absolute)
+        if origin is not None:
+            # Use the coordinate origin named by the tolerance; display-only
+            # conversions must not change this reference magnitude.
+            allowance += tolerance["relative"] * np.maximum(abs(left - origin), abs(right - origin))
+    compared = valid & np.isfinite(allowance)
+    passes = compared & (abs(difference) <= allowance)
+    return {"request": deepcopy(tolerance), "within_tolerance": [bool(ok) if available else None
+                    for ok, available in zip(passes, compared, strict=True)],
+            "all_requested_points_agree": bool(passes.all()) if compared.all() else None,
+            "all_requested_points_valid": bool(valid.all()),
+            "working_unit": target.get("unit"), "working_absolute_tolerance": absolute, "relative_origin_working": origin,
+            "working_allowance": _clean(allowance.tolist()),
+            "reason": None if compared.all() else "A requested value, difference or tolerance is unavailable",
+            "meaning": "Finite requested points only, with a symmetric allowance in the explicit tolerance coordinate"}
+
+
+def _comparison_prediction(prediction, schema, alignment, source_points):
+    """Evaluate the right frozen state and report in the left output coordinates."""
+    from .data import model_output
+    from .equation_evaluation.numerical import public_prediction
+
+    if alignment is None:
+        public, valid, values, _, working_valid = public_prediction(prediction.record, None, schema, source_points=source_points)
+        return public, valid, values, working_valid
+    _, target = alignment
+    left_units = {variable["column"]: public_unit(schema, variable) for variable in input_variables(schema)}
+    left_definitions = (schema.get("unit_coordinates") or {}).get("unit_definitions", {})
+    right_definitions = (prediction.schema.get("unit_coordinates") or {}).get("unit_definitions", {})
+    if any(left_definitions[key] != right_definitions[key] for key in left_definitions.keys() & right_definitions.keys()
+           if key in left_units.values()):
+        raise ValueError("Comparison input unit definitions conflict between the two frozen declarations")
+    with unit_policy(prediction.schema, definitions={**left_definitions, **right_definitions}):
+        _, _, right_values, _, valid = public_prediction(
+            prediction.record, None, prediction.schema, source_points=source_points, source_units=left_units,
+        )
+    values = apply_quantity_map(right_values, *target, allow_invalid=True)
+    valid = valid & np.isfinite(values)
+    public = np.full(len(values), np.nan)
+    for index in np.flatnonzero(valid):
+        try:
+            public[index] = model_output(values[index], schema)
+        except ValueError:
+            continue
+    return public, valid & np.isfinite(public), values, valid
 
 
 def _property(declaration, request):
     """Interpret a property in declared public coordinates, independently of data."""
 
-    from .coordinates import source_formula
-    from .symbolic_analysis import bounded_property, rational
+    from .coordinates import source_map
+    from .symbolic_analysis import affine_property, bounded_property, rational
 
     if not isinstance(request, dict):
         raise ValueError("Property request must be an object")
@@ -2443,9 +3268,16 @@ def _property(declaration, request):
     if coefficient_scope not in {"fixed", "family"}:
         raise ValueError("Property coefficients are fixed or family")
     schema, original = declaration["schema"], declaration["equation"]
-    equation, variables = source_formula(original, schema)
-    expression, symbols, _ = _sympy_context(equation, variables)
-    public_domains = _public_input_domains(schema)
+    conversion_error = None
+    try:
+        coordinates = source_map(schema, exact=True)
+        public_domains = _public_input_domains(schema)
+    except (UnresolvedUnitConversion, NotImplementedError) as error:
+        conversion_error = str(error)
+        coordinates = source_map(schema)
+        public_domains = _public_input_domains(schema, exact=False)
+    _, variables, _, _ = coordinates
+    expression, symbols, convert = _sympy_context(original, variables, source_map=coordinates)
     columns = {v["column"]: v for v in variables}
     if (set(request.get("domain", {})) | set(request.get("at", {}))) - columns.keys():
         raise ValueError("Property domain/at must use declared public input columns")
@@ -2457,10 +3289,10 @@ def _property(declaration, request):
         declared[column] = [None if x is None else str(x) for x in limits]
         requested = request.get("domain", {}).get(column)
         if requested is not None:
-            if (not isinstance(requested, list) or len(requested) != 2
-                    or any(x is not None and (type(x) not in (int, float) or not np.isfinite(x)) for x in requested)):
-                raise ValueError("Property domain is a public-unit lower/upper pair")
-            requested = [None if x is None else rational(x) for x in requested]
+            try:
+                requested = _public_bounds(requested)
+            except ValueError as error:
+                raise ValueError("Property domain needs ordered finite-or-null public-unit bounds") from error
             if any(old is not None and (new is None or (new < old if side == 0 else new > old))
                    for side, (old, new) in enumerate(zip(limits, requested, strict=True))):
                 raise ValueError("Property domain exceeds the declared input applicability")
@@ -2469,15 +3301,20 @@ def _property(declaration, request):
             raise ValueError("Property domain bounds must be ordered")
         symbol = symbols[variable["id"]]
         if column in request.get("at", {}):
-            value = request["at"][column]
-            if type(value) not in (int, float) or not np.isfinite(value):
-                raise ValueError("Property fixed inputs must be finite public-unit numbers")
-            value = rational(value)
+            try:
+                value = _public_real(request["at"][column])
+            except ValueError as error:
+                raise ValueError("Property fixed inputs must be finite public-unit numbers") from error
             if (limits[0] is not None and value < limits[0]) or (limits[1] is not None and value > limits[1]):
                 raise ValueError("Property fixed input is outside its declared applicability")
             substitutions[symbol] = value
         else:
             box[symbol] = tuple(limits)
+    import sympy as sp
+
+    display = {symbols[v["id"]]: sp.Symbol(v["column"], real=True) for v in variables}
+    display.update({symbols[name]: sp.Symbol(name, real=True) for name, parameter in original["parameters"].items()
+                    if not parameter.get("tied_to")})
     missing = _missing(original)
     base = {"id": request.get("id", kind), "kind": kind, "request": deepcopy(request),
             "coordinates": "public source inputs and public output; coefficient bounds in saved working units",
@@ -2485,8 +3322,10 @@ def _property(declaration, request):
             "output_unit": public_unit(schema, schema["target"]), "coefficient_scope": coefficient_scope,
             "declared_input_domains": declared,
             "symbol_bindings": {str(symbols[v["id"]]): {"input": v["column"], "unit": v.get("unit")} for v in variables},
-            "expression": equation_text(equation, variables, parameter_names=True),
+            "expression": str(expression.xreplace(display)) if conversion_error is None else None,
             "domain_policy": domain_policy, "status": "unknown", "truth": None}
+    if conversion_error is not None:
+        return {**base, "reason": "Exact public coordinate conversion is unresolved: " + conversion_error}
     if coefficient_scope == "fixed" and missing:
         return {**base, "reason": "Fixed-coefficient property requires explicit coefficient values: " + ", ".join(missing)}
     admissibility = _coefficient_admissibility(declaration, family=coefficient_scope == "family")
@@ -2497,6 +3336,7 @@ def _property(declaration, request):
         family_bounds = dict(zip(free, free_parameter_bounds(original, free), strict=True)) if coefficient_scope == "family" else {}
     except ValueError as error:
         return {**base, "reason": "Family bounds could not be established: " + str(error)}
+    fixed_by_conditions = {name: rational(value) for name, value in admissibility.get("finite_fixed_coordinates", {}).items()}
     for name, parameter in original["parameters"].items():
         symbol = symbols[name]
         if coefficient_scope == "fixed" or not parameter.get("trainable"):
@@ -2505,12 +3345,16 @@ def _property(declaration, request):
             if not parameter.get("tied_to"):
                 substitutions[symbol] = rational(parameter["value"])
         elif not parameter.get("tied_to"):
-            box[symbol] = tuple(None if x is None else rational(x) for x in family_bounds[name])
+            if name in fixed_by_conditions:
+                value = fixed_by_conditions[name]
+                substitutions[symbol] = value
+                box[symbol] = (value, value)
+            else:
+                box[symbol] = tuple(None if x is None else rational(x) for x in family_bounds[name])
             base["symbol_bindings"][str(symbol)] = {"parameter": name, "unit": parameter.get("unit")}
     expression = expression.subs(substitutions)
-    guards = _converted_guards(equation, variables, substitutions)
-    if _working_axis_variables(schema) is None:
-        return {**base, "reason": "Joint input constraints require their own symbolic feasible domain; no bounding box replacement"}
+    guards = _converted_guards(original, variables, substitutions, convert=convert)
+    joint = _working_axis_variables(schema) is None
     relation, derivative, lower, upper = request.get("relation"), None, None, None
     if kind == "sign" and relation not in {"nonnegative", "positive", "nonpositive", "negative"}:
         raise ValueError("Sign relation is nonnegative, positive, nonpositive or negative")
@@ -2533,16 +3377,45 @@ def _property(declaration, request):
             if bound is None:
                 converted.append(None)
                 continue
-            if (not isinstance(bound, dict) or set(bound) != {"value", "unit"}
-                    or type(bound["value"]) not in (int, float) or not np.isfinite(bound["value"])):
+            if not isinstance(bound, dict) or set(bound) != {"value", "unit"}:
                 raise ValueError("A range endpoint needs a finite value and unit")
-            a, b = quantity_conversion(bound["unit"], base["output_unit"], schema["target"].get("coordinate_role"))
-            converted.append(rational(bound["value"]) * rational(a) + rational(b))
+            value = _public_real(bound["value"])
+            try:
+                a, b = quantity_coefficients(bound["unit"], base["output_unit"], schema["target"].get("coordinate_role"),
+                                             require_exact=True)
+            except UnresolvedUnitConversion as error:
+                return {**base, "reason": "Exact range endpoint conversion is unresolved: " + str(error)}
+            converted.append(value * _exact_number(a) + _exact_number(b))
         lower, upper = converted
         if lower is not None and upper is not None and lower > upper:
             raise ValueError("Output range endpoints must be ordered")
-    result = bounded_property(expression, box=box, guards=guards, kind=kind, relation=relation,
-                              derivative=derivative, lower=lower, upper=upper, domain_policy=domain_policy)
+    if joint:
+        if derivative is not None:
+            return {**base, "reason": "A joint domain needs an exact admissible axis variation for monotonicity"}
+        try:
+            public = [symbols[variable["id"]] for variable in variables]
+            source, working = _exact_public_input_values(schema, public)
+            equalities, premises = _joint_input_premises(schema, working, source=source)
+            display = {symbol: sp.Symbol(variable["column"], real=True) for symbol, variable in zip(public, variables, strict=True)}
+            conditions = [str(row.xreplace(display)) + " = 0" for row in equalities]
+            conditions.extend(" ≤ ".join(str(value) for value in (guard["lower"], operand.xreplace(display), guard["upper"])
+                                         if value is not None) for guard, operand in premises)
+            base["joint_input_premises"] = {"equalities": [str(row) + " = 0" for row in equalities],
+                                             "bounds": _domain_conditions(premises), "display_conditions": conditions}
+            equalities = [row.subs(substitutions) for row in equalities]
+            premises = [(guard, operand.subs(substitutions)) for guard, operand in premises]
+            result = affine_property(expression, box=box, guards=guards, premises=premises, equalities=equalities,
+                                     kind=kind, relation=relation, lower=lower, upper=upper, domain_policy=domain_policy)
+        except (ValueError, KeyError, TypeError, NotImplementedError) as error:
+            return {**base, "reason": "Exact joint input applicability is unresolved: " + str(error)}
+    else:
+        result = bounded_property(expression, box=box, guards=guards, kind=kind, relation=relation,
+                                  derivative=derivative, lower=lower, upper=upper, domain_policy=domain_policy)
+    if (coefficient_scope == "family" and admissibility.get("finite_value_guards")
+            and "finite_fixed_coordinates" not in admissibility and admissibility["status"] == "proved"
+            and (result["status"] != "proved" or domain_policy != "whole")):
+        result = {"status": "unknown", "truth": None, "outer_box_evidence": result,
+                  "reason": "The exact finite conditions couple coefficient states; an outer-box result does not decide this property"}
     if (admissibility.get("unresolved_input_existence_only") and result["status"] == "proved"
             and result.get("declared_domain_defined") is True):
         admissibility = {**admissibility, "status": "proved", "nonempty_status": "proved",
@@ -2575,11 +3448,11 @@ def _cse_display(replacements, reduced, equation, schema, symbols):
     import sympy as sp
     from sympy.printing.str import StrPrinter
 
-    from .coordinates import _source_expression_map
+    from .coordinates import source_map
     from .equation_output import _text_name, latex_name
     from .symbolic_analysis import rational
 
-    substitutions, variables, scale, offset = _source_expression_map(schema)
+    substitutions, variables, scale, offset = source_map(schema)
     # Reuse the ordinary symbolic converter for the existing coordinate ASTs;
     # this only composes the numerical maps used by equation presentation.
     _, public_symbols, convert = _sympy_context({**equation, "ast": {"const": 0}}, variables)
@@ -2645,7 +3518,7 @@ def _analyze_formula(plan, *, run_dir):
     equation, schema = declaration["equation"], declaration["schema"]
     if declaration.get("source", {}).get("native_output_id") and "native_evidence" not in declaration["source"]:
         raise ValueError("Standalone native mathematics needs its closed original native evidence; use the native record source")
-    comparison_formulas, comparison_requests = _freeze_comparisons(options.get("compare", []))
+    comparison_formulas, comparison_requests = _freeze_comparisons(options.get("compare", []), schema)
     frozen_request = deepcopy(options)
     if "compare" in frozen_request:
         frozen_request["compare"] = comparison_requests
@@ -2750,42 +3623,48 @@ def _analyze_formula(plan, *, run_dir):
         for request in options.get("boundaries", []):
             public_request = deepcopy(request)
             try:
-                from .coordinates import source_formula
+                from .coordinates import source_map
 
-                public_equation, public_variables = source_formula(equation, schema)
-                public_expression, public_symbols, _ = _sympy_context(public_equation, public_variables)
+                coordinates = source_map(schema, exact=True)
+                _, public_variables, _, _ = coordinates
+                public_expression, public_symbols, public_convert = _sympy_context(equation, public_variables,
+                                                                                  source_map=coordinates)
                 ids = {v["column"]: v["id"] for v in public_variables}
                 working_ids = {v["id"]: v["column"] for v in schema["variables"]}
                 request = deepcopy(request)
                 request["variable"] = ids.get(request["variable"], ids.get(working_ids.get(request["variable"]), request["variable"]))
                 request["at"] = {ids.get(k, ids.get(working_ids.get(k), k)): v for k, v in request.get("at", {}).items()}
+                threshold = None
                 if isinstance(request.get("value"), dict):
                     value = request["value"]
                     if set(value) != {"value", "unit"}:
                         raise ValueError("A threshold value needs value and unit")
-                    scale, shift = quantity_conversion(value["unit"], public_unit(schema, schema["target"]), schema["target"].get("coordinate_role"))
-                    request["value"] = float(apply_coordinate(value["value"], scale, shift))
+                    scale, offset = quantity_coefficients(value["unit"], public_unit(schema, schema["target"]),
+                                                          schema["target"].get("coordinate_role"), require_exact=True)
+                    threshold = _declared_number(value["value"]) * _exact_number(scale) + _exact_number(offset)
+                    request["value"] = float(threshold)
                 display_symbols = {public_symbols[variable["id"]]: sp.Symbol(variable["column"], **public_symbols[variable["id"]].assumptions0)
                                    for variable in public_variables}
                 display_symbols.update({public_symbols[name]: sp.Symbol(name, **public_symbols[name].assumptions0)
-                                        for name, parameter in public_equation["parameters"].items() if not parameter.get("tied_to")})
+                                        for name, parameter in equation["parameters"].items() if not parameter.get("tied_to")})
                 try:
-                    entry = _boundary(public_expression, public_symbols, request, public_equation,
-                        schema=schema, variables=public_variables, display_symbols=display_symbols)
+                    entry = _boundary(public_expression, public_symbols, request, equation, schema=schema,
+                        variables=public_variables, convert=public_convert, threshold=threshold,
+                        display_symbols=display_symbols)
                 except (ValueError, KeyError, NotImplementedError, TypeError) as error:
                     entry = {"request": request, "effective_request": _effective_boundary_request(request),
                              "outcome": "unavailable", "reason": str(error)}
                 entry["symbol_bindings"] = {str(public_symbols[variable["id"]]): {"kind": "input", "id": variable["id"],
                     "name": variable["column"], "unit": variable.get("unit")} for variable in public_variables}
                 entry["symbol_bindings"].update({str(public_symbols[name]): {"kind": "parameter", "name": name,
-                    "unit": parameter.get("unit")} for name, parameter in public_equation["parameters"].items() if not parameter.get("tied_to")})
+                    "unit": parameter.get("unit")} for name, parameter in equation["parameters"].items() if not parameter.get("tied_to")})
                 entry["coordinates"] = "public source inputs and public output"
                 entry["input_units"] = {v["column"]: v.get("unit") for v in public_variables}
                 entry["output_unit"] = public_unit(schema, schema["target"])
                 entry["applicability_scope"] = "Original declared public applicability and retained real operator guards are both respected; no extrapolation or silent clipping"
                 entry["declared_input_domains"] = {name: [None if x is None else str(x) for x in bounds]
                                                    for name, bounds in _public_input_domains(schema).items()}
-                entry["declared_input_domain_coordinates"] = "Public source inputs through the saved numerical coordinate map"
+                entry["declared_input_domain_coordinates"] = "Public source inputs through the exact declared unit map and stored calibration"
                 entry["declared_joint_domain"] = deepcopy((schema.get("input_geometry") or {}).get("domain"))
                 entry["request_public"] = public_request
                 result["boundaries"].append(entry)
@@ -2800,9 +3679,10 @@ def _analyze_formula(plan, *, run_dir):
                 continue
             try:
                 if kind == "reparameterize":
-                    mapped, detail = _mapped_equation(declaration, request), {
-                        "definitions": request["definitions"], "inverse": request.get("inverse"),
-                        "scope": "Original independent coefficient coordinates/feasible set retained; no invented inverse"}
+                    mapped, detail = _mapped_equation(declaration, request)
+                    if mapped is None:
+                        result["transformations"].append({"kind": kind, "outcome": "unavailable", **detail})
+                        continue
                 elif kind == "scales":
                     mapped, detail = _scaled_equation(declaration, request)
                 else:
@@ -2843,165 +3723,106 @@ def _analyze_formula(plan, *, run_dir):
         for reference in comparison_requests:
             tolerance = reference.get("tolerance")
             right = comparison_formulas[reference["right_index"]]
-            complete = not missing and not _missing(right["equation"])
+            coefficient_scope = _comparison_scope(equation, right["equation"], reference)
+            family = coefficient_scope == "family"
             bindings = {"left_binding": _formula_binding(declaration), "right_binding": _formula_binding(right),
                         "right_index": reference["right_index"], "request": deepcopy(reference),
-                        "coefficient_scope": "fixed" if complete else "family"}
-            comparison_axes, comparison_domain = None, None
-            if "domain" in reference:
-                comparison_axes, comparison_domain = _comparison_axis_domain(schema, right["schema"], reference["domain"])
-                if comparison_axes is None:
-                    result["equivalence"].append({"right": right["id"], **bindings, "outcome": "unavailable", "reason": comparison_domain})
-                    continue
-            elif right["schema"] != schema:
-                result["equivalence"].append({"right": right["id"], **bindings, "outcome": "unavailable", "reason": "Coordinate/domain contexts differ"})
+                        "coefficient_scope": coefficient_scope}
+            unavailable = {"right": right["id"], **bindings, "outcome": "unavailable"}
+            if not family and (missing or _missing(right["equation"])):
+                result["equivalence"].append({**unavailable, "reason": "A fixed comparison needs saved values on both sides"})
                 continue
-            rexpr, rnames, _ = _sympy_context(right["equation"], schema["variables"])
-            rexpr = rexpr.xreplace({rnames[name]: symbols[name] for name in rnames if name in symbols})
-            left_frozen, right_frozen = expression, rexpr
-            if complete:
-                # Freeze each parameter independently BEFORE aligning any names.
-                right_frozen, rnames, _ = _sympy_context(right["equation"], schema["variables"])
-                right_frozen = right_frozen.subs({rnames[k]: sp.Rational(Fraction(p["value"]))
-                                                 for k, p in with_parameters(right["equation"], [], [])["parameters"].items()})
-                left_frozen = left_frozen.subs({symbols[k]: sp.Rational(Fraction(p["value"]))
-                                               for k, p in prediction.equation["parameters"].items()})
-            declarations_equal = equation["parameters"] == right["equation"]["parameters"]
-            from .symbolic_analysis import compare_real, exact_zero, rational
-
-            evidence = {"mathematical_equality": None, "equality_status": "unknown",
-                        "equality_evidence": {"reason": "Different unvalued coefficient declarations; no feasible-family map established"}}
-            domain_conditions_match = None
-            domain_evidence = {}
-            admissibility = {"left": _coefficient_admissibility(declaration, family=not complete),
-                             "right": _coefficient_admissibility(right, family=not complete)}
-            if complete or declarations_equal:
-                left_sub = ({symbols[k]: rational(p["value"]) for k, p in prediction.equation["parameters"].items()}
-                            if complete else {})
-                right_sub = ({rnames[k]: rational(p["value"]) for k, p in with_parameters(right["equation"], [], [])["parameters"].items()}
-                             if complete else {})
-                if not complete:
-                    left_sub = {symbols[k]: rational(p["value"]) for k, p in equation["parameters"].items()
-                                if not p.get("trainable") and not p.get("tied_to") and "value" in p}
-                    right_sub = {rnames[k]: rational(p["value"]) for k, p in right["equation"]["parameters"].items()
-                                 if not p.get("trainable") and not p.get("tied_to") and "value" in p}
-                    left_frozen = expression.subs(left_sub)
-                    right_frozen = rexpr.subs(left_sub)
-                bounds_error = None
+            right_schema = right["schema"]
+            comparison_domain, bounds_error, alignment, conversion_error, scope_error = None, None, None, None, None
+            if "domain" in reference or right_schema != schema:
                 try:
-                    axis_variables = comparison_axes if comparison_domain is not None else _working_axis_variables(schema)
+                    axes, comparison_domain, alignment, conversion_error, scope_error = _comparison_coordinates(
+                        schema, right_schema, reference.get("domain"), finite=not family and bool(result["paths"]))
+                    bounds_error = conversion_error or scope_error
+                except NotImplementedError as error:
+                    result["equivalence"].append({**unavailable, "reason": str(error)})
+                    continue
+            else:
+                try:
+                    axes = _working_axis_variables(schema)
                 except ValueError as error:
-                    axis_variables = None
+                    axes = None
                     bounds_error = "Input applicability has no valid axis intersection: " + str(error)
-                box_variables = schema["variables"] if axis_variables is None else axis_variables
-                box = _math_box(box_variables, symbols)
-                if not complete:
-                    free = [name for name, p in equation["parameters"].items() if p.get("trainable") and not p.get("tied_to")]
-                    try:
-                        for name, bounds in zip(free, free_parameter_bounds(equation, free), strict=True):
-                            box[symbols[name]] = tuple(None if x is None else rational(x) for x in bounds)
-                    except ValueError as error:
-                        bounds_error = bounds_error or str(error)
-                right_guards = _converted_guards(right["equation"], schema["variables"], right_sub)
-                if not complete:
-                    right_guards = [(g, operand.xreplace({rnames[k]: symbols[k] for k in rnames if k in symbols}))
-                                    for g, operand in right_guards]
-                left_guards = _converted_guards(equation, schema["variables"], left_sub)
-                domain_evidence = {"left_conditions": _domain_conditions(left_guards),
-                                   "right_conditions": _domain_conditions(right_guards),
-                                   "coefficient_scope": "Each state's independently bound values" if complete else "Identical declared coefficient coordinates"}
-                domain_conditions_match = domain_evidence["left_conditions"] == domain_evidence["right_conditions"]
-                if bounds_error is None:
-                    evidence = compare_real(left_frozen, right_frozen, box=box,
-                        left_guards=left_guards, right_guards=right_guards,
-                        joint_domain=axis_variables is None)
-                else:
-                    evidence = {"mathematical_equality": None, "equality_status": "unknown",
-                                "equality_evidence": {"reason": "Exact comparison bounds could not be established: " + bounds_error}}
-            if evidence.get("equality_evidence", {}).get("common_domain_nonempty"):
-                for side, item in admissibility.items():
-                    if item.get("unresolved_input_existence_only"):
-                        admissibility[side] = {**item, "status": "proved", "nonempty_status": "proved",
-                            "membership_scope": "Nonempty original-guard-valid common domain; not every state in the outer coefficient box",
-                            "reason": "The exact comparison establishes original-guard-valid common model input(s) and coefficient state"}
-            if any(item["status"] != "proved" for item in admissibility.values()):
-                reason = "; ".join(side + ": " + item["reason"] for side, item in admissibility.items() if item["status"] != "proved")
-                evidence = {"mathematical_equality": None, "equality_status": "unknown",
-                            "equality_evidence": {"reason": reason, "outer_box_evidence": evidence,
-                                "conditional_sufficient_proof": evidence.get("mathematical_equality") is True,
-                                "scope": "Equality on an outer domain is sufficient only conditional on a nonempty admissible original family; outer-box counterexamples do not certify membership"}}
+            coefficient_signature = _coefficient_family_signature(equation)
+            with unit_policy(right_schema):
+                declarations_equal = coefficient_signature == _coefficient_family_signature(right["equation"])
+            evidence, admissibility, conditions_match, domain_evidence, whole = _comparison_proof(
+                declaration, right, axes=axes, bounds_error=bounds_error, family=family,
+                declarations_equal=declarations_equal, whole_domain=comparison_domain is not None, alignment=alignment,
+            )
+            matching_admissibility = conditions_match and all(item["status"] == "proved" for item in admissibility.values())
             entry = {"right": right["id"], **bindings, "outcome": "ok", **evidence,
                      "coefficient_admissibility": admissibility,
-                     "same_saved_state": equation == right["equation"],
+                     "same_saved_state": equation == right["equation"] and schema == right_schema,
                      "same_parameter_declarations": declarations_equal,
                      "family_equivalence": "not established",
                      "same_guard_descriptions": [{k: v for k, v in g.items() if k != "origin"} for g in formula_guards(equation) if g["relation"] != "quantity"] ==
                                                 [{k: v for k, v in g.items() if k != "origin"} for g in formula_guards(right["equation"]) if g["relation"] != "quantity"],
-                     "scope": "Equality on common real domain only; guards and Float behavior are separate. No approximate transitive groups"}
-            entry["same_bound_domain_conditions"] = domain_conditions_match
-            entry["domain_evidence"] = domain_evidence
-            entry["domain_equivalence"] = (("Identical retained real-domain conditions on the explicit comparison domain"
-                                            if comparison_domain is not None else
-                                            "Identical original real-domain conditions after coefficient binding and input schema")
-                                           if domain_conditions_match and all(item["status"] == "proved" for item in admissibility.values())
-                                           else "Not established")
+                     "scope": "Equality on common real domain only; guards and Float behavior are separate. No approximate transitive groups",
+                     "same_bound_domain_conditions": conditions_match, "domain_evidence": domain_evidence,
+                     "domain_equivalence": (("Identical retained real-domain conditions on the explicit comparison domain"
+                                             if comparison_domain is not None else
+                                             "Identical original real-domain conditions after coefficient binding and input schema")
+                                            if matching_admissibility else "Not established")}
+            if alignment is not None:
+                entry["coordinate_alignment"] = _comparison_alignment_evidence(schema, right_schema, alignment, conversion_error, scope_error)
+                domain_evidence["coordinate_alignment"] = entry["coordinate_alignment"]
             if comparison_domain is not None:
-                from .symbolic_analysis import bounded_property
-
-                entry["comparison_domain"] = comparison_domain
-                whole = {}
-                for side in ("left", "right"):
-                    if (not (complete or declarations_equal) or bounds_error is not None
-                            or admissibility[side]["status"] != "proved" or admissibility[side].get("unresolved_input_existence_only")):
-                        whole[side] = {"status": "unknown", "reason": "Complete admissible coefficient scope and exact whole-domain bounds are required"}
-                    else:
-                        value, guards = (left_frozen, left_guards) if side == "left" else (right_frozen, right_guards)
-                        whole[side] = bounded_property(value, box=box, guards=guards, kind="defined")
-                entry["whole_domain_definition"] = whole
                 full = ("refuted" if any(item["status"] == "refuted" for item in whole.values()) or entry["equality_status"] == "refuted" else
-                        "proved" if all(item["status"] == "proved" for item in whole.values()) and entry["equality_status"] == "proved_equal" else "unknown")
-                entry["whole_domain_substitution"] = {"status": full,
-                    "scope": "Both formulas defined and equal at every requested real input and applicable coefficient state; not Float equivalence or physical validity",
-                    "reason": "Requires both whole-domain definition and common-domain equality; common-domain equality alone is insufficient"}
-            family_admissibility = {"left": _coefficient_admissibility(declaration, family=True),
-                                    "right": _coefficient_admissibility(right, family=True)}
-            if not complete:
-                family_admissibility = deepcopy(admissibility)
-            entry["family_admissibility"] = family_admissibility
-            if (declarations_equal and domain_conditions_match and exact_zero(expression - rexpr)[0] is True
-                    and all(item["status"] == "proved" and item["nonempty_status"] == "proved"
-                            for item in family_admissibility.values())
-                    and evidence.get("equality_status") == "proved_equal"):
-                entry["family_equivalence"] = "Identity coefficient map on identical declared feasible coordinates; symbolic real equality, not only the current values"
-                if comparison_domain is not None:
-                    entry["family_equivalence"] += "; restricted to the explicit comparison input domain"
+                        "proved" if all(item["status"] == "proved" for item in whole.values()) and entry["equality_status"] == "proved_equal"
+                        and (not family or conditions_match) else "unknown")
+                entry.update(comparison_domain=comparison_domain, whole_domain_definition=whole,
+                    whole_domain_substitution={"status": full,
+                        "scope": "Both formulas defined and equal at every requested real input and applicable coefficient state; not Float equivalence or physical validity",
+                        "reason": "Requires both whole-domain definition and common-domain equality; common-domain equality alone is insufficient"})
+            if declarations_equal:
+                if family:
+                    family_evidence, family_admissibility, family_conditions_match = evidence, admissibility, conditions_match
+                else:
+                    family_evidence, family_admissibility, family_conditions_match, _, _ = _comparison_proof(
+                        declaration, right, axes=axes, bounds_error=bounds_error, family=True,
+                        declarations_equal=True, whole_domain=False, alignment=alignment,
+                    )
+                entry["family_admissibility"] = family_admissibility
+                if (family_conditions_match and family_evidence["equality_status"] == "proved_equal"
+                        and all(item["status"] == "proved" and item["nonempty_status"] == "proved"
+                                for item in family_admissibility.values())):
+                    entry["family_equivalence"] = "Identity coefficient map on identical declared feasible coordinates; symbolic real equality, not only the current values"
+                    if comparison_domain is not None:
+                        entry["family_equivalence"] += "; restricted to the explicit comparison input domain"
             _comparison_counterexamples(entry, declaration, right)
-            if complete and result["paths"]:
+            if tolerance is not None and not result["paths"]:
+                entry["sampled_comparison_unavailable_reason"] = "Numerical agreement needs an explicit finite path"
+            if not family and result["paths"]:
                 other_prediction = right_predictions.get(reference["right_index"])
-                if other_prediction is None:
-                    entry["sampled_comparison_unavailable_reason"] = result["comparison_predictions"][reference["right_index"]]["reason"]
+                if prediction is None or other_prediction is None:
+                    entry["sampled_comparison_unavailable_reason"] = (
+                        result["paths"][0]["reason"] if prediction is None else
+                        result["comparison_predictions"][reference["right_index"]]["reason"])
                     result["equivalence"].append(entry)
                     continue
-                from .equation_evaluation.numerical import public_points, public_prediction
+                from .coordinates import observation_region_mask
+                from .equation_evaluation.numerical import path_readings, public_prediction
 
                 entry["sampled_comparisons"] = []
                 for path in result["paths"]:
-                    X, _ = public_points(path["source_points"], schema)
-                    a, av, aw, _, _ = public_prediction(prediction.record, X, schema)
-                    b, bv, bw, _, _ = public_prediction(other_prediction.record, X, schema)
+                    source_points = path_readings(path, path["source_columns"])
+                    a, av, aw, _, a_working_valid = public_prediction(
+                        prediction.record, None, schema, source_points=source_points)
+                    b, bv, bw, b_working_valid = _comparison_prediction(other_prediction, schema, alignment, source_points)
                     valid = av & bv
-                    domain_valid = np.ones(len(X), dtype=bool)
+                    domain_valid = np.ones(len(source_points), dtype=bool)
                     if comparison_domain is not None:
-                        for column, values in zip((v["column"] for v in input_variables(schema)), np.asarray(path["source_points"]).T, strict=True):
-                            low, high = reference["domain"][column]
-                            if low is not None:
-                                domain_valid &= values >= low
-                            if high is not None:
-                                domain_valid &= values <= high
+                        domain_valid = observation_region_mask(source_points, schema, reference["domain"])
                         valid &= domain_valid
                     with np.errstate(all="ignore"):
                         working_delta = aw - bw
-                    delta = np.full(len(X), np.nan)
+                    delta = np.full(len(source_points), np.nan)
                     for i in np.flatnonzero(valid & np.isfinite(working_delta)):
                         try:
                             delta[i] = output_difference(working_delta[i], schema)
@@ -3012,26 +3833,19 @@ def _analyze_formula(plan, *, run_dir):
                                   "working_difference": _clean(working_delta.tolist()),
                                   "left": _clean(a.tolist()), "right": _clean(b.tolist()),
                                   "valid": valid.tolist(), "left_valid": av.tolist(), "right_valid": bv.tolist(),
-                                  "unit": public_unit(schema, schema["target"]), "coordinates": "Public signed target difference; affine origin omitted"}
+                                  "unit": public_unit(schema, schema["target"]),
+                                  "coordinates": ("Public signed target difference using nominal frozen scales; affine origin omitted"
+                                                  if conversion_error is not None else
+                                                  "Public signed target difference; affine origin omitted")}
+                    if conversion_error is not None:
+                        comparison["scope"] = ("Finite samples using the nominal scales in the frozen unit definitions, "
+                                               "subject to each formula's original numerical validity")
                     if comparison_domain is not None:
                         comparison["comparison_domain_valid"] = domain_valid.tolist()
                     if tolerance is not None:
-                        if not isinstance(tolerance, dict) or set(tolerance) != {"absolute", "relative", "unit"}:
-                            raise ValueError("Numerical comparison tolerance needs absolute, relative and unit")
-                        absolute, relative = tolerance["absolute"], tolerance["relative"]
-                        if any(type(v) not in (int, float) or not np.isfinite(v) or v < 0 for v in (absolute, relative)):
-                            raise ValueError("Numerical tolerances must be finite and nonnegative")
-                        scale, _ = quantity_conversion(tolerance["unit"], comparison["unit"], "difference")
-                        absolute = abs(float(apply_coordinate(absolute, scale)))
-                        with np.errstate(all="ignore"):
-                            allowance = absolute + relative * np.maximum(abs(a), abs(b))
-                        passes = valid & (abs(delta) <= allowance)
-                        comparison["numerical_agreement"] = {
-                            "request": deepcopy(tolerance), "within_tolerance": passes.tolist(),
-                            "all_requested_points_agree": bool(passes.all()) if valid.all() else None,
-                            "all_requested_points_valid": bool(valid.all()),
-                            "meaning": "Finite requested points only; pairwise symmetric tolerance, no transitive clustering or family equivalence",
-                        }
+                        comparison["numerical_agreement"] = _numerical_comparison_agreement(
+                            tolerance, schema["target"], aw, bw, working_delta,
+                            a_working_valid & b_working_valid & domain_valid & np.isfinite(working_delta))
                     entry["sampled_comparisons"].append(comparison)
             result["equivalence"].append(entry)
         quantities = [*schema["variables"], {**schema["target"], "id": "output:" + schema["target"]["column"]},
@@ -3054,7 +3868,9 @@ def _analyze_formula(plan, *, run_dir):
             if prediction is not None:
                 result["stability"] = _stability(prediction, result["paths"], stability_options.get("precision", 80))
                 result["perturbations"] = _perturbations(declaration, prediction, result["paths"], stability_options)
-    write_json(directory / "result.json", _clean(result))
+    result = _clean(result)
+    result["answers"] = _formula_answers(result, frozen_request)
+    write_json(directory / "result.json", result)
     _manifest(directory, "formula_analysis")
     return directory
 
@@ -3070,6 +3886,14 @@ def _analysis_worker(connection, plan, run_dir):
 
 def analyze_formula(plan, *, run_dir):
     """Save explicit formula analyses; an optional wall budget owns its worker."""
+    if isinstance(plan, (str, Path)):
+        path = Path(plan)
+        if path.is_file() and path.stat().st_size <= _MAX_FORMULA_BYTES:
+            loaded = _formula_plan_file(path)
+            if loaded.get("kind") is None:
+                plan = loaded
+    elif isinstance(plan, dict) and "options" in plan:
+        plan = {**plan, "options": formula_math_options(plan["options"])}
     options = plan.get("options", {}) if isinstance(plan, dict) else {}
     budget = options.get("max_wall_seconds") if isinstance(options, dict) else None
     if budget is None:

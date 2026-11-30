@@ -1,6 +1,4 @@
-"""Pinned constrained-SIS extension: finite hard response constraints *inside* SIS subset fitting.
-No soft penalty, no unconstrained fallback. Native feature expansion/SIS retained.
-"""
+"""Pinned SIS subset fitting with finite hard response or an outer-fixed intercept."""
 
 from collections import Counter
 from dataclasses import dataclass
@@ -13,30 +11,55 @@ from ..numerical_fidelity import signal_scale
 from ..response_search import inward_response_bounds, response_bounds, response_feasible, response_term
 
 
+def origin_feature_scale(values):
+    """RMS without subtracting a mean or squaring large raw values."""
+    largest = values.abs().amax(dim=0)
+    nonzero = torch.where(largest > 0, largest, 1)
+    return largest * ((values / nonzero).square().mean(dim=0)).sqrt()
+
+
 @dataclass
 class ResponseSearch:
-    compiled: dict
+    compiled: dict | None
     evaluate_descriptors: object  # names -> values at compiled working-coordinate points
     max_iterations: int = 200
+    fit_intercept: bool = True
+    descriptor_steps: object = None
+    model_feasibility: object = None
 
     def __post_init__(self):
         self.counts = Counter()
+        self.feasibility_solves = 0
         self.failure_examples = []
         self.models = []
+        self.certified_descriptors = {}
 
     def prepare(self, reg):
         if type(self.max_iterations) is not int or self.max_iterations < 1:
             raise ValueError("max_iterations must be positive")
-        if not self.compiled["terms"]:
-            raise ValueError("Response search requires at least one compiled condition")
         self.reg = reg
-        self.features = np.asarray(self.evaluate_descriptors(reg.names), dtype=float)
-        if self.features.shape != (len(self.compiled["points"]), len(reg.names)):
-            raise ValueError("Response feature shape mismatch after native column selection")
+        if self.compiled is None and self.fit_intercept:
+            raise ValueError("The subset solver needs a hard response or an outer-fixed intercept")
+        if self.compiled is not None:
+            if not self.compiled["terms"]:
+                raise ValueError("Response search requires at least one compiled condition")
+            self.features = np.asarray(self.evaluate_descriptors(reg.names), dtype=float)
+            if self.features.shape != (len(self.compiled["points"]), len(reg.names)):
+                raise ValueError("Response feature shape mismatch after native column selection")
+            self.lower, self.upper = response_bounds(self.compiled)
         self.counts = Counter()
+        self.feasibility_solves = 0
         self.failure_examples = []
         self.models = []
-        self.lower, self.upper = response_bounds(self.compiled)
+        if not self.fit_intercept:
+            # The shared-slot intercept is cancelled identically by the outer
+            # formula. The same native screening code must use uncentred columns
+            # and residuals, including constant nonzero composed descriptors.
+            reg.x_mean = torch.zeros_like(reg.x_mean)
+            reg.x_std = origin_feature_scale(reg.x)
+            reg.x_standardized = reg.x / reg.x_std
+            reg.x_std_clone = reg.x_standardized.clone()
+            reg.y_centered = reg.y
         self.raw_x = reg.x.detach().cpu().numpy()
         self.z = reg.x_standardized.detach().cpu().numpy()
         self.y = reg.y.detach().cpu().numpy()
@@ -45,6 +68,11 @@ class ResponseSearch:
 
     def feasible(self, pred):
         return response_feasible(pred, self.compiled)
+
+    def feasible_model(self, ids, intercept, coefficients):
+        if self.model_feasibility is not None:
+            return self.model_feasibility([self.reg.names[int(i)] for i in ids], intercept, coefficients)
+        return self.feasible(intercept + self.features[:, ids] @ coefficients)
 
     def solve(self, ids):
         result, event = self._solve(ids)
@@ -58,29 +86,42 @@ class ResponseSearch:
     def _solve(self, ids):
         ids = np.asarray(ids, dtype=int)
         event = {"indices": ids.tolist(), "status": "not_solved"}
+        X = np.column_stack([np.ones(len(self.y)), self.z[:, ids]]) if self.fit_intercept else self.z[:, ids]
+        if self.compiled is None:
+            magnitude = float(np.max(abs(self.y)))
+            try:
+                fitted = np.linalg.lstsq(X, self.y / magnitude, rcond=None)[0]
+            except np.linalg.LinAlgError:
+                event["status"] = "linear_solve_failed"
+                return None, event
+            return self._saved_model(ids, 0., magnitude * fitted / self.xstd[ids], True, "direct_linear_solve", event)
         probe = self.features[:, ids]
         if not np.isfinite(probe).all():
             event["status"] = "nonfinite_response_features"
             return None, event
-        # beta[0] is an independently optimized standardized-feature intercept.
-        X = np.column_stack([np.ones(len(self.y)), self.z[:, ids]])
-        P = np.column_stack([np.ones(len(probe)), (probe - self.xmean[ids]) / self.xstd[ids]])
+        scaled = (probe - self.xmean[ids]) / self.xstd[ids]
+        P = np.column_stack([np.ones(len(probe)), scaled]) if self.fit_intercept else scaled
         if not np.isfinite(X).all() or not np.isfinite(P).all():
             event["status"] = "nonfinite_design"
             return None, event
         # For derivative rows a constant cancels. Difference the raw descriptor
         # first so centering or multiplying two large values cannot erase it.
+        def directions(index, term):
+            if "order" not in term:
+                return response_term(P, term)
+            if self.descriptor_steps is None:
+                response = response_term(probe, term)
+            else:
+                names = [self.reg.names[int(i)] for i in ids]
+                for name in names:
+                    if name not in self.certified_descriptors:
+                        self.certified_descriptors[name] = self.descriptor_steps(name)
+                response = np.asarray([self.certified_descriptors[name][index] for name in names])
+            derivative = response / self.xstd[ids]
+            return np.r_[0., derivative] if self.fit_intercept else derivative
+
         with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-            design = np.asarray(
-                [
-                    (
-                        np.r_[0.0, response_term(probe, term) / self.xstd[ids]]
-                        if "order" in term
-                        else response_term(P, term)
-                    )
-                    for term in self.compiled["terms"]
-                ]
-            )
+            design = np.asarray([directions(index, term) for index, term in enumerate(self.compiled["terms"])])
         if not np.isfinite(design).all():
             event["status"] = "nonfinite_constraint_design"
             return None, event
@@ -88,7 +129,7 @@ class ResponseSearch:
         # gamma, not tiny physical beta against inverse response-scale rows.
         # Compute the center without overflowing a sum of large observations.
         magnitude = float(np.max(np.abs(self.y)))
-        center = magnitude * float(np.mean(self.y / magnitude)) if magnitude else 0.0
+        center = magnitude * float(np.mean(self.y / magnitude)) if self.fit_intercept and magnitude else 0.0
         raw_lower, raw_upper = response_bounds(self.compiled, normalized=False)
         with np.errstate(over="ignore", under="ignore", invalid="ignore"):
             centered = self.y - center
@@ -102,7 +143,7 @@ class ResponseSearch:
         ):
             event["status"] = "unrepresentable_coefficient_coordinates"
             return None, event
-        scale = signal_scale(self.y)
+        scale = signal_scale(self.y) if self.fit_intercept else magnitude
         if scale == 0:
             # A zero/constant target still has a meaningful scale when a hard
             # condition requires a nonzero displacement from its center.
@@ -156,6 +197,8 @@ class ResponseSearch:
         )
 
         def unpack(gamma):
+            if not self.fit_intercept:
+                return 0., (scale * gamma) / self.xstd[ids]
             c = (scale * gamma[1:]) / self.xstd[ids]
             return float(center + scale * gamma[0] - self.xmean[ids] @ c), c
 
@@ -164,14 +207,7 @@ class ResponseSearch:
                 intercept, c = unpack(gamma)
                 train = intercept + self.raw_x[:, ids] @ c
                 finite = np.isfinite(train).all() and np.isfinite(np.mean((train - self.y) ** 2))
-                return bool(
-                    finite
-                    and (
-                        self.feasible_model(ids, intercept, c)
-                        if hasattr(self, "feasible_model")
-                        else self.feasible(intercept + probe @ c)
-                    )
-                )
+                return bool(finite and self.feasible_model(ids, intercept, c))
 
         def objective(gamma):
             r = X @ gamma - target
@@ -181,30 +217,29 @@ class ResponseSearch:
             return 2 * X.T @ (X @ gamma - target) / len(self.y)
 
         initial = np.linalg.lstsq(X, target, rcond=None)[0]
-        eq = raw_lower == raw_upper
-        # Linear feasibility phase distinguishes an actually infeasible candidate
-        # from solver failure; LP does not optimize prediction accuracy.
-        U = []
-        v = []
-        for row, lo, hi, equal in zip(A, lower, upper, eq, strict=True):
-            if equal:
-                continue
-            if np.isfinite(hi):
-                U.append(row)
-                v.append(hi)
-            if np.isfinite(lo):
-                U.append(-row)
-                v.append(-lo)
-        lp = linprog(
-            np.zeros(X.shape[1]),
-            A_ub=np.asarray(U) if U else None,
-            b_ub=v if U else None,
-            A_eq=A[eq] if eq.any() else None,
-            b_eq=lower[eq] if eq.any() else None,
-            bounds=[(None, None)] * X.shape[1],
-            method="highs",
-            options={"maxiter": self.max_iterations},
-        )
+        equal = raw_lower == raw_upper
+
+        def linear_seed(low, high, *, inward=False):
+            upper_active = np.isfinite(high) & ~equal
+            lower_active = np.isfinite(low) & ~equal
+            inequalities = np.vstack([A[upper_active], -A[lower_active]])
+            limits = np.r_[high[upper_active], -low[lower_active]]
+            options = {"maxiter": self.max_iterations}
+            if inward:
+                options["primal_feasibility_tolerance"] = 1e-10
+            self.feasibility_solves += 1
+            return linprog(
+                np.zeros(X.shape[1]),
+                A_ub=inequalities if len(limits) else None,
+                b_ub=limits if len(limits) else None,
+                A_eq=A[equal] if equal.any() else None,
+                b_eq=low[equal] if equal.any() else None,
+                bounds=[(None, None)] * X.shape[1],
+                method="highs",
+                options=options,
+            )
+
+        lp = linear_seed(lower, upper)
         event["feasibility_solver_status"] = int(lp.status)
         if not lp.success:
             event["status"] = "infeasible" if lp.status == 2 else "feasibility_solver_failed"
@@ -249,9 +284,17 @@ class ResponseSearch:
             term_scale = np.asarray([term["scale"] for term in self.compiled["terms"]])
             with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                 lo, hi = solver_bounds(lo * term_scale, hi * term_scale)
+            # A seed at the old boundary can defeat an inward SLSQP repair
+            # before it takes a step. Find a seed in the repaired linear set;
+            # every accepted iterate still uses the original scientific bound.
+            inward_lp = linear_seed(lo, hi, inward=True)
+            event["inward_seed_solver_status"] = int(inward_lp.status)
+            start = inward_lp.x if inward_lp.success else lp.x
+            if inward_lp.success and acceptable(start):
+                feasible.append((objective(start), start.copy(), False, "inward_feasible_seed"))
             result = minimize(
                 objective,
-                lp.x,
+                start,
                 jac=jac,
                 method="SLSQP",
                 constraints=[LinearConstraint(A, lo, hi)],
@@ -272,7 +315,7 @@ class ResponseSearch:
                 optimized_feasible = True
         event.update(
             solver=solver,
-            feasible_seed_count=sum(item[3] == "feasible_seed" for item in feasible),
+            feasible_seed_count=sum(item[3] in {"feasible_seed", "inward_feasible_seed"} for item in feasible),
             optimized_candidate_accepted=optimized_feasible,
         )
         if not feasible:
@@ -280,14 +323,20 @@ class ResponseSearch:
             return None, event
         _, gamma, converged, origin = min(feasible, key=lambda item: (item[0], not item[2]))
         intercept, c = unpack(gamma)
-        residual = self.y - (intercept + self.raw_x[:, ids] @ c)
-        mse = float(np.mean(residual**2))
+        return self._saved_model(ids, intercept, c, converged, origin, event)
+
+    def _saved_model(self, ids, intercept, c, converged, origin, event):
+        with np.errstate(all="ignore"):
+            residual = self.y - (intercept + self.raw_x[:, ids] @ c)
+            mse = float(np.mean(residual**2))
+        if not np.isfinite(mse) or not np.isfinite(c).all():
+            event["status"] = "nonfinite_solved_model"
+            return None, event
         event.update(
             status="feasible",
             mse=mse,
             optimizer_converged=converged,
             solution_origin=origin,
-            optimized_candidate_accepted=optimized_feasible,
         )
         return dict(
             indices=ids.tolist(),
@@ -329,8 +378,8 @@ def higher(reg, combinations):
 def fit(reg):
     response = reg.response_search
     response.prepare(reg)
-    # Explicit constrained-SIS extension: fit ALL 1-term SIS candidates, not just
-    # unconstrained correlation winner. Native multivariate SIS screening follows.
+    # Evaluate the whole screened singleton pool using the applicable subset
+    # objective. The native multivariate SIS combinations follow.
     reg.sis_features = min(reg.sis_features, reg.x.shape[1])
     count = reg.dimension * reg.sis_features
     reg.indices = torch.arange(1, count + 1, device=reg.device).reshape(count, 1)
@@ -339,7 +388,7 @@ def fit(reg):
     ids = torch.topk(scores, k=reg.sis_features).indices.T
     padded = torch.cat([ids, torch.full((count - len(ids), 1), float("nan"), device=reg.device)])
     reg.indices = torch.cat([reg.indices, padded], dim=1)
-    # If first-order feasible set is empty, keep centered-y screening residual;
+    # If first-order feasible set is empty, keep the screening target residual;
     # do not stop: two-term structures can be feasible when no one-term is.
     reg.residual = reg.y_centered.reshape(1, -1).clone()
     response.choose(ids.detach().cpu().tolist())

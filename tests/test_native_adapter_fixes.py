@@ -36,7 +36,9 @@ def test_e2e_width_limit_for_explicit_native_inputs(tmp_path):
 
     X = np.arange(36.0).reshape(3, 12)
     problem = request(X, X[:, 0], ["add", "sub", "div"], allowed_variables=["x10", "x1"])
-    _, _, indices = e2e.validate_request(problem, DiscoveryContext(tmp_path))
+    prepared, template = e2e.validate_request(problem, DiscoveryContext(tmp_path))
+    assert template is None
+    indices = prepared[2]
     assert indices == [1, 10]
     np.testing.assert_array_equal(problem.X, X)
 
@@ -143,10 +145,13 @@ def test_parfam_filter_keeps_unconstrained_native_objective(tmp_path, monkeypatc
 
 
 @pytest.mark.native
-def test_parfam_checks_inner_rational_native_predictions_alone():
+def test_parfam_inner_denominator_is_pointwise_through_saved_prediction(tmp_path):
+    import pandas as pd
+    from ml_platform_symbolic.engines.parfam import _export
+    from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
+
     torch = pytest.importorskip("torch")
     native = pytest.importorskip("parfam.parfam_torch")
-    from ml_platform_symbolic.engines.parfam import _check_native_batch
 
     previous_dtype = torch.get_default_dtype()
     torch.set_default_dtype(torch.float64)
@@ -159,11 +164,18 @@ def test_parfam_checks_inner_rational_native_predictions_alone():
         def predict(X):
             return model.predict(coefficients, torch.as_tensor(X)).detach().numpy()
 
-        assert predict(np.array([[0.]]))[0] == 0
-        assert np.isnan(predict(np.array([[0.], [1.]]))[0])
-        with pytest.raises(ValueError, match="same row is evaluated alone"):
-            _check_native_batch(predict, np.array([[0.], [1.]]), 1.0)
-        np.testing.assert_allclose(_check_native_batch(predict, np.array([[0.5], [1.]]), 1.0),
-                                   np.sin([2., 1.]))
+        X = np.array([[0.], [.5], [1.]])
+        expected = np.r_[np.nan, np.sin([2., 1.])]
+        np.testing.assert_allclose(predict(X), expected)
+        np.testing.assert_allclose(np.concatenate([predict(X[i:i+1]) for i in range(len(X))]), expected)
+        variables = [{"id": "x", "column": "x", "unit": "1"}]
+        equation = _export(model, coefficients.numpy(), variables, ["sin"])
+        receiver = Prediction.bind({"id": "inner_rational", "kind": "explicit", "equation": equation},
+                                   {"variables": variables, "target": {"column": "y", "unit": "1"},
+                                    "feature_ranges": [[.2, 2.]]})
+        path = save_prediction(tmp_path / "prediction.json", receiver)
+        result = load_prediction(path).evaluate_rows(pd.DataFrame(X, columns=["x"]))
+        assert result["valid"].tolist() == [False, True, True]
+        np.testing.assert_allclose(result["prediction"], expected)
     finally:
         torch.set_default_dtype(previous_dtype)

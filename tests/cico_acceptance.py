@@ -1,6 +1,7 @@
 """Official installed Julia/CICO acceptance for quantity scope; no search or Final audit."""
 
 import argparse
+import csv
 import hashlib
 import importlib.metadata
 import json
@@ -17,12 +18,14 @@ from ml_platform_symbolic import (
     compare_equations,
     create_study,
     evaluate_equations,
+    export_outputs,
     finalize_hypothesis,
 )
 from ml_platform_symbolic.data import digest, read_json, write_json
 from ml_platform_symbolic.equation_evaluation import load_study
+from ml_platform_symbolic.equation_evaluation.api import read_evaluation_result
 from ml_platform_symbolic.expressions import evaluate
-from ml_platform_symbolic.question_results import QUESTION_SCHEMA_VERSION, conditional_request
+from ml_platform_symbolic.question_results import QUESTION_SCHEMA_VERSION, answer_evidence, conditional_request
 from scipy.stats import chi2
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -99,7 +102,7 @@ def prepare_case(directory, name):
         radius = float(np.sqrt(chi2.ppf(0.95, 1)*variance))
         oracle = {"quantity_endpoints": [center-radius, min(1.0, center+radius) if bounded else center+radius],
                   "center": center, "variance": variance, "design": x[:n_train, None].tolist(),
-                  "parameter_names": ["a"], "bounds": bounds}
+                  "parameter_names": ["a"], "bounds": bounds, "design_rank": 1}
     else:
         x = (
             np.linspace(0.1, 2.0, 18)
@@ -147,11 +150,12 @@ def prepare_case(directory, name):
         quantity, unit, scan, width = "a+b", "m", [-4.0, 4.0], 2.0
         gram = design[:n_train].T @ design[:n_train]
         variance = float(sigma * sigma * np.ones(2) @ np.linalg.solve(gram, np.ones(2)))
-        radius = float(np.sqrt(chi2.ppf(0.95, 1) * variance))
+        radius = float(np.sqrt(chi2.ppf(0.95, 2) * variance))
         oracle = {
             "parameters": {"a": 1.2, "b": 0.7},
             "quantity_endpoints": [1.9 - radius, 1.9 + radius],
             "variance": variance,
+            "design_rank": 2,
             "design": design[:n_train].tolist(),
         }
     frame = pd.DataFrame(
@@ -188,8 +192,8 @@ def prepare_case(directory, name):
     plan = {
         "problem": problem,
         "purpose": "parameter_interpretation",
+        "coefficient_inference": {"basis": "prespecified", "reason": "The reference formula and quantity were fixed in the synthetic design."},
         "parameter_target": "conditional_model",
-        "required_analyses": ["interval"],
         "quantity_tolerances": {
             "q_interval": {"unit": unit, "max_width": width,
                 "quantity": {"unit": unit, "definition": {"expression": quantity}}, "request": request}
@@ -278,9 +282,7 @@ def run_case(case):
         for name in (
             "study.json",
             "resolved.json",
-            "hypotheses.json",
-            "numerical.json",
-            "numerical.npz",
+            "evidence.zip",
         )
     }
     analysis = evaluate_equations(
@@ -288,7 +290,7 @@ def run_case(case):
         case["request"],
         run_dir=directory / "analysis",
     )
-    result = read_json(analysis / "result.json")
+    result = read_evaluation_result(analysis)
     assert result["outcome"] == "ok", result
     (item,) = result["results"]
     native = item["native"]
@@ -306,51 +308,35 @@ def run_case(case):
     state_checks = verify_native_states(case, native, job)
     (question,) = item["questions"]
     assert question["request"]["scope"]["extent"] == case["extent"]
-    if case["name"] == "sin-full":
+    nonlinear = case["name"].startswith("sin-")
+    if nonlinear:
         assert question["status"] == "undetermined" and question["endpoints"] is None
+        assert question["statistical_support"]["status"] == "unavailable"
         assert question["scope"]["extent"] == "local_numerical"
-        numerical = (native["profiles"] + native["quantities"])[0]["accepted_endpoints"]
         np.testing.assert_allclose(
-            [numerical["left"], numerical["right"]],
+            question["numerical_endpoints"],
             case["oracle"]["local_endpoints"],
             atol=3e-5,
         )
     else:
         assert question["status"] == "established", question
-        assert question["scope"]["extent"] == case["extent"]
-        expected = case["oracle"].get(
-            "quantity_endpoints", case["oracle"].get("local_endpoints")
-        )
-        # Predeclared NLL tolerance induces this coordinate band for each endpoint.
-        if not case["name"].startswith("sin"):
-            increment = float(chi2.ppf(0.95, 1) / 2)
-            tol = max(1e-4, increment * 1e-3)
-            variance = case["oracle"]["variance"]
-            radii = [
-                np.sqrt(2 * variance * (increment - delta)) for delta in (tol, -tol)
-            ]
-            center = case["oracle"].get("center", 1.9)
-            bands = np.array([[center-radii[1], center-radii[0]], [center+radii[0], center+radii[1]]])
-            lo, hi = case["oracle"].get("bounds", [None, None])
-            bands = np.clip(bands, -np.inf if lo is None else lo, np.inf if hi is None else hi)
-            for actual, limits in zip(question["endpoints"], bands, strict=True):
-                assert limits[0]-1e-8 <= actual <= limits[1]+1e-8, (actual, limits)
-            np.testing.assert_allclose(question["endpoints"], expected, atol=3e-5, rtol=0)
-            if case["extent"] == "full_parameter_domain":
-                proof = (native["profiles"] + native["quantities"])[0]["affine_interval"]
-                assert all(p["gap_upper_bound"] <= 1e-6 for p in proof["certificates"].values())
-            if case["name"] == "coefficient-bound-local":
-                assert question["endpoint_kinds"]["right"] == "parameter_bound"
-        else:
-            np.testing.assert_allclose(question["endpoints"], expected, atol=3e-5)
+        assert question["scope"]["extent"] == "full_parameter_domain"
+        assert question["numerical_scope"]["extent"] == "local_numerical"
+        assert question["statistical_support"]["degrees_of_freedom"] == case["oracle"]["design_rank"]
+        np.testing.assert_allclose(question["endpoints"], case["oracle"]["quantity_endpoints"], atol=3e-5, rtol=0)
+        proof = (native["profiles"] + native["quantities"])[0]["affine_interval"]
+        assert all(p["gap_upper_bound"] <= 1e-6 for p in proof["certificates"].values())
+        if case["name"] == "coefficient-bound-local":
+            assert question["endpoint_kinds"]["right"] == "parameter_bound"
     choice, decision = choose(study, analysis, directory, case["candidate_id"])
-    expected_decision = "defer" if case["name"] == "sin-full" else "adopt"
+    expected_decision = "defer" if nonlinear else "adopt"
     assert decision["status"] == expected_decision, decision
-    fit = read_json(item["fit_artifact"])
+    fit_path = analysis / item["fit_artifact"]
+    fit = read_json(fit_path)
     replay = create_study(
         {
             "prepared_run": context["prepared"]["run"],
-            "sources": [{"derived": item["fit_artifact"]}],
+            "sources": [{"derived": str(fit_path)}],
         },
         run_dir=directory / "reloaded-fit",
     )
@@ -378,7 +364,6 @@ def run_case(case):
             assert fit["equation"]["parameters"][name] == spec
     assert digest(raw_path) == raw_hash
     assert all(digest(study / name) == sha for name, sha in original.items())
-    assert not list(directory.rglob("final_access.json"))
     return {
         "name": case["name"],
         "analysis": str(analysis),
@@ -423,11 +408,42 @@ def negatives(linear, local):
         result["outcome"] == "failed" and result["results"][0]["outcome"] == "failed"
     ), result
     assert not result["results"][0].get("questions")
+
+    request = deepcopy(linear["request"])
+    request["quantities"]["outside"] = {"unit": "m", "definition": {"expression": "a"}}
+    request["questions"]["outside_scan"] = {**request["questions"]["q_interval"], "quantity": "outside",
+                                             "range": [-20.0, 20.0], "step": 0.5}
+    mixed = evaluate_equations(linear["study"], request, run_dir=directory.with_name("mixed-questions"))
+    result = read_evaluation_result(mixed)
+    valid, = [item for item in result["results"] if item["outcome"] == "ok"]
+    refused, = [item for item in result["results"] if item["outcome"] == "unavailable"]
+    question, = valid["questions"]
+    assert question["question_id"] == "q_interval" and question["status"] == "established"
+    assert refused["question_ids"] == ["outside_scan"] and "physical parameter bounds" in refused["reason"]
+    np.testing.assert_allclose(question["endpoints"], linear["oracle"]["quantity_endpoints"], rtol=0, atol=3e-5)
+    for answer in result["answers"]:
+        if answer["request_item"] == "questions/q_interval":
+            assert answer["status"] == "established" and answer_evidence(result, answer) == question
+        else:
+            assert answer["request_item"] == "questions/outside_scan"
+            assert answer["status"] == "unavailable" and answer["reason"] == refused["reason"]
+    assert len(result["answers"]) == 2
+    choice, decision = choose(linear["study"], mixed, mixed.with_name("mixed-questions-use"), linear["candidate_id"])
+    assert decision["status"] == "adopt"
+    output = export_outputs(choice.parent / "comparison", decision_dir=choice,
+                            output_dir=mixed.with_name("mixed-questions-output"), figures=False)
+    intervals, = (output / "tables").glob("*_intervals.csv")
+    with intervals.open(encoding="utf-8", newline="") as stream:
+        rows = {row["question_id"]: row for row in csv.DictReader(stream)}
+    assert rows["q_interval"]["answer_status"] == "established"
+    assert rows["outside_scan"]["answer_reason"] == refused["reason"]
     return {
         "scan_analysis": str(analysis),
         "scan_limit_not_accepted": True,
         "budget_analysis": str(exhausted),
         "budget_failure_preserved": True,
+        "mixed_questions_analysis": str(mixed),
+        "valid_question_preserved": True,
         "scan_case_reason": "Non-affine local case isolates native scan semantics from the independent affine projection capability",
     }
 
@@ -471,7 +487,7 @@ def main():
             "native_executed": True,
             "cases": results,
             "negative_controls": negative,
-            "scope": "Full declared coefficient feasible set for certified theta-affine cases; local nonlinear results retain local scope; no input-domain/coverage/structure proof",
+            "scope": "Fixed-design known-variance joint Gaussian support for certified affine cases; nonlinear profile crossings remain numerical",
         },
     )
     print(

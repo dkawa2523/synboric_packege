@@ -1,11 +1,14 @@
 """Compile declared scalar structure; names do not establish causal attribution."""
 
+import json
+import math
 from copy import deepcopy
 
-from .constraints import dimensions
+from .constraints import declared_quantity_kind, dimensions
+from .coordinates import validate_quantity_kinds
 from .expression_graph import MAX_DEPTH, MAX_EXPANDED_NODES, expanded_equation
 from .expressions import equation_text, evaluate, inspect_equation
-from .operators import ARITY
+from .operators import ARITY, guard_mask
 from .units import quantity_role, require_canonical
 
 LIMITATION = "Named components describe this declared representation, not unique identification or causal effects."
@@ -20,14 +23,128 @@ def _unit(record):
         raise ValueError("Template units must be explicit strings or null (unknown)")
     require_canonical(record["unit"])
     quantity_role(record)
+    if "quantity_kind" in record:
+        validate_quantity_kinds({"quantity": record["quantity_kind"]}, ["quantity"], "Template quantity kind")
 
 
 def slot_schema(slot):
     """Project the same declared argument/output quantities for every adapter."""
-    variables = [{"id": arg["name"], "column": arg["name"], "unit": arg["unit"],
-                  "coordinate_role": quantity_role(arg)} for arg in slot["arguments"]]
-    target = {"unit": slot["unit"], "coordinate_role": quantity_role(slot)}
+    def quantity(record):
+        return {"unit": record["unit"], "coordinate_role": quantity_role(record),
+                **({"quantity_kind": record["quantity_kind"]} if record.get("quantity_kind") is not None else {})}
+
+    variables = [{"id": arg["name"], "column": arg["name"], **quantity(arg)} for arg in slot["arguments"]]
+    target = quantity(slot)
     return variables, target
+
+
+def has_finite_template_guards(template):
+    return any(guard["relation"] != "quantity"
+               for scope in (template, *template["slots"].values()) for guard in scope.get("guards", []))
+
+
+def template_guards(template):
+    """Bind declared slot guards at every call, using the same expression for native and saved equations."""
+    guards = list(template.get("guards", []))
+    slots = template["slots"]
+    if not any(slot.get("guards") for slot in slots.values()):
+        return guards
+
+    def bind(node, arguments, output, depth=1):
+        if not isinstance(node, dict):
+            raise ValueError("Invalid slot guard expression")
+        if depth > MAX_DEPTH:
+            raise ValueError("Template guard calls exceed AST resources")
+        if set(node) == {"output"} and node["output"] is True:
+            return output
+        if set(node) == {"var"} and node["var"] in arguments:
+            return arguments[node["var"]]
+        if set(node) == {"const"}:
+            return node
+        if set(node) == {"op", "args"} and isinstance(node["args"], list):
+            return {**node, "args": [bind(arg, arguments, output, depth + 1) for arg in node["args"]]}
+        raise ValueError("Slot guards use only their own formal arguments, output, literals and operators")
+
+    operations = 0
+
+    def visit(node, active=()):
+        nonlocal operations
+        operations += 1
+        if not isinstance(node, dict) or len(active) > MAX_DEPTH or operations > MAX_EXPANDED_NODES:
+            raise ValueError("Template guard calls exceed AST resources")
+        if set(node) == {"ref"}:
+            name = node["ref"]
+            if name in active or name not in template["components"]:
+                raise ValueError("Missing or cyclic template component")
+            visit(template["components"][name]["ast"], (*active, name))
+        if "slot" in node and node["slot"] in slots:
+            slot = slots[node["slot"]]
+            if slot.get("guards"):
+                arguments = dict(zip([arg["name"] for arg in slot["arguments"]], node["args"], strict=True))
+                for guard in slot["guards"]:
+                    guards.append({**guard, "expression": bind(guard["expression"], arguments, node),
+                                   "origin": guard.get("origin", f"template slot {node['slot']}")})
+        for arg in node.get("args", []):
+            visit(arg, (*active, None))
+
+    for expression in [template["ast"], *(guard["expression"] for guard in tuple(guards))]:
+        visit(expression)
+    return guards
+
+
+def _check_guard_bounds(guards):
+    """Reject empty intersections for guards on the same declared operand."""
+    bounds = {}
+    for guard in guards:
+        relation = guard["relation"]
+        if relation in {"finite", "quantity"}:
+            continue
+        key = json.dumps(guard["expression"], sort_keys=True)
+        lower, upper, excludes_zero = bounds.get(key, ((-math.inf, False), (math.inf, False), False))
+        if relation == "nonzero":
+            excludes_zero = True
+        else:
+            strict = relation == "open"
+            if guard.get("lower") is not None:
+                lower = max(lower, (guard["lower"], strict))
+            if guard.get("upper") is not None:
+                upper = min(upper, (guard["upper"], not strict))
+        point_excluded = lower[1] or not upper[1] or (excludes_zero and lower[0] == 0)
+        if lower[0] > upper[0] or (lower[0] == upper[0] and point_excluded):
+            raise ValueError("Template guards have an empty intersection on the same operand")
+        bounds[key] = lower, upper, excludes_zero
+
+
+def check_fixed_template_guards(template, variables, train, probes):
+    """Reject guards already violated irrespective of the candidate and its coefficients."""
+    equation, *_ = _compile(template, {}, placeholders=True)
+    parameters = equation["parameters"]
+    unknown = set(parameters) - set(template["parameters"])
+    unknown.update(name for name, parameter in parameters.items() if parameter["trainable"])
+    for guard in equation.get("guards", []):
+        if guard["relation"] == "quantity":
+            continue
+        operand = _equation(guard["expression"], parameters)
+        if inspect_equation(operand, variables)["parameters"] & unknown:
+            continue
+        for name, points in (("Train rows", train), ("declared finite probe points", probes)):
+            if len(points) and not guard_mask(evaluate(operand, points, variables), guard["relation"],
+                                             guard.get("lower"), guard.get("upper")).all():
+                raise ValueError(f"Fixed template guard cannot hold on required {name}")
+
+
+def _kind_check(name, equation, variables, target):
+    expected = target.get("quantity_kind")
+    if expected is None:
+        return []
+    actual = declared_quantity_kind(equation, variables)
+    if actual is None:
+        status, reason = "unknown", f"Declared quantity kind {expected!r} cannot be established for this expression"
+    elif actual != expected:
+        status, reason = "fail", f"Quantity kinds differ: expected {expected!r}, received {actual!r}"
+    else:
+        status, reason = "pass", None
+    return [{"name": name + ".quantity_kind", "status": status, "required": True, "reason": reason}]
 
 
 def _names(mapping):
@@ -107,6 +224,7 @@ def _compile(template, slot_equations, parameter_values=None, *, placeholders=Fa
                 },
             ]
         )
+        checks.extend(_kind_check(f"template.slot.{name}", clean, formal, slot_target))
         renames = {}
         for local, record in sorted(clean["parameters"].items()):
             if record.get("tied_to") is not None:
@@ -188,8 +306,10 @@ def _compile(template, slot_equations, parameter_values=None, *, placeholders=Fa
         raise ValueError("Unsupported template AST node")
 
     ast = expand(template["ast"])
+    if used["slots"] != set(template["slots"]):
+        raise ValueError("Every unknown slot must be used in the value expression")
     guards = [{**deepcopy(guard), "expression": expand(guard["expression"])}
-              for guard in template.get("guards", [])]
+              for guard in template_guards(template)]
     if any(set(template[k]) != used[k] for k in used):
         raise ValueError("All template components, parameters and slots must be used")
     components = {name: _equation(expand(c["ast"]), base) for name, c in template["components"].items()}
@@ -221,8 +341,6 @@ def validate_template(template, variables, target, operators, fixed_constants):
     guards = result.setdefault("guards", [])
     if not isinstance(guards, list) or any(not isinstance(guard, dict) or "expression" not in guard for guard in guards):
         raise ValueError("Template guards require explicit guard records")
-    if guards and result["slots"]:
-        raise NotImplementedError("Root guards on templates with unknown slots are unsupported; no native-search fallback")
     referenced = set()
 
     def collect(node):
@@ -297,7 +415,7 @@ def validate_template(template, variables, target, operators, fixed_constants):
     for slot in result["slots"].values():
         if (
             not isinstance(slot, dict)
-            or set(slot) - {"arguments", "unit", "coordinate_role", "allowed_operators", "max_nodes", "description"}
+            or set(slot) - {"arguments", "unit", "coordinate_role", "quantity_kind", "allowed_operators", "max_nodes", "description", "guards"}
             or not {"arguments", "unit", "allowed_operators", "max_nodes"} <= set(slot)
         ):
             raise ValueError("Slot requires arguments, unit, allowed_operators and max_nodes")
@@ -309,7 +427,7 @@ def validate_template(template, variables, target, operators, fixed_constants):
         for arg in args:
             if (
                 not isinstance(arg, dict)
-                or not {"name", "unit"} <= set(arg) <= {"name", "unit", "coordinate_role"}
+                or not {"name", "unit"} <= set(arg) <= {"name", "unit", "coordinate_role", "quantity_kind"}
                 or not isinstance(arg["name"], str)
                 or not arg["name"].isidentifier()
                 or arg["name"] in seen
@@ -325,6 +443,9 @@ def validate_template(template, variables, target, operators, fixed_constants):
             raise ValueError("Slot operators must be a subset of overall operators")
         if type(slot["max_nodes"]) is not int or slot["max_nodes"] < 1:
             raise ValueError("Slot max_nodes must be a positive integer")
+        if (not isinstance(slot.get("guards", []), list)
+                or any(not isinstance(guard, dict) or "expression" not in guard for guard in slot.get("guards", []))):
+            raise ValueError("Slot guards require explicit guard records")
     equation, components, dependencies, calls, _ = _compile(result, {}, placeholders=True)
     for eq in [
         equation,
@@ -335,6 +456,7 @@ def validate_template(template, variables, target, operators, fixed_constants):
         stats = inspect_equation(eq, variables)
         if not stats["operators"] <= set(operators):
             raise ValueError("Known template structure uses a forbidden operator")
+    _check_guard_bounds(template_guards(result))
     for eq, wanted in [
         (equation, target),
         *[(e, result["parameters"][n]) for n, e in dependencies.items()],
@@ -343,6 +465,9 @@ def validate_template(template, variables, target, operators, fixed_constants):
         status, reasons = dimensions(eq, variables, wanted)
         if status == "fail":
             raise ValueError("Template unit mismatch: " + "; ".join(reasons))
+        for check in _kind_check("template", eq, variables, wanted):
+            if check["status"] == "fail" or (check["status"] == "unknown" and "name" in wanted):
+                raise ValueError(check["reason"])
     return result
 
 
@@ -355,7 +480,8 @@ def instantiate_template(template, slot_equations, parameter_values=None, *, var
         variables = list({v["id"]: v for node in nodes for v in _variables(node)}.values())
     inspect_equation(equation, variables)
     for index, (ast, formal) in enumerate(calls):
-        status, reasons = dimensions(_equation(ast, equation["parameters"]), variables, formal)
+        argument = _equation(ast, equation["parameters"])
+        status, reasons = dimensions(argument, variables, formal)
         checks.append(
             {
                 "name": f"template.argument.{index}.units",
@@ -364,6 +490,7 @@ def instantiate_template(template, slot_equations, parameter_values=None, *, var
                 "reason": "; ".join(reasons) or None,
             }
         )
+        checks.extend(_kind_check(f"template.argument.{index}", argument, variables, formal))
     if target is not None:
         status, reasons = dimensions(equation, variables, target)
         checks.append(
@@ -374,6 +501,7 @@ def instantiate_template(template, slot_equations, parameter_values=None, *, var
                 "reason": "; ".join(reasons) or None,
             }
         )
+        checks.extend(_kind_check("template.output", equation, variables, target))
     equation["template"] = {"specification": deepcopy(template), "slots": deepcopy(slot_equations)}
     return equation, {
         "knowledge": deepcopy(template["knowledge"]),

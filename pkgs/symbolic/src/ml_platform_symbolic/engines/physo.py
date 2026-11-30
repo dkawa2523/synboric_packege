@@ -8,7 +8,7 @@ import numpy as np
 
 from ..data import write_json
 from ..units import require_canonical, unit_dimensions, unit_spec
-from .base import ExportError, native_input_context, native_output, rejected_export, DiscoveryResult, checked_candidate, validate_options, native_input_indices
+from .base import ExportError, native_input_context, native_output, rejected_export, DiscoveryResult, checked_candidate, validate_options, native_input_indices, validated_request
 from .torch_runtime import torch_dtype_scope, torch_thread_scope
 
 NATIVE_NAMES = {
@@ -291,7 +291,7 @@ def validate_request(request, context):
     """Check prepared Train input without importing or running the native engine."""
     if context.device != "cpu":
         raise NotImplementedError("This verified PhySO profile supports CPU only")
-    native_input_indices(request, context)
+    feature_indices = native_input_indices(request, context)
     from .physo_template import prepare as prepare_template
     template = prepare_template(request, context)
     validate_options(
@@ -304,7 +304,8 @@ def validate_request(request, context):
         raise ValueError("PhySO candidate_scope must be pareto_front or complexity_ladder")
     if set(request.operators) - OPERATORS:
         raise ValueError("Unsupported PhySO operators")
-    definitions = [*[request.variables[i] for i in native_input_indices(request, context)], request.target]
+    native_variables = [request.variables[i] for i in feature_indices]
+    definitions = [*native_variables, request.target]
     for definition in definitions:
         require_canonical(definition.get("unit"))
     missing = [v["column"] for v in definitions if unit_dimensions(v["unit"]) is None]
@@ -312,7 +313,7 @@ def validate_request(request, context):
         raise ValueError(f"PhySO requires known units for {missing}; set data.units explicitly (dB is unsupported)")
     from dataclasses import replace
     slot_request = replace(request, target={**request.target, **template.slot_target}) if template else request
-    parameter_units, catalog_scope = coefficient_unit_catalog(slot_request, [request.variables[i] for i in native_input_indices(request, context)])
+    parameter_units, catalog_scope = coefficient_unit_catalog(slot_request, native_variables)
     if not isinstance(parameter_units, dict) or any(
         not isinstance(name, str)
         or not name.isidentifier()
@@ -364,28 +365,25 @@ def validate_request(request, context):
     validate_elite_size(request.options.get("batch_size", PROFILE_BATCH_SIZES[settings["profile"]]),
                         request.options.get("risk_factor", PROFILE_RISK_FACTOR))
     from .physo_response import prepare
-    prepare(request)
-    return scope, definitions, parameter_units, catalog_scope, fixed, specifications, native_operators
+    response = prepare(request)
+    return (scope, definitions, parameter_units, catalog_scope, fixed, specifications, native_operators,
+            feature_indices, native_variables, template, response)
 
 
 def discover(request, context):
-    validated = validate_request(request, context)
+    validated = validated_request(request, context, validate_request)
     with torch_thread_scope({}), torch_dtype_scope("float32"):
         return _discover(request, context, validated)
 
 
 def _discover(request, context, validated):
-    scope, definitions, parameter_units, catalog_scope, fixed, specifications, native_operators = validated
-    feature_indices = native_input_indices(request, context)
-    native_variables = [request.variables[i] for i in feature_indices]
+    (scope, definitions, parameter_units, catalog_scope, fixed, specifications, native_operators,
+     feature_indices, native_variables, template, response) = validated
     from .physo_template import local_budget_scope, strict_native_scope
-    from .physo_template import prepare as prepare_template
-    template = prepare_template(request, context)
     def export_program(program):
         slot = _export(program, template.formal if template else native_variables, parameter_units, fixed)
         return template.export(slot) if template else slot
-    from .physo_response import prepare, ResponseReward, reward_scope
-    response = prepare(request)
+    from .physo_response import ResponseReward, reward_scope
     controller = ResponseReward(request, response, export_program) if response else None
     started = time.monotonic()
     import random
@@ -509,7 +507,10 @@ def _discover(request, context, validated):
             from ..expressions import evaluate
             from ..response_search import response_feasible
 
-            if not response_feasible(evaluate(equation, np.asarray(response["points"]), request.variables), response):
+            if not response_feasible(
+                evaluate(equation, np.asarray(response["points"]), request.variables), response,
+                equation=equation, variables=request.variables,
+            ):
                 raise ExportError("PhySO saved reward candidate violates requested finite-point bounds",
                                   stage="portable_response_postcheck", equation=equation)
         def predict(X):
@@ -573,13 +574,14 @@ def _discover(request, context, validated):
             native_outputs.append(output)
             native_programs.append(original)
         previous_exports = exports
+        response_summary = controller.summary() if controller else None
         raw = write_json(
             context.work_dir / "physo_native.json",
             {
                 "template_search": ({"scope": "single shared slot / fixed outer / variable-only calls",
                     "slot_output_unit": template.slot["unit"], "observed_y_unit": request.target["unit"],
                     "loss_target": "original observed y", "strict_real": template.audit} if template else None),
-                "response_search": controller.summary() if controller else None,
+                "response_search": response_summary,
                 "fixed_constants": request.fixed_constants,
                 "parameter_units": parameter_units,
                 "coefficient_catalog_scope": catalog_scope,
@@ -621,7 +623,8 @@ def _discover(request, context, validated):
                 "template_search": ({"scope": "single shared slot / fixed outer / variable-only calls",
                     "slot_output_unit": template.slot["unit"], "observed_y_unit": request.target["unit"],
                     "loss_target": "original observed y", "strict_real": template.audit} if template else None),
-                "response_search": controller.summary() if controller else None,
+                "response_search": response_summary,
+                "constraint_activity": {"required_responses": response_summary["execution"]} if response_summary else {},
                 "fixed_constants": request.fixed_constants,
                 "parameter_units": parameter_units,
                 "coefficient_catalog_scope": catalog_scope,

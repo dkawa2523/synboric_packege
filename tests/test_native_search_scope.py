@@ -4,6 +4,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
+from ml_platform_symbolic.report_storage import read_report_document
 from ml_platform_symbolic import compare_equations, create_study, export_outputs
 from ml_platform_symbolic.config import resolve_config as resolve_public_config
 from ml_platform_symbolic.data import prepare, read_json, write_json
@@ -80,11 +81,16 @@ def test_saved_search_scope_reaches_readout_without_recomputing(synthetic_proble
     assert rows[1]["included_before_fit"] == "False" and rows[1]["source_nodes"] == ""
     assert rows[1]["recorded_gate_value"] == "151"
     assert {row["max_source_nodes"] for row in rows} == {"40"}
+    from ml_platform_symbolic import read_report_evidence
+
+    second = view["subjects"][1]["id"]
+    named = read_report_evidence(output, subjects=[second])["subjects"][second]
+    assert named["source"]["source_complexity_budget"] == budget
     replay = export_outputs(output, output_dir=tmp_path / "replay", figures=False)
     assert (replay / "tables/search_families.csv").read_bytes() == (output / "tables/search_families.csv").read_bytes()
     shown = [view["subjects"][0]["id"]]
     compact = export_outputs(comparison, output_dir=tmp_path / "selected", figures=False, show_ids=shown)
-    compact_view = read_json(compact / "metadata/report.json")
+    compact_view = read_report_document(compact)
     assert compact_view["display_ids"] == shown and len(compact_view["subjects"]) == 2
     assert (compact / "tables/search_families.csv").read_bytes() == (output / "tables/search_families.csv").read_bytes()
     # Relation powers are saved rational strings, not reconstructed algebra.

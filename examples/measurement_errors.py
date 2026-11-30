@@ -3,6 +3,9 @@
 Use --estimate-errors for within-site covariance estimation. Bootstrap only runs
 when --bootstrap-draws is explicitly supplied. Synthetic observations are an
 illustration, not an independent claim of physical mechanism.
+
+The nonlinear known-error profile exposes local likelihood differences. The
+requested confidence level does not give those crossings statistical coverage.
 """
 
 import argparse
@@ -97,12 +100,21 @@ def main():
             "range": [0, 5]}}, "max_wall_seconds": 600, "max_evaluations": 100000, "tolerance": 1e-5}
     profile_report = None
     profile_fit_included = None
+    profile_answers = None
     if not args.estimate_errors:
-        profile = evaluate_equations(fitted, interval, run_dir=root / "profile")
+        profile_request = {**interval, "quantities": {**interval["quantities"], "response_at_one": response},
+            "questions": {**interval["questions"], "response80": {
+                **conditional_request("response_at_one", confidence_level=.8,
+                    observation_model={"family": "gaussian_eiv", "errors": errors}, scope={"extent": "local_numerical"}),
+                "range": [2.7, 3.3], "step": .05}}}
+        profile = evaluate_equations(fitted, profile_request, run_dir=root / "profile")
         profiled = compare_equations(fitted, run_dir=root / "profile-comparison", pair_ids=ids, evaluations=[profile])
         export_outputs(profile, output_dir=root / "profile-output")
         export_outputs(profiled, output_dir=root / "profile-comparison-output")
         answer = next(item for item in read_evaluation_result(profile)["results"] if item["id"] == ids[0])
+        profile_answers = [{key: question.get(key) for key in (
+            "question_id", "status", "reason", "endpoints", "numerical_endpoints", "statistical_support",
+        )} for question in answer["questions"]]
         subjects = {"requested_equation": ids[0]}
         profile_fit_included = "prediction_record" in answer
         if profile_fit_included:
@@ -126,7 +138,7 @@ def main():
         export_outputs(uncertainty, output_dir=root / "uncertainty-output")
         reports.append("uncertainty-output/report.html")
     write_json(root / "example.json", {"observations": "synthetic Gaussian repeated measurements", "final_accessed": False,
-               "errors": errors, "reports": reports, "profile_fit_included": profile_fit_included})
+               "errors": errors, "reports": reports, "profile_fit_included": profile_fit_included, "profile_answers": profile_answers})
     print(root / "example.json")
 
 

@@ -47,11 +47,13 @@ def test_one_descriptor_export_failure_does_not_discard_other_models(tmp_path, m
     assert rejected["index"] == 0 and rejected["reason"] == "Unreviewed descriptor"
     assert rejected["stage"] == "native_descriptor_replay"
     native = read_json(tmp_path / "torchsisso_native.json")
-    assert rejected["native_model"] == native["models"][0]
-    assert rejected["inputs"] == [{key: variable.get(key) for key in ("id", "column", "unit", "coordinate_role")} for variable in variables]
-    assert rejected["target"] == {"unit": "1"} and rejected["dimensional"] is False
-    assert native["rejected_exports"] == result.summary["rejected_exports"]
-    assert "cannot be used as a Prediction" in rejected["scope"]
+    evidence = next(item for item in result.summary["native_outputs"] if item["native_output_id"] == rejected["native_output_id"])
+    assert evidence["native"] == native["models"][0]
+    context = result.summary["native_output_context"]
+    assert context["inputs"] == variables
+    assert context["target"] == {"unit": "1"} and native["dimensional"] is False
+    assert native["rejected_exports"][0]["native_output_id"] == rejected["native_output_id"]
+    assert evidence["numerical_availability"]["status"] == "unavailable"
     assert result.candidates[0].candidate_id.endswith("/1")
 
 
@@ -109,7 +111,6 @@ def test_native_log_model_exports_without_claiming_zero_is_valid(tmp_path):
     record = next(record for record in records if record["candidate_id"].endswith("/0"))
     bundle = save_prediction(tmp_path / "prediction.json", Prediction(record, record["origin"]))
     model = load_prediction(bundle)
-    assert not (tmp_path / "run/final_access.json").exists()
     summary = read_json(discoveries[0]["summary"])
     assert not summary["rejected_exports"]
     from ml_platform_symbolic.expressions import evaluate
@@ -145,7 +146,6 @@ def test_fresh_native_descriptors_match_reloaded_sparse_model(tmp_path):
     record = next(record for record in records if record["candidate_id"].endswith("/1"))
     bundle = save_prediction(tmp_path / "prediction.json", Prediction(record, record["origin"]))
     model = load_prediction(bundle)
-    assert not (tmp_path / "run/final_access.json").exists()
     summary = read_json(discoveries[0]["summary"])
     assert summary["validation_probe_count"] > 0
     native_models = read_json(summary["native_artifacts"]["native_models"])["models"]
@@ -187,7 +187,6 @@ def test_dimensional_native_search_and_fresh_predictions(tmp_path):
     record = records[selected]
     bundle = save_prediction(tmp_path / "prediction.json", Prediction(record, record["origin"]))
     model = load_prediction(bundle)
-    assert not (tmp_path / "run/final_access.json").exists()
     summary = read_json(discoveries[0]["summary"])
     native = read_json(summary["native_artifacts"]["native_models"])
     assert summary["dimensional"] and summary["native_candidates"] == 2

@@ -1,5 +1,6 @@
 data:
   local_path: data/yacht/table.csv
+  source_metadata: data/yacht/metadata.json
   target_column: resistance
   feature_columns: [buoyancy_position, prismatic_coefficient, length_displacement_ratio, beam_draught_ratio, length_beam_ratio, froude]
   units:

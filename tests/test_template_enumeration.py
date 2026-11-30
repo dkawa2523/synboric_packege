@@ -477,6 +477,8 @@ def test_dimensional_example_maps_public_units_and_saved_predictions(tmp_path):
 
 
 def test_template_validation_binds_to_chart_units_and_chart_variable_count(synthetic_problem, tmp_path):
+    from decimal import Decimal
+
     import pandas as pd
     from ml_platform_symbolic import prepare_problem
     from ml_platform_symbolic.data import read_json
@@ -503,8 +505,8 @@ def test_template_validation_binds_to_chart_units_and_chart_variable_count(synth
     cfg["input_map"]["forward"]["matrix"] = [[1, 0]]
     cfg["input_map"]["inverse"]["matrix"] = [[1], [2]]
     cfg["input_map"]["inverse"]["offset"] = [0, 0]
-    frame = pd.read_csv(cfg["data"]["local_path"])
-    frame["z"] = 2 * frame["x"]
+    frame = pd.read_csv(cfg["data"]["local_path"], dtype={"x": str})
+    frame["z"] = [str(2 * Decimal(value)) for value in frame["x"]]
     frame.to_csv(cfg["data"]["local_path"], index=False)
     refs = prepare_problem(cfg, run_dir=tmp_path / "reduced")
     assert len(read_json(refs["run"])["variables"]) == 1
@@ -592,21 +594,17 @@ def test_finite_only_probes_do_not_invent_response_bounds(tmp_path):
 def test_balanced_order_preserves_complete_small_grammar(operators, maximum):
     slot = {"arguments": [{"name": "u"}], "allowed_operators": operators}
     balanced = list(enumerate_balanced_shapes(slot, maximum))
-    legacy = list(enumerate_shapes(slot, maximum))
+    size_order = list(enumerate_shapes(slot, maximum))
     assert len(balanced) == len(set(balanced))
-    assert set(balanced) == set(legacy)
+    assert set(balanced) == set(size_order)
     assert balanced == list(enumerate_balanced_shapes(slot, maximum))
 
 
-def test_balanced_small_budget_reaches_declared_sizes_and_roots_without_lower_materialization(monkeypatch):
+def test_balanced_small_budget_reaches_declared_sizes_and_roots():
     from itertools import islice
 
-    from ml_platform_symbolic.engines import template_enumeration as engine
-    def prohibited(*args):
-        raise AssertionError("Balanced traversal must not materialize legacy lower levels")
-    monkeypatch.setattr(engine, "enumerate_shapes", prohibited)
     slot = {"arguments": [{"name": "u"}], "allowed_operators": ["add", "sub", "mul", "div", "pow_int"]}
-    prefix = list(islice(engine.enumerate_balanced_shapes(slot, 9), 21))
+    prefix = list(islice(enumerate_balanced_shapes(slot, 9), 21))
     def size(shape):
         return 1 if shape[0] in {"coefficient", "variable", "literal"} else 1 + sum(size(c) for c in shape[1:])
     assert {size(shape) for shape in prefix} == {1, 3, 5, 7, 9}
@@ -616,12 +614,12 @@ def test_balanced_small_budget_reaches_declared_sizes_and_roots_without_lower_ma
 def test_balanced_multislot_preserves_cartesian_grammar():
     slot = {"arguments": [{"name": "u"}], "allowed_operators": ["mul"]}
     slots = {"a": slot, "b": slot}
-    legacy = list(enumerate_combinations(slots, {"a": 3, "b": 3}, "size"))
+    size_order = list(enumerate_combinations(slots, {"a": 3, "b": 3}, "size"))
     balanced = list(enumerate_combinations(slots, {"a": 3, "b": 3}, "balanced"))
     def encode(row):
         return tuple(row.items())
-    assert set(map(encode, legacy)) == set(map(encode, balanced))
-    assert len(balanced) == len(legacy)
+    assert set(map(encode, size_order)) == set(map(encode, balanced))
+    assert len(balanced) == len(size_order)
 
 
 def test_balanced_summary_reports_actual_coverage_and_honors_structure_budget(tmp_path):

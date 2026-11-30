@@ -9,12 +9,12 @@ from ml_platform_spdml.symbolic import report_symbolic_result
 from ml_platform_symbolic import (
     finalize_hypothesis,
     load_prediction,
+    predict_csv,
     prepare_problem,
     run_discovery,
-    run_task,
     select_representatives,
 )
-from ml_platform_symbolic.data import read_json
+from ml_platform_symbolic.data import digest, read_json
 from ml_platform_symbolic.equation_evaluation import load_study
 
 
@@ -29,13 +29,14 @@ def test_run_reload_infer_and_transport(synthetic_problem, tmp_path):
     assert result.metrics['final_rmse'] < 1e-5
     frame = pd.read_csv(synthetic_problem['data']['local_path'])
     model = load_prediction(result.artifacts['model_bundle'])
-    assert model.metadata['origin']['summary'] == read_json(discoveries[0]['summary'])
+    assert model.record['origin']['attempt_id'] == digest(discoveries[0]['summary'])
+    assert 'summary' not in model.record['origin']
     _, records, rows, _ = load_study(study)
     assert all(row['n_nodes'] > 0 for row in rows if row['eligible'])
     prediction = model.predict(frame)
-    inferred = run_task({'task': 'symbolic_infer', 'data': {'local_path': synthetic_problem['data']['local_path']},
-                         'model': {'local_model_path': str(result.artifacts['model_bundle'])}}, run_dir=tmp_path / 'infer')
-    np.testing.assert_allclose(pd.read_csv(inferred.tables['predictions']).prediction, prediction)
+    inferred = predict_csv(result.artifacts['model_bundle'], synthetic_problem['data']['local_path'],
+                           run_dir=tmp_path / 'infer')
+    np.testing.assert_allclose(pd.read_csv(inferred / 'predictions.csv').prediction, prediction)
     with pytest.raises(ValueError, match='new'):
         prepare_problem(deepcopy(synthetic_problem), run_dir=tmp_path / 'run')
     task = Mock()
@@ -53,8 +54,10 @@ def test_all_invalid_is_failure_with_inspectable_leaderboard(synthetic_problem, 
     _, records, rows, _ = load_study(study)
     assert records and rows and not any(row['eligible'] for row in rows)
     assert select_representatives(records, rows) == {}
-    assert (study / 'numerical.json').is_file()
-    assert not (tmp_path / 'invalid/final_access.json').exists()
+    from ml_platform_symbolic.equation_evaluation.api import open_study_evidence
+
+    with open_study_evidence(study) as (_, records, rows, _):
+        assert records and [record["id"] for record in records] == [row["id"] for row in rows]
 
 
 def test_explicit_partial_engine_failure(synthetic_problem, tmp_path):
@@ -101,10 +104,3 @@ def test_discovery_rejects_unprepared_engine_before_worker(synthetic_problem, tm
     monkeypatch.setattr(runner, "worker_process", lambda *a, **k: pytest.fail("Unprepared engine reached worker"))
     with pytest.raises(ValueError, match="prepared plan"):
         run_discovery(refs, "linear", 42, tmp_path / "unplanned")
-
-
-def test_removed_stage_config_does_not_start_or_create_output(synthetic_config, tmp_path):
-    output = tmp_path / "not-created"
-    with pytest.raises(ValueError, match="stage configuration was removed"):
-        run_task({"task": "symbolic_stage", "run": {"stage": "discover"}, "data": synthetic_config["data"]}, run_dir=output)
-    assert not output.exists()

@@ -7,6 +7,7 @@ collection; it never reconstructs a predictor from a rounded display equation.
 import csv
 import io
 import os
+import re
 import tempfile
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -14,7 +15,7 @@ from pathlib import Path
 
 from ._version import package_identity, runtime_identity
 from .data import digest, read_json, value_digest, write_json
-from .execution_views import verify_subject
+from .execution_views import execution_group, verify_subject
 from .hypothesis_storage import (
     bundle_subject_id,
     execution_record,
@@ -24,9 +25,10 @@ from .hypothesis_storage import (
     unpack_hypotheses,
     write_hypotheses,
 )
+from .report_storage import EVIDENCE_DIRECTORY, INDEX_NAME, OUTPUT_LAYOUT, REPORT_INDEX_BYTES, REPORT_NAME, report_entry_limit
 
 MAX_RESULT_ENTRY_BYTES = 100_000_000
-RESULT_SCHEMA = 12
+RESULT_SCHEMA = 19
 
 
 def _runtime_requirements(schema):
@@ -93,12 +95,12 @@ def _extension_initialization(runtime):
 
 def _formula_runtime(runtime, options):
     """Dependencies of the frozen mathematical request, including its right operands."""
-    from .formula import _validate_declaration
+    from .formula import _COMPARISON_SETTINGS, _validate_declaration
 
     runtime = deepcopy(runtime)
     extensions = {value["module"]: value for value in runtime["extensions"]}
     for comparison in options.get("compare", []):
-        if (not isinstance(comparison, dict) or set(comparison) - {"source", "tolerance", "domain"}
+        if (not isinstance(comparison, dict) or set(comparison) - {"source", *_COMPARISON_SETTINGS}
                 or not isinstance(comparison.get("source"), dict)):
             raise ValueError("Formula replay needs the verified inline comparison declaration")
         _validate_declaration(comparison["source"])
@@ -112,6 +114,7 @@ def _formula_runtime(runtime, options):
 
 
 def _interval_artifact(metadata, schema, view, *, catalog):
+    from .prediction_intervals import COVERAGE_OBSERVATIONS
     """The calibrated interval is an execution artifact even without named points."""
     from .coordinates import input_variables
     from .data import public_unit
@@ -134,12 +137,13 @@ def _interval_artifact(metadata, schema, view, *, catalog):
                     "# 保存された校正条件に限る観測区間です。新CSVだけから精度・交換可能性は認定しません。")
     operation = _operation_guide("observation_interval", schema, card, view)
     operation.update(next_action=next_action, calibration={key: deepcopy(metadata.get(key)) for key in (
-        "alpha", "exchangeability", "observation_model", "calibration_sha256", "coverage_scope", "limits")})
+        "alpha", "exchangeability", "observation_model", "calibration_sha256", "coverage_scope", "calibration_support", "limits")})
     return {"file": "interval/interval.json", "prediction_file": "interval/prediction.json",
+            "coverage_observations_file": "interval/" + COVERAGE_OBSERVATIONS,
             "subject_id": metadata["candidate_id"], "runtime": runtime, "input_units": inputs,
             "conditions": {key: deepcopy(metadata.get(key)) for key in (
                 "alpha", "exchangeability", "group_column", "observation_model", "n_calibration_units",
-                "calibration_sha256", "coverage_scope", "limits", "decision_sha256")},
+                "calibration_sha256", "coverage_scope", "calibration_support", "limits", "decision_sha256")},
             "next_action": next_action, "operation": operation}
 
 
@@ -179,7 +183,6 @@ def _operation_guide(operation, schema, card, view, *, pairs=None):
     """Receiving instructions for one actual operation; no numerical execution."""
     from .coordinates import input_variables
     from .data import public_unit
-
     titles = {"point_prediction": "新しい入力でtargetの点値を計算する",
               "response_difference": "明示した二点のtarget予測差を計算する",
               "relation_residual": "観測targetを含めて陰関係の残差を計算する",
@@ -190,6 +193,10 @@ def _operation_guide(operation, schema, card, view, *, pairs=None):
     required = [{"column": v["column"], "role": "公開入力", "unit": public_unit(schema, v),
                  "declared_working_domain": deepcopy(v.get("domain")), "working_unit": v.get("unit"),
                  "domain_coordinates": "canonical source inputs before input geometry"} for v in input_variables(schema)] if csv_input else []
+    group = execution_group(card.get("record") or card) if csv_input else None
+    if group is not None:
+        required.append({"column": group["column"], "role": "凍結した既知実験の文字列ラベル",
+                         "unit": None, "required_literal": group["value"]})
     if operation == "response_difference":
         required.insert(0, {"column": "sample_id", "role": "一意な文字列ID（pairの左右を指定）", "unit": None})
     if operation == "relation_residual":
@@ -204,7 +211,8 @@ def _operation_guide(operation, schema, card, view, *, pairs=None):
         writer.writerow(columns or ["row_position"])
         ids = list(dict.fromkeys(identifier for pair in (pairs or [["before", "after"]]) for identifier in pair)) if operation == "response_difference" else [None]
         for i, identifier in enumerate(ids):
-            writer.writerow([identifier if column == "sample_id" else "<" + column + "の実値>" for column in columns] if columns else [i])
+            writer.writerow([identifier if column == "sample_id" else group["value"] if group is not None and column == group["column"]
+                             else "<" + column + "の実値>" for column in columns] if columns else [i])
     output = (card.get("residual") or {}).get("equation_output", {}) if operation == "relation_residual" else card.get("equation_output") or {}
     guards = output.get("public_domain_conditions") or output.get("domain_conditions") or []
     guard_rows = {(row.get("coordinates"), row.get("text")) for row in output.get("domain_condition_rows", [])}
@@ -228,9 +236,9 @@ def _operation_guide(operation, schema, card, view, *, pairs=None):
     support = ("元の判断: " + str(decision.get("status")) + " / 目的: " + str(decision.get("purpose")) +
                " / 範囲: " + str(decision.get("use_scope") or decision.get("reason"))) if same_decision else "この対象の運用採用は同梱されていません。"
     support += " 新入力の有限実行は精度・共同支持・用途適合を確認しません。元観測の再推論・応答監査・因果効果の再現ではありません。"
-    invalid = ("不正な列・文字列・ID・単位は操作全体を拒否します。数値の空欄/非有限、凍結domain・guard外、未定義の式は行を残してvalid=Falseと理由を保存し、後段未実施は空欄です。")
+    invalid = ("不正な列構成・ID・単位は操作全体を拒否します。数値にできないセル、凍結domain・guard外、未定義の式は行を残してvalid=Falseと理由を保存し、後段未実施は空欄です。")
     if operation == "relation_residual":
-        invalid = "観測target列も必須です。入力/targetの不正・非有限・凍結domain外・未定義残差があれば操作全体を拒否します。行を削除せず、target予測へ代用しません。"
+        invalid = "観測target列も必須です。" + invalid + " 観測targetの非有限・保存域外・残差の未定義も行ごとに保存します。"
     elif operation == "response_difference":
         invalid += " sample_idは全行で一意な非空文字列とし、指定した両IDが必要です。片側の公開点が無効なら差も無効です。"
     elif operation == "observation_interval":
@@ -240,6 +248,9 @@ def _operation_guide(operation, schema, card, view, *, pairs=None):
         declaration = (card.get("record") or {}).get("formal_declaration") or card.get("record") or {}
         if operation == "formula_analysis" and (declaration.get("source") or {}).get("native_admission") is not None:
             invalid = "CSVの数値Predictionはありません。nativeでの数値非受理を保つformal実数解釈の数学解析です。未値係数を仮値で補わず、bind_formulaや空のbindでも数値受理へ変更しません。"
+    if group is not None:
+        invalid += (" この対象の実験は列 " + group["column"] + " の文字列 " + repr(group["value"]) +
+                    " です。実験列の欠落は操作を拒否し、別の文字列・空欄は行ごとの理由とともに無効として保存します。")
     meanings = {"point_prediction": "保存した同じ係数状態・実行viewのtarget点値。working_predictionは同じ実行の変換前値です。",
                 "response_difference": "第2点−第1点の点予測差。同じ実行のworking値で差を取り、差の単位へ変換します。左右点は元public単位です。周辺区間の差ではありません。",
                 "relation_residual": "宣言したR(X,y)のraw残差。target誤差ではなく、Rの定数倍で尺度が変わるため別式の残差を無条件比較しません。",
@@ -247,6 +258,7 @@ def _operation_guide(operation, schema, card, view, *, pairs=None):
                 "formula_analysis": "保存式と明示した数学要求への回答。記号関係・数値点・係数族の命題を区別します。",
                 "saved_record": "元の凍結宣言と保存根拠。数値実行や採用を付与しません。"}
     return {"id": operation, "title": titles[operation], "input_kind": "csv" if csv_input else "saved_formula" if operation == "formula_analysis" else "saved_record",
+            **({"execution_group": group} if group is not None else {}),
             "required_columns": required, "csv_header": example.getvalue().splitlines()[0] if csv_input else None,
             "csv_example": example.getvalue() if csv_input else None,
             "input_meaning": "<>を実際の値へ置き換える書式例です。列値は上の実単位で準備し、別単位ならコードのunits/target_unitも実単位へ変更します。未使用extra列は保存しません。入力列0の場合のrow_positionは行位置だけで、特徴や観測IDではありません。" if csv_input else "保存宣言と数学要求を使います。新しい観測CSVによるfitや元観測の再推論は実行しません。",
@@ -303,6 +315,11 @@ def _subject_record(card, view, *, evidence_digests=None):
     record = (deepcopy(card["record"]) if card["record"].get("kind") == "formula_declaration"
               else execution_record(card["record"], evidence_digests=evidence_digests))
     context = view.get("context") or {}
+    audit = view.get("audit") or {}
+    if record.get("kind") != "formula_declaration" and card["id"] in audit.get("observation_subject_ids", ()):
+        origin = record.setdefault("origin", {})
+        receipt = [*origin.get("observation_use", []), *audit.get("observation_use", [])]
+        record["origin"] = {**origin, "observation_use": list({value_digest(cohort): cohort for cohort in receipt}.values())}
     if record.get("kind") == "native_result" and "constraint_application" in context:
         origin = record.setdefault("origin", {})
         origin["metadata"] = coefficient_condition_metadata(record, {
@@ -310,14 +327,29 @@ def _subject_record(card, view, *, evidence_digests=None):
     return record
 
 
+def _subject_metadata(record, card, view):
+    from .formula import coefficient_condition_metadata
+
+    metadata = {"source_id": card["id"], "source_record_sha256": card["record_sha256"],
+                "handoff": "Frozen scientific subject; inclusion is not operational adoption"}
+    context = view.get("context") or {}
+    if "constraint_application" in context:
+        metadata["constraint_application"] = deepcopy(context["constraint_application"])
+    metadata = coefficient_condition_metadata(record, metadata)
+    if (view.get("decision") or {}).get("selected_id") == card["id"]:
+        metadata.update(decision=deepcopy(view["decision"]), decision_sha256=view.get("decision_sha256"))
+    return metadata
+
+
 def _write_subject(directory, index, card, view, *, evidence_digests=None):
-    from .formula import _validate_declaration, coefficient_condition_metadata
+    from .formula import _validate_declaration
     from .hypotheses import Prediction, save_prediction
 
     record = _subject_record(card, view, evidence_digests=evidence_digests)
     kind = _subject_kind(record)
     path = directory / "subjects" / f"s{index:04d}.json"
     path.parent.mkdir(exist_ok=True)
+    metadata_sha256 = None
     if kind == "formula":
         _validate_declaration(record)
         write_json(path, record, indent=None, max_bytes=20_000_000)
@@ -325,16 +357,10 @@ def _write_subject(directory, index, card, view, *, evidence_digests=None):
     else:
         verify_subject(record)
         if kind == "prediction":
-            metadata = {"source_id": card["id"], "source_record_sha256": card["record_sha256"],
-                        "handoff": "Frozen scientific subject; inclusion is not operational adoption"}
-            context = view.get("context") or {}
-            if "constraint_application" in context:
-                metadata["constraint_application"] = deepcopy(context["constraint_application"])
-            metadata = coefficient_condition_metadata(record, metadata)
-            if (view.get("decision") or {}).get("selected_id") == card["id"]:
-                metadata.update(decision=deepcopy(view["decision"]), decision_sha256=view.get("decision_sha256"))
+            metadata = _subject_metadata(record, card, view)
+            metadata_sha256 = value_digest(metadata)
             save_prediction(path, Prediction(record, metadata))
-            receiving_id = bundle_subject_id(path)
+            receiving_id = None if execution_group(record) else bundle_subject_id(path)
         else:
             write_hypotheses(path, [record], max_bytes=20_000_000 if kind == "relation" else MAX_RESULT_ENTRY_BYTES)
             receiving_id = relation_subject_id(path, record["id"]) if kind == "relation" else None
@@ -342,7 +368,7 @@ def _write_subject(directory, index, card, view, *, evidence_digests=None):
         "file": path.relative_to(directory).as_posix(), "kind": kind,
         "source_id": card["id"], "source_label": card.get("label"),
         "source_subject": deepcopy(record.get("subject")), "record_sha256": record_state_digest(record),
-        "source_record_sha256": card["record_sha256"],
+        "source_record_sha256": card["record_sha256"], "metadata_sha256": metadata_sha256,
         "receiving_id": receiving_id, "capabilities": _subject_capabilities(record, kind),
         "runtime": _runtime_requirements(record.get("applicable_schema") or record["schema"]),
     }
@@ -357,16 +383,13 @@ def _next_action(alias, entry, inputs, target, *, individual=False, formula_opti
                 f"record = load_result('received-result', load_predictors=False)['records'][{name}]\n"
                 "print(record)  # 保存宣言の閲覧。portableな数値予測器はありません。")
     if kind == "formula" or formula_options is not None:
-        loader = f"source = Path({filename})\n" if individual else (
-            "package = Path('received-result')\n"
-            "received = load_result(package, load_predictors=False)\n"
-            f"source = package / received['manifest']['subjects'][{name}]['file']\n")
-        return ("from pathlib import Path\n"
-                "from ml_platform_symbolic import analyze_formula, load_result\n"
+        loader = (f"source = {filename}\n" if individual else
+                  f"source = {{'package': 'received-result', 'subject': {name}}}\n")
+        return ("from ml_platform_symbolic import analyze_formula\n"
                 + _extension_initialization(_formula_runtime(entry["runtime"], formula_options or {}))
                 + loader
                 + f"options = {formula_options or {}!r}\n"
-                "analysis = analyze_formula({'source': str(source), 'options': options}, run_dir='new-formula-analysis')\n"
+                "analysis = analyze_formula({'source': source, 'options': options}, run_dir='new-formula-analysis')\n"
                 "print(analysis)\n"
                 "# 保存した式に上の数学要求を適用します。新しい数量/比較/pathの要求はoptionsへ明示します。\n"
                 "# options未指定では構造解析だけです。元観測を使う推論の再実行ではありません。\n"
@@ -430,13 +453,88 @@ def _subject_operations(alias, entry, card, view):
     return result
 
 
+def _operation_facts(guide):
+    """Check the input and evidence binding independently of explanatory text."""
+    fields = ("id", "input_kind", "execution_group", "guard_coordinates", "condition_refs", "missing_parameters")
+    columns = ("column", "unit", "declared_working_domain", "working_unit", "required_literal")
+    required = guide.get("required_columns")
+    identifier = guide.get("identifier")
+    if (not isinstance(required, list) or any(not isinstance(row, dict) for row in required)
+            or not isinstance(identifier, dict)):
+        raise ValueError("Result operation instructions lost their required columns or identifier")
+    return {
+        **{key: guide.get(key) for key in fields},
+        "required_columns": [{key: row.get(key) for key in columns} for row in required],
+        "identifier": {key: identifier.get(key) for key in ("column", "required")},
+    }
+
+
+def _saved_quantity_key(reference):
+    evidence = reference["evidence_path"]
+    return (reference["analysis_sha256"], reference["id"], tuple(reference["owner_path"]),
+            None if evidence is None else tuple(evidence))
+
+
+def _quantity_answer_bindings(view):
+    """Point operations use the original answer and the fit state that supplied it."""
+    from .question_results import answer_evidence
+
+    quantities = {}
+
+    def collect(owner, analysis_sha256, *, owner_path=(), equation_id=None):
+        owner_request = owner.get("request") or {}
+        for answer in owner.get("answers", []):
+            kind = answer.get("kind") if isinstance(answer, dict) else None
+            if kind not in {"quantity_point", "conditional_interval"}:
+                continue
+            evidence = answer_evidence(owner, answer)
+            source = equation_id or owner_request.get("source_id") or answer["subject_id"]
+            target = source
+            if kind == "conditional_interval":
+                source_row = owner["results"][answer["evidence_ref"][1]] if evidence is not None else {}
+                fit = source_row.get("prediction_record")
+                if type(fit) is int:
+                    fit = owner["hypotheses"]["records"][fit]["record"]
+                target = fit["id"] if isinstance(fit, dict) else None
+                name = answer["request"]["quantity"]
+            else:
+                name = answer["request_item"].split("/", 1)[1]
+            declaration = ((owner_request.get("quantities") or {}).get(name, {}) if kind == "conditional_interval"
+                           else answer["request"])
+            definition = (evidence or {}).get("definition") or declaration.get("definition")
+            if definition is None:
+                definition = (declaration.get("definitions") or {}).get(source)
+            quantity = None
+            if isinstance(definition, dict):
+                # Effective point coordinates and role come from the saved answer. The
+                # original declaration supplies metadata absent from an unavailable row.
+                resolved = {**declaration, **(evidence or {})}
+                quantity = {"definition": definition, "unit": resolved.get("unit")}
+                quantity.update({key: resolved[key] for key in ("coordinate_role", "quantity_kind", "label")
+                                 if resolved.get(key) is not None})
+            key = _saved_quantity_key({"analysis_sha256": analysis_sha256, "id": answer["id"],
+                                       "owner_path": owner_path, "evidence_path": answer["evidence_ref"]})
+            entry = (name, source, target, quantity)
+            if quantities.setdefault(key, entry) != entry:
+                raise ValueError("Conflicting quantities for the same saved answer reference")
+
+    for attachment in view.get("attachments", []):
+        owner = attachment["result"]
+        analysis_sha256 = attachment.get("analysis_sha256")
+        collect(owner, analysis_sha256)
+        for index, row in enumerate(owner.get("results", [])):
+            if isinstance(row, dict) and isinstance(row.get("math"), dict):
+                collect(row["math"], analysis_sha256, owner_path=("results", index, "math"), equation_id=row["id"])
+    return quantities
+
+
 def _quantity_actions(view, entries, *, catalog):
     """Link saved quantity answers to their actual frozen state and explicit files."""
     from .question_results import declared_quantities
 
     catalog = catalog if isinstance(catalog, dict) else {card["id"]: card for card in catalog}
     aliases = {entry["source_id"]: alias for alias, entry in entries.items()}
-    requests = {item["id"]: item["request"] for item in view.get("requests", [])}
+    quantities = _quantity_answer_bindings(view)
     tables = {table["id"]: table for section in view["sections"] for table in section["tables"]}
     actions, seen = [], set()
     for section in view["sections"]:
@@ -445,24 +543,34 @@ def _quantity_actions(view, entries, *, catalog):
                 table = tables[reference["table_id"]]
                 for index in reference["row_indices"]:
                     row = table["rows"][index]
-                    identifier, definition = row.get("quantity_id"), row.get("definition")
                     key = table["id"], index
-                    if not isinstance(identifier, str) or not isinstance(definition, dict) or key in seen:
+                    saved = row.get("saved_answer_ref")
+                    if key in seen:
                         continue
+                    if saved is None:
+                        if row.get("saved_answer_id") and row.get("quantity_id"):
+                            raise ValueError("Quantity row lost its saved answer reference")
+                        continue
+                    binding = quantities.get(_saved_quantity_key(saved))
+                    if binding is None:
+                        raise ValueError("Quantity row refers to a missing saved answer owner")
+                    identifier, source_id, target_id, quantity = binding
+                    if (identifier != row["quantity_id"] or source_id != row.get("subject_id")
+                            or row.get("fit_subject_id") is not None and target_id != row["fit_subject_id"]):
+                        raise ValueError("Quantity row differs from its saved answer and frozen subject")
                     seen.add(key)
-                    source_id = row.get("subject_id")
-                    if source_id is None:
-                        sources = {requests[request_id].get("source_id") for request_id in section.get("request_ids", [])
-                                   if request_id in requests and requests[request_id].get("kind") == "formula"}
-                        source_id = next(iter(sources)) if len(sources) == 1 else None
-                    target_id = row.get("fit_subject_id") or source_id
                     alias = aliases.get(target_id)
                     action = {"answer_ref": {"table_id": table["id"], "row_index": index},
+                              "saved_answer_ref": deepcopy(saved),
                               "quantity_id": identifier, "source_subject_id": source_id, "target_subject_id": target_id,
+                              "quantity": quantity,
                               "included_alias": alias, "file": entries[alias]["file"] if alias is not None else None,
                               "status": "unavailable", "reason": None, "next_action": None, "include_action": None,
                               "scope": "この保存係数状態で同じQの点値を式のみ再計算します。元観測のfit・区間推論や採用判断を再実行しません。"}
                     actions.append(action)
+                    if quantity is None:
+                        action["reason"] = "この回答に対応する単一の数量宣言と式状態を特定できません。"
+                        continue
                     card = catalog.get(target_id)
                     if card is None:
                         action["reason"] = "この数量回答に単一の凍結対象状態が保存されていません。対象を推測しません。"
@@ -473,26 +581,22 @@ def _quantity_actions(view, entries, *, catalog):
                     if declaration is None:
                         action["reason"] = "この保存対象の数学再解析は利用できません: " + reason
                         continue
-                    quantity = {"definition": deepcopy(definition), "unit": row.get("unit")}
-                    if row.get("coordinate_role") is not None:
-                        quantity["coordinate_role"] = row["coordinate_role"]
-                    quantities = declared_quantities({identifier: quantity})
+                    declarations = declared_quantities({identifier: quantity})
                     runtime = _runtime_requirements(declaration["schema"])
-                    preamble = ("from pathlib import Path\nfrom ml_platform_symbolic import analyze_formula, export_result, load_result\n"
-                                + _extension_initialization(runtime))
+                    preamble = ("from ml_platform_symbolic import analyze_formula\n" + _extension_initialization(runtime))
                     if alias is None:
                         action.update(status="not_included", reason="回答に使ったこの状態の名前付き実行物は未同梱です。元の式を代用せず、下の明示選択で保存状態を持ち出します。")
-                        preamble += (f"package = export_result('received-result', subjects={{'quantity_state': {target_id!r}}}, "
+                        preamble += ("from ml_platform_symbolic import export_result\n"
+                                     f"package = export_result('received-result', subjects={{'quantity_state': {target_id!r}}}, "
                                      "run_dir='quantity-state')\n")
                         selected = repr("quantity_state")
                     else:
                         action.update(status="included", reason=None)
-                        preamble += "package = Path('received-result')\n"
+                        preamble += "package = 'received-result'\n"
                         selected = repr(alias)
-                    code = (preamble + "received = load_result(package, load_predictors=False)\n"
-                            + f"source = Path(package) / received['manifest']['subjects'][{selected}]['file']\n"
-                            + f"quantities = {quantities!r}\n"
-                            "analysis = analyze_formula({'source': str(source), 'options': {'quantities': quantities}}, "
+                    code = (preamble + f"source = {{'package': package, 'subject': {selected}}}\n"
+                            + f"quantities = {declarations!r}\n"
+                            "analysis = analyze_formula({'source': source, 'options': {'quantities': quantities}}, "
                             "run_dir='new-quantity-values')\nprint(analysis)\n"
                             "# Qの式のみの点値計算です。元fit・CI・観測支持を作り直しません。\n"
                             "# 数学宣言を保ったQ解析です。未値は未値のまま、nativeの数値非受理も変えません。")
@@ -500,81 +604,126 @@ def _quantity_actions(view, entries, *, catalog):
     return actions
 
 
-def _safe_entries(directory, manifest, *, hash_files=None):
-    from .reporting import OUTPUT_LAYOUT
+def _subject_entry(subjects, alias):
+    if not isinstance(alias, str) or not alias.strip() or "\n" in alias or not isinstance(subjects.get(alias), dict):
+        raise ValueError("Choose an executable named result subject")
+    entry = subjects[alias]
+    if set(entry) != {"file", "kind", "source_id", "source_label", "source_subject", "record_sha256", "source_record_sha256",
+                      "metadata_sha256", "receiving_id", "capabilities", "runtime", "operations"}:
+        raise ValueError("Result subject fields differ from the current operation-based receiving interface")
+    match = re.fullmatch(r"subjects/s([0-9]{4,9})\.json", entry["file"]) if isinstance(entry["file"], str) else None
+    if (match is None or not 1 <= int(match[1]) <= len(subjects) or match[1] != f"{int(match[1]):04d}"
+            or entry["kind"] not in ("prediction", "formula", "relation", "record")):
+        raise ValueError("Unsupported named subject layout")
+    return entry
 
-    index_name, report_name = "metadata/output_index.json", "metadata/report.json"
-    expected = {report_name, "report.html", index_name, "README.txt", "equations.txt", "tables/subjects.csv",
-                "metadata/tables.json", "metadata/analysis_evidence.json", "metadata/analysis_evidence.txt",
-                "metadata/equations.json", "metadata/equations.tex"}
-    subjects = manifest.get("subjects")
-    if not isinstance(subjects, dict):
-        raise ValueError("Result needs an explicitly named subject collection")
-    allowed = {f"subjects/s{index:04d}.json" for index in range(1, len(subjects) + 1)}
-    for alias, item in subjects.items():
-        if not isinstance(alias, str) or not alias.strip() or "\n" in alias:
-            raise ValueError("Result subject aliases must be nonempty single-line names")
-        if set(item) != {"file", "kind", "source_id", "source_label", "source_subject", "record_sha256", "source_record_sha256",
-                         "receiving_id", "capabilities", "runtime", "operations"}:
-            raise ValueError("Result subject fields differ from the current operation-based receiving interface")
-        if item.get("file") not in allowed or item.get("file") in expected or item.get("kind") not in {
-            "prediction", "formula", "relation", "record",
-        }:
-            raise ValueError("Unsupported named subject layout")
-        expected.add(item["file"])
-    if manifest.get("interval") not in {None, "interval"}:
-        raise ValueError("Unsupported result interval layout")
-    if manifest.get("interval"):
-        expected.update({"interval/interval.json", "interval/prediction.json"})
-    files = manifest.get("files")
-    if not isinstance(files, dict) or not expected <= files.keys():
-        raise ValueError("Result package has missing output or subject references")
-    index = read_json(directory / index_name)
-    if index.get("layout_version") != OUTPUT_LAYOUT or not isinstance(index.get("files"), dict):
+
+def _entry_limit(kind):
+    return 20_000_000 if kind in {"prediction", "formula", "relation"} else MAX_RESULT_ENTRY_BYTES
+
+
+def _verify_entry(directory, files, name, limit):
+    path = directory / name
+    if path.is_symlink() or not path.resolve().is_relative_to(directory):
+        raise ValueError("Result entry escapes its owned data boundary: " + name)
+    if name not in files or not path.is_file():
+        raise ValueError("Result package has missing output or subject reference: " + name)
+    size = path.stat().st_size
+    if limit is not None and size > limit:
+        raise ValueError(f"Result entry {name} has {size} bytes; reader limit is {limit} bytes")
+    if digest(path) != files[name]:
+        raise ValueError(f"Result artifact changed: {name}")
+    return path
+
+
+def _result_output_index(directory, manifest):
+    from .data import decode_json
+    from .report_storage import _read_entry
+
+    index = decode_json(_read_entry(directory, {INDEX_NAME: manifest["output_index_sha256"]},
+                                    INDEX_NAME, REPORT_INDEX_BYTES))
+    if (not isinstance(index, dict) or index.get("layout_version") != OUTPUT_LAYOUT
+            or not isinstance(index.get("files"), dict)):
         raise ValueError("Result package needs the current complete output inventory")
-    if index["files"] != {name: sha for name, sha in files.items() if name != index_name}:
-        raise ValueError("Result output inventory differs from its package")
+    if any(index["files"].get(name) != sha for name, sha in manifest["execution_files"].items()):
+        raise ValueError("Result execution members differ from the output inventory")
+    return index
+
+
+def _verify_report_identity(view, manifest):
+    if any(view.get(key) != manifest.get(key) for key in (
+        "study_sha256", "comparison_sha256", "decision_sha256", "artifact_kind", "artifact_source",
+    )):
+        raise ValueError("Result readout identity differs from its manifest")
+
+
+def _execution_entry_limits(subjects, *, interval):
+    from .prediction_intervals import COVERAGE_OBSERVATIONS, MAX_INTERVAL_METADATA_BYTES
+
+    entries = {}
+    for alias in subjects:
+        item = _subject_entry(subjects, alias)
+        if item["file"] in entries:
+            raise ValueError("Duplicate named subject file")
+        entries[item["file"]] = _entry_limit(item["kind"])
+    if interval:
+        entries.update({"interval/interval.json": MAX_INTERVAL_METADATA_BYTES,
+                        "interval/prediction.json": _entry_limit("prediction"),
+                        "interval/" + COVERAGE_OBSERVATIONS: MAX_INTERVAL_METADATA_BYTES})
+    return entries
+
+
+def _result_file_limits(directory, manifest, index):
+    expected = {REPORT_NAME, "report.html", "README.txt", "equations.txt", "tables/subjects.csv",
+                "metadata/tables.json",
+                "metadata/equations.json", "metadata/equations.tex"}
+    files = index["files"]
+    limits = _execution_entry_limits(manifest["subjects"], interval=manifest["interval"])
+    if not (expected | limits.keys()) <= files.keys():
+        raise ValueError("Result package has missing output or subject references")
     actual = {path.relative_to(directory).as_posix() for path in directory.rglob("*") if path.is_file()}
-    if actual != set(files) | {"result_manifest.json"}:
+    if actual != set(files) | {INDEX_NAME, "result_manifest.json"}:
         raise ValueError("Result package file inventory differs")
-    for name, fingerprint in files.items():
-        path = directory / name
-        if path.is_symlink() or not path.resolve().is_relative_to(directory):
-            raise ValueError("Result entry escapes its owned data boundary: " + name)
-        subject_kind = next((entry["kind"] for entry in subjects.values() if entry["file"] == name), None)
-        limit = 20_000_000 if subject_kind in {"prediction", "formula", "relation"} or name == "interval/prediction.json" else MAX_RESULT_ENTRY_BYTES
-        if path.stat().st_size > limit:
-            raise ValueError(f"Result entry {name} has {path.stat().st_size} bytes; its {subject_kind or 'data'} reader limit is {limit} bytes")
-        if (hash_files is None or name in hash_files) and digest(path) != fingerprint:
-            raise ValueError(f"Result artifact changed: {name}")
+    return limits
 
 
-def _read_subject(path, entry, view, *, catalog, load_predictors, evidence_digests=None):
-    """Check the same frozen data in readout-only and executable loading."""
-    from .formula import _validate_declaration, coefficient_condition_metadata
-    from .hypotheses import load_prediction, read_prediction_evidence
+def _safe_entries(directory, manifest):
+    index = _result_output_index(directory, manifest)
+    files = index["files"]
+    limits = _result_file_limits(directory, manifest, index)
+    for name in files:
+        if name == REPORT_NAME or name.startswith(EVIDENCE_DIRECTORY):
+            continue
+        _verify_entry(directory, files, name, limits[name] if name in limits else report_entry_limit(name))
+    return index
 
-    matches = [catalog[entry["source_id"]]] if entry["source_id"] in catalog else []
-    if len(matches) != 1 or not isinstance(matches[0].get("record"), dict):
-        raise ValueError("Packaged subject has no unique frozen report source")
-    card = matches[0]
+
+def _read_member(path, entry, manifest):
+    """Use each artifact's standalone reader and bind it to this result."""
     kind = entry["kind"]
+    metadata = {}
     if kind == "prediction":
+        from .hypotheses import read_prediction_evidence
+
         record, _, metadata = read_prediction_evidence(path)
-        context = view.get("context") or {}
-        expected_metadata = coefficient_condition_metadata(record,
-            {"constraint_application": context["constraint_application"]} if "constraint_application" in context else {})
-        if any((key in metadata) != (key in expected_metadata) or metadata.get(key) != expected_metadata.get(key)
-               for key in ("constraint_application", "inherited_constraint_applications")):
-            raise ValueError("Packaged admissibility differs from the displayed frozen subject")
-        receiving_id = bundle_subject_id(path)
+        decision = manifest["execution"]["decision"]
+        selected = (decision or {}).get("selected_id") == entry["source_id"]
+        if (not isinstance(metadata, dict) or value_digest(metadata) != entry["metadata_sha256"]
+                or metadata.get("source_id") != entry["source_id"]
+                or metadata.get("source_record_sha256") != entry["source_record_sha256"]
+                or metadata.get("decision") != (decision if selected else None)
+                or metadata.get("decision_sha256") != (manifest["decision_sha256"] if selected else None)):
+            raise ValueError("Packaged prediction metadata differs from its frozen source and decision")
+        receiving_id = None if execution_group(record) else bundle_subject_id(path)
     elif kind == "formula":
+        from .formula import _validate_declaration
+
         record = _validate_declaration(read_json(path))
         receiving_id = None
     elif kind == "relation":
         from .implicit import read_relation_evidence
 
-        record, _, _ = read_relation_evidence(path, entry["source_id"])
+        record, _, metadata = read_relation_evidence(path)
         receiving_id = relation_subject_id(path, record["id"])
     else:
         records = read_hypotheses(path)
@@ -583,49 +732,70 @@ def _read_subject(path, entry, view, *, catalog, load_predictors, evidence_diges
         record = records[0]
         verify_subject(record)
         receiving_id = None
-    expected_record = _subject_record(card, view, evidence_digests=evidence_digests)
     if (record_state_digest(record) != entry["record_sha256"]
-            or card["record_sha256"] != entry["source_record_sha256"]
+            or record.get("subject") != entry["source_subject"] or entry["receiving_id"] != receiving_id
+            or (kind == "relation" and record.get("id") != entry["source_id"])
+            or entry["runtime"] != _runtime_requirements(record.get("applicable_schema") or record["schema"])):
+        raise ValueError("Packaged equation/state/schema differs from the displayed frozen subject")
+    return record, metadata
+
+
+def _read_selected_member(directory, manifest, entry):
+    path = _verify_entry(directory, manifest["execution_files"], entry["file"], _entry_limit(entry["kind"]))
+    return _read_member(path, entry, manifest)
+
+
+def _result_formula_subject(directory, subject):
+    """Verify and read only the named member needed for a new formula request."""
+    from .hypotheses import Prediction
+
+    directory = Path(directory).resolve()
+    manifest = _read_manifest(directory)
+    entry = _subject_entry(manifest["subjects"], subject)
+    if not isinstance(entry["capabilities"], dict) or entry["capabilities"].get("formula_analysis") is not True:
+        raise ValueError("Selected result subject cannot execute formula_analysis")
+    record, metadata = _read_selected_member(directory, manifest, entry)
+    source = Prediction(record, metadata) if entry["kind"] == "prediction" else record
+    return source, {"package": str(directory), "subject": subject, "file": entry["file"],
+                    "sha256": manifest["execution_files"][entry["file"]]}
+
+
+def _read_subject(path, entry, manifest, view, *, catalog, evidence_digests=None):
+    """Cross-check a member's execution binding with the complete readout."""
+    card = catalog.get(entry["source_id"])
+    if card is None or not isinstance(card.get("record"), dict):
+        raise ValueError("Packaged subject has no unique frozen report source")
+    record, metadata = _read_member(path, entry, manifest)
+    kind = entry["kind"]
+    if kind == "prediction" and metadata != _subject_metadata(record, card, view):
+        raise ValueError("Packaged admissibility differs from the displayed frozen subject")
+    expected_record = _subject_record(card, view, evidence_digests=evidence_digests)
+    if (card["record_sha256"] != entry["source_record_sha256"]
             or record_state_digest(expected_record) != entry["record_sha256"]
-            or record.get("subject") != entry.get("source_subject")
-            or entry.get("receiving_id") != receiving_id or card.get("label") != entry.get("source_label")
-            or entry.get("capabilities") != _subject_capabilities(record, kind)
-            or entry.get("runtime") != _runtime_requirements(record.get("applicable_schema") or record["schema"])):
+            or card.get("label") != entry["source_label"] or entry["capabilities"] != _subject_capabilities(record, kind)):
         raise ValueError("Packaged equation/state/schema differs from the displayed frozen subject")
     aliases = [alias for alias, candidate in (view.get("reuse") or {}).get("subjects", {}).items()
                if candidate.get("source_id") == card["id"]]
-    if len(aliases) != 1 or entry.get("operations") != _subject_operations(aliases[0], entry, card, view):
+    if (len(aliases) != 1 or not isinstance(entry.get("operations"), list)
+            or any(not isinstance(guide, dict) for guide in entry["operations"])
+            or [_operation_facts(guide) for guide in entry["operations"]]
+            != [_operation_facts(guide) for guide in _subject_operations(aliases[0], entry, card, view)]):
         raise ValueError("Result operation instructions differ from the actual packaged subject")
-    model = load_prediction(path) if kind == "prediction" and load_predictors else None
-    return record, model
+    return record, metadata
 
 
 def _request_templates(view, entries, directory):
     """Rebind copied requests explicitly; never reclassify stored old answers."""
-    from .question_results import declared_quantities
+    from .equation_evaluation.api import rebind_quantity_subjects, replay_evaluation_request
 
     mapping = {item["source_id"]: item["receiving_id"] for item in entries.values() if item["receiving_id"]}
     templates, unavailable, formula_templates = {}, {}, {}
-
-    def subject_ids(values):
-        if not isinstance(values, list) or any(source not in mapping for source in values):
-            raise ValueError("Request refers to subjects not included as reusable inputs")
-        return [mapping[source] for source in values]
-
-    def quantities(values):
-        rebound = deepcopy(values)
-        for declaration in rebound.values():
-            if "definitions" in declaration:
-                definitions = declaration["definitions"]
-                if not isinstance(definitions, dict) or any(source not in mapping for source in definitions):
-                    raise ValueError("Quantity definitions refer to subjects not included as reusable inputs")
-                declaration["definitions"] = {mapping[source]: definition for source, definition in definitions.items()}
-        return rebound
-
-    for item in view.get("requests", []):
-        identifier, request = item["id"], item["request"]
-        if value_digest(request) != identifier:
-            raise ValueError("Stored request identity differs from its frozen definition")
+    for attachment in view.get("attachments", []):
+        owner = attachment["result"]
+        request = owner.get("request")
+        if not isinstance(request, dict):
+            continue
+        identifier = value_digest(request)
         try:
             if request.get("kind") == "formula":
                 matches = [(alias, entry) for alias, entry in entries.items()
@@ -641,7 +811,7 @@ def _request_templates(view, entries, directory):
                 if options.get("quantities"):
                     if entry["kind"] == "prediction":
                         item["quantity_request"] = {"kind": "quantity", "ids": [entry["receiving_id"]],
-                                                    "quantities": quantities(options["quantities"])}
+                                                    "quantities": rebind_quantity_subjects(options["quantities"], mapping)}
                     else:
                         item["quantity_unavailable_reason"] = (
                             "Quantity definitions remain available through analyze_formula options; "
@@ -650,40 +820,14 @@ def _request_templates(view, entries, directory):
                 continue
             if not mapping:
                 raise ValueError("No reusable subjects were included")
-            rebound = deepcopy(request)
-            if "ids" in rebound:
-                rebound["ids"] = subject_ids(rebound["ids"])
-            if "quantities" in rebound:
-                rebound["quantities"] = quantities(rebound["quantities"])
-            if rebound.get("kind") == "interpretation":
-                if "quantities" in rebound.get("math", {}):
-                    rebound["math"]["quantities"] = quantities(rebound["math"]["quantities"])
-                for comparison in rebound.get("math", {}).get("compare", []):
-                    original = comparison.get("subject")
-                    if original not in mapping:
-                        raise ValueError("Mathematical comparison refers to a subject not included as a reusable input")
-                    comparison["subject"] = mapping[original]
-            if rebound.get("kind") == "measurement":
-                for measurement in rebound["requests"].values():
-                    measurement["ids"] = subject_ids(measurement["ids"])
-            if "ids" not in rebound and rebound.get("kind") != "measurement":
-                targets = []
-                owners = {owner["id"]: owner["result"] for owner in view.get("attachments", [])}
-                for reference in item.get("owner_refs", []):
-                    owner = owners.get(reference["attachment_id"], {})
-                    requested = owner.get("request_subjects")
-                    if not isinstance(requested, dict):
-                        raise ValueError("Saved request does not identify its original target collection")
-                    targets.extend(requested)
-                targets = list(dict.fromkeys(targets))
-                if not targets or any(target not in mapping for target in targets):
-                    raise ValueError("The complete original request target collection was not included as reusable inputs")
-                rebound["ids"] = [mapping[target] for target in targets]
-            if "quantities" in rebound:
-                declared_quantities(rebound["quantities"])
-            # These are new-input templates, not the old job or scientific support.
+            if "request_subjects" not in owner:
+                raise ValueError("Saved analysis has no frozen request subjects for reuse")
+            rebound = replay_evaluation_request(owner, mapping)
+            if identifier in templates and templates[identifier] != rebound:
+                raise ValueError("Saved request refers to more than one collection of executable subjects")
             templates[identifier] = rebound
         except ValueError as exc:
+            templates.pop(identifier, None)
             unavailable[identifier] = str(exc)
     return templates, unavailable, formula_templates
 
@@ -708,7 +852,10 @@ def export_result(
     """
     import shutil
 
-    from .prediction_intervals import load_prediction_interval
+    from .prediction_intervals import (
+        COVERAGE_OBSERVATIONS, MAX_INTERVAL_METADATA_BYTES, coverage_observation_use, load_prediction_interval,
+        read_coverage_observation_use,
+    )
     from .reporting import _write_output_data, load_report_view
 
     subjects = {} if subjects is None else subjects
@@ -758,6 +905,16 @@ def export_result(
             interval_dir.mkdir()
             for name in ("prediction.json", "interval.json"):
                 shutil.copy2(Path(prediction_interval) / name, interval_dir / name)
+            fingerprint = digest(interval_dir / "interval.json")
+            observations = read_coverage_observation_use(prediction_interval, fingerprint)
+            heldout = view["interval"].get("heldout")
+            if heldout is not None:
+                observations.append(coverage_observation_use(heldout, fingerprint, calibration=view["interval"]))
+            unique = {item["cohort_sha256"]: item for item in observations}
+            view["interval"]["coverage_cohort_sha256s"] = list(unique)
+            write_json(interval_dir / COVERAGE_OBSERVATIONS,
+                       {"interval_sha256": fingerprint, "observations": list(unique.values())},
+                       max_bytes=MAX_INTERVAL_METADATA_BYTES)
             interval = load_prediction_interval(
                 interval_dir, decision=view.get("decision"), decision_sha256=view.get("decision_sha256"),
                 displayed=view.get("interval"),
@@ -772,130 +929,197 @@ def export_result(
             "next_action": "受け取ったフォルダー一式をreceived-resultとして保持し、対象別のコードで新CSVを処理します。"
                            "個別ファイルだけを使う場合は、その専用手順を選びます。入力単位と保存先は実際の利用に合わせます。",
         }
-        _write_output_data(view, output_dir=staged, figures=figures, include_html=True)
-        files = {}
-        for path in staged.rglob("*"):
-            if path.is_file():
-                if path.stat().st_size > MAX_RESULT_ENTRY_BYTES:
-                    raise ValueError(f"Result entry {path.relative_to(staged).as_posix()} has {path.stat().st_size} bytes; reader limit is {MAX_RESULT_ENTRY_BYTES} bytes")
-                files[path.relative_to(staged).as_posix()] = digest(path)
+        files = _write_output_data(view, output_dir=staged, figures=figures, include_html=True)
+        execution_files = _execution_entry_limits(entries, interval=view["reuse"]["interval"])
         manifest = {
-            "schema_version": RESULT_SCHEMA, "kind": "frozen_equation_result", "files": files,
+            "schema_version": RESULT_SCHEMA, "kind": "frozen_equation_result",
+            "output_index_sha256": digest(staged / INDEX_NAME),
+            "execution_files": {name: files[name] for name in execution_files},
             "artifact_kind": view.get("artifact_kind"), "artifact_source": view.get("artifact_source"),
             "subjects": entries, "interval": view["reuse"]["interval"],
+            "execution": {"producer_runtime": view["reuse"]["runtime"]["producer_runtime"],
+                          "decision": view.get("decision")},
             "study_sha256": view.get("study_sha256"), "comparison_sha256": view.get("comparison_sha256"),
             "decision_sha256": view.get("decision_sha256"),
             "scope": "Named scientific inputs and stored answers; operational decisions stay separately bound.",
             "omitted": ["source observation files", "native binaries/assets", "extension code", "live source bindings"],
         }
-        write_json(staged / "result_manifest.json", manifest)
-        _safe_entries(staged, manifest)
+        manifest["execution_sha256"] = value_digest({**manifest["execution"], "decision_sha256": manifest["decision_sha256"]})
+        write_json(staged / "result_manifest.json", manifest, max_bytes=REPORT_INDEX_BYTES)
         # Exercise the same kind owners and closure checks as the recipient
         # before publishing anything. The complete catalog is verified once.
         catalog_index = {card["id"]: card for card in catalog}
         for entry in entries.values():
-            _read_subject(staged / entry["file"], entry, view, catalog=catalog_index,
-                          load_predictors=False, evidence_digests=evidence_digests)
+            _read_subject(staged / entry["file"], entry, manifest, view, catalog=catalog_index,
+                          evidence_digests=evidence_digests)
         os.replace(staged, directory)
     return directory
 
 
-def _load_result(directory, *, load_predictors=True, selected_subject=None, selected_interval=False):
-    """Read saved answers without runtime initialization, or load named inputs.
+def _read_manifest(directory):
+    path = directory / "result_manifest.json"
+    if path.is_symlink() or path.stat().st_size > REPORT_INDEX_BYTES:
+        raise ValueError("Result manifest exceeds its owned package boundary")
+    manifest = read_json(path)
+    if (not isinstance(manifest, dict) or manifest.get("kind") != "frozen_equation_result"
+            or manifest.get("schema_version") != RESULT_SCHEMA):
+        raise ValueError("Unsupported result package")
+    if (not {"study_sha256", "comparison_sha256", "decision_sha256", "interval"} <= manifest.keys()
+            or not isinstance(manifest.get("subjects"), dict) or not isinstance(manifest.get("execution_files"), dict)
+            or manifest.get("interval") not in (None, "interval")):
+        raise ValueError("Unsupported result execution layout")
+    members = _execution_entry_limits(manifest["subjects"], interval=manifest["interval"])
+    if members.keys() != manifest["execution_files"].keys():
+        raise ValueError("Result package has missing or unexpected execution members")
+    if any(not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{64}", sha) is None
+           for sha in (manifest.get("output_index_sha256"), *manifest["execution_files"].values())):
+        raise ValueError("Unsupported result inventory binding")
+    execution = manifest.get("execution")
+    if (not isinstance(execution, dict) or set(execution) != {"producer_runtime", "decision"}
+            or not isinstance(execution["producer_runtime"], dict)):
+        raise ValueError("Result package needs its frozen execution binding")
+    if manifest.get("execution_sha256") != value_digest({**execution, "decision_sha256": manifest.get("decision_sha256")}):
+        raise ValueError("Result execution binding changed")
+    decision = execution["decision"]
+    if decision is None:
+        if manifest.get("decision_sha256") is not None or manifest.get("interval"):
+            raise ValueError("Result decision binding is missing")
+    elif (not isinstance(decision, dict) or not manifest.get("decision_sha256")
+            or any(decision.get(key) != manifest.get(key) for key in ("study_sha256", "comparison_sha256"))):
+        raise ValueError("Result decision differs from the frozen study and comparison")
+    elif decision.get("interval_sha256") and not manifest.get("interval"):
+        raise ValueError("Calibrated-use handoff is missing its assessed interval")
+    return manifest
 
-    Returned request_templates target a NEW Study; they do not carry the old
-    support or Final status to newly observed data.
-    """
-    from .implicit import ImplicitRelation
-    from .prediction_intervals import load_prediction_interval, read_interval_evidence
+
+def _read_interval(directory, manifest, *, displayed=None):
+    from .prediction_intervals import coverage_observation_use, read_interval_evidence
+
+    metadata, point, fingerprint = read_interval_evidence(
+        directory / "interval", decision=manifest["execution"]["decision"],
+        decision_sha256=manifest["decision_sha256"], displayed=displayed,
+    )
+    use = point["coverage_observations"]
+    if displayed is not None:
+        heldout = displayed.get("heldout")
+        if ([item["cohort_sha256"] for item in use] != displayed.get("coverage_cohort_sha256s")
+                or (heldout is not None and coverage_observation_use(
+                    heldout, fingerprint, calibration=metadata, schema=point["schema"]) not in use)):
+            raise ValueError("Packaged interval coverage observations differ from the displayed audit")
+    return metadata, point
+
+
+def _load_result_execution(directory, *, subject=None, interval=False, residual=False):
+    """Load exactly the requested result member and its bound execution inputs."""
+    from .hypotheses import Prediction
+
+    manifest = _read_manifest(directory)
+    producer = _reuse_runtime(manifest["execution"]["producer_runtime"])
+    files = manifest["execution_files"]
+    if interval:
+        from .prediction_intervals import PredictionInterval
+
+        if manifest.get("interval") != "interval":
+            raise ValueError("Result has no packaged calibrated interval")
+        entries = _execution_entry_limits({}, interval=True)
+        for name, limit in entries.items():
+            _verify_entry(directory, files, name, limit)
+        metadata, point = _read_interval(directory, manifest)
+        model = PredictionInterval(Prediction(point["record"], point["metadata"]), metadata)
+    else:
+        entry = _subject_entry(manifest["subjects"], subject)
+        entries = {entry["file"]: _entry_limit(entry["kind"])}
+        capability = "relation_residual" if residual else "prediction"
+        if (entry["kind"] not in ({"prediction", "relation"} if residual else {"prediction"})
+                or not isinstance(entry["capabilities"], dict) or entry["capabilities"].get(capability) is not True):
+            raise ValueError(f"Selected result subject cannot execute {capability}")
+        record, metadata = _read_selected_member(directory, manifest, entry)
+        if residual:
+            from .implicit import ImplicitRelation, _relation_metadata
+
+            if entry["kind"] == "prediction":
+                metadata = _relation_metadata(record, metadata)
+            model = ImplicitRelation(record, metadata)
+        else:
+            model = Prediction(record, metadata)
+    return model, producer, {name: files[name] for name in entries}
+
+
+def load_result(directory, *, load_predictors=True):
+    """Verify the complete current package and read its saved inputs and answers."""
+    from .hypotheses import Prediction
+    from .implicit import ImplicitRelation, _relation_metadata
+    from .prediction_intervals import PredictionInterval
+    from .report_data import resolve_report_view
+    from .report_storage import _read_report_document
 
     directory = Path(directory).resolve()
-    manifest = read_json(directory / "result_manifest.json")
-    if manifest.get("kind") != "frozen_equation_result" or manifest.get("schema_version") != RESULT_SCHEMA:
-        raise ValueError("Unsupported result package")
-    selected = selected_subject is not None or selected_interval
-    hash_files = None
-    if selected:
-        hash_files = {"metadata/report.json", "metadata/output_index.json"}
-        if selected_interval:
-            if manifest.get("interval") != "interval":
-                raise ValueError("Result has no packaged calibrated interval")
-            hash_files.update({"interval/interval.json", "interval/prediction.json"})
-        elif selected_subject in manifest.get("subjects", {}):
-            hash_files.add(manifest["subjects"][selected_subject]["file"])
-        else:
-            raise ValueError("Choose an executable named result subject")
-    _safe_entries(directory, manifest, hash_files=hash_files)
-    from .report_data import resolve_report_view
-
-    view = resolve_report_view(read_json(directory / "metadata/report.json"))
+    manifest = _read_manifest(directory)
+    inventory = _safe_entries(directory, manifest)
+    view = resolve_report_view(_read_report_document(directory, inventory))
     catalog = {card["id"]: card for card in _catalog(view)}
-    if any(view.get(key) != manifest.get(key) for key in (
-        "study_sha256", "comparison_sha256", "decision_sha256", "artifact_kind", "artifact_source",
-    )):
-        raise ValueError("Result readout identity differs from its manifest")
+    _verify_report_identity(view, manifest)
     reuse = view.get("reuse") or {}
     if reuse.get("subjects") != manifest["subjects"] or reuse.get("interval") != manifest.get("interval"):
         raise ValueError("Result reuse instructions differ from the packaged artifacts")
-    producer = (reuse.get("runtime") or {}).get("producer_runtime")
-    if producer is None or reuse.get("runtime") != _reuse_runtime(producer) or reuse.get("operations") != _reuse_operations():
+    execution = manifest["execution"]
+    expected_runtime = _reuse_runtime(execution["producer_runtime"])
+    if (execution["decision"] != view.get("decision") or not isinstance(reuse.get("runtime"), dict)
+            or any(reuse["runtime"].get(key) != expected_runtime[key] for key in ("package", "producer_runtime"))):
         raise ValueError("Result runtime or operation requirements differ from the current receiving interface")
-    if reuse.get("quantity_actions") != _quantity_actions(view, manifest["subjects"], catalog=catalog):
+    action_fields = ("answer_ref", "saved_answer_ref", "quantity_id", "source_subject_id", "target_subject_id",
+                     "quantity", "included_alias", "file", "status")
+    quantity_actions = reuse.get("quantity_actions")
+    if (not isinstance(quantity_actions, list) or any(not isinstance(action, dict) for action in quantity_actions)
+            or [tuple(action.get(key) for key in action_fields) for action in quantity_actions]
+            != [tuple(action.get(key) for key in action_fields)
+                for action in _quantity_actions(view, manifest["subjects"], catalog=catalog)]):
         raise ValueError("Quantity reuse actions differ from their saved answers and packaged states")
     predictions, formulas, relations, records, sources, receiving_ids = {}, {}, {}, {}, [], {}
     evidence_digests = {}
     for alias, entry in manifest["subjects"].items():
-        if selected and alias != selected_subject:
-            continue
         path = directory / entry["file"]
-        record, model = _read_subject(path, entry, view, catalog=catalog, load_predictors=load_predictors,
-                                      evidence_digests=evidence_digests)
+        record, metadata = _read_subject(path, entry, manifest, view, catalog=catalog,
+                                         evidence_digests=evidence_digests)
         records[alias] = record
-        if model is not None:
-            predictions[alias] = model
         if entry["kind"] == "prediction":
-            sources.append({"bundle": str(path)})
+            if entry["receiving_id"]:
+                sources.append({"bundle": str(path)})
+            if load_predictors:
+                predictions[alias] = Prediction(record, metadata)
+            if entry["capabilities"]["relation_residual"]:
+                metadata = _relation_metadata(record, metadata)
         elif entry["kind"] == "formula":
             formulas[alias] = path
         elif entry["kind"] == "relation":
             sources.append({"relation": str(path), "candidate_id": record["id"]})
         if load_predictors and entry["capabilities"]["relation_residual"]:
-            relations[alias] = ImplicitRelation(record, {"source_id": entry["source_id"]})
+            relations[alias] = ImplicitRelation(record, {**metadata, "source_id": entry["source_id"]})
         if entry["receiving_id"]:
             receiving_ids[alias] = entry["receiving_id"]
     interval = None
-    if (view.get("decision") or {}).get("interval_sha256") and not manifest.get("interval"):
-        raise ValueError("Calibrated-use handoff is missing its assessed interval")
-    if manifest.get("interval") and (not selected or selected_interval):
+    if manifest.get("interval"):
         if view.get("interval") is None:
             raise ValueError("Packaged interval has no displayed evidence")
-        interval_metadata, interval_point, _ = read_interval_evidence(
-            directory / "interval", decision=view.get("decision"),
-            decision_sha256=view.get("decision_sha256"), displayed=view["interval"],
-        )
-        if reuse.get("interval_artifact") != _interval_artifact(interval_metadata, interval_point["schema"], view,
-                catalog=list(catalog.values())):
+        interval_metadata, interval_point = _read_interval(directory, manifest, displayed=view["interval"])
+        expected = _interval_artifact(interval_metadata, interval_point["schema"], view, catalog=list(catalog.values()))
+        guide = reuse.get("interval_artifact")
+        if (not isinstance(guide, dict) or not isinstance(guide.get("operation"), dict)
+                or {key: value for key, value in guide.items() if key != "operation"}
+                != {key: value for key, value in expected.items() if key != "operation"}
+                or _operation_facts(guide["operation"]) != _operation_facts(expected["operation"])):
             raise ValueError("Interval reuse requirements differ from the packaged calibration/prediction")
         if load_predictors:
-            interval = load_prediction_interval(
-                directory / "interval", decision=view.get("decision"), decision_sha256=view.get("decision_sha256"),
-            )
+            interval = PredictionInterval(Prediction(interval_point["record"], interval_point["metadata"]), interval_metadata)
     elif not manifest.get("interval") and reuse.get("interval_artifact") is not None:
         raise ValueError("Result describes an interval artifact that was not packaged")
-    templates, unavailable, formula_templates = (_request_templates(view, manifest["subjects"], directory)
-                                                 if not selected else ({}, {}, {}))
+    templates, unavailable, formula_templates = _request_templates(view, manifest["subjects"], directory)
     return {
         "manifest": manifest, "view": view, "predictions": predictions, "formulas": formulas,
         "relations": relations, "records": records, "sources": sources, "subject_ids": receiving_ids,
         "request_templates": templates, "unavailable_requests": unavailable,
         "formula_templates": formula_templates,
         "interval": interval, "predictors_loaded": load_predictors,
-        "integrity_scope": {"kind": "selected_execution_closure" if selected else "complete_package",
-            "files": sorted(hash_files if selected else manifest["files"]),
+        "integrity_scope": {"kind": "complete_package", "files": sorted((*inventory["files"], INDEX_NAME)),
             "meaning": "Byte integrity and frozen execution bindings; not scientific validation of all saved answers"},
     }
-
-
-def load_result(directory, *, load_predictors=True):
-    """Verify the complete current package and read its saved inputs and answers."""
-    return _load_result(directory, load_predictors=load_predictors)

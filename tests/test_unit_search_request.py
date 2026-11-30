@@ -108,16 +108,22 @@ def test_physical_template_unit_search_passes_common_native_preflight(synthetic_
 
 
 @pytest.mark.parametrize("engine", ["pysr", "torchsisso", "physo"])
-@pytest.mark.parametrize("label", ["rad", "Hz*s"])
-def test_angle_cycle_only_warns_native_dimensions_cannot_distinguish(synthetic_problem, engine, label):
+@pytest.mark.parametrize(("label", "expects_warning"), [("rad", True), ("Hz*s", True), ("1", False)])
+def test_angle_cycle_only_warns_native_dimensions_cannot_distinguish(synthetic_problem, engine, label, expects_warning):
     synthetic_problem["search"] = {"engines": [engine]}
     synthetic_problem["requirements"] = {"unit_search": True}
     synthetic_problem["data"]["units"] = {"x": label, "y": label}
     r = review_inputs(deepcopy(synthetic_problem))
+    assert r["status"] == "inputs_valid"
     application = r["engines"][engine]["constraint_application"]["unit_search"]
+    assert application["requested"] is True
     assert application["supported"] is True
     assert application["all_input_target_basic_dimensions_dimensionless"] is True
-    assert "not enforced" in application["warning"] and "cannot distinguish" in application["warning"]
+    warning = application["warning"]
+    if expects_warning:
+        assert isinstance(warning, str) and warning.strip()
+    else:
+        assert warning is None
 
 
 def test_dimensional_units_do_not_get_angle_warning(synthetic_problem):

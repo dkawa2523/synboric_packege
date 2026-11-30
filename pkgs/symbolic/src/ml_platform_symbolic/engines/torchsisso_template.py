@@ -1,10 +1,11 @@
 """Same-loss affine shared-slot reduction for pinned native TorchSISSO.
 
-The reduced design represents the original observations under a fixed gain.
-Two distinct unary variable calls with the same gain share one descriptor
-bank and one coefficient vector. The original outer AST survives export.
+One descriptor bank and coefficient vector serve every call. The fit uses
+the weighted sum on each original observation, including signed gains.
+The original outer AST survives export.
 """
 from copy import deepcopy
+from fractions import Fraction
 from itertools import cycle
 
 import numpy as np
@@ -55,7 +56,7 @@ class LinearSlot:
             value = self.values(node, np.empty((1, len(request.variables))))[0]
             if not np.isfinite(value):
                 raise ValueError("Nonfinite TorchSISSO template scalar")
-            return float(value)
+            return Fraction(float(value))
 
         def split(node):
             if "slot" in node:
@@ -63,46 +64,61 @@ class LinearSlot:
                     raise NotImplementedError("TorchSISSO nested slots unsupported")
                 args = [resolve(a) for a in node["args"]]
                 self.calls.append(args)
-                return 1., {"const": 0.}, [1.]
+                return {"const": 0.}, [Fraction(1)]
             if not self.has_slot(node):
-                return 0., node, []
+                return node, []
             children = node.get("args", [])
             name = node.get("op")
             if name in {"add", "sub"}:
-                a, b, left = split(children[0])
-                c, d, right = split(children[1])
+                b, left = split(children[0])
+                d, right = split(children[1])
                 sign = 1 if name == "add" else -1
-                return a + sign*c, op(name, b, d), [*left, *(sign*g for g in right)]
+                return op(name, b, d), [*left, *(sign*g for g in right)]
             if name == "neg":
-                a, b, gains = split(children[0])
-                return -a, op("neg", b), [-g for g in gains]
+                b, gains = split(children[0])
+                return op("neg", b), [-g for g in gains]
             if name == "mul":
                 i = 0 if self.has_slot(children[0]) else 1
                 if self.has_slot(children[1-i]):
                     raise NotImplementedError("TorchSISSO nonlinear outer slot products unsupported")
                 factor = scalar(children[1-i])
-                a, b, gains = split(children[i])
-                return factor*a, op("mul", children[1-i], b), [factor*g for g in gains]
+                b, gains = split(children[i])
+                return op("mul", children[1-i], b), [factor*g for g in gains]
             if name == "div" and not self.has_slot(children[1]):
                 factor = scalar(children[1])
                 if factor == 0:
                     raise ValueError("TorchSISSO template division by zero")
-                a, b, gains = split(children[0])
-                return a/factor, op("div", b, children[1]), [g/factor for g in gains]
+                b, gains = split(children[0])
+                return op("div", b, children[1]), [g/factor for g in gains]
             raise NotImplementedError("TorchSISSO supports only fixed affine outer slot structure")
 
         self.ast = resolve(self.template["ast"])
-        self.scale, self.offset, gains = split(self.ast)
-        if not self.calls or not np.isfinite(self.scale) or self.scale == 0:
-            raise NotImplementedError("TorchSISSO template needs a finite nonzero shared-slot scale")
+        self.offset, gains = split(self.ast)
+        if not any(gains):
+            raise NotImplementedError("TorchSISSO template has no nonzero shared-slot gain")
+        total = sum(gains)
+        self.fit_intercept = bool(total)
+        reference = total if self.fit_intercept else max(map(abs, gains))
+        try:
+            self.scale = float(reference)
+            self.gains = [float(gain) for gain in gains]
+            self.design_weights = [float(gain / reference) for gain in gains]
+        except OverflowError as error:
+            raise ValueError("Shared-slot gains exceed representable TorchSISSO design coordinates") from error
+        if self.scale == 0 or any(gain and (value == 0 or weight == 0) for gain, value, weight in
+                                  zip(gains, self.gains, self.design_weights, strict=True)):
+            raise ValueError("Shared-slot gains are below representable TorchSISSO design coordinates")
         self.arguments = self.calls[0]
         self.distinct_calls = any(args != self.arguments for args in self.calls[1:])
         if self.distinct_calls and (
-            len(self.calls) != 2 or len(self.variables) != 1
-            or any(len(args) != 1 or set(args[0]) != {"var"} for args in self.calls)
-            or gains[0] != gains[1]
+            len(self.variables) != 1 or any(len(args) != 1 or set(args[0]) != {"var"} for args in self.calls)
         ):
-            raise NotImplementedError("TorchSISSO distinct shared calls require two unary variable arguments with the same fixed gain")
+            raise NotImplementedError("TorchSISSO distinct shared calls require unary variable arguments")
+        if not self.fit_intercept and all(
+            sum(gain for args, gain in zip(self.calls, gains, strict=True) if args == candidate) == 0
+            for candidate in self.calls
+        ):
+            raise NotImplementedError("TorchSISSO shared-slot contributions cancel for every distinct argument")
         if len(self.arguments) > 1 and any(not set(a) <= {"var", "const", "param"} for a in self.arguments):
             raise NotImplementedError(
                 "TorchSISSO multi-argument composed calls unsupported: unused argument domain is not monotone under subset pruning"
@@ -114,21 +130,25 @@ class LinearSlot:
             raise ValueError("TorchSISSO slot operators differ from common operators")
         # Preflight every Train/declared-domain validation point without dropping rows.
         from ..domains import region_points
-        points = np.vstack([request.X, region_points(request.X, request.variables, request.seed, request.domain)])
+        points = np.vstack([request.X, region_points(request.X, request.variables, request.seed, request.domain,
+                                                     observed_train=True)])
         self.validation_points = points
         self.transform(points)
         if not np.isfinite(self.offset_values(points)).all():
             raise ValueError("Known TorchSISSO template offset undefined on required points")
         self.X = self.transform(request.X)
-        self.y = (request.y-self.offset_values(request.X))/self.scale
+        self.train_offset = self.offset_values(request.X)
+        departure = request.y - self.train_offset
+        self.y = departure / self.scale
         if not np.isfinite(self.y).all():
             raise ValueError("TorchSISSO affine reduction overflows")
         from ..numerical_fidelity import compare_predictions, signal_scale
-        self.loss_scale = signal_scale(self.y)
-        restored = self.restore(self.y, request.X)
-        self.reduction_check = compare_predictions(request.y, restored, scale=signal_scale(request.y),
+        self.loss_scale = signal_scale(self.y) if self.fit_intercept else float(np.max(abs(self.y)))
+        self.output_signal_scale = signal_scale(request.y) if self.fit_intercept else float(np.max(abs(departure)))
+        restored = self.train_offset + self.scale * self.y if self.distinct_calls else self.restore(self.y, request.X)
+        self.reduction_check = compare_predictions(request.y, restored, scale=self.output_signal_scale,
                                                    relative_tolerance=1e-10)
-        recovered = (restored-self.offset_values(request.X))/self.scale
+        recovered = (restored - self.train_offset) / self.scale
         self.reduced_resolution_check = compare_predictions(self.y, recovered, scale=self.loss_scale,
                                                             relative_tolerance=1e-10)
         self.reduction_check["exact_observed_roundtrip"] = bool(np.array_equal(request.y, restored))
@@ -136,11 +156,11 @@ class LinearSlot:
         if not all(check["passed"] or check["exact_observed_roundtrip"]
                    for check in [self.reduction_check, self.reduced_resolution_check]):
             raise ValueError("Float64 cannot resolve TorchSISSO affine loss reduction; change coordinates/known outer scale")
-        if np.ptp(self.y) == 0 or np.any(np.ptp(self.X, axis=0) == 0):
+        if (self.fit_intercept and np.ptp(self.y) == 0) or np.any(np.ptp(self.X, axis=0) == 0):
             raise ValueError("TorchSISSO reduced target/inputs have zero Train variance")
         with np.errstate(over="ignore", under="ignore", invalid="ignore"):
             scale_squared = self.loss_scale*self.loss_scale
-            native_energy = np.sum((self.y-self.y.mean())**2)
+            native_energy = np.sum((self.y-self.y.mean())**2) if self.fit_intercept else np.sum(self.y**2)
             input_std = np.std(self.X, axis=0)
         if not np.isfinite([scale_squared, native_energy]).all() or scale_squared <= 0 or native_energy <= 0:
             raise ValueError("TorchSISSO reduced target outside native Float64 quadratic range; change coordinates")
@@ -152,8 +172,12 @@ class LinearSlot:
         return "slot" in node or any(LinearSlot.has_slot(a) for a in node.get("args", []))
 
     def values(self, ast, X):
-        return evaluate({"schema_version": 3, "ast": ast, "parameters": {n: p for n, p in self.template["parameters"].items() if "derived_from" not in p}},
-                        X, self.request.variables)
+        return evaluate(self.fixed_expression(ast), X, self.request.variables)
+
+    def fixed_expression(self, ast):
+        return {"schema_version": 3, "ast": ast, "parameters": {
+            n: p for n, p in self.template["parameters"].items() if "derived_from" not in p
+        }}
 
     def transform(self, X):
         arguments = self.calls if self.distinct_calls else [self.arguments]
@@ -165,8 +189,8 @@ class LinearSlot:
     def design(self, values):
         if not self.distinct_calls:
             return values
-        left, right = values.chunk(2, dim=0)
-        return 0.5 * left + 0.5 * right
+        chunks = values.chunk(len(self.calls), dim=0)
+        return sum(weight * rows for weight, rows in zip(self.design_weights, chunks, strict=True))
 
     def offset_values(self, X):
         return self.values(self.offset, X)
@@ -212,22 +236,29 @@ class LinearSlot:
                 raise ValueError("Known TorchSISSO offset undefined on response stencil")
 
     def response(self, compiled, device, iterations):
-        from ..response_search import response_feasible, response_term
+        from ..response_search import equation_response_steps, response_feasible, response_term
+        from .torchsisso import _equation
         from .torchsisso_oracle import descriptor_values
         from .torchsisso_response import ResponseSearch
+        if compiled is None:
+            return ResponseSearch(None, None, iterations, fit_intercept=self.fit_intercept)
         self.validate_response(compiled)
         original_points = np.asarray(compiled["points"])
         fit = deepcopy(compiled)
         call_points = self.transform(original_points)
         if not self.distinct_calls:
             fit["points"] = call_points.tolist()
-        offset = self.offset_values(original_points)
-        for term in fit["terms"]:
-            shift = float(response_term(offset, term))
+        variables = self.request.variables
+        offset_equation = self.fixed_expression(self.offset)
+        offset = evaluate(offset_equation, original_points, variables)
+        offsets = equation_response_steps([offset_equation], variables, compiled)
+        for index, term in enumerate(fit["terms"]):
             if "order" in term:
+                shift = offsets[index]
                 term["multiplier"] = self.scale
                 factors = [self.scale]
             else:
+                shift = float(response_term(offset, term))
                 factors = term["coefficients"] = [self.scale * value for value in term["coefficients"]]
             for key in ["lower", "upper"]:
                 if term[key] is not None:
@@ -236,19 +267,26 @@ class LinearSlot:
                 raise ValueError("Unrepresentable TorchSISSO template response transformation")
             if any(term[key] is not None and not np.isfinite(term[key]) for key in ["lower", "upper"]):
                 raise ValueError("Unrepresentable TorchSISSO template response bounds")
-        template = self
+        def full_equation(names, intercept, coefficients):
+            slot = _equation(names, coefficients, intercept,
+                             self.variables, self.target["unit"], fit_intercept=self.fit_intercept)
+            return self.export(slot)
 
-        class FullResponse(ResponseSearch):
-            def feasible_model(self, ids, intercept, coefficients):
-                from .torchsisso import _equation
-                slot = _equation([self.reg.names[int(i)] for i in ids], coefficients, intercept,
-                                 template.variables, template.target["unit"])
-                full = template.export(slot)
-                return response_feasible(evaluate(full, original_points, template.request.variables), compiled)
+        def descriptor_steps(name):
+            full = full_equation([name], 0., [1.])
+            return equation_response_steps([full, offset_equation], variables, compiled, weights=[1., -1.])
 
-        result = FullResponse(fit, lambda names: self.design(descriptor_values(names, call_points,
-                              self.variables, device=device)).detach().cpu().numpy(), iterations)
-        return result
+        def model_feasibility(names, intercept, coefficients):
+            full = full_equation(names, intercept, coefficients)
+            return response_feasible(
+                evaluate(full, original_points, variables), compiled, equation=full, variables=variables,
+            )
+
+        return ResponseSearch(
+            fit, lambda names: self.design(descriptor_values(names, call_points, self.variables, device=device)).detach().cpu().numpy(),
+            iterations, fit_intercept=self.fit_intercept, descriptor_steps=descriptor_steps,
+            model_feasibility=model_feasibility,
+        )
 
     def budget(self):
         return TemplateBudget(self)
@@ -278,11 +316,11 @@ class TemplateBudget:
         if 1+sum(costs[int(i)]+3 for i in indices) > self.max_nodes:
             return False
         limit = self.template.request.limits.get("max_free_parameters")
-        if limit is not None and len(indices)+1 > limit:
+        if limit is not None and len(indices) + int(self.template.fit_intercept) > limit:
             return False
         try:
             slot = _equation([self.names[int(i)] for i in indices], [1.]*len(indices), 0.,
-                             self.template.variables, self.template.target["unit"])
+                             self.template.variables, self.template.target["unit"], fit_intercept=self.template.fit_intercept)
             full = self.template.export(slot)
             return source_complexity(full, self.template.coordinate_context) <= self.template.request.limits["max_nodes"]
         except ValueError:

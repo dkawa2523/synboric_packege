@@ -21,7 +21,7 @@ COPY pkgs/symbolic /opt/symbolic
 RUN uv pip install --python /opt/rasr/.venv/bin/python \
     'ml-platform-core @ git+https://github.com/dkawa2523/ml_platform.git@91aa29a235527b9ecd6fc7f6d17101beb0cfe9a0#subdirectory=pkgs/core' -e /opt/symbolic
 ENV PATH="/opt/rasr/.venv/bin:${PATH}" \
-    PYTHONPATH="/work/pkgs/symbolic/src:/opt/rasr" \
+    PYTHONPATH="/opt/rasr" \
     PYTHONDONTWRITEBYTECODE=1 \
     WANDB_MODE=disabled
 WORKDIR /work

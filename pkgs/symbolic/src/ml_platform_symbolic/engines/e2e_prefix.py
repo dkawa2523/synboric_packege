@@ -9,12 +9,15 @@ import re
 class PrefixMask:
     def __init__(
         self, env, max_nodes=None, *, local_max_nodes=None, variable_costs=None,
-        output_cost=0, supported_operators=None,
+        local_variable_costs=None, output_cost=0, supported_operators=None,
     ):
         self.output_cost = output_cost
         self.max_nodes = max_nodes
         self.local_max_nodes = local_max_nodes
         self.variable_costs = variable_costs or {}
+        local_variable_costs = local_variable_costs or {}
+        if not set(local_variable_costs.values()) <= {1, 5}:
+            raise ValueError("An E2E variable is a leaf or includes its fixed normalization")
         self.tokens = env.equation_word2id
         self.reverse = {index: token for token, index in self.tokens.items()}
         if env.float_encoder.mantissa_len != 1:
@@ -27,7 +30,7 @@ class PrefixMask:
                 self.actions[index] = ("expr", operators[token], cost, cost)
             elif re.fullmatch(r"x_\d+", token):
                 if token in self.variable_costs:
-                    self.actions[index] = ("expr", 0, 5, self.variable_costs[token])
+                    self.actions[index] = ("expr", 0, local_variable_costs.get(token, 5), self.variable_costs[token])
                 elif variable_costs is None:
                     self.actions[index] = ("expr", 0, 5, 5)
             elif token in {"+", "-"}:
@@ -104,10 +107,9 @@ class PrefixMask:
             finite = logits[row].isfinite().tolist()
             available = {action: [i for i in indices if finite[i]] for action, indices in self.groups.items()}
             available = {action: indices for action, indices in available.items() if indices}
-            # One-token literals cost (1, 1); every normalized variable
-            # costs (5, >=5). The same minimum leaf fits both coordinates.
             leaves = [action[2:] for action in available if action[0] == "expr" and action[1] == 0]
-            local_leaf, source_leaf = min(leaves, default=(0, 0))
+            local_leaf, local_leaf_source = min(leaves, default=(0, 0))
+            source_leaf_local, source_leaf = min(leaves, key=lambda cost: (cost[1], cost[0]), default=(0, 0))
             kinds = {action[0] for action in available}
             float_available = {"sign", "mantissa", "exponent"} <= kinds
             for indices in available.values():
@@ -125,10 +127,17 @@ class PrefixMask:
                         continue
                     needed_tokens = phase + 3 * floats + singles + 1
                     needed_local = local + floats + local_leaf * singles
-                    needed_source = source + floats + source_leaf * singles
-                    if (needed_tokens <= remaining - 1
-                            and (self.max_nodes is None or needed_source <= self.max_nodes)
-                            and (self.local_max_nodes is None or needed_local <= self.local_max_nodes)):
+                    if needed_tokens > remaining - 1 or (self.local_max_nodes is not None and needed_local > self.local_max_nodes):
+                        continue
+                    # A chart can make a locally cheap variable more expensive
+                    # in source coordinates. Use as many cheaper source leaves
+                    # as the local budget permits. Local leaf costs are 1 or 5.
+                    cheaper = singles
+                    additional_local = source_leaf_local - local_leaf
+                    if self.local_max_nodes is not None and additional_local:
+                        cheaper = min(singles, (self.local_max_nodes - needed_local) // additional_local)
+                    needed_source = source + floats + local_leaf_source * (singles - cheaper) + source_leaf * cheaper
+                    if self.max_nodes is None or needed_source <= self.max_nodes:
                         allowed.extend(indices)
                         break
             if not allowed:

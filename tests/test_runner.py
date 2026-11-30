@@ -8,7 +8,7 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
-from ml_platform_symbolic.config import _resolve_config as resolve_config
+from ml_platform_symbolic.config import resolve_config
 from ml_platform_symbolic.data import digest, prepare, read_json
 from ml_platform_symbolic.engines import runner
 
@@ -31,7 +31,8 @@ def test_initialization_failure_preserves_unstarted_native_stage(tmp_path, monke
         raise ImportError("Requested runtime module is not installed")
 
     monkeypatch.setattr(domains, "initialize_runtime_extensions", missing_runtime)
-    job = write_json(tmp_path / "job.json", {"engine": "linear", "seed": 0})
+    extensions = [{"module": "missing_runtime_fixture", "version": "1"}]
+    job = write_json(tmp_path / "job.json", {"engine": "linear", "seed": 0, "runtime_extensions": extensions})
     runner._worker(job)
     summary = read_json(tmp_path / "engine_summary.json")
     assert summary["status"] == "failed"
@@ -46,33 +47,43 @@ def test_public_static_block_matches_launcher_without_starting_worker(synthetic_
     from ml_platform_symbolic import prepare_problem
 
 
+    engine = "pysr"
+    synthetic_problem["requirements"]["required_responses"].update(
+        points=[{"x": 0.5}], bounds=[0, 40], enforcement="hard",
+    )
     synthetic_problem["search"].update(
-        engines=["physo"], engine_options={"physo": {"not_an_option": True}},
+        engines=[engine], engine_options={engine: {"not_an_option": True}},
         allow_partial_engines=allow_partial,
     )
     refs = prepare_problem(deepcopy(synthetic_problem), run_dir=tmp_path / "prepared")
-    state = runner.discovery_state(refs)
-    assert state["preflight"]["physo"]["adapter_validation"] == "blocked"
+    state = runner.discovery_state(refs, root=tmp_path)
+    assert read_json(refs["review"])["engines"][engine]["adapter_validation"] == "blocked"
     monkeypatch.setattr(runner, "worker_process", lambda *a, **k: pytest.fail("Static blocker started a worker"))
     monkeypatch.setattr(runner, "_recover_completed", lambda *a, **k: pytest.fail("Unstarted native execution was recovered"))
     directory = tmp_path / "sdk"
     if allow_partial:
-        runner.run_discovery(refs, "physo", 42, directory)
+        discovery = runner.run_discovery(refs, engine, 42, directory)
+        assert Path(discovery["summary"]) == directory / "engine_summary.json"
+        assert "candidates" not in discovery
     else:
         with pytest.raises(RuntimeError, match="blocked.*Unsupported native options"):
-            runner.run_discovery(refs, "physo", 42, directory)
+            runner.run_discovery(refs, engine, 42, directory)
     summary = read_json(directory / "engine_summary.json")
     assert summary["status"] == "blocked"
     assert summary["native_execution_status"] == "not_started"
-    assert summary["reason"] == state["blocked"]["physo"]
+    assert summary["reason"] == state["blocked"][engine]
+    planned = summary["resolved_native_profile"]["constraint_application"]["response_enforcement"]
+    assert planned["effective"] == "hard" and planned["stage"]
+    assert summary["response_enforcement"]["effective"] == "not_applied"
+    assert summary["response_enforcement"]["stage"] is None
     assert summary["failure_stage"] == "initialization"
     assert "termination_reason" not in summary
     assert not (directory / "candidates.jsonl").exists()
     runner.summarize_discoveries(refs, tmp_path / "launcher")
-    launcher = read_json(tmp_path / "launcher/discover/physo/42/engine_summary.json")
+    launcher_path = tmp_path / "launcher/discover" / engine / "42/engine_summary.json"
+    launcher = read_json(launcher_path)
     for key in ("status", "native_execution_status", "reason", "exported_candidates"):
         assert launcher[key] == summary[key]
-    launcher_path = tmp_path / "launcher/discover/physo/42/engine_summary.json"
     assert launcher["job_sha256"] == digest(launcher_path.with_name("job.json"))
     from ml_platform_symbolic import compare_equations, create_study
     from ml_platform_symbolic.equation_evaluation import load_study
@@ -85,11 +96,11 @@ def test_public_static_block_matches_launcher_without_starting_worker(synthetic_
     assert read_json(comparison / "comparison.json")["display_ids"] == []
 
 
-def test_worker_static_validation_precedes_native_stage(synthetic_config, tmp_path, monkeypatch):
+def test_worker_static_validation_precedes_native_stage(synthetic_problem, tmp_path, monkeypatch):
     from ml_platform_symbolic.data import write_json
     from ml_platform_symbolic.engines import physo
 
-    refs = prepare(resolve_config(synthetic_config), tmp_path / "prepared")
+    refs = prepare(resolve_config(synthetic_problem), tmp_path / "prepared")
     provenance = read_json(refs["run"])
     job = runner.discovery_job(refs, provenance, "physo", 42)
     job["options"] = {"not_an_option": True}
@@ -104,8 +115,43 @@ def test_worker_static_validation_precedes_native_stage(synthetic_config, tmp_pa
     assert not (tmp_path / "candidates.jsonl").exists()
 
 
+@pytest.mark.parametrize("work, effective", [(None, "not_established"), (0, "not_applied"), (7, "hard")])
+def test_published_response_application_is_independent_of_completion_and_exports(synthetic_problem, tmp_path, work, effective):
+    synthetic_problem["requirements"]["required_responses"].update(points=[{"x": 0.5}], bounds=[0, 40], enforcement="hard")
+    synthetic_problem["search"]["engines"] = ["pysr"]
+    refs = prepare(resolve_config(synthetic_problem), tmp_path / "prepared")
+    job = runner.discovery_job(refs, read_json(refs["run"]), "pysr", 42)
+    result = {"status": "failed", "native_execution_status": "completed", "native_candidates": 0,
+              "exported_candidates": 0}
+    if work is not None:
+        result["constraint_activity"] = {"required_responses": {
+            "evaluated": work > 0, "count": work, "unit": "fixture callback evaluations",
+        }}
+    summary = read_json(runner._finalize_discovery(result, tmp_path / "job.json", job)["summary"])
+    assert summary["native_candidates"] == summary["exported_candidates"] == 0
+    assert summary["resolved_native_profile"]["constraint_application"]["response_enforcement"]["effective"] == "hard"
+    assert summary["response_enforcement"]["effective"] == effective
+    assert (summary["response_enforcement"]["stage"] is None) == (effective != "hard")
+    assert summary["reason"] == "Native execution returned no candidates"
+
+
+def test_response_activity_does_not_claim_standalone_target_domain_use():
+    from ml_platform_symbolic.profile_evidence import observed_search_application
+
+    planned = {"response_enforcement": {"effective": "hard"}, "search_target_domain": {"stage": "search"}}
+    support = {"evaluated": True, "count": 4, "unit": "finite native objectives"}
+    summary = {"native_execution_status": "completed", "constraint_activity": {"required_responses": support}}
+    actual = observed_search_application(planned, summary)
+    assert actual["response_enforcement"]["effective"] == "hard"
+    assert actual["search_target_domain"]["status"] == "not_established"
+    summary["constraint_activity"] = {"search_target_domain": support}
+    actual = observed_search_application(planned, summary)
+    assert actual["response_enforcement"]["effective"] == "not_established"
+    assert actual["search_target_domain"]["status"] == "observed"
+
+
 def test_optional_adapter_recovery_uses_common_worker_and_completed_snapshot(
-    synthetic_config, tmp_path, monkeypatch
+    synthetic_problem, tmp_path, monkeypatch
 ):
     from types import SimpleNamespace
 
@@ -114,7 +160,7 @@ def test_optional_adapter_recovery_uses_common_worker_and_completed_snapshot(
     from ml_platform_symbolic.engines.base import DiscoveryResult, checked_candidate
     from ml_platform_symbolic.engines.progress import load_progress
 
-    refs = prepare(resolve_config(synthetic_config), tmp_path / "prepared")
+    refs = prepare(resolve_config(synthetic_problem), tmp_path / "prepared")
     job = runner.discovery_job(refs, read_json(refs["run"]), "dictionary", 42)
     path = write_json(tmp_path / "attempt/job.json", job)
     observed = []
@@ -142,8 +188,8 @@ def test_optional_adapter_recovery_uses_common_worker_and_completed_snapshot(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process groups; Windows keeps its taskkill process-tree path")
-def test_timeout_stops_descendant_process(synthetic_config, tmp_path, monkeypatch):
-    cfg = resolve_config(synthetic_config)
+def test_timeout_stops_descendant_process(synthetic_problem, tmp_path, monkeypatch):
+    cfg = resolve_config(synthetic_problem)
     cfg["search"].update(max_wall_seconds=1, allow_partial_engines=True)
     refs = prepare(cfg, tmp_path / "prepare")
     pid_path = tmp_path / "child.pid"

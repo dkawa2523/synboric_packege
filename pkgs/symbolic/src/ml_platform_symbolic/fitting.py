@@ -1,23 +1,298 @@
+from collections import Counter
 from copy import deepcopy
 
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, NonlinearConstraint, least_squares, minimize
 
+from .expression_graph import expanded_equation
 from .expressions import evaluate, inspect_equation
-from .numerical_fidelity import signal_scale
+from .numerical_fidelity import local_coefficient_scale, local_difference, signal_scale
 from .parameters import (
     free_parameter_bounds,
     free_parameter_names,
     normalization_groups,
     normalization_residuals,
+    parameter_references,
     validate_coefficient_values,
     with_parameters,
 )
 from .response_search import inward_response_bounds, response_bounds, response_values
 
 
+class AffineCombinations:
+    """An affine mean in independent, surjective coefficient combinations."""
+
+    def __init__(self, equation, basis, terms):
+        self.equation = equation
+        self.basis = basis
+        self.terms = terms
+        self.hidden = {name for _, names in terms if len(names) > 1 for name in names}
+
+    def quantity_reference(self, quantity):
+        """Prove an invariant quantity and return its real evaluation at the fitted point."""
+        import sympy as sp
+
+        from .formula import _sympy_context, formula_guards
+        from .symbolic_analysis import exact_zero, rational
+
+        expression, symbols, convert = _sympy_context(quantity, [])
+        fixed = {symbols[name]: rational(parameter["value"]) for name, parameter in quantity["parameters"].items()
+                 if not parameter["trainable"]}
+        combinations = [convert(node) for node, _ in self.terms]
+        representatives = {symbols[name]: sp.sympify(value) for name, value in self.lift(combinations).items()}
+
+        def same(left, right):
+            if left == right:
+                return True
+            if left.args and left.func == right.func and len(left.args) == len(right.args):
+                if all(same(a, b) for a, b in zip(left.args, right.args, strict=True)):
+                    return True
+            if not isinstance(left, sp.Expr) or not isinstance(right, sp.Expr):
+                return False
+            difference = left - right
+            return (sp.count_ops(difference) <= 128 and difference.is_polynomial(*difference.free_symbols)
+                    and exact_zero(difference)[0] is True)
+
+        def invariant(value):
+            value = value.xreplace(fixed)
+            return same(value, value.xreplace(representatives))
+
+        if not invariant(expression):
+            return None
+        for guard in formula_guards(quantity):
+            if guard["relation"] == "quantity":
+                continue
+            operand = guard["expression"]
+            # For the original ordinary power, a symbolic power equality
+            # alone can conceal variations of its real base/exponent domain.
+            operands = operand["args"] if guard["relation"] == "finite" and operand.get("op") == "pow" else [operand]
+            if not all(invariant(convert(node)) for node in operands):
+                return None
+
+        # Replay in exact fitted coordinates. The original evaluator still
+        # owns Float validity and the value used in the analysis.
+        projected = expression.xreplace(fixed).xreplace(representatives)
+        names = {name: symbol for name, symbol in symbols.items() if symbol in projected.free_symbols}
+
+        def reference(equation):
+            bound = projected.xreplace({symbol: rational(equation["parameters"][name]["value"])
+                                        for name, symbol in names.items()})
+            return float(bound.evalf(34))
+
+        return reference
+
+    def design(self, X, variables):
+        equation = {**self.equation, "guards": []}
+
+        def column(node):
+            if "coordinate" in node:
+                return np.zeros(len(X)), {node["coordinate"]: np.ones(len(X))}
+            if "fixed" in node:
+                return evaluate({**equation, "ast": node["fixed"]}, X, variables), {}
+            args = [column(child) for child in node["args"]]
+            op = node["op"]
+            a, left = args[0]
+            if op == "neg":
+                return -a, {key: -values for key, values in left.items()}
+            b, right = args[1]
+            if op in {"add", "sub"}:
+                sign = 1 if op == "add" else -1
+                columns = {**left}
+                for key, values in right.items():
+                    columns[key] = columns.get(key, 0) + sign * values
+                return a + sign * b, columns
+            if op == "mul":
+                return a * b, ({key: b * values for key, values in left.items()}
+                               if left else {key: a * values for key, values in right.items()})
+            return a / b, {key: values / b for key, values in left.items()}
+
+        with np.errstate(all="ignore"):
+            offset, columns = column(self.basis)
+        design = np.column_stack([columns[index] for index in range(len(self.terms))])
+        if not np.isfinite(offset).all() or not np.isfinite(design).all():
+            raise ValueError("A Train row is outside the finite affine basis")
+        return offset, design
+
+    def lift(self, values, *, group_parameters=()):
+        """Choose one legal original point without identifying the hidden factors."""
+        def assign(node, carrier, value):
+            if "param" in node:
+                return {node["param"]: value}
+            if node["op"] == "neg":
+                return assign(node["args"][0], carrier, -value)
+            left, right = node["args"]
+            left_names, right_names = names_in(left), names_in(right)
+            op = node["op"]
+            neutral = 1 if op == "mul" else 0
+            if carrier in left_names:
+                return assign(left, carrier, value) | assign(right, right_names[0], neutral)
+            return assign(left, left_names[0], neutral) | assign(right, carrier, -value if op == "sub" else value)
+
+        def names_in(node):
+            if "param" in node:
+                return (node["param"],)
+            return tuple(name for child in node["args"] for name in names_in(child))
+
+        result = {}
+        for (node, names), value in zip(self.terms, values, strict=True):
+            carrier = next((name for name in names if name in group_parameters), names[-1])
+            result.update(assign(node, carrier, value))
+        return result
+
+
+def _combination_signature(op, left, right):
+    """Identify read-once coefficient expressions under associative and signed arithmetic."""
+    def factors(key, tag):
+        return key[1] if key[0] == tag else (key,)
+
+    left_key, left_sign = left
+    right_key, right_sign = right
+    if op == "mul":
+        product = sorted((*factors(left_key, "mul"), *factors(right_key, "mul")))
+        return ("mul", tuple(product)), left_sign * right_sign
+
+    def summands(key, sign):
+        if key[0] == "add":
+            return [(term, sign * orientation) for term, orientation in key[1]]
+        return [(key, sign)]
+
+    if op == "sub":
+        right_sign = -right_sign
+    terms = sorted(summands(left_key, left_sign) + summands(right_key, right_sign))
+    orientation = terms[0][1]
+    return ("add", tuple((term, sign * orientation) for term, sign in terms)), orientation
+
+
+def affine_combinations(equation, *, response=(None, "none")):
+    """Reduce disjoint surjective combinations of unbounded coefficients."""
+    compiled, enforcement = response
+    if enforcement in {"hard", "soft"} or "target_support" in (compiled or {}):
+        return None
+    equation = expanded_equation(equation)
+    names = free_parameter_names(equation)
+    if (len(names) < 2 or equation.get("template") or normalization_groups(equation, free_only=True)
+            or any(p.get("tied_to") or p.get("derived_from") for p in equation["parameters"].values())
+            or any(lo is not None or hi is not None for lo, hi in free_parameter_bounds(equation, names))):
+        return None
+    free = set(names)
+    references = parameter_references(equation)
+    if free & (references["domain"] | references["quantity"]):
+        return None
+    candidates, occurrences = {}, Counter()
+
+    def collect(node):
+        children = [collect(child) for child in node.get("args", [])]
+        op = node.get("op")
+        if node.get("param") in free:
+            result = ("param", node["param"]), 1, (node["param"],)
+        elif op == "neg" and children[0] is not None:
+            key, sign, members = children[0]
+            # Negation wraps the same parameter occurrences as its operand.
+            result = key, -sign, members
+        elif op in {"add", "sub", "mul"} and all(children):
+            left, right = children
+            if not set(left[2]).isdisjoint(right[2]):
+                return None
+            key, sign = _combination_signature(op, left[:2], right[:2])
+            result = key, sign, left[2] + right[2]
+        else:
+            return None
+        candidates[id(node)] = result
+        if op != "neg":
+            occurrences[result[0]] += 1
+        return result
+
+    collect(equation["ast"])
+    # Each member occurs once in a candidate. Equal counts therefore show that
+    # every use of every member belongs to the same combination, up to sign.
+    eligible = {key for key, _, members in candidates.values()
+                if all(occurrences[key] == occurrences[("param", name)] for name in members)}
+    coordinates, terms = {}, []
+
+    def replace(node):
+        item = candidates.get(id(node))
+        if item is not None and item[0] in eligible:
+            key, sign, members = item
+            if key not in coordinates:
+                coordinates[key] = len(terms), sign
+                terms.append((node, members))
+            index, orientation = coordinates[key]
+            coordinate = {"coordinate": index}
+            return (coordinate if sign == orientation else {"op": "neg", "args": [coordinate]}), True
+        children = [replace(child) for child in node.get("args", [])]
+        active = [depends for _, depends in children]
+        if not any(active):
+            return {"fixed": node}, False
+        op = node["op"]
+        if (op in {"add", "sub", "neg"} or (op == "mul" and sum(active) == 1)
+                or (op == "div" and active == [True, False])):
+            return {"op": op, "args": [tree for tree, _ in children]}, True
+        raise ValueError("Nonlinear dependence on affine coefficient combinations")
+
+    try:
+        basis, _ = replace(equation["ast"])
+    except ValueError:
+        return None
+    used = [name for _, members in terms for name in members]
+    if set(used) == free and len(set(used)) == len(used) and len(terms) < len(used):
+        return AffineCombinations(equation, basis, terms)
+    return None
+
+
+def solve_affine_combinations(design, target, weights=None, *, require_full_rank=True):
+    """Fit in scaled physical directions, retaining the rank of the used rows."""
+    if weights is not None:
+        scale = np.sqrt(weights / np.max(weights))
+        design, target = design * scale[:, None], target * scale
+    columns = np.max(abs(design), axis=0)
+    if not np.isfinite(target).all() or not np.isfinite(columns).all():
+        raise ValueError("Train affine combinations or residuals are not representable")
+    columns[columns == 0] = 1.
+    basis = design / columns
+    values, _, rank, singular = np.linalg.lstsq(basis, target, rcond=None)
+    values = values / columns
+    if not np.isfinite(values).all():
+        raise ValueError("Train affine coefficient combinations are outside representable coordinates")
+    if require_full_rank and rank < len(columns):
+        raise ValueError("Train rows do not distinguish every affine coefficient combination")
+    return values, int(rank), singular, float(singular[0] * max(basis.shape) * np.finfo(float).eps)
+
+
+def verify_affine_replay(actual, offset, design, coordinates):
+    """Confirm the lifted Float predictions on the same complete observations."""
+    with np.errstate(all="ignore"):
+        expected = offset + design @ coordinates
+        magnitude = abs(offset) + abs(design) @ abs(coordinates)
+        tolerance = 64 * np.finfo(float).eps * magnitude + 8 * abs(np.spacing(expected))
+    if (not np.isfinite([actual, expected, tolerance]).all()
+            or not np.all(abs(actual - expected) <= tolerance)):
+        raise ValueError("Original equation and affine coefficient combinations differ on the fitted observations")
+
+
+def fit_affine_equation(equation, reduction, X, y, variables, *, design=None, weights=None, diagnostics=None,
+                        require_full_rank=True):
+    """Fit the identifiable mean and keep a representative point in the original family."""
+    offset, basis = reduction.design(X, variables) if design is None else design
+    values, rank, singular, threshold = solve_affine_combinations(
+        basis, y - offset, weights, require_full_rank=require_full_rank,
+    )
+    point = reduction.lift(values)
+    fitted = with_parameters(equation, point, point.values())
+    verify_affine_replay(evaluate(fitted, X, variables), offset, basis, values)
+    if diagnostics is not None:
+        diagnostics.update(
+            method="weighted affine least squares in coefficient combinations",
+            terms=[{"expression": expression, "value": float(value)}
+                   for (expression, _), value in zip(reduction.terms, values, strict=True)],
+            representative_factors=sorted(reduction.hidden if rank == len(values) else point),
+            singular_values=singular.tolist(), rank_threshold=threshold, affine_design_rank=rank,
+        )
+    return fitted
+
+
 def sparse_minimum(loss, initial, bounds, callback, lower, upper, *, max_evaluations=20000,
-                   max_wall_seconds=120, tolerance=1e-7, linear=None, linear_keep_feasible=True):
+                   max_wall_seconds=120, tolerance=1e-7, linear=None, linear_keep_feasible=True,
+                   objective_change=None, constraint_columns=None, initial_is_minimum=False):
     """Explicit trust-constr with sparse finite-difference constraints.
 
     This is the EIV route, never a replacement/fallback for LS or SLSQP.
@@ -37,13 +312,9 @@ def sparse_minimum(loss, initial, bounds, callback, lower, upper, *, max_evaluat
         raise ValueError("Explicit finite EIV solve budgets and tolerance are required")
     started, calls, rejected_support = time.monotonic(), 0, 0
     initial, lower, upper = np.asarray(initial, float), np.asarray(lower, float), np.asarray(upper, float)
-    initial = initial.copy()
-    for index, (lo, hi) in enumerate(zip(*bounds, strict=True)):
-        if lo < hi and initial[index] in (lo, hi):
-            distance = min(1e-3 * max(1.0, abs(initial[index])), (hi - lo) * .01)
-            initial[index] += distance if initial[index] == lo else -distance
     if linear is not None:
         linear_matrix = csr_matrix(linear[0])
+        linear_columns = linear_matrix.tocsc()
         linear_lower, linear_upper = np.asarray(linear[1]), np.asarray(linear[2])
 
     def probe_distances(state, direction, step):
@@ -60,8 +331,8 @@ def sparse_minimum(loss, initial, bounds, callback, lower, upper, *, max_evaluat
                     minus = min(minus, max(0., (current - (lo if delta > 0 else hi)) / delta) * .5)
         return plus, minus
 
-    def budget():
-        if calls >= max_evaluations or time.monotonic() - started > max_wall_seconds:
+    def budget(needed=1):
+        if calls + needed > max_evaluations or time.monotonic() - started > max_wall_seconds:
             raise ValueError("EIV trust-constr solve budget exhausted; no converged fit published")
 
     def in_support(state):
@@ -71,6 +342,13 @@ def sparse_minimum(loss, initial, bounds, callback, lower, upper, *, max_evaluat
             value = linear_matrix @ state
             return bool(np.all(value >= linear_lower) and np.all(value <= linear_upper))
         return True
+
+    def satisfies_constraints(state, equality_tolerance):
+        actual = np.asarray(callback(state))
+        equality = lower == upper
+        return (actual.shape == lower.shape and np.isfinite(actual).all()
+                and np.all(abs(actual[equality] - lower[equality]) <= equality_tolerance)
+                and np.all(actual[~equality] >= lower[~equality]) and np.all(actual[~equality] <= upper[~equality]))
 
     def objective(state):
         nonlocal calls, rejected_support
@@ -87,23 +365,47 @@ def sparse_minimum(loss, initial, bounds, callback, lower, upper, *, max_evaluat
             raise ValueError("Invalid EIV objective; no observations dropped or finite penalty substituted")
         return value
 
-    def jacobian(function, state):
-        base = np.atleast_1d(function(state))
-        result = np.empty((len(base), len(state)))
-        for i in range(len(state)):
-            step = np.cbrt(np.finfo(float).eps) * max(1.0, abs(state[i]))
-            direction = np.eye(1, len(state), i)[0]
-            forward, backward = probe_distances(state, direction, step)
-            plus, minus = state.copy(), state.copy()
-            plus[i], minus[i] = state[i] + forward, state[i] - backward
-            delta = plus[i] - minus[i]
-            result[:, i] = 0 if delta == 0 else (np.atleast_1d(function(plus)) - np.atleast_1d(function(minus))) / delta
+    def jacobian(function, state, columns=None, incremental=None):
+        nonlocal calls
+        size = 1 if incremental is not None else len(np.atleast_1d(function(state)))
+        changes = incremental(state) if incremental is not None else None
+        result = np.zeros((size, len(state)))
+        step = np.cbrt(np.finfo(float).eps)
+        position = linear_matrix @ state if linear is not None and linear_keep_feasible else None
+        for i in range(len(state)) if columns is None else columns:
+            value = state[i]
+            distance = step * max(1.0, abs(value))
+            forward = min(distance, max(0., bounds[1][i] - value) * .5)
+            backward = min(distance, max(0., value - bounds[0][i]) * .5)
+            if position is not None:
+                selected = slice(linear_columns.indptr[i], linear_columns.indptr[i + 1])
+                rows, slopes = linear_columns.indices[selected], linear_columns.data[selected]
+                for row, slope in zip(rows, slopes, strict=True):
+                    if slope:
+                        lo, hi = linear_lower[row], linear_upper[row]
+                        current = position[row]
+                        forward = min(forward, max(0., ((hi if slope > 0 else lo) - current) / slope) * .5)
+                        backward = min(backward, max(0., (current - (lo if slope > 0 else hi)) / slope) * .5)
+            high, low = value + forward, value - backward
+            if high == low:
+                continue
+            if changes is not None:
+                budget(2)
+                calls += 2
+                result[0, i] = changes(i, low, high) / (high - low)
+            else:
+                plus, minus = state.copy(), state.copy()
+                plus[i], minus[i] = high, low
+                result[:, i] = (np.atleast_1d(function(plus)) - np.atleast_1d(function(minus))) / (high - low)
+        if not np.isfinite(result).all():
+            raise ValueError("EIV objective or constraint sensitivity is unrepresentable")
         return result
 
     def hessian(function, state, multipliers=None):
         state = state.copy()
         def gradient(at):
-            rows = jacobian(function, at)
+            rows = (jacobian(function, at, incremental=objective_change) if multipliers is None
+                    else jacobian(function, at, columns=constraint_columns))
             return rows[0] if multipliers is None else multipliers @ rows
 
         def product(direction):
@@ -118,19 +420,24 @@ def sparse_minimum(loss, initial, bounds, callback, lower, upper, *, max_evaluat
 
         return LinearOperator((len(state), len(state)), matvec=product, dtype=float)
 
-    if not len(initial):
-        value, actual = objective(initial), np.asarray(callback(initial))
-        equality = lower == upper
-        feasible = (actual.shape == lower.shape and np.isfinite(actual).all()
-                    and np.all(abs(actual[equality] - lower[equality]) <= tolerance)
-                    and np.all(actual[~equality] >= lower[~equality]) and np.all(actual[~equality] <= upper[~equality]))
-        if not feasible or not np.isfinite(value):
+    fixed = not len(initial)
+    proved = initial_is_minimum and in_support(initial) and satisfies_constraints(initial, 0.)
+    if fixed or proved:
+        if not np.isfinite(objective(initial)) or fixed and not satisfies_constraints(initial, tolerance):
             raise ValueError("Fixed EIV model violates its unchanged scientific constraints")
-        return initial, dict(solver="fixed evaluation", solver_version=version("scipy"), success=True, feasible=True,
-                             sparse_constraints=True, matrix_free_hessian=True, status=0, termination="No independent optimization coordinates",
+        return initial, dict(solver="fixed evaluation" if fixed else "direct minimum", solver_version=version("scipy"),
+                             success=True, feasible=True, sparse_constraints=True, matrix_free_hessian=fixed, status=0,
+                             termination=("No independent optimization coordinates" if fixed else
+                                          "Feasible initial state attains the known residual lower bound"),
                              nfev=calls, optimality=0., constraint_violation=0., tolerance=tolerance,
                              rejected_out_of_support_trials=rejected_support, wall_seconds=time.monotonic() - started,
-                             initial_state=[], initialization="Fixed model evaluated without a solver or fallback")
+                             initial_state=initial.tolist(), initialization="Original state evaluated without a barrier step")
+
+    initial = initial.copy()
+    for index, (lo, hi) in enumerate(zip(*bounds, strict=True)):
+        if lo < hi and initial[index] in (lo, hi):
+            distance = min(1e-3 * max(1.0, abs(initial[index])), (hi - lo) * .01)
+            initial[index] += distance if initial[index] == lo else -distance
 
     constraints = []
     if len(lower):
@@ -143,20 +450,17 @@ def sparse_minimum(loss, initial, bounds, callback, lower, upper, *, max_evaluat
             return callback(state) if in_support(state) else initial_constraints.copy()
 
         constraints = [NonlinearConstraint(constraint_values, lower, upper,
-                                          jac=lambda state: csr_matrix(jacobian(constraint_values, state)),
+                                          jac=lambda state: csr_matrix(jacobian(constraint_values, state, columns=constraint_columns)),
                                           hess=lambda state, multipliers: hessian(constraint_values, state, multipliers))]
     if linear is not None:
         constraints.append(LinearConstraint(csr_matrix(linear_matrix), linear_lower, linear_upper,
                                             keep_feasible=linear_keep_feasible))
     result = minimize(objective, initial, method="trust-constr", bounds=Bounds(*bounds, keep_feasible=True),
-                      jac=lambda state: jacobian(objective, state)[0], hess=lambda state: hessian(objective, state), constraints=constraints,
+                      jac=lambda state: jacobian(objective, state, incremental=objective_change)[0],
+                      hess=lambda state: hessian(objective, state), constraints=constraints,
                       options={"maxiter": max_evaluations, "gtol": tolerance, "xtol": tolerance * .01,
                                "barrier_tol": tolerance * .01, "sparse_jacobian": True})
-    values = np.asarray(callback(result.x))
-    equality = lower == upper
-    feasible = (values.shape == lower.shape and np.isfinite(values).all()
-                and np.all(abs(values[equality] - lower[equality]) <= tolerance)
-                and np.all(values[~equality] >= lower[~equality]) and np.all(values[~equality] <= upper[~equality])
+    feasible = (satisfies_constraints(result.x, tolerance)
                 and np.all(result.x >= bounds[0]) and np.all(result.x <= bounds[1]))
     if linear is not None:
         actual = linear_matrix @ result.x
@@ -174,7 +478,7 @@ def sparse_minimum(loss, initial, bounds, callback, lower, upper, *, max_evaluat
     return result.x, diagnostic
 
 
-def fit_constraints(compiled, enforcement, variables):
+def fit_constraints(compiled, enforcement, variables, *, use_pins=False):
     """The hard part of one fit; soft response remains in its objective."""
     if compiled is None:
         return None
@@ -182,9 +486,13 @@ def fit_constraints(compiled, enforcement, variables):
     if enforcement == "hard" and compiled["terms"]:
         points = np.asarray(compiled["points"], dtype=float)
         low, high = response_bounds(compiled)
-        callbacks.append(lambda eq, points=points: response_values(evaluate(eq, points, variables), compiled))
-        lower.extend(low)
-        upper.extend(high)
+        keep = np.delete(np.arange(len(low)), compiled.get("pinned_terms", [])) if use_pins else np.arange(len(low))
+        if len(keep):
+            callbacks.append(lambda eq, points=points: response_values(
+                evaluate(eq, points, variables), compiled, equation=eq, variables=variables,
+            )[keep])
+            lower.extend(low[keep])
+            upper.extend(high[keep])
     support = compiled.get("target_support")
     if support is not None:
         points = np.asarray(support["points"], dtype=float)
@@ -205,7 +513,7 @@ def fit_constraints(compiled, enforcement, variables):
 
 def fit_coefficients(
     equation, X, y, variables, *, max_nfev=1000, diagnostics=None,
-    extra_residuals=None, data_scale=None, constraints=None, iterate_acceptance=None,
+    extra_residuals=None, data_scale=None, constraints=None, iterate_acceptance=None, weights=None, fixed_values=None,
 ):
     """Fit free parameters, optionally with explicit additional objective residuals.
 
@@ -232,6 +540,13 @@ def fit_coefficients(
     result = deepcopy(equation)
     inspect_equation(result, variables)
     keys = sorted(free_parameter_names(result))
+    if fixed_values:
+        if not set(fixed_values) <= set(keys):
+            raise ValueError("An exact fit constraint can set only a declared free coefficient")
+        result = with_parameters(result, list(fixed_values), list(fixed_values.values()))
+        keys = [key for key in keys if key not in fixed_values]
+        if diagnostics is not None:
+            diagnostics["response_fixed_parameters"] = dict(fixed_values)
     normalization_ids = list(normalization_groups(result, free_only=True))
     equality_tolerance = 0.
     if normalization_ids:
@@ -282,35 +597,69 @@ def fit_coefficients(
             )
         return predicted
 
-    baseline = prediction(initial)
-    scale = signal_scale(y)
-    if data_scale is not None:
-        scale = float(data_scale)
-    elif scale == 0:
-        scale = float(np.max(abs(y))) or float(np.max(abs(baseline))) or 1.0
-    mean_factor = np.sqrt(len(y)) if data_scale is not None else 1.0
+    baseline, scale, factor, data_residual = _prediction_residuals(prediction, initial, y, data_scale, weights)
 
-    # The stopping conditions must not depend on the target's physical unit.
-    # Constant/zero targets still use a nonzero scale without an SI-unit floor.
+    def residual(values):
+        errors = data_residual(values)
+        if extra_residuals is None:
+            return errors
+        extra = np.asarray(extra_residuals(with_parameters(result, keys, values)), dtype=float)
+        if extra.ndim != 1 or not np.isfinite(extra).all():
+            raise ValueError("Additional coefficient residuals must be a finite vector; no rows dropped")
+        return np.concatenate([errors, extra])
+
+    if extra_residuals is None:
+        def change(values, delta):
+            return (prediction(values) - baseline) / scale / factor / delta
+    else:
+        initial_residual = residual(initial)
+
+        def change(values, delta):
+            return (residual(values) - initial_residual) / delta
+
+    scales, bounds = _coefficient_scales(initial, lower, upper, change)
+    if constraints is not None:
+        fitted = _fit_constrained(
+            result, keys, initial, scales, bounds, residual, constraints,
+            max_nfev, diagnostics, scale, iterate_acceptance,
+            equality_tolerance=equality_tolerance,
+        )
+        if diagnostics is not None:
+            diagnostics["additional_objective_residuals"] = extra_residuals is not None
+        return fitted
+    found = _least_squares_values(residual, initial, scales, bounds, max_nfev, diagnostics, scale,
+                                  extra_residuals=extra_residuals is not None) * scales
+    fitted = with_parameters(result, keys, found)
+    validation = validate_coefficient_values(fitted)
+    if diagnostics is not None:
+        diagnostics["normalization_validation"] = validation
+    return fitted
+
+
+def _prediction_residuals(prediction, initial, y, data_scale, weights):
+    baseline = prediction(initial)
+    scale = signal_scale(y) if data_scale is None else float(data_scale)
+    if scale == 0:
+        scale = float(np.max(abs(y))) or float(np.max(abs(baseline))) or 1.0
+    factor = np.sqrt(len(y)) if data_scale is not None else 1.0
+    if weights is not None:
+        weights = np.asarray(weights, dtype=float)
+        if weights.shape != y.shape or not np.isfinite(weights).all() or not (weights > 0).all():
+            raise ValueError("Train fit weights must be positive and finite on every row")
+        factor = factor / np.sqrt(weights / np.mean(weights))
+
     def residual(values):
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
             errors = (prediction(values) - y) / scale
         if not np.isfinite(errors).all():
-            raise ValueError(
-                "Coefficient fit residuals exceed the representable scaled coordinate"
-            )
-        errors = errors / mean_factor
-        if extra_residuals is not None:
-            extra = np.asarray(extra_residuals(with_parameters(result, keys, values)), dtype=float)
-            if extra.ndim != 1 or not np.isfinite(extra).all():
-                raise ValueError("Additional coefficient residuals must be a finite vector; no rows dropped")
-            errors = np.concatenate([errors, extra])
-        return errors
+            raise ValueError("Coefficient fit residuals exceed the representable scaled coordinate")
+        return errors / factor
 
-    initial_residual = residual(initial) if extra_residuals is not None else None
+    return baseline, scale, factor, residual
 
-    # Normalize each free coordinate by its local effect on the normalized
-    # residual. x_scale alone does not normalize SciPy's gradient stopping test.
+
+def _coefficient_scales(initial, lower, upper, change):
+    # Normalize each coordinate by its local effect on the residual.
     scales = np.maximum(abs(initial), 1.0)
     for index, value in enumerate(initial):
         step = np.sqrt(np.finfo(float).eps) * max(abs(value), 1.0)
@@ -322,70 +671,142 @@ def fit_coefficients(
         if delta == 0:
             continue
         try:
-            with np.errstate(
-                over="ignore", invalid="ignore", divide="ignore", under="ignore"
-            ):
-                difference = (
-                    (residual(trial) - initial_residual) / delta
-                    if extra_residuals is not None
-                    else (prediction(trial) - baseline) / scale / mean_factor / delta
-                )
-                sensitivity = float(np.max(abs(difference)))
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore", under="ignore"):
+                sensitivity = float(np.max(abs(change(trial, delta))))
                 proposed = 1.0 / sensitivity if sensitivity > 0 else np.inf
             if np.isfinite(proposed) and proposed > 0:
                 scales[index] = max(abs(value), proposed)
         except ValueError:
-            # A finite-difference probe is not permission to leave the model's
-            # real domain. Retain a finite coordinate scale; the solver still
-            # rejects invalid actual iterates through residual().
+            # Keep a finite scale when the probe itself leaves the real domain.
             pass
-    with np.errstate(over="ignore", invalid="ignore"):
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         bounds = (lower / scales, upper / scales)
-    if any(
-        np.any(np.isfinite(original) & ~np.isfinite(scaled))
-        for original, scaled in zip((lower, upper), bounds, strict=True)
-    ):
-        raise ValueError(
-            "Coefficient bounds exceed the representable scaled coordinate"
-        )
-    if constraints is not None:
-        fitted = _fit_constrained(
-            result, keys, initial, scales, bounds, residual, constraints,
-            max_nfev, diagnostics, scale, iterate_acceptance,
-            equality_tolerance=equality_tolerance,
-        )
-        if diagnostics is not None:
-            diagnostics["additional_objective_residuals"] = extra_residuals is not None
-        return fitted
+    if any(np.any(np.isfinite(original) & ~np.isfinite(scaled))
+           for original, scaled in zip((lower, upper), bounds, strict=True)):
+        raise ValueError("Coefficient bounds exceed the representable scaled coordinate")
+    return scales, bounds
+
+
+def _least_squares_values(residual, initial, scales, bounds, max_nfev, diagnostics, scale, *, extra_residuals=False):
     fit = least_squares(
-        lambda values: residual(values * scales),
-        initial / scales,
-        bounds=bounds,
-        method="trf",
-        loss="linear",
-        ftol=None,  # A tiny feasible step from a bound is not convergence.
-        max_nfev=max_nfev,
+        lambda values: residual(values * scales), initial / scales, bounds=bounds, method="trf",
+        loss="linear", ftol=None, max_nfev=max_nfev,
     )
     if diagnostics is not None:
         diagnostics.update(
-            nfev=fit.nfev,
-            njev=fit.njev,
-            success=bool(fit.success),
-            status=int(fit.status),
-            termination=str(fit.message),
-            parameter_scales=scales.tolist(),
-            response_scale=scale,
-            additional_objective_residuals=extra_residuals is not None,
-            objective_sum_squares=float(2 * fit.cost),
+            nfev=fit.nfev, njev=fit.njev, success=bool(fit.success),
+            status=int(fit.status), termination=str(fit.message),
+            parameter_scales=scales.tolist(), response_scale=scale,
+            additional_objective_residuals=extra_residuals, objective_sum_squares=float(2 * fit.cost),
             nfev_scope="SciPy residual evaluations; prediction_evaluations also counts finite-difference and scaling probes",
         )
     if not fit.success or not np.isfinite([fit.cost, fit.optimality]).all():
         raise ValueError(f"Coefficient fit failed: {fit.message}")
-    fitted = with_parameters(result, keys, fit.x * scales)
-    validation = validate_coefficient_values(fitted)
+    return fit.x
+
+
+def fit_vector(prediction, y, initial, limits, *, weights=None, max_nfev=1000, diagnostics=None,
+               data_scale=None, constraints=None, extra_residuals=None, acceptance=None):
+    """Use the shared least-squares solver for a declared joint coefficient vector."""
+    initial, y = np.asarray(initial, dtype=float), np.asarray(y, dtype=float)
+    lower = np.asarray([lo if lo is not None else -np.inf for lo, _ in limits])
+    upper = np.asarray([hi if hi is not None else np.inf for _, hi in limits])
+
+    def checked(values):
+        if diagnostics is not None:
+            diagnostics["prediction_evaluations"] += 1
+        predicted = np.asarray(prediction(values), dtype=float)
+        if predicted.shape != y.shape or not np.isfinite(predicted).all():
+            raise ValueError("Coefficient fit entered an invalid real domain or observation shape")
+        return predicted
+
     if diagnostics is not None:
-        diagnostics["normalization_validation"] = validation
-    return fitted
+        diagnostics.clear()
+        diagnostics["prediction_evaluations"] = 0
+    baseline, scale, factor, data_residual = _prediction_residuals(checked, initial, y, data_scale, weights)
+
+    def residual(values):
+        observed = data_residual(values)
+        return observed if extra_residuals is None else np.r_[observed, extra_residuals(values)]
+
+    def change(values, delta):
+        return (checked(values) - baseline) / scale / factor / delta
+
+    scales, bounds = _coefficient_scales(initial, lower, upper, change)
+    if constraints is None:
+        fitted = _least_squares_values(residual, initial, scales, bounds, max_nfev, diagnostics, scale,
+                                       extra_residuals=extra_residuals is not None)
+    else:
+        evaluate, lo, hi = constraints
+
+        def callback(z):
+            return evaluate(z * scales)
+
+        def loss(z):
+            errors = residual(z * scales)
+            return float(errors @ errors)
+
+        fitted = constrained_minimum(
+            loss, initial / scales, bounds, callback, lo, hi, diagnostics=diagnostics,
+            max_evaluations=max_nfev, require_convergence=True,
+            acceptance=None if acceptance is None else lambda z, stage: acceptance(z * scales, stage),
+            derivative_step=float(np.cbrt(np.finfo(float).eps)),
+        )
+    values = fitted * scales
+    coordinate_scales = [local_coefficient_scale(value, bounds) for value, bounds in zip(values, limits, strict=True)]
+
+    def derivatives(function):
+        columns, errors = [], []
+        for i, (value, coordinate, limit) in enumerate(zip(values, coordinate_scales, limits, strict=True)):
+            def probe(point):
+                trial = values.copy()
+                trial[i] = point
+                return function(trial)
+
+            column, error = local_difference(probe, value, coordinate, limit)
+            columns.append(column)
+            errors.append(error)
+        return np.column_stack(columns), np.column_stack(errors)
+
+    tangent = np.eye(len(initial))
+    if constraints is not None and np.any(equalities := (lo == hi)):
+        matrix, uncertainty = derivatives(lambda state: evaluate(state)[equalities])
+        _, singular, directions = np.linalg.svd(matrix, full_matrices=True)
+        threshold = max(float(np.linalg.norm(uncertainty)), float(singular[0] * 1e-7))
+        tangent = directions[int(np.sum(singular > threshold)):].T
+
+    jacobian, uncertainty = derivatives(checked)
+    jacobian = (jacobian / scale / np.asarray(factor)[..., None]) @ tangent
+    uncertainty = uncertainty / scale / np.asarray(factor)[..., None]
+    singular = np.linalg.svd(jacobian, compute_uv=False)
+    resolution = float(np.hypot.reduce(uncertainty.ravel()))
+    threshold = max(resolution, float(singular[0] * 1e-7) if len(singular) else 0.)
+    if not np.isfinite(threshold):
+        raise ValueError("Joint Train sensitivity is not numerically resolved")
+    rank = int(np.sum(singular > threshold))
+    if diagnostics is not None:
+        diagnostics.update(
+            parameter_scales=scales.tolist(), response_scale=scale, joint_jacobian_rank=rank,
+            n_joint_parameters=len(fitted), joint_feasible_dimension=tangent.shape[1],
+            joint_singular_values=singular.tolist(), joint_rank_threshold=threshold,
+            joint_rank_scope="weighted Train predictions at the fitted physical coefficients and hard equality tangent",
+            additional_objective_residuals=extra_residuals is not None,
+        )
+    return values
+
+
+def _bounded_jacobian(function, z, bounds, derivative_step=None):
+    # NonlinearConstraint's preparation does not know coefficient bounds.
+    base = np.atleast_1d(function(z))
+    jac = np.empty((len(base), len(z)))
+    for i in range(len(z)):
+        h = (np.sqrt(np.finfo(float).eps) if derivative_step is None else derivative_step) * max(1.0, abs(z[i]))
+        plus, minus = z.copy(), z.copy()
+        plus[i] = min(z[i] + h, bounds[1][i])
+        minus[i] = max(z[i] - h, bounds[0][i])
+        delta = plus[i] - minus[i]
+        jac[:, i] = (np.atleast_1d(function(plus)) - np.atleast_1d(function(minus))) / delta if delta else 0.0
+    return jac
 
 
 def constrained_minimum(loss, initial, bounds, callback, lower, upper, *, max_evaluations,
@@ -431,18 +852,7 @@ def constrained_minimum(loss, initial, bounds, callback, lower, upper, *, max_ev
         return objective_value
 
     def bounded_jacobian(function, z):
-        # NonlinearConstraint's preparation does not know coefficient bounds.
-        # Respect them explicitly rather than clipping actual solver iterates.
-        base = np.atleast_1d(function(z))
-        jac = np.empty((len(base), len(z)))
-        for i in range(len(z)):
-            h = (np.sqrt(np.finfo(float).eps) if derivative_step is None else derivative_step) * max(1.0, abs(z[i]))
-            plus, minus = z.copy(), z.copy()
-            plus[i] = min(z[i] + h, bounds[1][i])
-            minus[i] = max(z[i] - h, bounds[0][i])
-            delta = plus[i] - minus[i]
-            jac[:, i] = (np.atleast_1d(function(plus)) - np.atleast_1d(function(minus))) / delta if delta else 0.0
-        return jac
+        return _bounded_jacobian(function, z, bounds, derivative_step)
 
     def solve(start, low, high):
         active = np.isfinite(low) | np.isfinite(high)

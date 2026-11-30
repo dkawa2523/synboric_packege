@@ -1,6 +1,5 @@
 """Real claims retain frozen coordinates, original holes and shared feasible bounds."""
 
-import json
 from copy import deepcopy
 from fractions import Fraction
 
@@ -200,7 +199,7 @@ def test_public_property_and_boundary_bounds_use_saved_calibration(tmp_path, sca
         {"kind": "roots", "variable": "x", "interval": [0, 1]}])
     source["schema"]["variables"][0]["domain"] = [0, 2]
     source["schema"]["unit_coordinates"] = {"columns": {
-        "x": {"source_unit": "1", "problem_unit": "1", "scale": scale, "offset": offset}}}
+        "x": {"source_unit": "1", "problem_unit": "1", "scale": scale, "offset": offset, "origin": "calibration"}}}
     result = analyze(source, tmp_path / "calibration")
     assert result["properties"][0]["truth"] is True
     assert result["properties"][0]["declared_input_domains"]["x"] == ["0", "1"]
@@ -262,7 +261,7 @@ def test_negative_calibration_keeps_comparison_working_and_property_public_bound
         "domain": {"kind": "observed", "columns": ["x"], "bounds": [[2, 2]]}}
     source["schema"]["execution_domain"] = {"kind": "observed", "columns": ["x"], "bounds": [[2, 2]]}
     source["schema"]["unit_coordinates"] = {"columns": {
-        "x": {"source_unit": "1", "problem_unit": "1", "scale": scale, "offset": offset}}}
+        "x": {"source_unit": "1", "problem_unit": "1", "scale": scale, "offset": offset, "origin": "calibration"}}}
     right = deepcopy(source)
     right.update(expression="0", options={})
     source["options"]["compare"] = [right]
@@ -315,8 +314,10 @@ def test_row_bearing_observed_region_is_not_replaced_by_its_axis_bounds(tmp_path
     right.update(expression="0", options={})
     source["options"]["compare"] = [right]
     result = analyze(source, tmp_path / "coupled")
-    assert result["properties"][0]["status"] == "unknown"
-    assert result["equivalence"][0]["equality_status"] == "unknown"
+    assert result["properties"][0]["status"] == "proved"
+    assert result["properties"][0]["reduced_expression_exact"] == "0"
+    assert result["equivalence"][0]["equality_status"] == "proved_equal"
+    assert result["equivalence"][0]["domain_evidence"]["joint_input_premises"]["equalities"] == ["v0 - v1 = 0"]
     assert "counterexample" not in result["equivalence"][0]["equality_evidence"]
 
 
@@ -337,14 +338,54 @@ def test_working_comparison_does_not_use_an_unrelated_source_box_for_a_chart(tmp
     right["expression"] = "0"
     source["options"]["compare"] = [right]
     result = analyze(source, tmp_path / "chart")
-    assert result["properties"][0]["status"] == "unknown"
+    assert result["properties"][0]["status"] == "proved"
     row = result["equivalence"][0]
-    assert row["equality_status"] == "unknown"
-    assert "counterexample" not in row["equality_evidence"]
+    assert row["equality_status"] == "refuted"
+    counterexample = row["equality_evidence"]["counterexample"]
+    u, v = [Fraction(counterexample["coordinates"][f"v{i}"]) for i in range(2)]
+    x, z = (u + v) / 2, (u - v) / 2
+    assert 0 <= x <= 1 and 0 <= z <= 1 and u != 0
+    assert Fraction(counterexample["left_exact"]) == x + z
     source["options"]["compare"] = [{"source": right, "domain": {"x": [0, 1], "z": [0, 1]}}]
     explicit = analyze(source, tmp_path / "explicit-chart")["equivalence"][0]
     assert explicit["outcome"] == "unavailable" and "chart-free" in explicit["reason"]
     assert "mathematical_equality" not in explicit
+
+
+def test_common_affine_domain_controls_properties_and_quantities(tmp_path):
+    constant = {"kind": "range", "bounds": [{"value": 1, "unit": "1"}, {"value": 1, "unit": "1"}]}
+    source = plan("x+z", properties=[constant, {"kind": "defined"}])
+    variables = [{"id": name, "column": name, "unit": "1", "domain": [0, 1]} for name in ("x", "z")]
+    source["schema"]["variables"] = variables
+    source["schema"]["input_geometry"] = {"schema_version": 1, "source_variables": deepcopy(variables),
+        "domain": {"kind": "affine", "columns": ["x", "z"], "bounds": [[0, 1], [0, 1]],
+                   "equalities": {"matrix": [[1, 1]], "rhs": [1], "atol": [0]}}}
+    source["options"]["quantities"] = {"response": {"definition": {"prediction_at": {"x": .25, "z": .75}}, "unit": "1"}}
+    result = analyze(source, tmp_path / "joint")
+    value, defined = result["properties"]
+    assert value["status"] == defined["status"] == "proved" and value["enclosure"] == ["1", "1"]
+    assert sum(Fraction(coordinate) for coordinate in value["nonempty_witness"].values()) == 1
+    [quantity] = result["quantities"]
+    assert quantity["value"] == 1.0 and quantity["coefficient_family"]["constant_expression"] == "1"
+    assert quantity["coefficient_family"]["model_real_input_existence"]["point_working_exact"] == {"x": "1/4", "z": "3/4"}
+
+    hole = deepcopy(source)
+    hole["expression"] = "(x+z-1)/(x+z-1)"
+    property = analyze(hole, tmp_path / "hole")["properties"][1]
+    assert property["status"] == "refuted"
+    assert sum(Fraction(value) for value in property["counterexample"]["coordinates"].values()) == 1
+
+    band = deepcopy(source)
+    band["schema"]["input_geometry"]["domain"]["equalities"]["atol"] = [0.125]
+    band["options"]["properties"] = [{**constant, "at": {"x": .5}}]
+    [value] = analyze(band, tmp_path / "physical-band")["properties"]
+    assert value["status"] == "refuted"
+    assert value["counterexample"]["value_exact"] == "7/8"
+
+    empty = deepcopy(source)
+    empty["options"]["properties"] = [{**constant, "at": {"x": 0, "z": 0}}]
+    [value] = analyze(empty, tmp_path / "empty")["properties"]
+    assert value["status"] == "inapplicable" and value["truth"] is None
 
 
 @pytest.mark.parametrize("expression", ["1/(x-x)", "1/0"])
@@ -365,12 +406,14 @@ def test_nowhere_defined_expression_is_a_mathematical_result_not_a_setting_error
     assert row["coefficient_admissibility"]["status"] == "proved"
 
 
-def _frozen_source(tmp_path, *, valued=False, condition=None):
+def _frozen_source(tmp_path, *, valued=False, condition=None, target_domain=None):
     parameters = {"a": {"role": "free", "unit": "1", "bounds": [-1, 1]}}
     if valued:
         parameters["a"]["value"] = 0.
     source = plan("a*x", parameters)
     source["schema"]["variables"][0]["domain"] = [0, 1]
+    if target_domain is not None:
+        source["schema"]["target"]["domain"] = target_domain
     declaration, _ = read_formula_analysis(analyze_formula(source, run_dir=tmp_path / "declaration"))
     declaration["source"] = {"subject": {"id": "original", "state_sha256": "a" * 64},
                              "source_constraints": {} if condition is None else condition}
@@ -427,7 +470,7 @@ def test_source_response_condition_does_not_license_an_outer_box_counterexample(
 
 
 def test_box_proof_is_preserved_conditionally_without_asserting_nonempty_source_family(tmp_path):
-    source = _frozen_source(tmp_path, condition={"checks": [{"kind": "nonnegative"}], "enforcement": "filter"})
+    source = _frozen_source(tmp_path, condition={"checks": [{"kind": "nonnegative"}], "enforcement": "hard"})
     source["equation"]["ast"] = {"op": "mul", "args": [{"param": "a"}, {"param": "a"}]}
     source["options"] = {"properties": [{"kind": "sign", "relation": "nonnegative", "coefficients": "family"}]}
     row = analyze(source, tmp_path / "sufficient")["properties"][0]
@@ -489,15 +532,15 @@ def test_saved_ast_identity_does_not_establish_empty_normalized_family(tmp_path)
 
 
 def test_target_support_and_unknown_provenance_remain_original_family_conditions(tmp_path):
-    source = _frozen_source(tmp_path)
-    source["schema"]["target"]["domain"] = [0., None]
-    source["options"] = {"properties": [{"kind": "sign", "relation": "nonnegative", "coefficients": "family"}]}
+    source = _frozen_source(tmp_path, target_domain=[0., None])
+    options = {"properties": [{"kind": "sign", "relation": "nonnegative", "coefficients": "family"}]}
+    source["options"] = deepcopy(options)
     row = analyze(source, tmp_path / "target")["properties"][0]
     assert row["status"] == "unknown" and "counterexample" not in row
     assert row["coefficient_admissibility"]["target_support"] == [0., None]
-    source["schema"]["target"]["domain"] = None
+    source = _frozen_source(tmp_path / "unspecified-target")
     source["source"]["source_constraints"] = None
-    source["options"]["compare"] = [deepcopy(source)]
+    source["options"] = {**options, "compare": [deepcopy(source)]}
     answer = analyze(source, tmp_path / "unknown-source")
     assert answer["properties"][0]["status"] == "unknown"
     assert answer["equivalence"][0]["family_equivalence"] == "not established"
@@ -538,26 +581,28 @@ def test_current_study_response_conditions_are_frozen_with_the_formula_subject(t
                          "compare": [right],
                          "quantities": {"slope": {"unit": "1", "definition": {"expression": "a"}}}}
     answer = analyze(source, tmp_path / "study-condition")
-    assert answer["properties"][0]["status"] == "unknown"
-    assert requirement in answer["properties"][0]["coefficient_admissibility"]["conditions"]
-    assert answer["equivalence"][0]["equality_status"] == "unknown"
+    assert answer["properties"][0]["status"] == "refuted"
+    postcheck = {"condition": requirement, "stage": "study_postcheck"}
+    assert postcheck in answer["properties"][0]["coefficient_admissibility"]["evaluation_conditions"]
+    assert answer["equivalence"][0]["equality_status"] == "proved_equal"
     family = answer["quantities"][0]["coefficient_family"]
-    assert family["status"] == "refuted", "Q=a varies within the actual constrained interval [0,1]"
-    assert all(0 <= Fraction(side["coefficients_exact"]["a"]) <= 1 for side in family["counterexample"].values())
-    assert requirement in family["coefficient_admissibility"]["conditions"]
+    assert family["status"] == "refuted", "Q=a varies on its original declared coefficient interval"
+    assert any(Fraction(side["coefficients_exact"]["a"]) < 0 for side in family["counterexample"].values())
+    assert postcheck in family["coefficient_admissibility"]["evaluation_conditions"]
     binding = bind_formula(source, {"a": 1.}, run_dir=tmp_path / "bound")
     prediction = load_prediction(binding / "prediction.json")
     assert prediction.metadata["constraint_application"] == application
     rebound = analyze({"source": prediction, "options": {key: source["options"][key] for key in ("properties", "quantities")}},
                       tmp_path / "reloaded")
-    assert rebound["properties"][0]["status"] == "unknown"
+    assert rebound["properties"][0]["status"] == "refuted"
     quantity = rebound["quantities"][0]
     assert quantity["valid"] and quantity["value"] == 1.
     assert quantity["coefficient_family"]["status"] == "refuted"
-    assert requirement in quantity["coefficient_family"]["coefficient_admissibility"]["conditions"]
+    assert postcheck in quantity["coefficient_family"]["coefficient_admissibility"]["evaluation_conditions"]
 
 
-def test_original_hard_conditions_survive_package_import_and_a_second_handoff(synthetic_problem, tmp_path):
+@pytest.mark.parametrize("original_mode", ["hard", "soft", "filter"])
+def test_common_study_conditions_retain_their_stage_through_formula_handoff(synthetic_problem, tmp_path, original_mode):
     from ml_platform_symbolic import (
         compare_equations,
         create_study,
@@ -573,36 +618,68 @@ def test_original_hard_conditions_survive_package_import_and_a_second_handoff(sy
 
     source, _ = quantity_plan(synthetic_problem)
     source["sources"] = [{"manual": {"id": "line", "expression": "a*x", "parameters": {
-        "a": {"value": 1., "unit": "1", "trainable": True, "bounds": [-1, 1]}}}}]
+        "a": {"value": 1., "unit": "m/s", "trainable": True, "bounds": [-1, 1]}}}}]
+    source["problem"]["data"].update(units={"x": "ms", "y": "cm"}, domain={"x": [0, 5000]})
+    if original_mode == "filter":
+        source["problem"]["search"]["response_mode"] = "filter"
     source["problem"]["requirements"]["required_responses"] = {
-        "points": [{"x": 1.}], "bounds": [0., None], "enforcement": "hard"}
+        "points": [{"x": 2000.}], "bounds": [200., 200.],
+        **({"enforcement": original_mode} if original_mode != "filter" else {})}
     original = tmp_path / "original"
     study = create_study(source, run_dir=original / "study")
-    original_application = load_study(study)[0]["constraint_application"]
+    original_context, [original_record], _, _ = load_study(study)
+    original_application = original_context["constraint_application"]
+    premise = original_record["origin"].get("metadata", {}).get("declared_response_premise")
+    if original_mode == "hard":
+        assert premise["schema"]["variables"][0]["domain"] == [0., 5.]
+        assert premise["coordinates"] == "working"
+        assert premise["requirements_ref"] == original_application["discovery_requirements_ref"]
+        assert premise["points"] == [{"x": 2.}] and premise["bounds"] == [2., 2.]
+    else:
+        assert premise is None
     compared = compare_equations(study, run_dir=original / "comparison", pair_ids=[])
     package = export_result(compared, subjects={"line": "line@manual"}, figures=False, run_dir=tmp_path / "package")
     original.rename(tmp_path / "hidden-original")
     received = load_result(package)
     next_plan = deepcopy(source)
-    next_plan["problem"]["requirements"].pop("required_responses")
+    next_plan["problem"]["search"]["response_mode"] = "search"
+    next_plan["problem"]["requirements"]["required_responses"] = {
+        "points": [{"x": 2000.}], "bounds": [0., 0.], "enforcement": "hard"}
+    next_plan["additional_constraints"] = {"probes": [{"x": 2000.}], "response_bounds": [-200., -200.]}
     next_plan["sources"] = received["sources"]
     next_study = create_study(next_plan, run_dir=tmp_path / "new-study")
-    [record] = load_study(next_study)[1]
+    next_context, [record], _, _ = load_study(next_study)
     quantity_result = evaluate_equations(next_study, {"kind": "quantity", "quantities": {
-        "slope": {"unit": "1", "definition": {"expression": "a"}}}}, run_dir=tmp_path / "new-quantity")
+        "slope": {"unit": "m/s", "definition": {"expression": "a"}}}}, run_dir=tmp_path / "new-quantity")
     [quantity] = read_quantity_result(quantity_result)["results"][0]["quantities"]
     assert quantity["valid"] and quantity["value"] == 1.
     family = quantity["coefficient_family"]
-    assert family["status"] == "refuted"
-    witnesses = [Fraction(side["coefficients_exact"]["a"]) for side in family["counterexample"].values()]
-    assert len(set(witnesses)) == 2 and all(0 <= value <= 1 for value in witnesses)
-    assert original_application["additional"] in family["coefficient_admissibility"]["conditions"]
+    if original_mode == "hard":
+        assert family["status"] == "proved" and family["constant_value"] == 1.
+        assert family["feasible_witness"]["coefficients_exact"] == {"a": "1"}
+        assert family["coefficient_admissibility"]["conditions"] == [premise]
+    else:
+        assert family["status"] == "refuted"
+        witnesses = [Fraction(side["coefficients_exact"]["a"]) for side in family["counterexample"].values()]
+        assert len(set(witnesses)) == 2 and any(value != 1 for value in witnesses)
+        assert not family["coefficient_admissibility"]["conditions"]
+    next_application = next_context["constraint_application"]
+    expected_conditions = [
+        {"condition": original_application["discovery_constraints"], "stage": "prepared_request"},
+        {"condition": next_application["discovery_constraints"], "stage": "prepared_request"},
+        {"condition": next_application["additional"], "stage": "study_postcheck"},
+    ]
+    assert all(condition in family["coefficient_admissibility"]["evaluation_conditions"] for condition in expected_conditions)
     mathematical = evaluate_equations(next_study, {"kind": "interpretation", "ids": [record["id"]], "math": {
         "properties": [{"kind": "sign", "relation": "nonnegative", "coefficients": "family"}]}},
         run_dir=tmp_path / "new-property")
     [property_] = read_evaluation_result(mathematical)["results"][0]["math"]["properties"]
-    assert property_["status"] == "unknown" and "counterexample" not in property_
-    assert original_application["additional"] in property_["coefficient_admissibility"]["conditions"]
+    if original_mode == "hard":
+        assert property_["coefficient_admissibility"]["conditions"] == [premise]
+        assert property_["status"] in {"proved", "unknown"} and "counterexample" not in property_
+    else:
+        assert property_["status"] == "refuted" and "counterexample" in property_
+    assert all(condition in property_["coefficient_admissibility"]["evaluation_conditions"] for condition in expected_conditions)
     compared_again = compare_equations(next_study, run_dir=tmp_path / "new-comparison", pair_ids=[])
     second_package = export_result(compared_again, subjects={"line": record["id"]}, figures=False,
                                    run_dir=tmp_path / "second-package")
@@ -610,6 +687,7 @@ def test_original_hard_conditions_survive_package_import_and_a_second_handoff(sy
     second = load_result(second_package)
     declaration = _declaration(second["predictions"]["line"])
     assert original_application in declaration["source"]["metadata"]["inherited_constraint_applications"]
+    assert declaration["source"]["metadata"].get("declared_response_premise") == premise
 
 
 def test_flat_inherited_conditions_are_deduplicated_without_completing_unknowns():
@@ -651,13 +729,13 @@ def test_finite_hard_values_preserve_shared_fixed_coefficients_and_exact_family_
     assert family["model_real_input_existence"]["status"] == "proved"
 
 
-def test_public_additional_value_conditions_use_frozen_input_and_response_units(tmp_path):
+def test_explicit_family_value_conditions_use_frozen_input_and_response_units(tmp_path):
     source = plan("a*x", {"a": {"role": "free", "unit": "Pa/m", "bounds": [0., 10.]}})
     source["schema"] = {"variables": [{"id": "x0", "column": "x", "unit": "m", "domain": [0, 2000]}],
                         "target": {"column": "y", "unit": "Pa"}, "public_units": {"x": "km", "y": "kPa"}}
     declaration, _ = read_formula_analysis(analyze_formula(source, run_dir=tmp_path / "declaration"))
-    additional = {"probes": [{"x": 1.}], "response_bounds": [3., 3.]}
-    declaration["source"] = {"source_constraints": {}, "metadata": {"constraint_application": {"additional": additional}}}
+    additional = {"probes": [{"x": 1.}], "response_bounds": [3., 3.], "coordinates": "public"}
+    declaration["source"] = {"source_constraints": additional}
     declaration["options"] = {"quantities": {"Q": {"unit": "Pa/m", "definition": {"expression": "a"}}}}
     family = analyze(declaration, tmp_path / "family")["quantities"][0]["coefficient_family"]
     # 1 km=1000 m, 3 kPa=3000 Pa, so a=3 Pa/m, without an observed fit.
@@ -668,14 +746,13 @@ def test_public_additional_value_conditions_use_frozen_input_and_response_units(
 
 @pytest.mark.parametrize("restriction", ["check", "missing_points", "target", "unknown_origin"])
 def test_finite_value_support_does_not_complete_other_coefficient_conditions(tmp_path, restriction):
-    declaration = _frozen_source(tmp_path, condition={"points": [{"x": 1.}], "bounds": [0., 0.]})
+    declaration = _frozen_source(tmp_path, condition={"points": [{"x": 1.}], "bounds": [0., 0.]},
+                                 target_domain=[0., None] if restriction == "target" else None)
     if restriction == "check":
         declaration["source"]["source_constraints"]["checks"] = [{"kind": "derivative"}]
     elif restriction == "missing_points":
         declaration["source"]["source_constraints"].pop("points")
-    elif restriction == "target":
-        declaration["schema"]["target"]["domain"] = [0., None]
-    else:
+    elif restriction == "unknown_origin":
         declaration["source"]["source_constraints"] = None
     declaration["options"] = {"quantities": {"Q": {"unit": "1", "definition": {"expression": "a"}}}}
     family = analyze(declaration, tmp_path / "unknown")["quantities"][0]["coefficient_family"]
@@ -705,12 +782,16 @@ def test_finite_value_equality_does_not_prove_a_quantity_on_an_empty_bounded_fam
     assert "constant_value" not in family and "counterexample" not in family and "feasible_witness" not in family
 
 
-def test_soft_value_objective_does_not_shrink_the_declared_coefficient_family(tmp_path):
-    declaration = _frozen_source(tmp_path, condition={"points": [{"x": 1.}], "bounds": [0., 0.], "enforcement": "soft"})
+@pytest.mark.parametrize("rule,stage", [({"enforcement": "soft"}, "source_soft_objective"),
+                                      ({"response_mode": "filter"}, "source_postcheck")])
+def test_value_objective_and_postfilter_preserve_the_declared_coefficient_family(tmp_path, rule, stage):
+    condition = {"points": [{"x": 1.}], "bounds": [0., 0.], **rule}
+    declaration = _frozen_source(tmp_path, condition=condition)
     declaration["options"] = {"quantities": {"Q": {"unit": "1", "definition": {"expression": "a"}}}}
     family = analyze(declaration, tmp_path / "soft")["quantities"][0]["coefficient_family"]
     assert family["status"] == "refuted" and not family["equality_constraints"]
     assert any(Fraction(side["coefficients_exact"]["a"]) != 0 for side in family["counterexample"].values())
+    assert family["coefficient_admissibility"]["evaluation_conditions"] == [{"condition": condition, "stage": stage}]
 
 
 def test_finite_value_witnesses_obey_original_input_dependent_guards(tmp_path):
@@ -735,7 +816,8 @@ def test_explicit_comparison_domain_retains_holes_and_replays_without_sender(tmp
     right["schema"]["variables"][0]["domain"] = [-1, 1]
     domain = {"x": [-1, 1]}
     second_domain = {"x": [0, 1]}
-    left["options"] = {"compare": [{"source": right, "domain": domain}, {"source": right, "domain": second_domain}], "paths": [{
+    left["options"] = {"compare": [{"source": right, "domain": domain, "coefficients": "fixed"},
+                                   {"source": right, "domain": second_domain}], "paths": [{
         "id": "path", "at": {"x": 0}, "direction": {"x": 1}, "steps": [-1.5, -1., 0., 1., 1.5], "path_unit": "1"}]}
     sender = tmp_path / "sender"
     sender.mkdir()
@@ -771,6 +853,7 @@ def test_explicit_comparison_domain_retains_holes_and_replays_without_sender(tmp
     received = load_result(package)
     template, = received["formula_templates"].values()
     assert template["options"]["compare"][0]["domain"] == domain
+    assert template["options"]["compare"][0]["coefficients"] == "fixed"
     replay = analyze_formula({"source": template["source"], "options": template["options"]}, run_dir=tmp_path / "replay")
     _, saved = read_formula_analysis(replay)
     repeated, repeated_second = saved["equivalence"]
@@ -822,16 +905,214 @@ def test_comparison_domain_cannot_relax_original_applicability_or_infer_missing_
         analyze(left, tmp_path / "rejected")
 
 
-def test_comparison_domain_cannot_override_a_different_public_coordinate_map(tmp_path):
+def test_comparison_domain_preserves_the_right_declared_public_units(tmp_path):
     left, right = plan("x"), plan("x")
     for source in (left, right):
         source["schema"]["variables"][0]["unit"] = "m"
         source["schema"]["target"]["unit"] = "m"
     right["schema"]["public_units"] = {"x": "cm", "y": "m"}
     left["options"] = {"compare": [{"source": right, "domain": {"x": [1, 2]}}]}
-    row = analyze(left, tmp_path / "incompatible")["equivalence"][0]
-    assert row["outcome"] == "unavailable" and "coordinate maps" in row["reason"]
-    assert "mathematical_equality" not in row
+    row = analyze(left, tmp_path / "separate-public-units")["equivalence"][0]
+    assert row["whole_domain_substitution"]["status"] == "proved"
+    assert row["comparison_domain"]["input_units"] == {"x": "m"}
+
+
+@pytest.mark.parametrize("expression", ["1/(x-0.35)", "1/(x-7/20)"])
+def test_declared_decimal_and_equal_rational_preserve_the_same_singularity(tmp_path, expression):
+    request = {"kind": "defined", "domain": {"x": [0.35, 0.35]}}
+    [answer] = analyze(plan(expression, properties=[request]), tmp_path / "declared-pole")["properties"]
+    assert answer["status"] == "refuted"
+    assert Fraction(answer["counterexample"]["coordinates"]["v0"]) == Fraction(7, 20)
+
+
+@pytest.mark.parametrize(("unit", "upper"), [("degC", 0), ("degF", 32)])
+def test_study_affine_temperature_region_keeps_the_original_boundary(synthetic_problem, tmp_path, unit, upper):
+    import pandas as pd
+    from ml_platform_symbolic import create_study, load_prediction
+    from ml_platform_symbolic.equation_evaluation import load_study
+    from ml_platform_symbolic.formula import mathematical_declaration
+
+    problem = deepcopy(synthetic_problem)
+    original = pd.read_csv(problem["data"]["local_path"])
+    celsius = -original.x
+    original["x"] = celsius if unit == "degC" else 32 + 1.8 * celsius
+    original["y"] = celsius
+    original.to_csv(problem["data"]["local_path"], index=False)
+    problem["data"].update(units={"x": unit, "y": "degC"}, coordinate_roles={"x": "value", "y": "value"})
+    problem["domain"] = {"kind": "affine", "columns": ["x"], "inequalities": {"matrix": [[1]], "rhs": [upper]}}
+    study = create_study({"problem": problem, "sources": [{"manual": {"id": "identity", "expression": "x"}}]},
+                         run_dir=tmp_path / "study")
+    context, [record], *_ = load_study(study)
+    source = {"source": mathematical_declaration(record, context),
+              "options": {"properties": [{"kind": "sign", "relation": "nonpositive"}]}}
+    run = analyze_formula(source, run_dir=tmp_path / "formula")
+    [answer] = read_formula_analysis(run)[1]["properties"]
+    assert answer["status"] == "proved"
+    endpoint = load_prediction(run / "prediction.json").evaluate_rows(pd.DataFrame({"x": [upper]}))
+    assert endpoint.valid.tolist() == [True] and endpoint.prediction.tolist() == [0]
+
+
+def test_comparison_includes_the_same_closed_endpoint_in_metres_and_centimetres(tmp_path):
+    left, right = plan("x"), plan("x")
+    for source in (left, right):
+        source["schema"]["variables"][0].update(unit="m", domain=[0, 0.35])
+        source["schema"]["target"]["unit"] = "m"
+    left["schema"]["public_units"] = {"x": "cm"}
+    left["options"]["compare"] = [{"source": right, "domain": {"x": [0, 35]}}]
+    row = analyze(left, tmp_path / "endpoint")["equivalence"][0]
+    assert row["whole_domain_substitution"]["status"] == "proved"
+    assert Fraction(row["comparison_domain"]["working_domain_exact"]["x"][1]) == Fraction(35, 100)
+
+    left["options"]["compare"][0]["domain"]["x"][1] = float(np.nextafter(35.0, np.inf))
+    with pytest.raises(ValueError, match="Comparison domain exceeds"):
+        analyze(left, tmp_path / "outside")
+
+
+def test_comparison_samples_with_one_physical_conversion_in_each_direction(tmp_path):
+    left, right = plan("x"), plan("x")
+    for source, unit, upper in ((left, "m", 0.5), (right, "cm", 50)):
+        source["schema"]["variables"][0].update(unit=unit, domain=[0, upper])
+        source["schema"]["target"]["unit"] = unit
+    left["options"] = {
+        "paths": [{"id": "line", "at": {"x": 0}, "direction": {"x": 1}, "steps": [0.35], "path_unit": "m"}],
+        "compare": [{"source": right, "tolerance": {"absolute": 0, "relative": 0, "unit": "m"}}],
+    }
+    [row] = analyze(left, tmp_path / "one-conversion")["equivalence"]
+    assert row["equality_status"] == "proved_equal"
+    [values] = row["sampled_comparisons"]
+    assert values["left"] == values["right"] == [0.35]
+    assert values["difference"] == [0]
+    assert values["numerical_agreement"]["within_tolerance"] == [True]
+
+
+def test_comparison_retains_exact_angle_scale_and_right_witness(tmp_path):
+    left, right, different = plan("x"), plan("x"), plan("2*x")
+    for source, unit in ((left, "rad"), (right, "deg"), (different, "deg")):
+        source["schema"]["variables"][0]["unit"] = source["schema"]["target"]["unit"] = unit
+    left["options"]["compare"] = [{"source": right}, {"source": different, "domain": {"x": [1, 1]}}]
+    equal, unequal = analyze(left, tmp_path / "angle-scale")["equivalence"]
+    assert equal["equality_status"] == "proved_equal"
+    assert equal["coordinate_alignment"]["inputs"][0]["right_to_left_scale_exact"] == "pi/180"
+    assert unequal["whole_domain_substitution"]["status"] == "refuted"
+    witness = unequal["equality_evidence"]["counterexample"]
+    assert witness["right_input_working_exact"]["x"] == "180/pi"
+    assert witness["right_exact"] == "360/pi"
+    assert witness["difference_exact"] == "-1"
+
+
+def test_nominal_unit_comparison_retains_finite_samples_and_original_masks(tmp_path):
+    from ml_platform_symbolic.reporting import load_report_view
+
+    left, right = plan("x"), plan("x")
+    for source, unit, bound in ((left, "Torr", 2), (right, "Pa", 70)):
+        source["schema"]["variables"][0].update(unit=unit, domain=[0, bound])
+        source["schema"]["target"]["unit"] = unit
+    left["options"] = {
+        "paths": [{"id": "line", "at": {"x": 0}, "direction": {"x": 1}, "steps": [0.25, 0.75], "path_unit": "Torr"}],
+        "compare": [{"source": right, "domain": {"x": [0, 1]},
+                     "tolerance": {"absolute": 1e-12, "relative": 0, "unit": "Torr"}}],
+    }
+    run = analyze_formula(left, run_dir=tmp_path / "nominal")
+    [row] = read_formula_analysis(run)[1]["equivalence"]
+    assert row["coordinate_alignment"]["basis"] == "nominal"
+    assert "approximate reference" in row["coordinate_alignment"]["reason"]
+    assert row["equality_status"] == row["whole_domain_substitution"]["status"] == "unknown"
+    assert "working_domain_exact" not in row["comparison_domain"]
+    [values] = row["sampled_comparisons"]
+    assert values["left_valid"] == [True, True]
+    assert values["right_valid"] == [True, False]
+    assert values["numerical_agreement"]["within_tolerance"] == [True, None]
+    view = load_report_view(run)
+    [finite_table] = [table for section in view["sections"] for table in section["tables"]
+                      if table["id"].endswith("_equivalence_points_0_0")]
+    assert "nominal scales" in finite_table["scope"]
+
+    left["options"]["compare"][0]["domain"]["x"][1] = 3
+    with pytest.raises(ValueError, match="Comparison domain exceeds"):
+        analyze(left, tmp_path / "outside-nominal")
+
+
+def test_comparison_aligns_distinct_physical_working_units_without_changing_either_prediction(tmp_path):
+    left, right, different = plan("x"), plan("x"), plan("2*x")
+    for source, unit, upper in ((left, "m", 2000), (right, "km", 2), (different, "km", 2)):
+        source["schema"]["variables"][0].update(unit=unit, domain=[0, upper])
+        source["schema"]["target"]["unit"] = unit
+    left["options"] = {"paths": [{"id": "line", "at": {"x": 0}, "direction": {"x": 1},
+                        "steps": [0, 1000, 2000], "path_unit": "m"}],
+        "compare": [{"source": right, "tolerance": {"absolute": 0, "relative": 0, "unit": "m"}},
+                    {"source": different, "domain": {"x": [250, 1500]}}]}
+    equal, unequal = analyze(left, tmp_path / "aligned")["equivalence"]
+    assert equal["equality_status"] == "proved_equal" and not equal["same_saved_state"]
+    assert equal["coordinate_alignment"]["inputs"][0]["right_to_left_scale_exact"] == "1000"
+    [values] = equal["sampled_comparisons"]
+    assert values["left"] == values["right"] == [0, 1000, 2000] and values["difference"] == [0, 0, 0]
+    assert unequal["whole_domain_substitution"]["status"] == "refuted"
+    counter = unequal["equality_evidence"]["counterexample"]
+    left_x = Fraction(counter["coordinates"]["v0"])
+    assert Fraction(counter["right_input_working_exact"]["x"]) == left_x / 1000
+    assert Fraction(counter["right_exact"]) == 2 * left_x / 1000
+    assert Fraction(counter["difference_exact"]) == -left_x
+
+
+@pytest.mark.parametrize(("atol", "chart"), [(0, False), (0, True), (0.125, False)])
+def test_study_mathematics_checks_a_frozen_affine_domain(synthetic_problem, tmp_path, atol, chart):
+    import pandas as pd
+    from ml_platform_symbolic import create_study, evaluate_equations
+    from ml_platform_symbolic.equation_evaluation.api import read_evaluation_result
+
+    table, split = tmp_path / "geometry.csv", tmp_path / "split.csv"
+    points = [index / 8 for index in range(8)]
+    frame = pd.DataFrame({"sample_id": [f"s{index}" for index in range(8)],
+                          "x": points, "z": [1 - x for x in points], "y": points})
+    frame.to_csv(table, index=False)
+    frame[["sample_id"]].assign(partition=["train"] * 4 + ["selection"] * 2 + ["final"] * 2).to_csv(split, index=False)
+    problem = {**synthetic_problem, "data": {"local_path": str(table), "feature_columns": ["x", "z"],
+                      "target_column": "y", "units": {name: "1" for name in ("x", "z", "y")}},
+        "split": {"file": str(split)}, "search": {"engines": []},
+        "domain": {"kind": "affine", "space_id": "mixture", "columns": ["x", "z"], "bounds": [[0, 1], [0, 1]],
+                   "equalities": {"matrix": [[1, 1]], "rhs": [1], "atol": atol}}}
+    if chart:
+        problem["input_map"] = {"kind": "affine_chart", "space_id": "chart", "target_columns": ["u"], "target_units": {"u": "1"},
+                                "forward": {"matrix": [[1, 0]], "offset": [0]},
+                                "inverse": {"matrix": [[1.], [-1.]], "offset": [0, 1]}}
+    sources = [{"manual": {"id": name, "expression": expression, "parameters": {}}}
+               for name, expression in zip(("left", "right"), ("u", "u*u/u") if chart else ("x", "1-z"), strict=True)]
+    study = create_study({"problem": problem, "sources": sources}, run_dir=tmp_path / "geometry-study")
+    interpretation = evaluate_equations(study, {"kind": "interpretation", "ids": ["left@manual"],
+        "math": {"compare": [{"subject": "right@manual", "coefficients": "fixed"}]}}, run_dir=tmp_path / "geometry-interpretation")
+    [entry] = read_evaluation_result(interpretation)["results"]
+    [comparison] = entry["math"]["equivalence"]
+    assert (comparison["equality_status"] == "proved_equal") is (atol == 0)
+    assert "joint_input_premises" in comparison["domain_evidence"]
+    if chart:
+        assert not comparison["same_bound_domain_conditions"], "The right equation retains the hole at u=0"
+
+
+def test_value_conditions_bind_both_coefficient_questions_without_box_counterexamples(synthetic_problem, tmp_path):
+    from ml_platform_symbolic import create_study
+    from ml_platform_symbolic.equation_evaluation.api import load_study
+    from ml_platform_symbolic.formula import mathematical_declaration
+
+    problem = deepcopy(synthetic_problem)
+    problem["requirements"]["required_responses"] = {"points": [{"x": 1}], "bounds": [0, 0], "enforcement": "hard"}
+    sources = [{"manual": {"id": "line", "expression": "a*x", "parameters": {
+        "a": {"value": 0, "unit": "1", "trainable": True, "bounds": [-1, 1]}}}}]
+    study = create_study({"problem": problem, "sources": sources}, run_dir=tmp_path / "hard-study")
+    context, [record], _, _ = load_study(study)
+    declaration = mathematical_declaration(record, context)
+    saved = analyze({"source": declaration, "options": {
+        "compare": [{"source": declaration, "coefficients": scope} for scope in ("fixed", "family")],
+        "properties": [{"kind": "sign", "domain": {"x": [0, 1]}, "relation": "nonnegative", "coefficients": "family"}]}},
+        tmp_path / "hard-mathematics")
+    assert all(row["equality_status"] == "proved_equal" for row in saved["equivalence"])
+    assert saved["equivalence"][1]["coefficient_admissibility"]["left"]["finite_feasible_witness"] == {"a": "0"}
+    assert saved["properties"][0]["status"] == "proved"
+    violating = deepcopy(declaration)
+    violating["equation"]["parameters"]["a"]["value"] = 1
+    [comparison] = analyze({"source": declaration, "options": {"compare": [{"source": violating, "coefficients": "fixed"}]}},
+                           tmp_path / "violated")["equivalence"]
+    assert comparison["coefficient_admissibility"]["right"]["status"] == "refuted"
+    assert comparison["equality_status"] == "unknown" and "counterexample" not in comparison["equality_evidence"]
 
 
 @pytest.mark.parametrize(("scale", "offset", "domain"), [(2., 0., [0., .5]), (-2., 2., [.5, 1.])])
@@ -840,7 +1121,7 @@ def test_comparison_domain_uses_the_same_frozen_public_affine_map_on_both_sides(
     for source, bounds in ((left, [0, 2]), (right, [0, 1])):
         source["schema"]["variables"][0]["domain"] = bounds
         source["schema"]["unit_coordinates"] = {"columns": {
-            "x": {"source_unit": "1", "problem_unit": "1", "scale": scale, "offset": offset}}}
+            "x": {"source_unit": "1", "problem_unit": "1", "scale": scale, "offset": offset, "origin": "calibration"}}}
     left["options"] = {"compare": [{"source": right, "domain": {"x": domain}}]}
     row = analyze(left, tmp_path / "calibrated-domain")["equivalence"][0]
     assert row["comparison_domain"]["working_domain_exact"] == {"x": ["0", "1"]}
@@ -854,16 +1135,22 @@ def test_study_interpretation_preserves_comparison_domain_through_child_and_read
     from test_quantity_definitions import quantity_plan
 
     study_plan, _ = quantity_plan(synthetic_problem)
-    study_plan["sources"] = [{"manual": {"id": name, "expression": expression, "parameters": {}}}
-                             for name, expression in (("left", "x"), ("right", "2*x"))]
+    study_plan["sources"] = [{"manual": {"id": name, "expression": "a*x", "parameters": {
+        "a": {"value": coefficient, "trainable": True, "unit": "1", "bounds": [1, 2]}}}}
+                             for name, coefficient in (("left", 1), ("right", 2))]
     study = create_study(study_plan, run_dir=tmp_path / "study")
     domain = {"x": [1, 2]}
     analysis = evaluate_equations(study, {"kind": "interpretation", "ids": ["left@manual"], "math": {
-        "compare": [{"subject": "right@manual", "domain": domain}]}}, run_dir=tmp_path / "interpretation")
+        "compare": [{"subject": "right@manual", "domain": domain},
+                    {"subject": "right@manual", "domain": domain, "coefficients": "family"}]}}, run_dir=tmp_path / "interpretation")
     result = read_evaluation_result(analysis)
     assert result["outcome"] == "ok", result.get("reason")
     row, = result["results"]
-    comparison, = row["math"]["equivalence"]
+    comparison, family = row["math"]["equivalence"]
     assert comparison["comparison_domain"]["public_domain"] == domain
     assert comparison["equality_status"] == comparison["whole_domain_substitution"]["status"] == "refuted"
-    assert read_formula_request(analysis / row["math_artifacts"])["compare"][0]["domain"] == domain
+    assert family["coefficient_scope"] == "family" and family["equality_status"] == "proved_equal"
+    assert family["whole_domain_substitution"]["status"] == "proved"
+    fixed_request, family_request = read_formula_request(analysis / row["math_artifacts"])["compare"]
+    assert fixed_request["domain"] == family_request["domain"] == domain
+    assert family_request["coefficients"] == "family"

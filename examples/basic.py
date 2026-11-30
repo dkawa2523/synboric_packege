@@ -6,18 +6,18 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from ml_platform_symbolic import (
-    compare_discoveries,
+    freeze_discovery_comparison,
     prepare_problem,
+    publish_discovery_comparison,
     run_discovery,
 )
-from ml_platform_symbolic.data import read_json
-from ml_platform_symbolic.equation_evaluation import load_study
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", default=Path("results/basic"), type=Path)
     parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--interpretation", action="store_true", help="Also analyze the fixed Selection representatives")
     parser.add_argument("--engine", action="append", choices=("mean", "linear", "dictionary"),
                         help="Run the specified method. Repeat to compare methods; omit for all three examples.")
     args = parser.parse_args()
@@ -50,22 +50,9 @@ def main():
     })
     for engine in cfg["search"]["engines"]:
         run_discovery(refs, engine, 17, root / "discover" / engine / "17")
-    output = compare_discoveries(refs, root, output_dir=args.output)
-    study, comparison = root / "study", root / "comparison"
-    frozen = read_json(comparison / "comparison.json")
-    _, records, rows, _ = load_study(study)
-    subjects = {record["id"]: (record["origin"], row) for record, row in zip(records, rows, strict=True)}
-    summary = []
-    for candidate_id in frozen["display_ids"]:
-        origin, row = subjects[candidate_id]
-        summary.append({"method": origin["engine"], "seed": origin["seed"], "candidate_id": candidate_id,
-                        "selection_rmse": row["metrics"]["selection"]["rmse"]})
-    (root / "summary.json").write_text(json.dumps({"partition": "Selection", "final_accessed": False,
-        "rule": frozen["display_rule"], "representatives": summary},
-        indent=2), encoding="utf-8")
-    print(f"Results: {output}")
-    for row in summary:
-        print(f"{row['method']}: Selection RMSE={row['selection_rmse']:.6g}")
+    freeze_discovery_comparison(refs, root, interpretation=args.interpretation)
+    output = publish_discovery_comparison(root, output_dir=args.output / "outputs")
+    print(f"Report: {output / 'report.html'}")
 
 
 if __name__ == "__main__":

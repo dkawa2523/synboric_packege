@@ -8,13 +8,23 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 
 import pytest
-from ml_platform_symbolic import compare_equations, create_study, evaluate_equations, export_outputs
+from ml_platform_symbolic import compare_equations, create_study, evaluate_equations, export_outputs, read_report_evidence
 from ml_platform_symbolic.data import digest, read_json
 from ml_platform_symbolic.figure_equations import equation_lines
-from ml_platform_symbolic.figure_output import _csv_bytes, build_plot_data, write_figures
-from ml_platform_symbolic.reporting import OUTPUT_LAYOUT, load_report_view, render_report
+from ml_platform_symbolic.figure_output import _figure_csv_digest, write_figures
+from ml_platform_symbolic.report_storage import OUTPUT_LAYOUT
+from ml_platform_symbolic.reporting import load_report_view, render_report
 
 from current_flow import study_flow
+
+
+def test_report_glyph_atlas_keeps_labels_across_figure_row_batches():
+    from ml_platform_symbolic.figure_render import call_renderer, glyph_atlas
+
+    figures = [{"title": "Pressure", "rows": [{"series": "Trial", "observed": i} for i in range(5000)]
+                + [{"cell_label": "圧力"}]}, {"title": "屈折", "rows": []}]
+    combined = call_renderer({"operation": "glyphs", "figures": figures})
+    assert set(glyph_atlas(iter(figures))["glyphs"]) == set(combined)
 
 
 def embedded_report(html):
@@ -44,8 +54,6 @@ def embedded_report(html):
             for key, item in value.items():
                 if key in {"symbolic_asset_ids", "approximate_asset_ids"}:
                     result[key.removesuffix("_asset_ids") + "_svg"] = [materialize_math_asset(elements[math[name]], glyphs, name) for name in item]
-                elif key in {"values_element", "chunks_element"}:
-                    result[key.removesuffix("_element")] = elements[item]
                 else:
                     result[key] = restore(item)
             return result
@@ -138,17 +146,27 @@ def test_static_method_and_comparison_exports_bind_complete_rows(comparison, tmp
     frozen = read_json(comparison / "comparison.json")
     output = export_outputs(comparison, output_dir=tmp_path / "view")
     view = load_report_view(output)
-    saved_plots = build_plot_data(view)
+    saved_plots = view["plots"]
     index = read_json(output / "metadata/output_index.json")
     assert index["layout_version"] == OUTPUT_LAYOUT
-    assert not (output / "graphs.html").exists()
-    assert not (output / "metadata/plot_data.json").exists()
     assert not list((output / "figures").rglob("equation*.png"))
     assert not list((output / "figures").rglob("equation*.svg"))
     assert (output / "equations.txt").is_file()
     assert (output / "tables/equations.csv").is_file()
     assert set(index["figures"]) == {f["id"] for f in saved_plots["figures"]}
     assert all(digest(output / name) == sha for name, sha in index["files"].items())
+    plot_sources = [entry for entry in index["tables"] if entry["role"] == "figure_rows"]
+    assert plot_sources
+    for entry in plot_sources:
+        csv_path = entry["files"]["csv"]
+        assert set(entry["files"]) == {"csv"}
+        assert not (output / "metadata" / (entry["id"] + ".txt")).exists()
+        assert any(figure["files"]["csv"] == csv_path and figure["files"]["txt"] in index["files"]
+                   for figure in index["figures"].values())
+    for entry in index["tables"]:
+        if entry["role"] in {"answer", "condition"}:
+            assert set(entry["files"]) == {"csv", "txt"}
+            assert all(path in index["files"] for path in entry["files"].values())
 
     embedded = embedded_report((output / "report.html").read_text(encoding="utf-8"))
     assert {key: item["files"] for key, item in embedded["presentation"]["figures"].items()} == {
@@ -282,6 +300,9 @@ def test_no_images_and_standalone_report_keep_exact_figure_values(comparison, tm
     loaded = load_report_view(output)
     assert loaded["display_ids"] == selected
     assert loaded["plots"] == saved["plots"]
+    overlay = next(figure for figure in loaded["plots"]["figures"] if figure["kind"] == "residual_by_input")
+    subset = read_report_evidence(output, tables=[overlay["source_table"]])
+    assert subset["tables"][overlay["source_table"]]["rows"] == overlay["rows"]
 
     standalone = render_report(output, output=tmp_path / "standalone.html")
     parsed = embedded_report(standalone.read_text(encoding="utf-8"))
@@ -385,8 +406,8 @@ def test_prediction_distance_matrix_reuses_only_saved_same_observation_pairs(syn
 
 def test_raster_failure_does_not_publish_partial_result(comparison, tmp_path, monkeypatch):
     destination = tmp_path / "view"
-    calculation = destination / "calculation"
-    calculation.mkdir(parents=True)
+    calculation = tmp_path / "calculation"
+    calculation.mkdir()
     original = calculation / "saved.txt"
     original.write_text("saved calculation", encoding="utf-8")
     calls = 0
@@ -395,14 +416,14 @@ def test_raster_failure_does_not_publish_partial_result(comparison, tmp_path, mo
         nonlocal calls
         calls += 1
         if calls == 2:
-            assert list(destination.iterdir()) == [calculation]
+            assert not destination.exists()
             raise RuntimeError("Rasterization failed")
         return b"first raster"
 
     monkeypatch.setattr("resvg_py.svg_to_bytes", rasterize)
     with pytest.raises(RuntimeError, match="Rasterization failed"):
         export_outputs(comparison, output_dir=destination)
-    assert list(destination.iterdir()) == [calculation]
+    assert not destination.exists()
     assert original.read_text(encoding="utf-8") == "saved calculation"
 
 
@@ -411,7 +432,7 @@ def test_invalid_row_keeps_provenance_without_image(tmp_path):
            "plot_reason": "outside output domain"}
     figure = {"id": "candidate_selection", "title": "Observed vs predicted", "kind": "observed_prediction",
               "collection": "individual", "subject_ids": ["equation"], "partition": "Selection", "rows": [row]}
-    inventory = write_figures({"figures": [figure]}, tmp_path, table_rows={}, display_ids=["equation"], images=True)
+    inventory = write_figures({"figures": [figure]}, tmp_path, display_ids=["equation"], images=True)
     item = inventory[figure["id"]]
     assert item["row_count"] == 1 and item["plotted_count"] == 0
     assert set(item["files"]) == {"csv", "txt"}
@@ -422,11 +443,18 @@ def test_invalid_row_keeps_provenance_without_image(tmp_path):
                      "plot_reason": "outside output domain"}
 
 
-def test_csv_retains_order_and_escapes_formula_like_labels():
+def test_csv_retains_order_and_escapes_formula_like_labels(tmp_path):
     rows = [{"row_id": "=SUM(1)", "x": -0.0, "valid": True},
             {"row_id": "+2", "x": None, "valid": False},
             {"row_id": "observation\rthree", "x": 3, "valid": True}]
-    csv_rows = list(csv.DictReader(io.StringIO(_csv_bytes(rows).decode("utf-8"))))
+    figure = {"id": "points", "title": "Saved points", "kind": "observed_prediction",
+              "collection": "individual", "rows": rows}
+    hashes = {}
+    [saved] = write_figures({"figures": [figure]}, tmp_path, display_ids=[], images=False, file_hashes=hashes).values()
+    path = tmp_path / saved["files"]["csv"]
+    assert _figure_csv_digest(rows) == digest(path) == hashes[saved["files"]["csv"]]
+    with path.open(encoding="utf-8", newline="") as stream:
+        csv_rows = list(csv.DictReader(stream))
     assert [row["row_id"] for row in csv_rows] == ["'=SUM(1)", "'+2", "observation\rthree"]
     assert [row["x"] for row in csv_rows] == ["-0.0", "", "3"]
     assert rows[0]["row_id"] == "=SUM(1)"

@@ -11,7 +11,12 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from ml_platform_symbolic import compare_discoveries, prepare_problem, run_discovery
+from ml_platform_symbolic import (
+    freeze_discovery_comparison,
+    prepare_problem,
+    publish_discovery_comparison,
+    run_discovery,
+)
 
 
 def run(root):
@@ -89,8 +94,9 @@ def run(root):
     }
     refs = prepare_problem(config, run_dir=root / "prepare", study_plan=plan)
     run_discovery(refs, "template_enumeration", 7, root / "discover" / "template_enumeration" / "7")
-    report = compare_discoveries(refs, root, output_dir=output)
-    study, compared = root / "study", root / "comparison"
+    compared = freeze_discovery_comparison(refs, root)
+    report = publish_discovery_comparison(root, output_dir=output / "outputs")
+    study = root / "study"
     return {"study": str(study), "comparison": str(compared), "results": str(report),
             "scope": "Synthetic Selection demonstration; Final not opened; no unique component or scientific claim"}
 

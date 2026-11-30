@@ -4,28 +4,31 @@ from pathlib import Path
 
 from ml_platform_core.config import deep_merge
 
-from .coordinates import canonical_problem
+from .coordinates import canonical_problem, validate_quantity_kinds
 from .domains import validate_bounds
 from .expression_graph import MAX_STORED_NODES
 from .expressions import ARITY
 from .problem import unpack_requirements
 from .response_sampling import materialize_response_sampling
-from .units import require_canonical, unit_spec, validate_unit_mapping
+from .units import require_canonical, unit_policy, unit_spec, validate_unit_mapping
 
 DEFAULTS = {
     "_sampling_provenance": [],
     "domain": None,
     "input_map": None,
     "observation_model": None,
+    "fit_risk": "rows",
     "data": {
         "local_path": None,
+        "source_metadata": None,
         "target_column": None,
         "feature_columns": [],
         "id_columns": ["sample_id"],
         "units": {},
-        "source_units": {},
-        "display_units": {},
+        "unit_definitions": [],
         "coordinate_roles": {},
+        "quantity_kinds": {},
+        "observation_identity": None,
         "domain": {},
         "fixed_constants": {},
     },
@@ -36,9 +39,10 @@ DEFAULTS = {
         "seed": 42,
         "valid_size": 0.2,
         "selection_size": 0.2,
+        "final_labels": "present",
     },
     "search": {
-        "engines": ["dictionary"],
+        "engines": [],
         "operators": ["add", "sub", "mul", "div"],
         "seeds": [42],
         "max_wall_seconds": 300,
@@ -55,6 +59,7 @@ DEFAULTS = {
         "max_free_parameters": None,
         "require_units": False,
         "unit_search": False,
+        "search_target_domain": False,
         "allowed_variables": None,
         "probes": [],
         "response_bounds": [None, None],
@@ -66,8 +71,24 @@ DEFAULTS = {
 }
 
 
-def load_config(path):
-    """Preserve JSON numbers (YAML 1.1 treats JSON 1e-6 as a string)."""
+def _project_decimals(value, cast):
+    from decimal import Decimal
+
+    if isinstance(value, Decimal):
+        return cast(value)
+    if isinstance(value, dict):
+        return {key: _project_decimals(item, cast) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_project_decimals(item, cast) for item in value]
+    return value
+
+
+def load_config(path, *, problem_path=None, literal_fields=(), exact_fields=()):
+    """Read strict JSON or YAML, optionally retaining a Problem's authored numbers."""
+    from decimal import Decimal, InvalidOperation
+
+    from .data import read_json
+
     path = Path(path)
     if path.suffix.lower() != ".json":
         import yaml
@@ -87,14 +108,41 @@ def load_config(path):
                     mapping[key] = self.construct_object(value_node, deep=deep)
                 return mapping
 
+        if problem_path is not None:
+            def declare_decimal(loader, node):
+                text = loader.construct_scalar(node).replace("_", "")
+                try:
+                    return Decimal(text)
+                except InvalidOperation:
+                    return loader.construct_yaml_float(node)
+
+            UniqueLoader.add_constructor("tag:yaml.org,2002:float", declare_decimal)
         try:
-            return yaml.load(path.read_text(encoding="utf-8-sig"), Loader=UniqueLoader)
+            parsed = yaml.load(path.read_text(encoding="utf-8-sig"), Loader=UniqueLoader)
         except yaml.YAMLError as exc:
             raise ValueError(f"Invalid YAML configuration: {exc}") from exc
+    else:
+        parsed = read_json(path, parse_float=Decimal if problem_path is not None else float)
+    if problem_path is None:
+        return parsed
 
-    from .data import read_json
+    owner = parsed
+    for key in problem_path:
+        owner = owner.get(key) if isinstance(owner, dict) else None
+    declared = {}
+    if isinstance(owner, dict):
+        declared = {key: owner[key] for key in ("domain", "input_map", "requirements") if owner.get(key) is not None}
+        data = owner.get("data")
+        if isinstance(data, dict):
+            declared["data"] = {key: data[key] for key in ("domain", "unit_definitions") if data.get(key)}
+    if literal_fields:
+        declared.update({key: parsed[key] for key in literal_fields if key in parsed})
+    value = _project_decimals(parsed, float)
+    if exact_fields and isinstance(parsed, dict):
+        from .formula import _decimal_data
 
-    return read_json(path)
+        value.update({key: _decimal_data(parsed[key], exact=True) for key in exact_fields if key in parsed})
+    return value, _project_decimals(declared, str)
 
 
 def _string_list(value, name, *, nonempty=True):
@@ -141,18 +189,32 @@ def _check_unknown(config):
                     raise ValueError(f"Unknown {section} settings: {sorted(unknown)}")
 
 
-def _validate_split(cfg):
-    if cfg["split"]["method"] not in {"fixed", "group"}:
+def _resolve_split(split, declared, mode):
+    method = split["method"]
+    if method not in {"fixed", "group"}:
         raise ValueError("split.method must be fixed or group")
-    if cfg["split"]["method"] == "fixed" and not cfg["split"]["file"]:
+    if method == "fixed" and not split["file"]:
         raise ValueError("Fixed split requires split.file")
-    if cfg["split"]["method"] == "group" and not cfg["split"]["group_column"]:
-        raise ValueError("Group split requires split.group_column")
+    if method == "group":
+        if not split["group_column"]:
+            raise ValueError("Group split requires split.group_column")
+        if split["file"] is not None:
+            raise ValueError("split.file requires a fixed split")
+        del split["file"]
+    if split["final_labels"] not in ("present", "deferred"):
+        raise ValueError("split.final_labels must be present or deferred")
+    if split["final_labels"] == "deferred" and method != "fixed":
+        raise ValueError("Deferred Final labels require a fixed split")
     for key in ("valid_size", "selection_size"):
-        value = cfg["split"][key]
+        if method == "fixed" or (key == "valid_size" and mode != "holdout"):
+            if key in declared:
+                raise ValueError(f"split.{key} requires its partition to be generated by a group split")
+            del split[key]
+            continue
+        value = split[key]
         if type(value) not in {int, float} or not math.isfinite(value) or not 0 < value < 1:
             raise ValueError(f"split.{key} must be in (0,1)")
-    if type(cfg["split"]["seed"]) is not int or cfg["split"]["seed"] < 0:
+    if type(split["seed"]) is not int or split["seed"] < 0:
         raise ValueError("split.seed must be a nonnegative integer")
 
 
@@ -160,12 +222,13 @@ def _validate_search(search):
     if search["response_mode"] not in {"search", "filter"}:
         raise ValueError("search.response_mode must be search or explicit filter-only control")
 
-    from .engines.registry import ENGINES
+    from .engines.registry import engine_modules
 
     _string_list(search["engines"], "search.engines", nonempty=False)
-    unknown = set(search["engines"]) - set(ENGINES)
+    engines = engine_modules()
+    unknown = set(search["engines"]) - engines.keys()
     if unknown:
-        raise ValueError(f"Unsupported engines {sorted(unknown)}; available: {sorted(ENGINES)}")
+        raise ValueError(f"Unsupported engines {sorted(unknown)}; available: {sorted(engines)}")
     _string_list(search["operators"], "search.operators")
     if (
         not isinstance(search["seeds"], list)
@@ -173,7 +236,7 @@ def _validate_search(search):
         or any(type(seed) is not int or seed < 0 for seed in search["seeds"])
         or len(set(search["seeds"])) != len(search["seeds"])
     ):
-        raise ValueError("Engines and nonnegative integer seeds must be nonempty and unique")
+        raise ValueError("search.seeds must be a nonempty list of distinct nonnegative integers")
     if set(search["operators"]) - set(ARITY) or not search["operators"]:
         raise ValueError("Unsupported/empty operators")
     if type(search["max_export_candidates"]) is not int or search["max_export_candidates"] < 1:
@@ -210,6 +273,8 @@ def _validate_constraints(constraints):
         raise ValueError("constraints.require_units must be true or false")
     if type(constraints["unit_search"]) is not bool:
         raise ValueError("constraints.unit_search must be true or false")
+    if type(constraints.get("search_target_domain", False)) is not bool:
+        raise ValueError("requirements.search_target_domain must be true or false")
     for key in ("probes", "response_checks"):
         if not isinstance(constraints[key], list):
             raise ValueError(f"constraints.{key} must be a list")
@@ -247,53 +312,78 @@ def _validate_evaluation(evaluation):
         raise ValueError("Unsupported evaluation mode")
 
 
-def resolve_config(config):
+def resolve_config(config, *, _declared_literals=None):
     """Resolve the sole public problem input; stored documents have their own reader."""
+    if isinstance(config, (str, Path)):
+        config, _declared_literals = load_config(config, problem_path=())
     if not isinstance(config, dict):
         raise ValueError("Configuration must be a JSON/YAML object with data, split and search settings")
     if any(not isinstance(config.get(section, {}), dict) for section in ("data", "search")):
         raise ValueError("data and search must be mappings")
     if {"problem_schema_version", "_prepared_requirements_ref"} & config.keys():
         raise ValueError("Stored problems are read with load_problem; prepare accepts new public input only")
-    if {"task", "run", "stage_inputs", "model", "_sampling_provenance"} & config.keys():
-        raise ValueError("Problem input has no task/run/stage_inputs/model; use explicit prepare, discover or predict")
-    if "source_units" in config.get("data", {}):
-        raise ValueError("New input declares CSV coordinates in data.units; source_units belongs to stored problems")
+    if "_sampling_provenance" in config:
+        raise ValueError("Sampling provenance is generated during preparation")
     if "engines" not in config.get("search", {}):
         raise ValueError("Select search.engines explicitly; no method is chosen implicitly")
-    allowed = config.get("requirements", {}).get("allowed_variables") if isinstance(config.get("requirements", {}), dict) else None
-    if allowed is not None and any(name not in config.get("data", {}).get("feature_columns", []) for name in allowed):
-        raise ValueError("allowed_variables uses original public column names only")
-    return _resolve_config(materialize_response_sampling(unpack_requirements(config)))
-
-
-def _resolve_config(config):
-    """Validate an internal numerical projection; never a public compatibility entry point."""
-    if not isinstance(config, dict):
-        raise ValueError("Numerical configuration must be an object")
+    normalized = unpack_requirements(config)
+    declarations = (_declared_literals or {}).get("requirements") or {}
+    config = materialize_response_sampling(normalized, source_responses=declarations.get("required_responses"))
     _check_unknown(config)
     cfg = deep_merge(deepcopy(DEFAULTS), dict(config))
+    _validate_evaluation(cfg["evaluation"])
+    _resolve_split(cfg["split"], config.get("split", {}), cfg["evaluation"]["mode"])
+    if _declared_literals:
+        cfg["_declared_literals"] = _declared_literals
+    declarations = cfg["data"].pop("unit_definitions")
+    literal_units = (_declared_literals or {}).get("data", {}).get("unit_definitions")
+    if isinstance(declarations, list) and isinstance(literal_units, list):
+        declarations = [{**unit, **{key: source[key] for key in ("multiplier", "offset") if key in source}}
+                        if isinstance(unit, dict) else unit
+                        for unit, source in zip(declarations, literal_units, strict=True)]
+    if not isinstance(declarations, list) or declarations:
+        from .units import resolve_unit_definitions
+
+        definitions = resolve_unit_definitions(declarations)
+        cfg["data"]["unit_definitions"] = definitions
+        with unit_policy({"unit_coordinates": {"unit_definitions": definitions}}):
+            return _resolve_config(cfg)
+    return _resolve_config(cfg)
+
+
+def _resolve_config(cfg):
+    from .data import independent_group_column, observation_identity, replicate_site_column, validate_observation_labels
+
     observation = cfg.get("observation_model")
     _validate_columns(cfg)
-    display = cfg["data"]["display_units"]
-    columns = {*cfg["data"]["feature_columns"], cfg["data"]["target_column"]}
-    if (not isinstance(display, dict) or set(display) - columns
-            or any(not isinstance(label, str) or not label.strip() or "\n" in label
-                   for label in display.values())):
-        raise ValueError("data.display_units maps declared columns to nonempty single-line source labels; no conversion")
+    metadata = cfg["data"]["source_metadata"]
+    if metadata is not None and (not isinstance(metadata, str) or not metadata.strip()):
+        raise ValueError("data.source_metadata must name a JSON file")
     if observation is not None:
-        if not isinstance(observation, dict) or set(observation) - {"target_meaning", "errors", "assumptions"}:
-            raise ValueError("observation_model declares target_meaning, optional errors and assumptions")
+        if not isinstance(observation, dict) or set(observation) - {
+            "target_meaning", "errors", "assumptions", "replicate_site_column", "site_scope",
+        }:
+            raise ValueError("observation_model declares target_meaning and optional errors, assumptions, replicate site and site scope")
         if observation.get("target_meaning") not in {"observed_response", "latent_state", "latent_relation_response"}:
             raise ValueError(
                 "Declare whether the target is an observed response, latent-state label or latent-relation response"
             )
+        site = observation.get("replicate_site_column")
+        if "replicate_site_column" in observation:
+            if site is None:
+                raise ValueError("replicate_site_column must name a nonempty observation metadata column")
+            validate_observation_labels(cfg["data"]["target_column"], site)
         errors = observation.get("errors")
         if errors is not None:
             if isinstance(errors, dict) and errors.get("kind") == "gaussian_eiv":
                 from .eiv import validate_errors
 
                 validate_errors(errors, cfg["data"]["feature_columns"], cfg["data"]["target_column"])
+                eiv_site = errors["covariance"].get("replicate_site_column")
+                if site is not None and eiv_site is not None:
+                    if site != eiv_site:
+                        raise ValueError("Observation and Gaussian EIV covariance declare different replicate site columns")
+                    observation.pop("replicate_site_column")
                 errors = None
         if errors is not None:
             if (
@@ -312,10 +402,25 @@ def _resolve_config(config):
                 if set(declaration) != {"value", "unit"} or declaration["value"] <= 0:
                     raise ValueError("Known standard deviations need positive values and explicit units")
                 convert_width(declaration["value"], declaration["unit"], cfg["data"]["units"].get(column))
-    _validate_split(cfg)
+        if replicate_site_column(cfg):
+            scope = observation.setdefault("site_scope", "new_sites")
+            if scope not in ("new_sites", "existing_sites"):
+                raise ValueError("observation_model.site_scope must be new_sites or existing_sites")
+            if scope == "existing_sites" and cfg["split"]["method"] != "fixed":
+                raise ValueError("Existing-site evaluation requires a fixed split")
+        elif "site_scope" in observation:
+            raise ValueError("observation_model.site_scope requires a replicate_site_column")
+    observation_identity(cfg["data"]["observation_identity"], cfg["data"]["target_column"],
+                         independent_group_column(cfg), replicate_site_column(cfg))
+    if cfg["fit_risk"] not in ("rows", "equal_groups"):
+        raise ValueError("fit_risk must be rows or equal_groups")
+    if cfg["fit_risk"] == "equal_groups" and not cfg["split"]["group_column"]:
+        raise ValueError("fit_risk=equal_groups needs the declared split.group_column")
     columns = [*cfg["data"]["feature_columns"], cfg["data"]["target_column"]]
-    for key in ("units", "source_units"):
-        validate_unit_mapping(cfg["data"][key], columns)
+    validate_unit_mapping(cfg["data"]["units"], columns)
+    validate_quantity_kinds(cfg["data"]["quantity_kinds"], columns, "data.quantity_kinds")
+    if not cfg["data"]["quantity_kinds"]:
+        cfg["data"].pop("quantity_kinds")
     roles = cfg["data"]["coordinate_roles"]
     if (
         not isinstance(roles, dict)
@@ -359,6 +464,12 @@ def _resolve_config(config):
     if not isinstance(cfg["_sampling_provenance"], list):
         raise ValueError("Internal sampling provenance must be a list")
     _validate_constraints(cfg["constraints"])
+    if cfg["constraints"]["search_target_domain"]:
+        target_bounds = cfg["data"]["domain"].get(cfg["data"]["target_column"])
+        if not target_bounds or all(bound is None for bound in target_bounds):
+            raise ValueError("search_target_domain requires at least one bound in data.domain for the target")
+        if cfg["search"]["response_mode"] != "search":
+            raise ValueError("search_target_domain requires a search-stage objective (response_mode=search)")
     columns = cfg["data"]["feature_columns"]
     for point in cfg["constraints"]["probes"]:
         if not isinstance(point, dict) or set(point) != set(columns):
@@ -383,28 +494,17 @@ def _resolve_config(config):
         for point in request["points"]:
             if not isinstance(point, dict) or set(point) != set(columns):
                 raise ValueError("Response points must contain exactly the original input columns")
-            for column, value in point.items():
+            for value in point.values():
                 validate_bounds([value, value])
                 if value is None:
                     raise ValueError("Response point coordinates must be finite")
-                direction = request.get("direction", {})
-                delta = request["step"] * (direction[column] if direction else float(column == request["feature"]))
-                bounds = cfg["data"]["domain"].get(column, [None, None])
-                if (bounds[0] is not None and value - abs(delta) < bounds[0]) or (
-                    bounds[1] is not None and value + abs(delta) > bounds[1]
-                ):
-                    raise ValueError("Response condition or finite step exceeds declared input domain")
     allowed = cfg["constraints"].get("allowed_variables")
     if allowed is not None:
-        _string_list(allowed, "constraints.allowed_variables", nonempty=False)
+        _string_list(allowed, "requirements.allowed_variables", nonempty=False)
         names = {column: f"x{i}" for i, column in enumerate(cfg["data"]["feature_columns"])}
-        ids = set(names.values())
-        if any(name not in names and name not in ids for name in allowed):
-            raise ValueError("allowed_variables requires original feature columns (or unambiguous internal IDs)")
-        if any(name in names and name in ids and names[name] != name for name in allowed):
-            raise ValueError("Ambiguous original column/internal ID in allowed_variables")
-        cfg["constraints"]["allowed_variables"] = [names.get(name, name) for name in allowed]
-    _validate_evaluation(cfg["evaluation"])
+        if set(allowed) - names.keys():
+            raise ValueError("allowed_variables uses original public column names only")
+        cfg["constraints"]["allowed_variables"] = [names[name] for name in allowed]
     cfg = canonical_problem(cfg)
     for label in cfg["data"]["units"].values():
         require_canonical(label)

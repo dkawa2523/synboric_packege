@@ -46,12 +46,12 @@ def report_projection_input(comparison):
     """Materialize current private projector input for saved-data serialization fixtures."""
     from pathlib import Path
 
-    from ml_platform_symbolic.data import read_json
     from ml_platform_symbolic.equation_evaluation.api import open_study_evidence
     from ml_platform_symbolic.report_data import _assemble_report_view
+    from ml_platform_symbolic.selection import read_comparison
 
     path = Path(comparison) / "comparison.json"
-    value = read_json(path)
+    value = read_comparison(path)
     with open_study_evidence(value["study"]) as evidence:
         return _assemble_report_view(path, value, evidence, decision_dir=None, show_ids=None,
-            prediction_interval=None, coverage=None, audit_dir=None, supplemental_comparison=None, display_units=None)
+            prediction_interval=None, coverage=None, audit_dir=None, supplemental_comparison=None)

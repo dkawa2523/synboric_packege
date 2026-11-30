@@ -33,7 +33,7 @@ class ResponseRefinement:
                                         self.fitted, r.variables, r.target)
             points = np.asarray(self.compiled['points'], dtype=float)
             def values(equation):
-                return response_values(evaluate(equation, points, r.variables), self.compiled)
+                return response_values(evaluate(equation, points, r.variables), self.compiled, equation=equation, variables=r.variables)
             lower, upper = response_bounds(self.compiled)
             diagnostics = {}
             result = fit_coefficients(equation, r.X, r.y, r.variables,
@@ -41,7 +41,7 @@ class ResponseRefinement:
                 max_nfev=1000, diagnostics=diagnostics)
             if not np.isfinite(evaluate(result, r.X, r.variables)).all():
                 raise ValueError("Nonfinite common Train prediction")
-            if not response_feasible(evaluate(result, points, r.variables), self.compiled):
+            if not response_feasible(evaluate(result, points, r.variables), self.compiled, equation=result, variables=r.variables):
                 raise ValueError("No strictly feasible native coefficient refinement")
             constants = np.asarray([result['parameters'][f'c{i}']['value'] for i in range(len(initial))])
             record.update(status="feasible", diagnostics=diagnostics)

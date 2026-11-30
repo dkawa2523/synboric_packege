@@ -15,6 +15,7 @@ from .expression_graph import (
 )
 from .operators import ARITY, UNARY_FUNCTIONS, guard_mask
 from .parameters import free_parameter_names, with_parameters
+from .units import _decimal_fraction
 
 
 def _check_literal(value):
@@ -161,8 +162,11 @@ def _inspect_equation(equation, variables, *, numeric):
             if node["var"] not in ids:
                 raise ValueError(f"Unknown variable: {node['var']}")
             stats["variables"].add(node["var"])
-        elif keys == {"const"}:
+        elif keys in ({"const"}, {"const", "literal"}):
             _check_literal(node["const"])
+            if "literal" in node and (not isinstance(node["literal"], str) or
+                    float(_decimal_fraction(node["literal"])) != node["const"]):
+                raise ValueError("Declared AST literal differs from its execution value")
         elif keys == {"param"}:
             if node["param"] not in parameters:
                 raise ValueError(f"Unknown parameter: {node['param']}")
@@ -289,7 +293,7 @@ def equation_text(equation: dict, variables: list[dict], *, parameter_names=Fals
         if "var" in node:
             return names[node["var"]]
         if "const" in node:
-            return repr(node["const"])
+            return node.get("literal", repr(node["const"]))
         if "param" in node:
             return node["param"] if parameter_names else repr(equation["parameters"][node["param"]]["value"])
         args = [visit(a) for a in node["args"]]
@@ -303,21 +307,37 @@ def equation_text(equation: dict, variables: list[dict], *, parameter_names=Fals
 
 
 def parse_expression(
-    text: str, variables: list[dict], *, trainable: bool = True, parameters: dict | None = None
+    text: str, variables: list[dict], *, trainable: bool = True, parameters: dict | None = None, declared: bool = False
 ) -> dict:
-    return _parse_expression(text, variables, trainable=trainable, parameters=parameters, numeric=True)
+    return _parse_expression(text, variables, trainable=trainable, parameters=parameters, numeric=True, declared=declared)
 
 
 def parse_formula_expression(text, variables, *, parameters=None):
     """Parse a symbolic declaration; missing values never become dummy constants."""
-    return _parse_expression(text, variables, trainable=False, parameters=parameters, numeric=False)
+    return _parse_expression(text, variables, trainable=False, parameters=parameters, numeric=False, declared=True)
 
 
-def _parse_expression(text, variables, *, trainable, parameters, numeric):
+def _parse_expression(text, variables, *, trainable, parameters, numeric, declared):
     """Translate engine arithmetic only; retain literal exponents and domain holes."""
     parameters = deepcopy(parameters or {})
     allowed = {v["id"] for v in variables}
     binary = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.Div: "div", ast.Pow: "pow_int"}
+    source_text = text.replace("^", "**")
+
+    def number(node, fixed, *, negative=False):
+        value = -node.value if negative else node.value
+        _check_literal(value)
+        if fixed or not trainable:
+            atom = {"const": value}
+            if declared and isinstance(value, float):
+                token = ast.get_source_segment(source_text, node).replace("_", "")
+                atom["literal"] = "-" + token if negative else token
+            return atom
+        key = f"c{len(parameters)}"
+        while key in parameters:
+            key += "_"
+        parameters[key] = {"value": float(value), "trainable": True, "bounds": [None, None], "unit": None}
+        return {"param": key}
 
     def visit(node, fixed=False):
         if isinstance(node, ast.Name) and node.id in allowed:
@@ -325,25 +345,18 @@ def _parse_expression(text, variables, *, trainable, parameters, numeric):
         if isinstance(node, ast.Name) and node.id in parameters:
             return {"param": node.id}
         if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-            _check_literal(node.value)
-            if fixed or not trainable:
-                return {"const": node.value}
-            key = f"c{len(parameters)}"
-            while key in parameters:
-                key += "_"
-            parameters[key] = {"value": float(node.value), "trainable": True, "bounds": [None, None], "unit": None}
-            return {"param": key}
+            return number(node, fixed)
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
             if isinstance(node.operand, ast.Constant):
-                return visit(ast.Constant(value=-node.operand.value), fixed)
+                return number(node.operand, fixed, negative=True)
             return {"op": "neg", "args": [visit(node.operand, fixed)]}
         if isinstance(node, ast.BinOp) and type(node.op) in binary:
             op = binary[type(node.op)]
             left, right = visit(node.left, fixed), visit(node.right, fixed or op == "pow_int")
-            if op == "pow_int" and not (
-                "const" in right and int(right["const"]) == right["const"] and abs(right["const"]) <= 8
-            ):
-                op = "pow"
+            if op == "pow_int":
+                exponent = _decimal_fraction(right["literal"]) if "literal" in right else right.get("const")
+                if exponent is None or int(exponent) != exponent or abs(exponent) > 8:
+                    op = "pow"
             return {"op": op, "args": [left, right]}
         if (
             isinstance(node, ast.Call)
@@ -357,7 +370,7 @@ def _parse_expression(text, variables, *, trainable, parameters, numeric):
 
     equation = {
         "schema_version": 3,
-        "ast": visit(ast.parse(text.replace("^", "**"), mode="eval").body),
+        "ast": visit(ast.parse(source_text, mode="eval").body),
         "parameters": parameters,
     }
     (inspect_equation if numeric else inspect_formula)(equation, variables)

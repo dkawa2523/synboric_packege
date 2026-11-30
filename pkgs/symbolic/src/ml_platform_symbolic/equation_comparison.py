@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from copy import deepcopy
 from itertools import combinations
 from pathlib import Path
@@ -9,8 +10,8 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from .data import digest, read_json, value_digest, write_json
-from .equation_evaluation.api import load_study
+from .data import digest, read_json, relative_reference, value_digest, write_json
+from .equation_evaluation.api import open_study_evidence
 from .equation_evaluation.numerical import study_region_mask, train_range_labels
 from .expression_graph import expanded_equation
 from .hypotheses import prediction_equations
@@ -22,18 +23,21 @@ from .metrics import (
     prediction_metrics,
     squared_error_contrast,
 )
-from .question_results import resolved_questions, same_quantity_binding, same_question
-from .selection import COMPARISON_SCHEMA, SELECTION_REPRESENTATIVE_RULE, frozen_prediction_comparison
-from .units import output_difference, public_unit
+from .question_results import quantity_correspondence, resolved_questions, same_interval_conditions
+from .selection import (
+    COMPARISON_SCHEMA, SELECTION_REPRESENTATIVE_RULE, frozen_prediction_comparison, matched_rmse_improvement,
+    missing_reference_answers, reference_group, selection_conditions, selection_groups,
+)
+from .units import apply_quantity_map, output_difference, public_unit
 
 
-def compare_discoveries(prepared, root, *, study_plan=None, output_dir=None):
-    """Evaluate discoveries in one frozen Selection study, then compare saved evidence."""
-    from . import create_study, evaluate_equations, export_outputs
+def freeze_discovery_comparison(prepared, root, *, study_plan=None, interpretation=False):
+    """Freeze Selection or resume from completed evidence for the same task."""
+    from . import create_study, evaluate_equations
     from .data import load_prepared_run
     from .engines.runner import discovery_records
-    from .equation_evaluation.api import open_study_evidence, validate_study_plan
-    from .selection import select_representatives
+    from .equation_evaluation.api import read_evaluation_result, validate_study_plan
+    from .selection import read_comparison, select_representatives
 
     refs, _ = load_prepared_run(prepared)
     root = Path(root)
@@ -49,25 +53,86 @@ def compare_discoveries(prepared, root, *, study_plan=None, output_dir=None):
                for row in rows if row["status"] == "not_run"]
     if missing:
         raise ValueError("Cannot compare missing discoveries: " + ", ".join(missing))
-    study = create_study(
-        {"purpose": "local_prediction", "question": "Compare equations on fixed Selection rows.",
-         **plan, "prepared_run": refs["run"],
-         "sources": [{"discovery": ref["summary"]} for ref in discoveries]},
-        run_dir=root / "study")
-    with open_study_evidence(study) as (_, records, rows, _):
-        representative_ids = [record["id"] for record, _ in select_representatives(records, rows).values()]
+    study = root / "study"
+    request = {"purpose": "local_prediction", "question": "Compare equations on fixed Selection rows.",
+               **plan, "prepared_run": refs["run"],
+               "sources": [{"discovery": ref["summary"]} for ref in discoveries]}
+    if study.exists():
+        expected_sources = {str(Path(ref["summary"]).resolve()): digest(ref["summary"]) for ref in discoveries}
+        with open_study_evidence(study, verify_sources=True) as (context, _, _, _):
+            saved_request = read_json(study / "request.json")
+            subjects = saved_request.pop("sources")
+            saved_request.pop("prepared_run")
+            wanted_plan = {key: value for key, value in request.items() if key not in {"sources", "prepared_run"}}
+            if (saved_request != wanted_plan or context["prepared_sha256"] != digest(refs["run"])
+                    or len(subjects) != len(expected_sources)
+                    or any(set(subject) != {"discovery"} for subject in subjects)
+                    or any(context["source_bindings"].get(path) != sha for path, sha in expected_sources.items())):
+                raise ValueError("Saved Study belongs to a different discovery comparison")
+    else:
+        create_study(request, run_dir=study)
+    study_hash = digest(study / "study.json")
     evaluations = []
-    if representative_ids:
-        evaluations.append(evaluate_equations(study, {'kind': 'interpretation', 'ids': representative_ids}, run_dir=root / "equation-conditions"))
-    comparison = compare_equations(study, run_dir=root / "comparison", by_method=True, evaluations=evaluations)
-    frozen = read_json(comparison / "comparison.json")
-    output = export_outputs(comparison, output_dir=output_dir if output_dir is not None else root / "outputs")
-    write_json(root / "comparison_summary.json", {
+    if interpretation:
+        with open_study_evidence(study) as (_, records, rows, _):
+            representative_ids = [record["id"] for record, _ in select_representatives(records, rows).values()]
+        if representative_ids:
+            evaluation = root / "equation-conditions"
+            if evaluation.exists():
+                saved_evaluation = read_evaluation_result(evaluation)
+                if (saved_evaluation["study_sha256"] != study_hash
+                        or saved_evaluation["request"]["kind"] != "interpretation"
+                        or saved_evaluation["request"]["ids"] != representative_ids):
+                    raise ValueError("Saved interpretation belongs to a different discovery comparison")
+            else:
+                with TemporaryDirectory(prefix=".conditions-", dir=root) as temporary:
+                    staged = Path(temporary) / "evaluation"
+                    evaluate_equations(study, {"kind": "interpretation", "ids": representative_ids}, run_dir=staged)
+                    read_evaluation_result(staged)
+                    staged.rename(evaluation)
+            evaluations.append(evaluation)
+    comparison = root / "comparison"
+    comparison_file = comparison / "comparison.json"
+    if not comparison.exists():
+        compare_equations(study, run_dir=comparison, by_method=True, evaluations=evaluations)
+    frozen = read_comparison(comparison_file)
+    if (Path(frozen["study"]) != study.resolve() or frozen["study_sha256"] != study_hash
+            or frozen["display_rule"] != SELECTION_REPRESENTATIVE_RULE
+            or [(item["path"], item["sha256"]) for item in frozen["analyses"]]
+               != [(str((path / "result.json").resolve()), digest(path / "result.json")) for path in evaluations]):
+        raise ValueError("Saved comparison belongs to different Study evidence or interpretation")
+    comparison_hash = digest(comparison_file)
+    summary_path = root / "comparison_summary.json"
+    previous = read_json(summary_path) if summary_path.is_file() else {}
+    if previous and previous.get("comparison_sha256") != comparison_hash:
+        raise ValueError("Saved comparison differs from its Selection completion record")
+    analysis_status = None
+    if interpretation:
+        analysis = frozen["analyses"][0]["result"] if frozen["analyses"] else {
+            "outcome": "unavailable", "reason": "No eligible Selection representative",
+        }
+        analysis_status = {key: analysis.get(key) for key in ("outcome", "reason", "worker_exit_code")}
+    write_json(summary_path, {
         "partition": "Selection", "final_accessed": False, "adoption_performed": False,
-        "rule": frozen["display_rule"], "display_ids": frozen["display_ids"], "output": str(output),
-        "study_plan_sha256": value_digest(plan), "all_candidates": str(study),
+        "rule": frozen["display_rule"], "display_ids": frozen["display_ids"],
+        "comparison_sha256": comparison_hash, "output": previous.get("output"),
         "discovery_complete": all(row["status"] == "ok" for rows in summaries.values() for row in rows),
+        **({"interpretation": analysis_status} if interpretation else {}),
     })
+    return comparison
+
+
+def publish_discovery_comparison(root, *, output_dir=None):
+    from . import export_outputs
+
+    root = Path(root)
+    comparison = root / "comparison"
+    summary_path = root / "comparison_summary.json"
+    summary = read_json(summary_path)
+    if digest(comparison / "comparison.json") != summary["comparison_sha256"]:
+        raise ValueError("Saved comparison differs from its Selection completion record")
+    output = export_outputs(comparison, output_dir=output_dir if output_dir is not None else root / "outputs")
+    write_json(summary_path, {**summary, "output": str(output)})
     return output
 
 
@@ -138,117 +203,158 @@ def _difference(left, right, left_valid, right_valid):
     return np.where(valid, difference, np.nan), joint, valid
 
 
-def _question_comparisons(analyses, pair_subjects):
+def _ordered_evidence_pairs(entries, pairs, subject, group=lambda item: None):
+    grouped = defaultdict(dict)
+    for entry in entries:
+        grouped[subject(entry)].setdefault(group(entry), []).append(entry)
+    for left, right in pairs:
+        for key, left_entries in grouped[left].items():
+            for a in left_entries:
+                for b in grouped[right].get(key, []):
+                    yield a, b
+
+
+def _quantity_coordinates(left, right, comparable):
+    return {"unit": left.get("unit") if comparable else None,
+            "left_unit": left.get("unit"), "right_unit": right.get("unit"),
+            "left_coordinate_role": left.get("coordinate_role"), "right_coordinate_role": right.get("coordinate_role")}
+
+
+def _converted_quantity(value, transform):
+    if value is None:
+        return None
+    try:
+        return apply_quantity_map(value, *transform)
+    except ValueError:
+        return None
+
+
+def _question_comparisons(analyses, pair_subjects, pairs, schema):
     """Compare saved questions across runs; identical copies retain every source reference."""
     saved = {}
     for analysis in analyses:
-        if analysis["result"].get("outcome") != "ok":
-            continue
-        for index, question in enumerate(resolved_questions(analysis["result"])):
-            if question["candidate_id"] not in pair_subjects:
+        data = analysis["result"]
+        observations = data.get("observation_context") or {}
+        train_context = {key: observations.get(key) for key in
+                         ("observation_identity", "data_sha256", "split_sha256")}
+        train_context.update({key: (observations.get(key) or {}).get("train")
+                              for key in ("partitions", "available_rows")})
+        train_sha256 = value_digest(train_context)
+        references = [(item_index, question_index)
+                      for item_index, item in enumerate(data.get("results", []))
+                      for question_index, _ in enumerate(item.get("questions") or [])]
+        answers = {tuple(answer["evidence_ref"]): answer["id"]
+                   for answer in data.get("answers", []) if answer.get("kind") == "conditional_interval" and answer["evidence_ref"]}
+        for question, (item_index, question_index) in zip(resolved_questions(data), references, strict=True):
+            if question.get("kind") != "conditional_interval" or question["candidate_id"] not in pair_subjects:
                 continue
-            key = value_digest(question)
-            entry = saved.setdefault(key, {"question": question, "sha256": key, "sources": []})
+            question_sha256 = value_digest(question)
+            key = (question_sha256, train_sha256)
+            entry = saved.setdefault(key, {"question": question, "sha256": question_sha256,
+                                          "sources": [], "train_sha256": train_sha256})
             version = question.get("inference_policy_version")
             policy = "current" if (
                 analysis["result"].get("result_kind") == "evidence.profile/v1"
             ) else "external"
+            evidence_path = ["results", item_index, "questions", question_index]
             entry["sources"].append({"analysis_path": analysis.get("path"),
-                "analysis_sha256": analysis.get("sha256"), "question_index": index,
+                "analysis_sha256": analysis.get("sha256"),
+                "evidence_path": evidence_path, "saved_answer_id": answers.get(tuple(evidence_path)),
                 "inference_policy_version": version, "inference_policy": policy})
     output = []
-    for a, b in combinations(saved.values(), 2):
+    for a, b in _ordered_evidence_pairs(saved.values(), pairs, lambda item: item["question"]["candidate_id"],
+                                        lambda item: item["question"].get("quantity")):
         left, right = a["question"], b["question"]
-        if left["candidate_id"] == right["candidate_id"] or left.get("kind") != right.get("kind"):
-            continue
-        common = {"left": left["candidate_id"], "right": right["candidate_id"],
-                  "left_question_sha256": a["sha256"], "right_question_sha256": b["sha256"],
-                  "left_sources": a["sources"], "right_sources": b["sources"]}
-        if left.get("kind") == "conditional_interval":
-            if left.get("quantity") != right.get("quantity"):
-                continue
-            conditions_match = same_question(left, right)
-            bindings_match = same_quantity_binding(left.get("quantity_binding"), right.get("quantity_binding"))
-            comparable = conditions_match and bindings_match
-            output.append({**common, "axis": "conditional_quantity", "quantity": left["quantity"],
-                "comparable": comparable,
-                "reason": ("Inference requests/units/assumptions differ; these intervals answer different questions" if not conditions_match else
-                           "Quantity structure bindings differ and no common subject correspondence is declared" if not bindings_match else None),
-                "left_question_id": left.get("question_id"), "right_question_id": right.get("question_id"),
-                "definition": left.get("definition"), "quantity_binding": left.get("quantity_binding"), "unit": left.get("unit"),
-                "left_request": left.get("request"), "right_request": right.get("request"),
-                "left_quantity_binding": left.get("quantity_binding"), "right_quantity_binding": right.get("quantity_binding"),
-                "left_endpoints": left.get("endpoints"), "right_endpoints": right.get("endpoints"),
-                "left_status": left["status"], "right_status": right["status"],
-                "left_fit_artifact": left.get("fit_artifact"), "left_fit_sha256": left.get("fit_sha256"),
-                "right_fit_artifact": right.get("fit_artifact"), "right_fit_sha256": right.get("fit_sha256"),
-                "meaning": ("Same declared quantity and matched assumptions; interval overlap is not equivalence or superiority"
-                            if comparable else "Requests and bindings retained for inspection; no matched interval comparison")})
-        elif left.get("kind") == "finite_path_response":
-            keys = ("points", "direction", "input_units", "step", "path_unit", "output_unit", "unit")
-            if (left.get("status") != "established" or right.get("status") != "established"
-                    or not left.get("input_units")
-                    or any(left.get(key) != right.get(key) for key in keys)):
-                continue
-            with np.errstate(over="ignore", invalid="ignore"):
-                difference = np.asarray(left["values"]) - np.asarray(right["values"])
-            output.append({**common, "axis": "feasible_response_difference",
-                "rms_difference": prediction_metrics(np.asarray(left["values"]), np.asarray(right["values"]))["rmse"],
-                "max_abs_difference": _finite(np.max(abs(difference))), "n_points": len(difference),
-                "unit": left["unit"], "direction": left["direction"],
-                "meaning": "equal-weight declared feasible path points only; response similarity is not accuracy or causal agreement"})
+        transform, reason = quantity_correspondence(left, right, schema)
+        if reason is None:
+            if not same_interval_conditions(left, right):
+                reason = "Inference request assumptions differ"
+            elif a["train_sha256"] != b["train_sha256"]:
+                reason = "Inference refers to different Train observations"
+        comparable = reason is None
+        right_endpoints = right.get("endpoints")
+        converted = ([_converted_quantity(value, transform) for value in right_endpoints]
+                     if comparable and right_endpoints is not None else None)
+        if converted is not None and any(source is not None and target is None
+                                         for source, target in zip(right_endpoints, converted, strict=True)):
+            reason = "A right interval endpoint cannot be represented in the comparison unit"
+            converted = None
+        output.append({"left": left["candidate_id"], "right": right["candidate_id"],
+            "left_question_sha256": a["sha256"], "right_question_sha256": b["sha256"],
+            "left_sources": a["sources"], "right_sources": b["sources"],
+            "axis": "conditional_quantity", "quantity": left["quantity"], "comparable": comparable,
+            "quantity_corresponds": transform is not None,
+            "reason": reason,
+            "left_question_id": left.get("question_id"), "right_question_id": right.get("question_id"),
+            **_quantity_coordinates(left, right, comparable),
+            "left_definition": left.get("definition"), "right_definition": right.get("definition"),
+            "left_request": left.get("request"), "right_request": right.get("request"),
+            "left_quantity_binding": left.get("quantity_binding"), "right_quantity_binding": right.get("quantity_binding"),
+            "left_endpoints": left.get("endpoints"), "right_endpoints": right_endpoints,
+            "right_endpoints_in_comparison_unit": converted if left.get("unit") != right.get("unit") else None,
+            "left_status": left["status"], "right_status": right["status"],
+            "left_fit_artifact": left.get("fit_artifact"), "left_fit_sha256": left.get("fit_sha256"),
+            "right_fit_artifact": right.get("fit_artifact"), "right_fit_sha256": right.get("fit_sha256"),
+            "meaning": ("Same declared quantity and matched inference assumptions"
+                        if comparable else "Separate results with their original inference assumptions")})
     return output
 
 
-def _quantity_comparisons(analyses, pair_subjects):
+def _quantity_comparisons(analyses, pair_subjects, pairs, schema):
     """Match frozen point quantities across files, retaining duplicate references."""
     saved = {}
     for analysis in analyses:
         data = analysis["result"]
         if data.get("result_kind") != "quantity.values/v1":
             continue
-        for subject in data.get("results", []):
+        answers = {tuple(answer["evidence_ref"]): answer["id"]
+                   for answer in data["answers"] if answer["evidence_ref"]}
+        for subject_index, subject in enumerate(data.get("results", [])):
             if subject["id"] not in pair_subjects:
                 continue
             for index, quantity in enumerate(subject["quantities"]):
                 key = value_digest({"subject": subject["id"], "quantity": quantity})
                 item = saved.setdefault(key, {"subject": subject["id"], "quantity": quantity, "sources": []})
+                evidence_path = ["results", subject_index, "quantities", index]
                 item["sources"].append({"analysis_path": analysis.get("path"), "analysis_sha256": analysis.get("sha256"),
-                                        "quantity_index": index})
+                                        "evidence_path": evidence_path,
+                                        "saved_answer_id": answers[tuple(evidence_path)]})
     results = []
-    for left, right in combinations(saved.values(), 2):
+    for left, right in _ordered_evidence_pairs(saved.values(), pairs, lambda item: item["subject"],
+                                               lambda item: item["quantity"]["quantity_id"]):
         a, b = left["quantity"], right["quantity"]
-        if left["subject"] == right["subject"] or a["quantity_id"] != b["quantity_id"]:
-            continue
-        comparable = (a.get("unit") == b.get("unit") and a.get("coordinate_role") == b.get("coordinate_role")
-                      and same_quantity_binding(a.get("quantity_binding"), b.get("quantity_binding")))
-        available = comparable and a["valid"] and b["valid"]
-        delta = _finite(a["value"] - b["value"]) if available else None
+        transform, reason = quantity_correspondence(a, b, schema)
+        comparable = reason is None
+        converted = _converted_quantity(b["value"], transform) if comparable and b["valid"] else None
+        delta = _finite(a["value"] - converted) if a["valid"] and converted is not None else None
+        if comparable and delta is None:
+            reason = ("Both quantity operands must be available" if not a["valid"] or not b["valid"]
+                      else "The right value or ordered difference is not representable in the comparison unit")
         results.append({"axis": "quantity_point", "left": left["subject"], "right": right["subject"],
             "left_sources": left["sources"], "right_sources": right["sources"],
-            "quantity": a["quantity_id"], "unit": a.get("unit"), "coordinate_role": "difference",
+            "quantity": a["quantity_id"], **_quantity_coordinates(a, b, comparable),
+            "coordinate_role": "difference" if comparable else None,
             "left_value": a["value"], "right_value": b["value"], "difference": delta,
+            "right_value_in_comparison_unit": converted if a.get("unit") != b.get("unit") else None,
             "left_status": a["status"], "right_status": b["status"], "comparable": comparable,
             "left_definition": a["definition"], "right_definition": b["definition"],
             "left_quantity_binding": a.get("quantity_binding"), "right_quantity_binding": b.get("quantity_binding"),
-            "reason": ("Definitions/bindings are not declared comparable; equal names alone are insufficient" if not comparable else
-                       "Both quantity values must be valid and their difference representable" if delta is None else None),
-            "meaning": "Difference of the same explicitly defined quantity at frozen states; no inference or physical superiority claim"})
+            "reason": reason,
+            "meaning": ("Ordered difference of the same quantity at frozen states"
+                        if comparable else "Separate frozen operands with no established correspondence")})
     return results
 
 
-def _analysis_comparisons(analyses, pair_subjects):
+def _analysis_comparisons(analyses, pairs, schema=None):
     """Differences of stored, explicitly matched estimands; no model calls or fitting."""
     results = []
+    pair_subjects = {identifier for pair in pairs for identifier in pair}
     for analysis in analyses:
         data = analysis["result"]
-        if data.get("result_kind") == "quantity.values/v1":
+        if data.get("result_kind") != "behavior.effects/v2" or data["outcome"] not in {"ok", "partial"}:
             continue
-        if data["outcome"] not in {"ok", "partial"}:
-            continue
-        for left, right in combinations([r for r in data.get("results", []) if r["outcome"] in {"ok", "partial"}], 2):
-            if not {left["id"], right["id"]} <= pair_subjects:
-                continue
+        entries = (row for row in data.get("results", []) if row["outcome"] in {"ok", "partial"})
+        for left, right in _ordered_evidence_pairs(entries, pairs, lambda item: item["id"]):
             if data.get("result_kind") == "behavior.effects/v2":
                 for a in left["curves"]:
                     for b in right["curves"]:
@@ -282,16 +388,26 @@ def _analysis_comparisons(analyses, pair_subjects):
                                 "meaning": "equal-weight stored grid; centered effects and absolute prediction levels kept separate",
                             }
                         )
-    results.extend(_question_comparisons(analyses, pair_subjects))
-    results.extend(_quantity_comparisons(analyses, pair_subjects))
+    quantities = [*_question_comparisons(analyses, pair_subjects, pairs, schema),
+                  *_quantity_comparisons(analyses, pair_subjects, pairs, schema)]
+    for row in quantities:
+        if row.get("quantity_corresponds", row["comparable"]):
+            left, right = (row[side + "_quantity_binding"] for side in ("left", "right"))
+            common = left.get("common_quantity_sha256")
+            meaning = (common if common and common == right.get("common_quantity_sha256")
+                       else [left["kind"], left["sha256"]])
+            row["quantity_group_sha256"] = value_digest([
+                row["quantity"], meaning, row["left_coordinate_role"], row["left"], row["right"]])
+    results.extend(quantities)
     return results
 
 
 
-def _pair_mathematics(analyses, pair_subjects, records):
+def _pair_mathematics(analyses, pairs, records):
     """Quote only saved mathematical answers bound to these exact equation states."""
     known = {record["id"]: record for record in records}
     evidence = {}
+    requested = {frozenset(pair) for pair in pairs}
     for analysis in analyses:
         data = analysis["result"]
         request = data.get("request", {})
@@ -306,23 +422,24 @@ def _pair_mathematics(analyses, pair_subjects, records):
             entries = (item.get("math") or {}).get("equivalence", [])
             for entry_index, (entry, reference) in enumerate(zip(entries, references, strict=True)):
                 right = reference["subject"]
-                if left == right or not {left, right} <= pair_subjects:
+                if frozenset((left, right)) not in requested:
                     continue
                 if any(name not in sources or value_digest(sources[name]) != value_digest(known[name]) for name in (left, right)):
                     raise ValueError("Saved mathematical pair belongs to a different frozen Study subject state")
                 evidence.setdefault(frozenset((left, right)), []).append({
                     **deepcopy(entry), "left": left, "right": right,
                     "request": deepcopy(request["math"]), "request_sha256": data["request_sha256"],
-                    "source": {"analysis_path": analysis["path"], "analysis_sha256": analysis["sha256"],
+                    "source": {"analysis_sha256": analysis["sha256"],
                                "item_index": item_index, "equivalence_index": entry_index,
                                "math_artifacts": item.get("math_artifacts")},
                 })
     return evidence
 
 
-def _path_comparisons(analyses, pair_subjects, schema):
+def _path_comparisons(analyses, pairs, schema):
     """Match exact public paths across saved jobs; every original source remains bound."""
     saved = {}
+    pair_subjects = {identifier for pair in pairs for identifier in pair}
     output_schema = value_digest({key: schema.get(key) for key in ("target", "unit_coordinates", "public_units")})
     for analysis in analyses:
         data = analysis["result"]
@@ -351,9 +468,9 @@ def _path_comparisons(analyses, pair_subjects, schema):
                 entry["sources"].append({"analysis_path": analysis["path"], "analysis_sha256": analysis["sha256"],
                                          "path_index": index, "path_id": path["id"]})
     output = []
-    for left, right in combinations(saved.values(), 2):
+    for left, right in _ordered_evidence_pairs(saved.values(), pairs, lambda item: item["id"]):
         a, b = left["path"], right["path"]
-        if left["id"] == right["id"] or a["path_identity"] != b["path_identity"]:
+        if a["path_identity"] != b["path_identity"]:
             continue
         shared = {source["analysis_sha256"] for source in left["sources"]} & {source["analysis_sha256"] for source in right["sources"]}
         if shared and a["id"] != b["id"]:
@@ -425,9 +542,10 @@ def _labeled_members(labels):
     return list(zip(names.tolist(), members, strict=True)) if len(names) else []
 
 
-def _surface_comparisons(analyses, pair_subjects, schema):
+def _surface_comparisons(analyses, pairs, schema):
     """Subtract stored working values only on identical explicitly declared grids."""
     saved = []
+    pair_subjects = {identifier for pair in pairs for identifier in pair}
     output_schema = value_digest({key: schema.get(key) for key in ("target", "unit_coordinates", "public_units")})
     for analysis in analyses:
         if analysis["result"].get("result_kind") != "interpretation.readout/v3":
@@ -446,8 +564,8 @@ def _surface_comparisons(analyses, pair_subjects, schema):
                         raise ValueError("Saved surface target units, role or frozen output coordinates differ from this Study")
                     saved.append((item["id"], surface, {"analysis_sha256": analysis["sha256"], "surface_index": index, "branch": branch}))
     results = []
-    for (left, a, left_source), (right, b, right_source) in combinations(saved, 2):
-        if left == right or a["surface_identity"] != b["surface_identity"]:
+    for (left, a, left_source), (right, b, right_source) in _ordered_evidence_pairs(saved, pairs, lambda item: item[0]):
+        if a["surface_identity"] != b["surface_identity"]:
             continue
         if left_source["analysis_sha256"] == right_source["analysis_sha256"] and (
                 a["id"] != b["id"] or left_source["branch"] != right_source["branch"]):
@@ -465,6 +583,7 @@ def _surface_comparisons(analyses, pair_subjects, schema):
                         "surface_identity": a["surface_identity"], "surface_id": a["id"],
                         "axes": a["axes"], "at": a["at"], "source_columns": a["source_columns"], "input_units": a.get("input_units"),
                         "source_points": a["source_points"], "grid_shape": a["grid_shape"],
+                        "input_readings": a["input_readings"], "input_reading_units": a["input_reading_units"],
                         "unit": a["unit"], "difference": [float(v) if ok else None for v, ok in zip(public, valid, strict=True)],
                         "valid": valid.tolist(), "joint_prediction_valid": joint.tolist(),
                         "joint_public_prediction_valid": (np.asarray(a["valid"]) & np.asarray(b["valid"])).tolist(),
@@ -572,14 +691,10 @@ def observation_pair(predictions, prediction_valid, *, observed, weights, sample
     }
 
 
-def _simpler_alternatives(records, candidates, representatives):
-    by_run = {}
-    for record, candidate in zip(records, candidates, strict=True):
-        origin = record.get("origin", {})
-        by_run.setdefault((origin.get("engine"), origin.get("seed")), []).append(candidate)
+def _simpler_alternatives(candidates, representatives, groups):
     alternatives = []
     for run, (record, _) in representatives.items():
-        pool = by_run[run]
+        pool = [candidates[index] for index in groups[run]]
         representative = next(candidate for candidate in pool if candidate["id"] == record["id"])
         simpler = [
             dict(candidate) for candidate in pool
@@ -602,64 +717,37 @@ def _simpler_alternatives(records, candidates, representatives):
     return alternatives
 
 
-def _method_groups(context, records, candidates, representatives):
+def _method_groups(context, records, candidates, representatives, groups):
     """Save membership and dominance once in Selection's original metric coordinates."""
-    groups, attempts, unbound = {}, {}, []
     evaluation = {key: context.get(key) for key in ("data_sha256", "split_sha256", "comparison_risk", "purpose")}
-
-    def append(key, candidate, state, conditions):
-        members, states, _ = groups.setdefault(key, ([], [], conditions))
-        members.append(candidate)
-        states.append(state)
-
-    for record, candidate in zip(records, candidates, strict=True):
-        origin = record.get("origin", {})
-        method, seed = origin.get("engine"), origin.get("seed")
+    result = []
+    for key, indices in groups.items():
+        method, seed, attempt, fingerprint = key
         if method is None or seed is None:
             continue
-        application = candidate.get("constraint_application") or {}
-        conditions = {key: application.get(key) for key in (
-            "requirements_ref", "requested", "additional_evaluation_conditions", "search_requirements_ref",
-            "search_response_mode", "search_application", "response_enforcement",
-        )}
-        schema = candidate.get("applicable_schema")
-        summary = origin.get("summary", {})
-        profile_sha256 = (origin.get("profile_evidence") or {}).get("summary_sha256")
-        attempt = (method, seed, profile_sha256, summary.get("prepared_sha256")) if profile_sha256 else None
-        if attempt:
-            conditions["discovery_summary_sha256"] = profile_sha256
-        fingerprint = value_digest([schema, evaluation, conditions])
-        group_key = (method, seed, fingerprint)
-        state = {key: summary[key] for key in (
-            "status", "native_execution_status", "reason", "termination_reason", "portable_status",
-            "exported_candidates", "selection_candidates",
-        ) if key in summary}
-        if isinstance(summary.get("native_outputs"), list):
-            state["native_output_records"] = len(summary["native_outputs"])
-        if schema is None and attempt:
-            unbound.append((attempt, group_key, candidate, state, conditions))
-        else:
-            if attempt and schema is not None:
-                attempts.setdefault(attempt, set()).add(group_key)
-            append(group_key, candidate, state, conditions)
-    for attempt, group_key, candidate, state, conditions in unbound:
-        matched = attempts.get(attempt, ())
-        # A ledger row without an evaluated schema belongs to a group only
-        # when its exact discovery identifies one compatible candidate group.
-        append(next(iter(matched)) if len(matched) == 1 else group_key, candidate, state, conditions)
-    result = []
-    for (method, seed, fingerprint), (members, states, conditions) in groups.items():
-        cohort = [{key: member[key] for key in ("id", "eligible", "rmse", "n_nodes")}
-                  for member in sorted(members, key=lambda row: row["index"])]
+        cohort = [{field: candidates[index][field] for field in ("id", "eligible", "rmse", "n_nodes")}
+                  for index in indices]
         _mark_pareto(cohort)
-        representative = representatives.get((method, seed))
-        ids = [row["id"] for row in cohort]
-        representative_id = representative[0]["id"] if representative and representative[0]["id"] in ids else None
-        result.append({"id": f"method_{len(result) + 1}", "method": method, "seed": seed,
-            "condition_sha256": fingerprint, "evaluation": evaluation, "conditions": conditions,
-            "candidate_ids": ids, "representative_id": representative_id,
+        representative = representatives.get(key)
+        evaluated = next((candidates[index] for index in indices if candidates[index].get("applicable_schema")),
+                         candidates[indices[0]])
+        states = {}
+        for index in indices:
+            summary = records[index].get("origin", {}).get("summary", {})
+            state = {field: summary[field] for field in (
+                "status", "native_execution_status", "reason", "termination_reason", "portable_status",
+                "exported_candidates", "selection_candidates",
+            ) if field in summary}
+            if isinstance(summary.get("native_outputs"), list):
+                state["native_output_records"] = len(summary["native_outputs"])
+            if state:
+                states[value_digest(state)] = state
+        result.append({"id": f"method_{len(result) + 1}", "method": method, "seed": seed, "attempt_id": attempt,
+            "condition_sha256": fingerprint, "evaluation": evaluation, "conditions": selection_conditions(evaluated),
+            "candidate_ids": [row["id"] for row in cohort],
+            "representative_id": representative[0]["id"] if representative else None,
             "pareto_ids": [row["id"] for row in cohort if row["pareto"]],
-            "execution_states": list({value_digest(state): state for state in states if state}.values())})
+            "execution_states": list(states.values())})
     return result
 
 
@@ -667,20 +755,21 @@ def _cross_method_pareto(context, records, candidates, representatives):
     """Compare discovery candidates on the same Selection conditions and prepared plan."""
     batches, excluded = {}, []
     evaluation = {key: context.get(key) for key in ("data_sha256", "split_sha256", "comparison_risk", "purpose")}
-    evaluation.update(requirements=context.get("config", {}).get("constraints"),
+    evaluation.update(requirements=context.get("requirements"),
                       additional_conditions=context.get("constraint_application", {}).get("additional", {}))
     representative_ids = {record["id"] for record, _ in representatives.values()}
     for record, candidate in zip(records, candidates, strict=True):
         origin = record.get("origin", {})
-        method, seed, summary = origin.get("engine"), origin.get("seed"), origin.get("summary", {})
+        method, seed, attempt = origin.get("engine"), origin.get("seed"), origin.get("attempt_id")
+        summary = origin.get("summary", {})
         prepared = summary.get("prepared_sha256")
-        if method is None or seed is None or not prepared:
-            excluded.append({"candidate_id": record["id"], "reason": "No frozen method, seed and prepared discovery plan"})
+        if method is None or seed is None or not attempt or not prepared:
+            excluded.append({"candidate_id": record["id"], "reason": "No frozen discovery attempt and prepared plan"})
             continue
         conditions = {key: origin.get(key) for key in ("search_requirements_ref", "search_response_mode")}
         key = (prepared, seed, value_digest(conditions))
         schemas, unbound, _ = batches.setdefault(key, ({}, [], conditions))
-        binding = (candidate, method, summary)
+        binding = (candidate, method, {**summary, "attempt_id": attempt})
         schema = candidate.get("applicable_schema")
         if schema is None:
             unbound.append(binding)
@@ -711,9 +800,9 @@ def _cross_method_pareto(context, records, candidates, representatives):
             cohort = [{key: candidate[key] for key in ("id", "eligible", "rmse", "n_nodes")}
                       for candidate, _, _ in members]
             _mark_pareto(cohort)
-            attempts = {value_digest([method, summary.get("job_sha256")]): {
+            attempts = {summary["attempt_id"]: {
                 "method": method, **{key: summary[key] for key in (
-                    "status", "native_execution_status", "reason", "termination_reason", "job_sha256",
+                    "status", "native_execution_status", "reason", "termination_reason", "job_sha256", "attempt_id",
                     "resolved_native_profile", "exported_candidates", "selection_candidates",
                 ) if key in summary},
             } for _, method, summary in members}
@@ -727,57 +816,51 @@ def _cross_method_pareto(context, records, candidates, representatives):
             "reason": None if fronts else "No two methods have comparable finite scores in the same frozen discovery plan, seed and Selection conditions"}
 
 
-def _method_summaries(context, records, rows, representatives, alternatives, arrays):
-    """One factual readout per supplied method/seed, including unsuccessful attempts."""
-    groups = {}
-    for index, (record, row) in enumerate(zip(records, rows, strict=True)):
-        origin = record.get("origin", {})
-        groups.setdefault((origin.get("engine"), origin.get("seed")), []).append((index, record, row))
+def _method_summaries(context, records, rows, representatives, groups, alternatives, arrays):
+    """One readout per supplied attempt and applicability, including failures."""
+    indices = {record["id"]: index for index, record in enumerate(records)}
     explicit = context.get("prediction_comparison")
     summaries = []
-    for (engine, seed), members in groups.items():
-        supplied = [record.get("origin", {}).get("summary", {}) for _, record, _ in members]
-        native = next((item for item in supplied if item), {})
-        representative = representatives.get((engine, seed))
+    for key, members in groups.items():
+        engine, seed, attempt, condition = key
+        native = records[members[0]].get("origin", {}).get("summary", {})
+        representative = representatives.get(key)
         chosen, chosen_row = representative if representative is not None else (None, None)
-        reference_key = (explicit["reference"]["engine"], explicit["reference"]["seed"]) if explicit else ("linear", seed)
+        selector = explicit["reference"] if explicit else {"engine": "linear", "seed": seed}
+        reference_key, reference_reason = reference_group(groups, selector)
         reference = representatives.get(reference_key)
-        reference_group = groups.get(reference_key, [])
-        source_runs = {value_digest({key: record.get("origin", {}).get(key)
-                                    for key in ("summary", "prepared_run", "artifact", "bundle", "derived")})
-                       for _, record, _ in reference_group}
-        reference_reason = None
-        if len(source_runs) > 1:
-            reference, reference_reason = None, "Reference method/seed contains multiple supplied source runs; no substitute"
-        elif reference is None:
-            reference_reason = "Declared reference has no eligible representative; no substitute" if explicit else \
-                "No unique eligible linear representative with the same seed; no substitute"
+        if reference is None and reference_reason is None:
+            reference_reason = "Reference group has no eligible Selection representative"
+        if reference is None:
+            if explicit is None:
+                reference_reason = "Linear reference with the same seed unavailable: " + reference_reason
+            reference_reason += "; no substitute"
         improvement, comparison_status = None, "not_assessable"
         if chosen is not None and reference is not None:
             reference_record, reference_row = reference
-            i = next(i for i, r, _ in members if r["id"] == chosen["id"])
-            j = next(i for i, r, _ in reference_group if r["id"] == reference_record["id"])
+            i, j = indices[chosen["id"]], indices[reference_record["id"]]
             valid = arrays[f"c{i}_selection_valid"] & arrays[f"c{j}_selection_valid"]
             region = study_region_mask(context, arrays, "selection", explicit["region"]) if explicit else np.ones(len(valid), bool)
-            left = reference_row.get("regions", {}).get(explicit["region"], {}) if explicit else reference_row["metrics"]["selection"]
-            right = chosen_row.get("regions", {}).get(explicit["region"], {}) if explicit else chosen_row["metrics"]["selection"]
-            if region.any() and valid[region].all() and left.get("rmse") is not None and right.get("rmse") is not None:
-                improvement = _finite(left["rmse"] - right["rmse"])
-                comparison_status = "reference" if chosen["id"] == reference_record["id"] else \
-                    "descriptive_difference" if improvement is not None else "not_assessable"
+            if explicit and (explicit["region"] != "all" or explicit["bounds"]):
+                left, right = (row["regions"][explicit["region"]] for row in (reference_row, chosen_row))
             else:
-                reference_reason = "Both fixed predictions must be valid on every row of the same nonempty region"
+                left, right = (row["metrics"]["selection"] for row in (reference_row, chosen_row))
+            improvement, reference_reason = matched_rmse_improvement(
+                left["rmse"], right["rmse"], n_rows=int(region.sum()), n_joint_valid=int(valid[region].sum()),
+            )
+            if improvement is not None:
+                comparison_status = "reference" if chosen["id"] == reference_record["id"] else "descriptive_difference"
         metrics = chosen_row.get("metrics", {}).get("selection", {}) if chosen_row else None
-        selection_valid = (arrays[f"c{next(i for i, r, _ in members if r['id'] == chosen['id'])}_selection_valid"]
+        selection_valid = (arrays[f"c{indices[chosen['id']]}_selection_valid"]
                            if chosen is not None else None)
         summaries.append({
-            "engine": engine, "seed": seed,
+            "engine": engine, "seed": seed, "attempt_id": attempt, "condition_sha256": condition,
             "role": native.get("role") or native.get("capability_declaration", {}).get("role"),
             "status": native.get("status", "supplied"), "native_execution_status": native.get("native_execution_status"),
             "reason": native.get("reason") or (None if chosen else "No eligible finite Selection representative"),
-            "candidate_ids": [record["id"] for _, record, _ in members],
-            "n_candidates": sum(record["kind"] != "native_result" for _, record, _ in members),
-            "n_eligible": sum(bool(row.get("eligible")) for _, _, row in members),
+            "candidate_ids": [records[index]["id"] for index in members],
+            "n_candidates": sum(records[index]["kind"] != "native_result" for index in members),
+            "n_eligible": sum(bool(rows[index].get("eligible")) for index in members),
             "representative_id": chosen["id"] if chosen else None,
             "selection": metrics,
             "selection_n_rows": len(selection_valid) if selection_valid is not None else None,
@@ -800,31 +883,57 @@ def _method_summaries(context, records, rows, representatives, alternatives, arr
     return summaries
 
 
-def compare_equations(study_dir, *, run_dir, evaluations=(), pair_ids=None, by_method=False, cross_method_pareto=False):
-    """Store one display set. In normal runs, freeze one Selection representative per engine/seed."""
+def compare_equations(study_dir, *, run_dir, evaluations=(), pair_ids=None, pairs=None,
+                      by_method=False, cross_method_pareto=False):
+    """Compare fixed Selection representatives, all pairs of a subject set, or ordered pairs."""
+    with open_study_evidence(study_dir, verify_sources=True) as evidence:
+        return _compare_equations(study_dir, evidence, run_dir=run_dir, evaluations=evaluations,
+                                  pair_ids=pair_ids, pairs=pairs, by_method=by_method,
+                                  cross_method_pareto=cross_method_pareto)
+
+
+def _comparison_request(records, representatives, *, pair_ids, pairs, by_method):
+    known = {record["id"] for record in records}
+    if sum((by_method, pair_ids is not None, pairs is not None)) > 1:
+        raise ValueError("Choose by_method, a pair_ids subject set, or ordered pairs")
+    if pairs is not None:
+        if (not isinstance(pairs, (list, tuple)) or not pairs
+                or any(not isinstance(pair, (list, tuple)) or len(pair) != 2
+                       or any(not isinstance(identifier, str) or identifier not in known for identifier in pair)
+                       or pair[0] == pair[1] for pair in pairs)):
+            raise ValueError("Ordered pairs require two distinct immutable Study subject IDs per pair")
+        if len({frozenset(pair) for pair in pairs}) != len(pairs):
+            raise ValueError("Each pair of subjects can be requested once; select its left and right order")
+        display = list(dict.fromkeys(identifier for pair in pairs for identifier in pair))
+        return display, [tuple(pair) for pair in pairs], "explicit ordered pairs"
+    if by_method:
+        pair_ids = [record["id"] for record, _ in representatives.values()]
+    elif pair_ids is None:
+        if len(records) > 1:
+            raise ValueError("Choose a comparison scope. Available IDs: " + ", ".join(record["id"] for record in records))
+        pair_ids = [record["id"] for record in records]
+    if (not isinstance(pair_ids, (list, tuple)) or any(not isinstance(item, str) for item in pair_ids)
+            or len(set(pair_ids)) != len(pair_ids) or not set(pair_ids) <= known):
+        raise ValueError("Pair subjects must be unique IDs from this immutable study")
+    requested = set(pair_ids)
+    ordered = [record["id"] for record in records if record["id"] in requested]
+    mode = ("all frozen method representatives" if by_method else
+            "all pairs of explicit subjects" if pair_ids else "individual reading only")
+    return list(pair_ids), list(combinations(ordered, 2)), mode
+
+
+def _compare_equations(study_dir, evidence, *, run_dir, evaluations, pair_ids, pairs, by_method, cross_method_pareto):
     from .equation_evaluation.api import read_evaluation_result
     from .selection import select_representatives
 
     if not isinstance(cross_method_pareto, bool):
         raise ValueError("cross_method_pareto requires true or false")
-    context, records, rows, arrays = load_study(study_dir)
-    known = {record["id"] for record in records}
-    method_representatives = select_representatives(records, rows)
-    if by_method and pair_ids is not None:
-        raise ValueError("Use by_method for all frozen method representatives, or explicit pair_ids, not both")
-    if by_method:
-        pair_ids = [record["id"] for record, _ in method_representatives.values()]
-    elif pair_ids is None:
-        if len(records) > 1:
-            raise ValueError(
-                "Choose explicit pair_ids for comparison, or pair_ids=[] for individual reading only. "
-                "Available IDs: " + ", ".join(record["id"] for record in records)
-            )
-        pair_ids = [record["id"] for record in records]
-    if (not isinstance(pair_ids, (list, tuple)) or any(not isinstance(item, str) for item in pair_ids)
-            or len(set(pair_ids)) != len(pair_ids) or not set(pair_ids) <= known):
-        raise ValueError("Pair subjects must be unique IDs from this immutable study")
-    display_ids, pair_subjects = list(pair_ids), set(pair_ids)
+    context, records, rows, arrays = evidence
+    method_members = selection_groups(records, rows)
+    method_representatives = select_representatives(records, rows, groups=method_members)
+    display_ids, ordered_pairs, pair_mode = _comparison_request(
+        records, method_representatives, pair_ids=pair_ids, pairs=pairs, by_method=by_method)
+    indices = {record["id"]: index for index, record in enumerate(records)}
     frozen = [value_digest(record["equation"]) if record["kind"] == "explicit" else None for record in records]
     directory = Path(run_dir).resolve()
     if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
@@ -837,9 +946,9 @@ def compare_equations(study_dir, *, run_dir, evaluations=(), pair_ids=None, by_m
         result = read_evaluation_result(path)
         if result["study_sha256"] != study_hash:
             raise ValueError("Evaluation context/pool changed; stale evidence cannot be compared")
-        analyses.append({"path": str(path.resolve()), "sha256": digest(path), "result": result})
-    mathematical_pairs = _pair_mathematics(analyses, pair_subjects, records)
-    candidates, families = [], {}
+        analyses.append({"path": relative_reference(directory, path), "sha256": digest(path), "result": result})
+    mathematical_pairs = _pair_mathematics(analyses, ordered_pairs, records)
+    candidates = []
     for index, (record, row) in enumerate(zip(records, rows, strict=True)):
         metrics = row.get("metrics", {}).get("selection", {})
         item = {
@@ -853,9 +962,7 @@ def compare_equations(study_dir, *, run_dir, evaluations=(), pair_ids=None, by_m
             "family": None,
         }
         if record["kind"] == "explicit":
-            family = "syntax-" + value_digest(canonical(record["equation"], scaffold=True))[:12]
-            item["family"] = family
-            families.setdefault(family, []).append(record["id"])
+            item["family"] = "syntax-" + value_digest(canonical(record["equation"], scaffold=True))[:12]
         candidates.append(item)
     weights = arrays["selection_weights"]
     sample_ids = arrays["selection_ids"]
@@ -868,9 +975,12 @@ def compare_equations(study_dir, *, run_dir, evaluations=(), pair_ids=None, by_m
         train_range=(train_range_labels(arrays["selection_X"], context["feature_ranges"])
                      if "feature_ranges" in context else None),
     )
-    pairs, pair_arrays = [], {}
-    for i, j in combinations([k for k, r in enumerate(records) if r["id"] in pair_subjects], 2):
+    pairs, unavailable, pair_arrays = [], [], {}
+    for left, right in ordered_pairs:
+        i, j = indices[left], indices[right]
         if not prediction_equations(records[i]) or not prediction_equations(records[j]):
+            unavailable.append({"left": left, "right": right,
+                                "reason": "At least one subject has no X-only prediction; compare its declared relation separately"})
             continue
         a, b = arrays[f"c{i}_selection_prediction"], arrays[f"c{j}_selection_prediction"]
         av, bv = arrays[f"c{i}_selection_valid"], arrays[f"c{j}_selection_valid"]
@@ -909,23 +1019,23 @@ def compare_equations(study_dir, *, run_dir, evaluations=(), pair_ids=None, by_m
             "engineering_scale_ratio_reason": ratio_reason,
             "paired_mse_difference_unit": f"({context['target']['unit']})^2",
             "target_unit": context["target"]["unit"],
-            "equivalence": "identical frozen AST" if equivalent and same_domain else "inconclusive",
+            "frozen_state_equal": equivalent and same_domain,
             "mathematics": [{**answer, "orientation": "same_as_pair" if answer["left"] == records[i]["id"] else "opposite_to_pair"}
                             for answer in mathematical_pairs.get(frozenset((records[i]["id"], records[j]["id"])), [])],
-            "equivalence_scope": "identical saved equation and applicable schema, including arithmetic and parameters"
-            if equivalent and same_domain
-            else "No domain-qualified algebraic proof performed",
             "same_scaffold": candidates[i]["family"] == candidates[j]["family"]
             if candidates[i]["family"] is not None and candidates[j]["family"] is not None
             else None,
             "scientific_hypotheses": [context.get("hypothesis_groups", {}).get(records[k]["id"]) for k in (i, j)],
         }
-        pa, pb = arrays[f"c{i}_domain_prediction"], arrays[f"c{j}_domain_prediction"]
-        holes = np.flatnonzero(np.isfinite(pa) != np.isfinite(pb))
-        if len(holes):
-            row["equivalence"] = "domain counterexample"
-            row["equivalence_scope"] = "One frozen expression is undefined at a permitted shared probe"
-            row["counterexample_X"] = arrays["domain_X"][int(holes[0])].tolist()
+        left_valid, right_valid = arrays[f"c{i}_domain_valid"], arrays[f"c{j}_domain_valid"]
+        distinct = np.flatnonzero(left_valid != right_valid)
+        if len(distinct):
+            index = int(distinct[0])
+            row["execution_probe_difference"] = {
+                "working_point": arrays["domain_X"][index].tolist(), "point_index": index,
+                "left_valid": bool(left_valid[index]), "right_valid": bool(right_valid[index]),
+                "scope": "Finite frozen execution at a shared numerical probe",
+            }
         has_derivatives = all(f"c{k}_selection_jacobian" in arrays for k in (i, j))
         ja = arrays.get(f"c{i}_selection_jacobian")
         jb = arrays.get(f"c{j}_selection_jacobian")
@@ -957,75 +1067,49 @@ def compare_equations(study_dir, *, run_dir, evaluations=(), pair_ids=None, by_m
             pair_arrays[key], pair_arrays[key + "_joint_valid"], pair_arrays[key + "_valid"] = difference, joint, valid
             row["slice_differences"][name] = key
         pairs.append(row)
-    recurrence = []
-    by_id = {r["id"]: r for r in records}
-    for family, members in families.items():
-        runs = {
-            (by_id[m]["origin"].get("engine"), by_id[m]["origin"].get("seed"))
-            for m in members
-            if by_id[m]["origin"].get("engine") is not None and by_id[m]["origin"].get("seed") is not None
-        }
-        unknown = sum(
-            by_id[m]["origin"].get("engine") is None or by_id[m]["origin"].get("seed") is None for m in members
-        )
-        recurrence.append(
-            {
-                "family": family,
-                "members": members,
-                "distinct_source_runs": len(runs),
-                "unknown_source_members": unknown,
-                "meaning": "syntactic family occurrence; no posterior probability or mechanism claim",
-            }
-        )
     result = {
         "schema_version": COMPARISON_SCHEMA,
-        "study": str(Path(study_dir).resolve()),
+        "study": relative_reference(directory, study_dir),
         "study_sha256": study_hash,
         "purpose": context["purpose"],
         "engineering_tolerance": context["engineering_tolerance"],
         "comparison_risk": context.get("comparison_risk", {}),
         "display_ids": display_ids,
-        "display_rule": SELECTION_REPRESENTATIVE_RULE if by_method else
-            "Explicit comparison subjects; empty display_ids means individual reading only, no pair comparison",
+        "display_rule": SELECTION_REPRESENTATIVE_RULE if by_method else pair_mode,
         "candidates": candidates,
-        "method_groups": _method_groups(context, records, candidates, method_representatives),
-        "simpler_alternatives": _simpler_alternatives(records, candidates, method_representatives) if by_method else [],
+        "method_groups": _method_groups(context, records, candidates, method_representatives, method_members),
+        "simpler_alternatives": _simpler_alternatives(candidates, method_representatives, method_members) if by_method else [],
         "pairs": pairs,
         "pair_scope": {
-            "ids": [record["id"] for record in records if record["id"] in pair_subjects],
-            "mode": "all frozen method representatives" if by_method else
-                "explicit subjects; other pairs uncomputed, not zero" if pair_ids else
-                "individual reading only; no pairs requested",
+            "ids": display_ids, "pairs": [list(pair) for pair in ordered_pairs], "mode": pair_mode,
             "all_candidate_evaluations_retained": True,
         },
-        "families": recurrence,
         "analyses": analyses,
-        "analysis_comparisons": (_analysis_comparisons(analyses, pair_subjects)
-                                 + _path_comparisons(analyses, pair_subjects, context)
-                                 + _surface_comparisons(analyses, pair_subjects, context)),
+        "analysis_comparisons": (_analysis_comparisons(analyses, ordered_pairs, context)
+                                 + _path_comparisons(analyses, ordered_pairs, context)
+                                 + _surface_comparisons(analyses, ordered_pairs, context)),
         "interpretation": "Similarity is not accuracy or physical superiority; no hypothesis selected",
     }
-    result["unavailable_prediction_comparisons"] = [
-        {
-            "left": a["id"],
-            "right": b["id"],
-            "reason": "At least one native output has no X-only prediction; residuals are not target losses",
-        }
-        for a, b in combinations([r for r in records if r["id"] in pair_subjects], 2)
-        if not prediction_equations(a) or not prediction_equations(b)
-    ]
+    result["unavailable_prediction_comparisons"] = unavailable
     result["scientific_hypotheses"] = context.get("hypothesis_groups", {})
     if cross_method_pareto:
         result["cross_method_pareto"] = _cross_method_pareto(context, records, candidates, method_representatives)
-    if by_method and (prediction_comparison := frozen_prediction_comparison(context, method_representatives)):
+    if by_method and (prediction_comparison := frozen_prediction_comparison(context, method_representatives, method_members)):
         result["prediction_comparison"] = prediction_comparison
+        if prediction_comparison["reference_id"] is None:
+            result["prediction_comparison_unavailable"] = {
+                "protocol": prediction_comparison, "n_rows": None, "partition": "Audit plan",
+                "scope": "Reference availability determined from the frozen Selection comparison; no audit observations used",
+                "results": missing_reference_answers(display_ids, prediction_comparison["reference_unavailable_reason"]),
+            }
     result["method_summaries"] = _method_summaries(
-        context, records, rows, method_representatives, result["simpler_alternatives"], arrays,
+        context, records, rows, method_representatives, method_members, result["simpler_alternatives"], arrays,
     ) if by_method else []
     directory.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".comparison-", dir=directory.parent) as temporary:
         staged = Path(temporary) / "comparison"
         staged.mkdir()
+        pair_arrays["comparison_sha256"] = np.asarray(value_digest(result))
         np.savez_compressed(staged / "pair_arrays.npz", **pair_arrays)
         result["pair_arrays_sha256"] = digest(staged / "pair_arrays.npz")
         write_json(staged / "comparison.json", result)

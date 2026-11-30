@@ -32,7 +32,7 @@ class _Arithmetic:
             raise _Unknown("integer_bit_budget")
 
     def scalar(self, value):
-        if isinstance(value, bool) or not isinstance(value, int | float):
+        if isinstance(value, bool) or not isinstance(value, int | float | Fraction):
             raise _Unknown("unknown_or_invalid_coefficient_value")
         try:
             result = Fraction(value)
@@ -194,9 +194,54 @@ class _Arithmetic:
         return None
 
 
+def check_source(equation, context, *, column, interval, at=None, include_source_hash=True, **options):
+    """Inspect a frozen equation on a public slice with exact unit substitutions."""
+    import hashlib
+    import json
+
+    from .coordinates import _source_equation
+
+    try:
+        source, variables = _source_equation(equation, context, residual=False, symbolic=False, exact=True)
+        selected, = [variable for variable in variables if variable["column"] == column]
+        fixed = {variable["id"]: Fraction(str((at or {})[variable["column"]]))
+                 for variable in variables if variable is not selected}
+
+        def substitute(node):
+            if node.get("var") in fixed:
+                return {"const": fixed[node["var"]]}
+            return {**node, "args": [substitute(child) for child in node["args"]]} if "args" in node else node
+
+        if fixed:
+            source["ast"] = substitute(source["ast"])
+            if "definitions" in source:
+                source["definitions"] = {name: substitute(node) for name, node in source["definitions"].items()}
+            if "guards" in source:
+                source["guards"] = [{**guard, "expression": substitute(guard["expression"])} for guard in source["guards"]]
+        proof = check(source, [{**selected, "domain": interval}], _exact_source=True, **options)
+        if not include_source_hash:
+            return proof
+        payload = json.dumps(source, sort_keys=True, separators=(",", ":"), allow_nan=False,
+                             default=lambda value: {"exact_literal": str(value)})
+        return {**proof, "source_equation_sha256": hashlib.sha256(payload.encode()).hexdigest()}
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as error:
+        return {"status": "unknown", "reason": "source_composition_failed", "detail": str(error)}
+
+
+def _structural_literals(value):
+    """Give the portable validator finite placeholders at internal literal leaves."""
+    if isinstance(value, dict):
+        if set(value) == {"const"} and type(value["const"]) not in {float, int, bool}:
+            return {"const": float(value["const"])}
+        return {key: _structural_literals(child) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_structural_literals(child) for child in value]
+    return value
+
+
 def check(
     equation, variables, *, region=None, max_nodes=256, max_degree=32, max_integer_bits=4096, max_operations=20000,
-    monotonicity=None,
+    monotonicity=None, _exact_source=False,
 ):
     """Check every rational AST divisor on its declared 1D closed box.
 
@@ -209,7 +254,7 @@ def check(
     monotonicity is a separate result with the same charged arithmetic budget.
     Unknown/unsupported results must never be interpreted as safe.
     """
-    from .domains import check_region_definition, domain_variables, validate_bounds
+    from .domains import check_region_definition, domain_variables, observation_bounds, validate_bounds
     from .expression_graph import expanded_equation
     from .expressions import inspect_equation
 
@@ -233,6 +278,10 @@ def check(
         "not_certified": ["IEEE_finiteness", "conditioning", "monotonicity", "physical_validity"],
         "checked_divisors": checked,
     }
+    if _exact_source:
+        result["coordinate_semantics"] = (
+            "exact declared decimal source coordinates and resolved unit maps; exact stored binary calibration/chart coefficients"
+        )
     try:
         if not isinstance(equation, dict) or not isinstance(variables, list):
             raise _Unknown("invalid_equation_or_variable_schema")
@@ -255,14 +304,18 @@ def check(
         bounds = variable.get("domain")
         if bounds is None or any(x is None for x in bounds):
             raise _Outside("requires_finite_closed_interval")
-        validate_bounds(bounds)
-        low, high = map(arithmetic.scalar, bounds)
+        if _exact_source:
+            limits = observation_bounds(bounds)
+        else:
+            validate_bounds(bounds)
+            limits = bounds
+        low, high = (arithmetic.scalar(value) for value in limits)
         result["interval"] = list(bounds)
         for parameter in equation.get("parameters", {}).values():
             if not isinstance(parameter, dict):
                 raise _Unknown("invalid_parameter_schema")
             arithmetic.scalar(parameter.get("value"))
-        stats = inspect_equation(equation, variables)
+        stats = inspect_equation(_structural_literals(equation) if _exact_source else equation, variables)
         if stats["n_nodes"] + stats.get("n_guard_nodes", 0) > max_nodes:
             raise _Unknown("expanded_AST_node_budget")
         expanded = expanded_equation(equation)
@@ -283,6 +336,10 @@ def check(
 
         def visit(node, path):
             if "const" in node:
+                if _exact_source and "literal" in node:
+                    return (arithmetic.scalar(Fraction(node["literal"])),), one
+                if _exact_source and not isinstance(node["const"], int | float | Fraction):
+                    raise _Outside("non_rational_exact_source_coordinate")
                 return (arithmetic.scalar(node["const"]),), one
             if "param" in node:
                 return (arithmetic.scalar(equation["parameters"][node["param"]]["value"]),), one

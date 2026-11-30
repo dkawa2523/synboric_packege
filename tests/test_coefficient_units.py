@@ -140,9 +140,11 @@ def test_partial_native_export_metadata_is_visible_and_roundtrips_without_unit_a
         for field in ("value", "trainable", "bounds", "origin"):
             assert candidate.equation["parameters"][name][field] == parameter[field]
     schema = {"variables": VARIABLES, "target": TARGET, "feature_ranges": [[0, 3]]}
-    saved = load_prediction(save_prediction(tmp_path / "partial.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation}, schema, {"selected_native_check": candidate.native_check})))
+    record = {"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation,
+              "native_check": candidate.native_check}
+    saved = load_prediction(save_prediction(tmp_path / "partial.json", Prediction.bind(record, schema)))
     assert saved.equation == candidate.equation
-    assert saved.metadata["selected_native_check"]["coefficient_unit_inference"] == evidence
+    assert saved.record["native_check"]["coefficient_unit_inference"] == evidence
     np.testing.assert_array_equal(saved.predict(pd.DataFrame({"voltage": X[:, 0]})), request.y)
 
 
@@ -272,9 +274,10 @@ def test_partial_dimensions_in_shared_template_keep_fitted_values_and_slot_ident
     assert flat["__slot_h_b"]["value"] == 1.43
     validate_template_binding(candidate.equation, VARIABLES)
     assert dimensions(candidate.equation, VARIABLES, TARGET)[0] == "unknown"
-    saved = load_prediction(save_prediction(tmp_path / "partial-template.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation}, {
-        "variables": VARIABLES, "target": TARGET, "feature_ranges": [[0, 3]],
-    }, {"selected_native_check": candidate.native_check})))
+    record = {"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation,
+              "native_check": candidate.native_check}
+    schema = {"variables": VARIABLES, "target": TARGET, "feature_ranges": [[0, 3]]}
+    saved = load_prediction(save_prediction(tmp_path / "partial-template.json", Prediction.bind(record, schema)))
     np.testing.assert_array_equal(saved.predict(pd.DataFrame({"voltage": X[:, 0]})), prediction)
     assert saved.equation == candidate.equation
 

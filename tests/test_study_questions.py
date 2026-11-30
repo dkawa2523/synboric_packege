@@ -3,6 +3,7 @@ from copy import deepcopy
 
 import numpy as np
 import pytest
+from ml_platform_symbolic.report_storage import read_report_document
 from ml_platform_symbolic import create_study, evaluate_equations
 from ml_platform_symbolic.data import digest, read_json
 from ml_platform_symbolic.equation_evaluation import load_study
@@ -32,7 +33,7 @@ def inputs(config):
 def test_distinct_request_noise_keeps_one_study_and_independent_analytic_intervals(synthetic_problem, tmp_path):
     plan, quantities, inference = inputs(synthetic_problem)
     study = create_study(plan, run_dir=tmp_path / "study")
-    before = {name: digest(study / name) for name in ("study.json", "resolved.json", "hypotheses.json", "numerical.npz")}
+    before = {name: digest(study / name) for name in ("study.json", "resolved.json", "evidence.zip")}
     context, _, _, arrays = load_study(study)
     request = interval_request(quantities, inference, [{"id": name, "range": [-10, 10]} for name in inference])
     original = deepcopy(request)
@@ -49,7 +50,8 @@ def test_distinct_request_noise_keeps_one_study_and_independent_analytic_interva
         [question] = result["results"][index]["questions"]
         assert question["question_id"] == name and question["status"] == "established"
         assert question["request"] == {**inference[name], "definition": quantities["sum"]["definition"]}
-        radius = np.sqrt(chi2.ppf(.95, 1) * sigma ** 2 * np.ones(2) @ covariance @ np.ones(2))
+        assert question["statistical_support"]["degrees_of_freedom"] == 2
+        radius = np.sqrt(chi2.ppf(.95, 2) * sigma ** 2 * np.ones(2) @ covariance @ np.ones(2))
         np.testing.assert_allclose(question["endpoints"], [center-radius, center+radius], atol=1e-4)
     assert precision_questions({**result, "results": [result["results"][1]]}, "quadratic@manual", precision_requirements(context)) == []
     assert request == original
@@ -57,7 +59,6 @@ def test_distinct_request_noise_keeps_one_study_and_independent_analytic_interva
     assert all(name not in context for name in ("quantities", "questions", "measurement_requests"))
     assert context["source_bindings"] == {}
     assert result["study_sha256"] == digest(study / "study.json")
-    assert not list(tmp_path.rglob("final_access.json"))
 
 
 def test_later_point_quantity_needs_no_noise_and_does_not_replace_prior_criteria(synthetic_problem, tmp_path):
@@ -79,13 +80,13 @@ def test_study_rejects_analysis_declarations(synthetic_problem, tmp_path, field)
     plan, _, _ = inputs(synthetic_problem)
     plan[field] = {}
     with pytest.raises(ValueError, match="Unknown study"):
-        create_study(plan, run_dir=tmp_path / "old-study")
+        create_study(plan, run_dir=tmp_path / "invalid-study")
 
 
-@pytest.mark.parametrize("analysis_request", ["likelihood_profiler", {"kind": "likelihood_profiler"},
+@pytest.mark.parametrize("analysis_request", [{"kind": "interval"}, {"kind": "unregistered"},
     {"kind": "interval", "method": "profile", "sigma": .1},
     {"kind": "quantity", "quantity_ids": ["sum"]}])
-def test_request_has_no_legacy_backend_or_implicit_definition_fallback(synthetic_problem, tmp_path, analysis_request):
+def test_request_requires_a_supported_kind_and_explicit_definition(synthetic_problem, tmp_path, analysis_request):
     plan, _, _ = inputs(synthetic_problem)
     study = create_study(plan, run_dir=tmp_path / "study")
     with pytest.raises(ValueError):
@@ -244,19 +245,39 @@ def test_prior_quantity_binding_preserves_imported_prediction_source_inventory(s
     assert row["quantities"][0]["valid"] and row["quantities"][0]["value"] == 3.
 
 
-@pytest.mark.parametrize("kind", ["interpretation", "effects", "structure", "missing_fixture"])
+@pytest.mark.parametrize("kind", ["interpretation", "effects", "structure", "missing_fixture", "uninitialized_fixture"])
 def test_every_saved_evaluation_can_be_read_without_its_study(synthetic_problem, tmp_path, monkeypatch, kind):
+    import os
     from pathlib import Path
 
-    from ml_platform_symbolic import export_outputs
+    from ml_platform_symbolic import compare_equations, export_outputs
     from ml_platform_symbolic.data import write_json
-    from ml_platform_symbolic.equation_evaluation.api import read_evaluation_result, register_evaluator
+    from ml_platform_symbolic.equation_evaluation import api
     from ml_platform_symbolic.hypothesis_storage import unpack_hypotheses
 
-    if kind == "missing_fixture":
-        register_evaluator(kind, axis="fixture", module="absent_evaluation_fixture", options=[])
-    source_metadata = {"source": "deterministic synthetic fixture", "independence": "not established"}
-    write_json(Path(synthetic_problem["data"]["local_path"]).with_name("metadata.json"), source_metadata)
+    if kind in {"missing_fixture", "uninitialized_fixture"}:
+        from ml_platform_symbolic import domains
+
+        monkeypatch.setattr(domains, "_INSTALLED_EXTENSIONS", domains._INSTALLED_EXTENSIONS)
+        if kind == "missing_fixture":
+            module = "unavailable_evaluator_extension_fixture"
+            (tmp_path / f"{module}.py").write_text(
+                "__version__ = '1'\n"
+                "def initialize():\n"
+                "    from ml_platform_symbolic.equation_evaluation.api import register_evaluator\n"
+                "    register_evaluator('missing_fixture', axis='fixture', "
+                "module='absent_evaluation_fixture', options=[])\n",
+                encoding="utf-8",
+            )
+            monkeypatch.syspath_prepend(str(tmp_path))
+            monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
+            domains.initialize_runtime_extensions([{"module": module, "version": "1"}])
+        else:
+            api.register_evaluator(kind, axis="fixture", module="absent_evaluation_fixture", options=[])
+    source = Path(synthetic_problem["data"]["local_path"])
+    source_metadata = {"source": "deterministic synthetic fixture", "independence": "not established",
+                       "table_sha256": digest(source)}
+    synthetic_problem["data"]["source_metadata"] = str(write_json(source.with_name("metadata.json"), source_metadata))
     data_kind = "Constructed deterministic fixture; not equipment measurements"
     study = create_study({"problem": deepcopy(synthetic_problem), "data_kind": data_kind,
         "final_history": "known_exposed", "sources": [
@@ -269,7 +290,7 @@ def test_every_saved_evaluation_can_be_read_without_its_study(synthetic_problem,
     pool = unpack_hypotheses(raw["hypotheses"])
     assert len(pool) == 1 and pool[raw["request_subjects"][wanted["id"]]] == wanted
     assert read_json(analysis / "manifest.json")["kind"] == "equation_evaluation"
-    before = read_evaluation_result(analysis)
+    before = api.read_evaluation_result(analysis)
     observations = before["observation_context"]
     assert observations["data_kind"] == data_kind and observations["source_metadata"] == source_metadata
     assert observations["data_roles"] == context["data_roles"]
@@ -281,6 +302,10 @@ def test_every_saved_evaluation_can_be_read_without_its_study(synthetic_problem,
     assert "final" not in observations["available_rows"]
     if kind == "missing_fixture":
         assert before["outcome"] == "unavailable" and "absent_evaluation_fixture" in before["reason"]
+        comparison = compare_equations(study, run_dir=tmp_path / "comparison", evaluations=[analysis], pair_ids=[])
+        assert read_json(comparison / "comparison.json")["analyses"][0]["result"]["outcome"] == "unavailable"
+    if kind == "uninitialized_fixture":
+        assert before["outcome"] == "failed" and "not registered in this worker" in before["reason"]
     study.rename(tmp_path / "hidden-study")
 
     def forbidden(*args, **kwargs):
@@ -289,14 +314,13 @@ def test_every_saved_evaluation_can_be_read_without_its_study(synthetic_problem,
     monkeypatch.setattr("ml_platform_symbolic.equation_evaluation.api.load_study", forbidden)
     monkeypatch.setattr("ml_platform_symbolic.data.load_prepared", forbidden)
     monkeypatch.setattr("ml_platform_symbolic.hypotheses.evaluate_prediction", forbidden)
-    assert read_evaluation_result(analysis / "result.json") == before
+    assert api.read_evaluation_result(analysis / "result.json") == before
     output = export_outputs(analysis, output_dir=tmp_path / "output", figures=False, include_html=False)
-    view = read_json(output / "metadata/report.json")
+    view = read_report_document(output)
     assert {subject["id"] for subject in view["subjects"]} == {wanted["id"]}
     assert view["requests"][0]["request"] == before["request"]
     assert view["observation_context"] == observations and view["data_kind"] == data_kind
     assert (output / "tables/observation_context_summary.csv").is_file()
-    assert not list(tmp_path.rglob("final_access.json"))
 
 
 def test_evaluation_pool_keeps_original_and_fitted_states_distinct(synthetic_problem, tmp_path):
@@ -320,8 +344,12 @@ def test_evaluation_pool_keeps_original_and_fitted_states_distinct(synthetic_pro
     assert restored["results"][0]["prediction_record"] == fitted
 
 
-@pytest.mark.parametrize("changed", ["request", "observation_rows"])
-def test_rehashed_evaluation_cannot_detach_the_answer_from_its_frozen_job(synthetic_problem, tmp_path, changed):
+@pytest.mark.parametrize(("changed", "reason"), [
+    ("request", "job/request"),
+    ("observation_rows", "rows disagree"),
+    ("runtime_extensions", "registered runtime owner"),
+])
+def test_rehashed_evaluation_cannot_detach_the_answer_from_its_frozen_job(synthetic_problem, tmp_path, changed, reason):
     from ml_platform_symbolic.data import write_json
     from ml_platform_symbolic.equation_evaluation.api import read_evaluation_result
 
@@ -329,21 +357,22 @@ def test_rehashed_evaluation_cannot_detach_the_answer_from_its_frozen_job(synthe
         {"manual": {"id": "identity", "expression": "x"}}]}, run_dir=tmp_path / "study")
     analysis = evaluate_equations(study, {"kind": "interpretation"}, run_dir=tmp_path / "analysis")
     job = read_json(analysis / "job.json")
+    saved = read_json(analysis / "result.json")
     if changed == "request":
         job["request"] = {**job["request"], "kind": "structure"}
-    else:
+    elif changed == "observation_rows":
         job["observation_context"]["available_rows"]["train"]["sample_ids"].append("foreign-row")
-    write_json(analysis / "job.json", job)
-    if changed == "observation_rows":
-        saved = read_json(analysis / "result.json")
         saved["observation_context"] = deepcopy(job["observation_context"])
-        saved["job_sha256"] = digest(analysis / "job.json")
-        write_json(analysis / "result.json", saved)
+    else:
+        del job["runtime_extensions"]
+    write_json(analysis / "job.json", job)
+    saved["job_sha256"] = digest(analysis / "job.json")
+    write_json(analysis / "result.json", saved)
     manifest = read_json(analysis / "manifest.json")
     manifest["files"]["job.json"] = digest(analysis / "job.json")
     manifest["files"]["result.json"] = digest(analysis / "result.json")
     write_json(analysis / "manifest.json", manifest)
-    with pytest.raises(ValueError, match="job/request" if changed == "request" else "rows disagree"):
+    with pytest.raises(ValueError, match=reason):
         read_evaluation_result(analysis)
 
 
@@ -366,6 +395,8 @@ def test_saved_derivative_quantity_cannot_be_relabelled_as_a_point_value(synthet
         "column": "x", "point": {"x": 1.}, "side": "both"}, "input_units": {"x": "1"}}}
     declarations = {"quantities": {"slope": quantity}, "questions": {"slope95": conditional_request(
         "slope", confidence_level=.95, observation_model={"family": "iid_gaussian_known_sigma", "sigma": .1, "unit": "1"})}}
+    job = {"declarations": declarations,
+           "quantity_context": {"variables": context["variables"], "target": context["target"]}}
     # The forged labels agree with each other. A derivative is still a
     # difference quantity even when its declaration did not repeat that role.
     if inference:
@@ -374,17 +405,15 @@ def test_saved_derivative_quantity_cannot_be_relabelled_as_a_point_value(synthet
                   "definition": quantity["definition"], "coordinate_role": "value"}
         result = {"result_kind": "evidence.profile/v1", "coordinate_policy": EVIDENCE_COORDINATE_POLICY,
                   "request_subjects": {record["id"]: record}, "results": [{"id": record["id"], "questions": [answer]}]}
-        job = {"declarations": declarations,
-               "quantity_context": {"variables": context["variables"], "target": context["target"]}}
         with pytest.raises(ValueError, match="Derivative.*coordinate role"):
             _validate_inference_conditions(result, job)
     else:
         result = {"result_kind": "quantity.values/v1", "quantity_schema_version": QUANTITY_SCHEMA_VERSION,
                   "subjects": {record["id"]: record}, "definitions": declarations["quantities"],
                   "results": [{"id": record["id"], "quantities": [{"quantity_id": "slope",
-                      "definition": quantity["definition"], "coordinate_role": "value", "value": 2., "valid": True}]}]}
+                      "definition": quantity["definition"], "unit": "1", "coordinate_role": "value", "value": 2., "valid": True}]}]}
         with pytest.raises(ValueError, match="Derivative.*coordinate role"):
-            _validate_quantity_result(result)
+            _validate_quantity_result(result, job)
 
 
 @pytest.mark.parametrize("reference", ["old-file.json", {"source": "other.json"}, {"subject": "missing"}])

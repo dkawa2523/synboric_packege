@@ -53,6 +53,8 @@ def capabilities():
         "fixed_constants": "template_only",
         "requires_assets": False,
         "search_constraints": ["probes", "response_bounds", "response_checks"],
+        "response_enforcement": {"default": "hard", "supported": ["hard"],
+                                 "stage": "joint coefficient optimization and feasible restart selection"},
         "constraints": {
             "operators": "slot grammar enforced; full-template operator admissibility checked before fitting",
             "units": "declared dimensionless or uniquely solved dimensional coefficients; common full-template unit check before fitting",
@@ -384,10 +386,13 @@ def discover(request, context):
     mode = request.limits.get("response_mode", "search")
     constrained = mode == "search" and bool(request.limits.get("probes") or request.limits.get("response_checks"))
     compiled = compile_response_constraints(request) if constrained or options.get("objective") == "mse" else None
+    evaluations = 0
 
     def constraint_values(equation):
+        nonlocal evaluations
+        evaluations += 1
         predicted = evaluate(equation, np.asarray(compiled["points"]), request.variables)
-        return response_values(predicted, compiled)
+        return response_values(predicted, compiled, equation=equation, variables=request.variables)
 
     explicit_constraints = (constraint_values, *response_bounds(compiled)) if constrained else None
 
@@ -443,6 +448,12 @@ def discover(request, context):
         )
 
     def result(status, termination):
+        if constrained:
+            activity = {
+                "evaluated": evaluations > 0, "count": evaluations, "unit": "coefficient constraint callback evaluations",
+            }
+            summary["response_search"]["execution"] = activity
+            summary["constraint_activity"] = {"required_responses": activity}
         summary.update(
             coverage=deepcopy(coverage),
             native_candidates=len(attempts),
@@ -562,7 +573,8 @@ def discover(request, context):
                 if compiled is not None:
                     objective = float(np.mean(((predicted - request.y) / compiled["data_scale"])**2))
                     if constrained and not response_feasible(
-                        evaluate(fitted, np.asarray(compiled["points"]), request.variables), compiled
+                        evaluate(fitted, np.asarray(compiled["points"]), request.variables), compiled,
+                        equation=fitted, variables=request.variables,
                     ):
                         raise ValueError("No feasible coefficient result at declared finite points; bounds unchanged")
                     if not np.isfinite(objective):

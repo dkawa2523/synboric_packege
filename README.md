@@ -18,7 +18,7 @@ Windowsではリポジトリ直下から、PythonのランチャーでLinux Dock
 py -3.13 scripts/run_linux.py --profile core --build -- python examples/basic.py --output results/basic-example
 ```
 
-この例は合成観測を固定のTrainとSelectionに分け、mean・linear・dictionaryを比較します。 `results/basic-example/report.html` の **Method results** で手法ごとの候補を選び、**Equation comparison** で固定代表の誤差・式・観測診断・予測差を確認できます。再実行時は新しい出力名を指定します。[利用例](examples/README.md)
+この例は合成観測を固定のTrainとSelectionに分け、mean・linear・dictionaryを比較します。 `results/basic-example/outputs/report.html` の **Method results** で手法ごとの候補を選び、**Equation comparison** で固定代表の誤差・式・観測診断・予測差を確認できます。再実行時は新しい出力名を指定します。[利用例](examples/README.md)
 
 自分のCSVを使う場合は、公開列・単位、分割、要求、探索設定を宣言してから、必要な手法を実行します。通常運用の中心はPySR、ParFam、TorchSISSO、E2E、PhySOで、meanとlinearを比較基準に使えます。Trainで探索とfitを行い、Selectionで代表を固定します。Finalは必要な場合に固定した式を明示的に監査します。[入力設定](docs/user_manual.md#3-データと設定) [探索と比較](docs/user_manual.md#5-探索と比較を実行する)
 
@@ -32,4 +32,4 @@ py -3.13 scripts/run_linux.py --profile core --build -- python examples/basic.py
 | [ベンチマーク](benchmarks/README.md)・[観測の由来](data/README.md) | 用途ごとの評価設定、観測・分割・露出履歴を照合し、比較・監査を実行する |
 | [プロジェクト方針](AGENTS.md) | 変更や検証で守るべき意味と、文書の更新責務を確認する |
 
-保存物は現行形式を読み込みます。形式変更後の検証では新しい入力から実行し、過去の結果は当時の記録として扱います。製品版は `pkgs/symbolic/pyproject.toml`、実行したコードと環境は保存された識別情報とハッシュで照合します。ソースの受渡しに含める公開入力と、別管理する学習済み資産・実行結果の扱いはマニュアルを参照してください。[配布と権利](docs/user_manual.md#オフライン配布と権利)
+保存物の読込は現行形式に揃えます。形式変更後は、元の観測、固定分割、要求を現行の入力で実行し、新しい成果物を作ります。製品版は `pkgs/symbolic/pyproject.toml`、実行したコードと環境は保存された識別情報とハッシュで照合します。ソースの受渡しに含める公開入力と、別管理する学習済み資産・実行結果の扱いはマニュアルを参照してください。 [配布と権利](docs/user_manual.md#オフライン配布と権利)

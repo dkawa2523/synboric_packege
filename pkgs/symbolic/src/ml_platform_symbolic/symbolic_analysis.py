@@ -576,6 +576,108 @@ def _defined_at(expression, guards, point):
                or guard_relation(guard, operand.subs(point)) is sp.true for guard, operand in guards)
 
 
+def affine_substitutions(equalities, variables):
+    """Solve exact affine equalities as a map from the original free coordinates."""
+    import sympy as sp
+    from sympy.solvers.solveset import NonlinearError
+
+    if not equalities:
+        return {}
+    if not variables:
+        return {} if all(exact_zero(value)[0] is True for value in equalities) else None
+    if len(variables) > 24 or sum(sp.count_ops(value) for value in equalities) > 512:
+        return None
+    try:
+        matrix, rhs = sp.linear_eq_to_matrix(equalities, variables)
+        if any(value.is_Rational is not True for value in (*matrix, *rhs)):
+            return None
+        solutions = sp.linsolve((matrix, rhs), variables)
+    except (NonlinearError, ValueError, TypeError, NotImplementedError):
+        return None
+    if not solutions:
+        return None
+    solution, = solutions
+    return {symbol: value for symbol, value in zip(variables, solution, strict=True) if value != symbol}
+
+
+def affine_property(expression, *, box, guards, premises, equalities, kind, relation, lower, upper, domain_policy):
+    """Reduce a declared affine domain without forgetting its original feasible points."""
+    import sympy as sp
+
+    base = {"status": "unknown", "truth": None, "reason": "No exact affine domain certificate",
+            "method": "Exact affine substitution and retained premise checks", "domain_policy": domain_policy}
+    fixed = {symbol: lo for symbol, (lo, hi) in box.items() if lo is not None and lo == hi}
+    axes = {symbol: limits for symbol, limits in box.items() if symbol not in fixed}
+    equations = [row.xreplace(fixed) for row in equalities]
+    if any(row.is_Rational and row != 0 for row in equations):
+        return {**base, "status": "inapplicable", "reason": "The affine input domain is empty"}
+    solved = affine_substitutions(equations, list(axes))
+    if solved is None:
+        return base
+    substitutions = {**fixed, **solved}
+    axes = {symbol: limits for symbol, limits in axes.items() if symbol not in solved}
+    domain = [*premises, *(({"relation": "closed", "lower": lo, "upper": hi}, symbol)
+                            for symbol, (lo, hi) in box.items() if symbol in solved and (lo is not None or hi is not None))]
+    remaining = []
+    for guard, operand in domain:
+        reduced = sp.expand(operand.xreplace(substitutions))
+        if not reduced.free_symbols:
+            membership = guard_relation(guard, reduced)
+            if membership is sp.false:
+                return {**base, "status": "inapplicable", "reason": "The affine input domain is empty"}
+            if membership is not sp.true:
+                remaining.append((guard, reduced))
+        elif len(reduced.free_symbols) == 1:
+            symbol, = reduced.free_symbols
+            intercept, slope = reduced.subs(symbol, 0), reduced.coeff(symbol)
+            if slope.is_Rational is not True or slope == 0 or intercept.is_Rational is not True or reduced != slope * symbol + intercept:
+                remaining.append((guard, reduced))
+                continue
+            limits = [(rational(value) - intercept) / slope if value is not None else None
+                      for value in (guard.get("lower"), guard.get("upper"))]
+            if slope < 0:
+                limits.reverse()
+            old_lo, old_hi = axes[symbol]
+            lo = max((value for value in (old_lo, limits[0]) if value is not None), default=None)
+            hi = min((value for value in (old_hi, limits[1]) if value is not None), default=None)
+            if lo is not None and hi is not None and lo > hi:
+                return {**base, "status": "inapplicable", "reason": "The affine input domain is empty"}
+            axes[symbol] = (lo, hi)
+        else:
+            remaining.append((guard, reduced))
+
+    def feasible(point):
+        return all(guard_relation(guard, operand.subs(point)) is sp.true for guard, operand in remaining)
+
+    def original_point(point):
+        return {**point, **{symbol: value.subs(point) for symbol, value in substitutions.items()}}
+
+    reduced_expression = expression.xreplace(substitutions)
+    reduced_guards = [(guard, operand.xreplace(substitutions)) for guard, operand in guards]
+    witness = next((point for point in _points(axes) if feasible(point) and
+                    (domain_policy == "whole" or _defined_at(reduced_expression, reduced_guards, point))), None)
+    result = bounded_property(reduced_expression, box=axes, guards=reduced_guards, kind=kind, relation=relation,
+                              lower=lower, upper=upper, domain_policy=domain_policy)
+    output = {**base, "reduced_expression_exact": str(reduced_expression),
+              "reduced_input_box": {str(key): [str(value) if value is not None else None for value in limits]
+                                    for key, limits in axes.items()},
+              "affine_substitution": {str(key): str(value) for key, value in solved.items()}}
+    if witness is not None:
+        output["nonempty_witness"] = {str(key): str(value) for key, value in original_point(witness).items()}
+    counterexample = result.get("counterexample")
+    if counterexample is not None:
+        candidate = {symbol: rational(counterexample["coordinates"][str(symbol)]) for symbol in axes}
+        if feasible(candidate):
+            witness = {str(key): str(value) for key, value in original_point(candidate).items()}
+            return {**result, **output, "status": "refuted", "truth": False, "reason": result["reason"],
+                    "counterexample": {**counterexample, "coordinates": witness}}
+    if result["status"] == "proved" and witness is not None:
+        return {**result, **output, "status": "proved", "truth": True, "reason": result["reason"]}
+    if not remaining and result["status"] == "inapplicable":
+        return {**result, **output, "status": "inapplicable", "reason": result["reason"]}
+    return {**output, "reason": "No scoped proof or exact witness was established in the original affine domain"}
+
+
 def coefficient_constancy(expression, *, box, equalities, guards, family_guards=(), initial=None):
     """A scoped exact-real claim on the declared coefficient family, without data.
 
@@ -671,27 +773,31 @@ def coefficient_constancy(expression, *, box, equalities, guards, family_guards=
             seeds.append({**center, name: value})
     nonempty, observed_values = None, []
     constant = (reduced if not reduced.free_symbols and reduced.is_real is True and reduced.is_finite is True else None)
+    affine = affine_substitutions(equalities, variables)
     for seed in seeds[:128]:
-        candidates = [seed]
-        for equality in equalities:
-            repaired = []
-            for point in candidates:
-                if exact_zero(equality.subs(point))[0] is True:
-                    repaired.append(point)
-                    continue
-                for pivot in variables:
-                    if pivot not in equality.free_symbols:
+        if affine is not None:
+            candidates = [{**seed, **{name: value.subs(seed) for name, value in affine.items()}}]
+        else:
+            candidates = [seed]
+            for equality in equalities:
+                repaired = []
+                for point in candidates:
+                    if exact_zero(equality.subs(point))[0] is True:
+                        repaired.append(point)
                         continue
-                    trial = equality.subs({name: value for name, value in point.items() if name != pivot})
-                    try:
-                        polynomial = sp.Poly(trial, pivot)
-                        if 0 < polynomial.degree() <= 2:
-                            repaired.extend({**point, pivot: root} for root in sp.solve(trial, pivot))
-                    except (ValueError, PolynomialError, CoercionFailed, NotImplementedError):
-                        continue
-            candidates = repaired[:64]
-            if not candidates:
-                break
+                    for pivot in variables:
+                        if pivot not in equality.free_symbols:
+                            continue
+                        trial = equality.subs({name: value for name, value in point.items() if name != pivot})
+                        try:
+                            polynomial = sp.Poly(trial, pivot)
+                            if 0 < polynomial.degree() <= 2:
+                                repaired.extend({**point, pivot: root} for root in sp.solve(trial, pivot))
+                        except (ValueError, PolynomialError, CoercionFailed, NotImplementedError):
+                            continue
+                candidates = repaired[:64]
+                if not candidates:
+                    break
         for point in candidates:
             if not feasible(point):
                 continue
@@ -753,8 +859,9 @@ def _rational_interior_points(difference, box):
         yield {symbol: low + (high - low) * sp.Rational(index, count + 1)}
 
 
-def compare_real(left, right, *, box, left_guards=(), right_guards=(), joint_domain=False):
-    """A proof, exact rational witness, or unknown on the declared common box."""
+def compare_real(left, right, *, box, left_guards=(), right_guards=(), joint_domain=False,
+                 premises=(), equalities=()):
+    """A proof, exact rational witness, or unknown on the declared common region."""
     import sympy as sp
 
     evidence = {"arithmetic": "exact real values of stored binary numbers",
@@ -763,6 +870,30 @@ def compare_real(left, right, *, box, left_guards=(), right_guards=(), joint_dom
     unknown = {"mathematical_equality": None, "equality_status": "unknown", "equality_evidence": evidence}
     if joint_domain:
         evidence["reason"] = "A non-box joint domain requires its explicit symbolic geometry; no box witnesses substituted"
+        return unknown
+    if premises or equalities:
+        evidence["domain_scope"] = "Declared input and coefficient bounds with retained exact premises and original guards"
+        guards = [*left_guards, *right_guards, *premises, ({"relation": "finite"}, left), ({"relation": "finite"}, right)]
+        conclusion = coefficient_constancy(left - right, box=box, equalities=equalities, guards=(), family_guards=guards)
+        evidence.update(method=conclusion["method"], common_domain_nonempty=conclusion["nonempty_status"] == "proved",
+                        equalities=[str(value) + " = 0" for value in equalities])
+        if conclusion["nonempty_status"] == "refuted":
+            evidence["reason"] = "Inconsistent exact premises; no usable equality asserted"
+            return {**unknown, "equality_status": "inapplicable"}
+        if conclusion.get("constant") == 0:
+            return {"mathematical_equality": True, "equality_status": "proved_equal", "equality_evidence": evidence}
+        witnesses = [conclusion.get("feasible_witness"), *[point for point, _ in conclusion.get("counterexample", {}).values()]]
+        for point in witnesses:
+            if point is None or not all(value.is_Rational for value in point.values()):
+                continue
+            a, b = left.subs(point), right.subs(point)
+            difference = sp.cancel(a - b)
+            if difference.is_Rational and difference != 0:
+                evidence.update(method="exact_rational_counterexample", counterexample={
+                    "coordinates": {str(k): str(v) for k, v in point.items()},
+                    "left_exact": str(a), "right_exact": str(b), "difference_exact": str(difference)})
+                return {"mathematical_equality": False, "equality_status": "refuted", "equality_evidence": evidence}
+        evidence["reason"] = conclusion.get("reason", "No exact identity or rational counterexample on the retained premises")
         return unknown
     points = list(_points(box))
     common = [p for p in points if _defined_at(left, left_guards, p) and _defined_at(right, right_guards, p)]
@@ -860,6 +991,77 @@ def _guard_enclosed(guard, operand, box):
                                     (high < rational(bound) if kind == "open" else high <= rational(bound)))
                    for side, bound in (("lower", guard.get("lower")), ("upper", guard.get("upper"))))
     return False
+
+
+def guard_preservation(expression, source, derived, *, box, exact_box):
+    """Check whether the original real domain implies the derived guards."""
+    import sympy as sp
+    from sympy.polys.polyerrors import PolynomialError
+
+    def key(guard, operand):
+        return guard["relation"], guard.get("lower"), guard.get("upper"), operand
+
+    def factors(operand):
+        try:
+            numerator, denominator = sp.cancel(operand).as_numer_denom()
+            parts = []
+            for value in (numerator, denominator):
+                # A nonzero integer power and its base have the same zero
+                # condition where defined. Retain the actual operand otherwise.
+                for term in sp.Mul.make_args(sp.factor(value)):
+                    parts.append(term.base if term.is_Pow and term.exp.is_Integer and term.exp != 0 else term)
+            return parts
+        except (ValueError, TypeError, NotImplementedError, PolynomialError):
+            return [operand]
+
+    def enclosed(guard, operand):
+        try:
+            return guard_relation(guard, operand) is sp.true or _guard_enclosed(guard, operand, box)
+        except (ValueError, TypeError, _Unresolved):
+            return False
+
+    def interval_implies(outer, inner):
+        if outer["relation"] not in {"open", "closed"} or inner["relation"] not in {"open", "closed"}:
+            return False
+        for side, sign in (("lower", 1), ("upper", -1)):
+            bound = inner.get(side)
+            if bound is None:
+                continue
+            available = outer.get(side)
+            if available is None or sign * (available - bound) < 0:
+                return False
+            if available == bound and inner["relation"] == "open" and outer["relation"] != "open":
+                return False
+        return True
+
+    originals = {key(guard, operand) for guard, operand in source}
+    nonzero = {part for guard, operand in source if guard["relation"] == "nonzero" for part in factors(operand)}
+    unresolved = []
+    for guard, operand in derived:
+        if key(guard, operand) in originals or enclosed(guard, operand):
+            continue
+        if any(operand == required and interval_implies(original, guard) for original, required in source):
+            continue
+        if guard["relation"] == "nonzero" and all(part in nonzero or enclosed(guard, part) for part in factors(operand)):
+            continue
+        unresolved.append((guard, operand))
+    if not unresolved:
+        return {"status": "proved", "reason": "Retained guards, exact guard enclosures and nonzero factors imply all derived conditions"}
+    if exact_box:
+        for point in _points(box):
+            if not _defined_at(expression, source, point):
+                continue
+            for guard, operand in unresolved:
+                try:
+                    violated = guard_relation(guard, operand.subs(point)) is sp.false
+                except (ValueError, TypeError):
+                    continue
+                if violated:
+                    return {"status": "refuted", "reason": "A derived guard excludes a valid original real state",
+                            "counterexample": {"coordinates": {str(name): str(value) for name, value in point.items()},
+                                               "value_exact": str(expression.subs(point)), "violated_guard": guard}}
+    return {"status": "unknown", "reason": "The original domain has not been shown to imply the added guards",
+            "unresolved_guards": [guard for guard, _ in unresolved]}
 
 
 def _monotonicity_witness(expression, guards, box, symbol, relation):

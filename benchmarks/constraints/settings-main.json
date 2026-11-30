@@ -1,4 +1,6 @@
 {
+  "seed": 17,
+  "test_seed": 17001,
   "arms": [
     "none",
     "search"

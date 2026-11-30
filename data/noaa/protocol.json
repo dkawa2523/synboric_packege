@@ -16,9 +16,9 @@
   "roles": {
     "train": 2022,
     "selection": 2023,
-    "external": 2025
+    "external": 2026
   },
-  "model_observation_boundary": "Only 2022 and 2023 are written to the discovery problem table; 2025 is a separate audit source. Nearby stations and 2024 are not used.",
+  "model_observation_boundary": "The discovery table contains 2022 and 2023 at WBAN 53877. The standard audit uses the frozen 2026-01-01 through 2026-10-31 table at the same station. The 2025 observations are retained as a separate historical audit source.",
   "natural_identity": "(WBANNO, LST_DATE); grade each complete local-standard-time day once. Group by calendar year; elapsed days from the same station can be serially correlated.",
   "strata": {
     "DJF": [
@@ -48,7 +48,7 @@
     "solar_mean": "SOLARAD_DAILY (MJ/m², integrated from hourly averages measured by pyranometer), multiplied by 1e6 / 86400 to obtain the 24-hour-equivalent average in W/m². Source values retained in raw files."
   },
   "temperature_coordinates": "Degrees Celsius absolute values, physical role value. The common package converts to K, including offset. An RMSE of 3 K is a temperature difference, not an absolute temperature.",
-  "inclusion": "Every local day in the chosen files is accounted for. A day is usable if the three fields are finite and nonmissing under NOAA sentinel -9999 and the daily IR type is C. Keep no imputed values. Copy original NOAA files and an exclusion-only ledger. Do not use external quantities to adjust features, candidate pool, or the criterion.",
+  "inclusion": "The tables and exclusion ledgers account for each day in the frozen observation windows. The retained 2026 raw file covers 2026-01-01 through 2026-11-17. Its 17 November records are outside the standard audit window and remain in the raw file. A day inside a window is usable if the three fields are finite and nonmissing under NOAA sentinel -9999 and the daily IR type is C. Values are recorded without imputation. External observations are reserved for the frozen audit.",
   "scope": "Site-specific conditional prediction from concurrent daily observations, not a next-day forecast. Deployment threshold 3 K is illustrative and independent of the test outcomes. Same station, different observation years, unknown prior public exposure; no assumption of statistically independent daily errors or unchanged physical sensor serials.",
   "retained_external_years": [
     2025,

@@ -10,7 +10,7 @@ from ml_platform_symbolic.constraints import check_constraints, dimensions, equa
 from ml_platform_symbolic.data import prepare
 from ml_platform_symbolic.equation_evaluation.api import open_study_evidence
 from ml_platform_symbolic.expressions import evaluate, parse_expression
-from ml_platform_symbolic.units import UNIT_RESOLVER, unit_policy
+from ml_platform_symbolic.units import resolve_unit_definitions, unit_policy
 
 
 def variables(second="s"):
@@ -115,26 +115,34 @@ def test_unknown_fixed_rational_powers_keep_constraints_but_learned_powers_remai
                       inputs, {"unit": "1"})[0] == "fail"
 
 
-def test_existing_coordinate_tolerance_is_not_amplified_by_elimination():
-    def definition(scale, power):
-        return {"dimensions": {"length": str(power)}, "scale": scale, "offset": 0.,
-                "angle": "0", "cycle": "0", "role": None, "kind_known": True}
-    near = 1. + 4e-15
-    policy = {"unit_coordinates": {"unit_resolver": UNIT_RESOLVER, "unit_definitions": {
-        "near_m": definition(near, 1), "near_m8": definition(near**8, 8),
-        "far_m": definition(1. + 1e-10, 1),
-    }}}
+def test_unit_elimination_distinguishes_exact_scales_with_the_same_float():
+    definitions = resolve_unit_definitions([
+        {"id": "test:length_alias", "symbols": ["same_m"], "reference": "m", "source": "Exact metre alias"},
+        {"id": "test:near_length", "symbols": ["near_m"], "reference": "m",
+         "multiplier": "1.000000000000000001", "source": "Test definition at a distinct exact scale"},
+    ])
     inputs = [{"id": "x0", "column": "known", "unit": "m"},
-              {"id": "x1", "column": "power", "unit": "near_m8"},
+              {"id": "x1", "column": "power", "unit": "near_m^8"},
               {"id": "x2", "column": "unknown", "unit": None}]
     equation = parse_expression("(x2+x0)**8+x1", inputs, trainable=False)
-    with unit_policy(policy):
-        assert dimensions(equation, inputs, {"unit": "near_m8"})[0] == "unknown"
-        completion = deepcopy(inputs)
-        completion[-1]["unit"] = "near_m"
-        assert dimensions(equation, completion, {"unit": "near_m8"})[0] == "pass"
-        simple = parse_expression("x2+x0", inputs, trainable=False)
-        assert dimensions(simple, inputs, {"unit": "far_m"})[0] == "fail"
+    with unit_policy({}, definitions=definitions):
+        assert definitions["near_m"]["scale"] == 1.0
+        assert dimensions(equation, inputs, {"unit": "near_m^8"})[0] == "fail"
+        inputs[1]["unit"] = "same_m^8"
+        assert dimensions(equation, inputs, {"unit": "m^8"})[0] == "unknown"
+        inputs[2]["unit"] = "same_m"
+        assert dimensions(equation, inputs, {"unit": "m^8"})[0] == "pass"
+        inputs[2]["unit"] = "near_m"
+        assert dimensions(equation, inputs, {"unit": "m^8"})[0] == "fail"
+
+
+@pytest.mark.parametrize(("label", "text"), [
+    ("deg", "x0+x0"), ("arcmin", "x0"), ("degF", "x0"), ("delta_degF", "x0"),
+])
+def test_known_unit_coordinates_keep_exact_scale_and_origin(label, text):
+    inputs = [{"id": "x0", "column": "coordinate", "unit": label}]
+    equation = parse_expression(text, inputs, trainable=False)
+    assert dimensions(equation, inputs, {"unit": label})[0] == "pass"
 
 
 def test_other_physical_normalizations_do_not_infer_missing_coefficients():

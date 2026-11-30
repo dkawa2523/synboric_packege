@@ -1,5 +1,8 @@
 """Declared domains, sampled validity and explicitly scoped exact rational checks."""
 
+from contextvars import ContextVar
+from threading import RLock
+
 import numpy as np
 
 
@@ -12,6 +15,18 @@ def validate_bounds(bounds):
         raise ValueError("Domain endpoints must be finite numbers or null")
     if bounds[0] is not None and bounds[1] is not None and bounds[0] > bounds[1]:
         raise ValueError("Domain lower endpoint exceeds upper endpoint")
+
+
+def observation_bounds(bounds):
+    """Read closed declared endpoints without rounding an authored decimal."""
+    from .units import _decimal_fraction
+
+    if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+        raise ValueError("A domain is [lower, upper], with null for an open-ended bound")
+    lower, upper = (None if item is None else _decimal_fraction(item) for item in bounds)
+    if lower is not None and upper is not None and lower > upper:
+        raise ValueError("Domain lower endpoint exceeds upper endpoint")
+    return lower, upper
 
 
 def intersect_bounds(left, right):
@@ -67,11 +82,11 @@ def probe_points(X, variables, seed, configured=()):
     return result
 
 
-def validation_constraints(config, variables, target, X_train, *, domain=None):
+def validation_constraints(config, variables, target, X_train, *, domain=None, observed_train=False):
     """Keep explicit response scope; add separate internal domain-validity points."""
     constraints = dict(config["constraints"])
     if domain is not None or any(v.get("domain") is not None for v in variables) or target.get("domain") is not None:
-        points = region_points(X_train, variables, config["split"]["seed"], domain, constraints["probes"])
+        points = region_points(X_train, variables, config["split"]["seed"], domain, observed_train=observed_train)
         constraints["domain_probes"] = [
             dict(zip([v["column"] for v in variables], point, strict=True)) for point in points
         ]
@@ -145,10 +160,30 @@ def expression_bounds(node, parameters, variables):
     return unknown if any(np.isnan(value) for value in result) else result
 
 
-# Explicitly installed development extensions; artifacts never import callables.
-_REGION_EXTENSIONS = {}
-_RUNTIME_EXTENSIONS = {}
-_INITIALIZING_EXTENSION = None
+# Commit all hooks for one explicitly trusted initializer together.
+_INSTALLED_EXTENSIONS = ({}, {})
+_EXTENSION_LOCK = RLock()
+_INITIALIZING_EXTENSION = ContextVar("initializing_extension", default=None)
+
+
+def register_extension_member(kind, name, member, *, duplicate):
+    global _INSTALLED_EXTENSIONS
+    key = kind, name
+    with _EXTENSION_LOCK:
+        members, modules = _INSTALLED_EXTENSIONS
+        pending = _INITIALIZING_EXTENSION.get()
+        if key in members or (pending is not None and key in pending[1]):
+            raise ValueError(duplicate)
+        if pending is None:
+            _INSTALLED_EXTENSIONS = ({**members, key: (member, None)}, modules)
+        else:
+            owner, staged = pending
+            staged[key] = member, owner
+
+
+def extension_members(kind):
+    members, _ = _INSTALLED_EXTENSIONS
+    return {name: entry for (category, name), entry in members.items() if category == kind}
 
 
 def register_runtime_extension(module, version, *, expected_sha256=None, expected_implementation_sha256=None):
@@ -186,39 +221,59 @@ def register_runtime_extension(module, version, *, expected_sha256=None, expecte
     declaration = {"module": module, "version": version, "sha256": source, "implementation_sha256": implementation}
     if getattr(native, "__version__", None) != version or (expected_sha256 is not None and source != expected_sha256):
         raise ValueError("Explicit runtime extension version/source differs from its trusted initialization")
-    if module in _RUNTIME_EXTENSIONS:
-        if _RUNTIME_EXTENSIONS[module] != declaration:
-            raise ValueError("Runtime extension changed in an initialized process")
-        return declaration.copy()
-    global _INITIALIZING_EXTENSION
-    previous = _INITIALIZING_EXTENSION
-    _INITIALIZING_EXTENSION = declaration
-    try:
-        native.initialize()
-    finally:
-        _INITIALIZING_EXTENSION = previous
-    _RUNTIME_EXTENSIONS[module] = declaration
+    global _INSTALLED_EXTENSIONS
+    with _EXTENSION_LOCK:
+        _, modules = _INSTALLED_EXTENSIONS
+        if module in modules:
+            if modules[module] != declaration:
+                raise ValueError("Runtime extension changed in an initialized process")
+            return declaration.copy()
+        staged = {}
+        token = _INITIALIZING_EXTENSION.set((declaration, staged))
+        try:
+            native.initialize()
+        finally:
+            _INITIALIZING_EXTENSION.reset(token)
+        members, modules = _INSTALLED_EXTENSIONS
+        if staged.keys() & members.keys():
+            raise ValueError("Runtime initializer registered a conflicting extension hook")
+        _INSTALLED_EXTENSIONS = ({**members, **staged}, {**modules, module: declaration})
     return declaration.copy()
 
 
 def runtime_extensions():
-    return [entry.copy() for entry in _RUNTIME_EXTENSIONS.values()]
+    _, modules = _INSTALLED_EXTENSIONS
+    return [entry.copy() for entry in modules.values()]
 
 
-def initialize_runtime_extensions(declarations):
-    """Worker boundary for trusted job options, not serialized model metadata."""
-    for item in declarations:
-        if (
-            set(item) - {"module", "version", "sha256", "implementation_sha256"}
-            or not {"module", "version"} <= item.keys()
+_UNBOUND_EXTENSIONS = object()
+
+
+def initialize_runtime_extensions(declarations, *, frozen=_UNBOUND_EXTENSIONS):
+    """Initialize trusted declarations and verify any binding to an existing task."""
+    fields = {"module", "version", "sha256", "implementation_sha256"}
+    if not isinstance(declarations, list) or any(
+        not isinstance(item, dict) or not {"module", "version"} <= item.keys() or set(item) - fields
+        for item in declarations
+    ):
+        raise ValueError("Runtime extensions must be an explicit module/version list with optional source fingerprints")
+    if frozen is not _UNBOUND_EXTENSIONS:
+        if not isinstance(frozen, list) or len(declarations) != len(frozen) or any(
+            not isinstance(saved, dict) or saved.keys() != fields
+            or any(saved[key] != value for key, value in declared.items())
+            for declared, saved in zip(declarations, frozen, strict=True)
         ):
-            raise ValueError("Runtime initialization accepts only module/version/optional source hash")
+            raise ValueError("Explicit runtime extensions differ from this prepared task")
+        declarations = frozen
+    for item in declarations:
         register_runtime_extension(
             item["module"],
             item["version"],
             expected_sha256=item.get("sha256"),
             expected_implementation_sha256=item.get("implementation_sha256"),
         )
+    if frozen is not _UNBOUND_EXTENSIONS and runtime_extensions() != frozen:
+        raise ValueError("Runtime extension implementation differs from this prepared task")
 
 
 def register_region(name, version, *, contains, validation_points=None):
@@ -227,24 +282,20 @@ def register_region(name, version, *, contains, validation_points=None):
         raise ValueError("Region extension needs a name, version and explicit callable")
     if validation_points is not None and not callable(validation_points):
         raise ValueError("Region point provider must be explicitly installed")
-    key = (name, version)
-    if key in _REGION_EXTENSIONS:
-        raise ValueError("Region extension already installed; choose an explicit new version")
-    _REGION_EXTENSIONS[key] = (
-        contains, validation_points,
-        _INITIALIZING_EXTENSION.copy() if _INITIALIZING_EXTENSION is not None else None,
-    )
+    register_extension_member("region", (name, version), (contains, validation_points),
+                              duplicate="Region extension already installed; choose an explicit new version")
 
 
 def _region_extension(region):
     """Resolve explicitly installed code, checking a saved domain's implementation."""
     key = (region["name"], region["version"])
-    if key not in _REGION_EXTENSIONS:
+    members = extension_members("region")
+    if key not in members:
         raise ValueError(f"Region extension is unavailable; install explicitly: {key}")
-    installed = _REGION_EXTENSIONS[key]
-    if "implementation" in region and region["implementation"] != installed[2]:
+    (contains, validation_points), owner = members[key]
+    if "implementation" in region and region["implementation"] != owner:
         raise ValueError(f"Region extension implementation differs from the frozen domain: {key}")
-    return installed
+    return contains, validation_points, owner
 
 
 def freeze_region(region):
@@ -252,7 +303,7 @@ def freeze_region(region):
     region = dict(region)
     if region["kind"] == "extension":
         implementation = _region_extension(region)[2]
-        if implementation is None or _RUNTIME_EXTENSIONS.get(implementation["module"]) != implementation:
+        if implementation is None or _INSTALLED_EXTENSIONS[1].get(implementation["module"]) != implementation:
             raise ValueError("Freeze an extension domain through explicit register_runtime_extension initialization")
         region["implementation"] = implementation.copy()
     elif region["kind"] == "intersection":
@@ -365,7 +416,7 @@ def domain_variables(variables, region):
     return result
 
 
-def region_points(X, variables, seed, region, configured=()):
+def region_points(X, variables, seed, region, configured=(), *, observed_train=False):
     """Use declared geometry or actual feasible rows; never fill a manifold's box."""
     if region is None or region["kind"] == "box":
         result = probe_points(X, domain_variables(variables, region), seed, configured)
@@ -386,6 +437,12 @@ def region_points(X, variables, seed, region, configured=()):
         provider = _region_extension(region)[1]
         if provider is not None:
             points.extend(provider(seed, region.get("settings", {})))
+    if observed_train and points:
+        # Internal probes carry working coordinates alone. Keep the exact
+        # observation admission for scoring, instead of demanding that every
+        # rounded Train image also be a reproducible source-free probe.
+        numerical = np.asarray(points, dtype=float).reshape(-1, len(variables))
+        points = list(numerical[region_mask(numerical, region)])
     points.extend(region.get("validation_points", []))
     points.extend([p[v["column"]] for v in variables] for p in configured)
     result = np.asarray(points, dtype=float).reshape(-1, len(variables))

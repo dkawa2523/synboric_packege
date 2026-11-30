@@ -1,81 +1,196 @@
 """Freeze purpose-specific Selection decisions and audit saved predictors on Final."""
 
-import json
 import math
+from contextlib import ExitStack
 from pathlib import Path
 
-from .coordinates import prediction_schema, source_input_values
+from .coordinates import prediction_schema
 from .data import (
+    confirmed_observation_overlap,
     digest,
+    external_audit_inputs,
     external_observation_identity,
-    load_external_observations,
+    final_label_request,
+    independent_group_column,
+    inherited_observation_use,
+    load_prepared_run,
+    measured_collection_digest,
+    new_directory,
+    observation_access,
+    observation_cohort,
+    observation_columns,
+    observation_identity,
     observation_index,
+    observation_source_scope,
+    open_final_partition,
+    read_external_targets,
+    read_final_release,
+    read_final_targets,
     read_json,
+    record_observation_read,
+    replicate_site_column,
+    relative_reference,
+    validate_observation_labels,
     value_digest,
     write_json,
 )
-from .equation_evaluation.api import final_exposure, load_study, new_directory
-from .problem import problem_document
+from .equation_evaluation.api import final_exposure, final_exposure_state, open_study_evidence
+from .problem import bind_problem
 from .question_results import missing_precision, precision_questions, precision_requirements
 
-SELECTION_REPRESENTATIVE_RULE = "Minimum eligible finite Selection RMSE per method/seed; exact ties by ID"
-COMPARISON_SCHEMA = 3
+SELECTION_REPRESENTATIVE_RULE = "Minimum eligible finite Selection RMSE per discovery attempt and applicability conditions; exact ties by ID"
+COMPARISON_SCHEMA = 7
+AUDIT_SCHEMA = 6
+FINAL_HOLDOUT = "holdout under explicit user declaration"
+FINAL_AUDIT = "post-selection audit; prior exposure not excluded"
+EXTERNAL_HOLDOUT = "External audit under explicit unused-observation declaration"
+EXTERNAL_EXPOSED = "External observation audit; prior exposure recorded"
+AUDIT_SCOPE = {
+    "pool": "All frozen Selection hypotheses evaluated on the stored observations",
+    "explicit": "Explicit Selection hypotheses evaluated on the stored observations",
+    "representatives": "Frozen Selection representatives evaluated on the stored observations",
+    "adopted": "Frozen adopted predictor evaluated on stored Final observations",
+}
 
 
-def _read_comparison(path):
+def read_comparison(path):
+    import numpy as np
+
+    path = Path(path)
     comparison = read_json(path)
     if comparison.get("schema_version") != COMPARISON_SCHEMA:
         raise ValueError("Unsupported comparison format; create a fresh comparison")
+    arrays_path = path.with_name("pair_arrays.npz")
+    if digest(arrays_path) != comparison["pair_arrays_sha256"]:
+        raise ValueError("Pair evidence changed")
+    body = {key: value for key, value in comparison.items() if key != "pair_arrays_sha256"}
+    with np.load(arrays_path, allow_pickle=False) as arrays:
+        if ("comparison_sha256" not in arrays.files or arrays["comparison_sha256"].shape != ()
+                or arrays["comparison_sha256"].item() != value_digest(body)):
+            raise ValueError("Stored comparison evidence changed")
+    comparison["study"] = str((path.parent / comparison["study"]).resolve())
+    for analysis in comparison["analyses"]:
+        analysis["path"] = str((path.parent / analysis["path"]).resolve())
     return comparison
 
 
 def _final_access_role(context, provenance, records, **binding):
-    """Record a claim before loading Final. Only the exclusive first claim can be a local holdout."""
+    """Reserve the Final cohort before reading it and bind the audit to that decision."""
     history = context["final_history"]
-    evidence = final_exposure(context["prepared"], provenance, records, history=history)
-    audit = "post-selection audit; prior exposure not excluded"
+    evidence = final_exposure(provenance, records, history=history, reservation=binding)
+    access = evidence.pop("observation_history")
     role = (
-        "holdout under explicit user declaration"
-        if history == "declared_unseen" and not evidence["same_data_exposed"]
-        else audit
+        FINAL_HOLDOUT
+        if (history == "declared_unseen" and access["reservation"] is not None and not evidence["evidence"]
+            and (provenance["config"].get("observation_model") or {}).get("site_scope") != "existing_sites")
+        else FINAL_AUDIT
     )
-    marker = Path(context["prepared"]["run"]).parent.parent / "final_access.json"
-    try:
-        with marker.open("x", encoding="utf-8") as stream:
-            json.dump({"data_sha256": context["data_sha256"], "split_sha256": context["split_sha256"],
-                       **binding, "role": role}, stream, indent=2)
-    except FileExistsError:
-        return audit
-    return role
+    access["prior_exposure"] = evidence
+    return role, access
 
 
-def select_representatives(records, rows):
-    """Minimum eligible finite Selection RMSE per method/seed; exact ties use ID.
+def _external_audit_role(external, access):
+    prior = [*access.get("prior_use", []), *access.get("subject_observation_use", [])]
+    if external["history"] == "known_exposed" or any(
+        item.get("same_observed_target") and item["state"] != "reserved"
+        and confirmed_observation_overlap(item)
+        for item in prior
+    ):
+        return EXTERNAL_EXPOSED
+    if external.get("site_scope") == "existing_sites" and external.get("overlaps_prepared_sites"):
+        return "External existing-site observation audit"
+    if prior or external.get("site_scope") == "existing_sites":
+        return "External observation audit; relevant observation history or site applicability unresolved"
+    if external["history"] == "declared_unseen" and access.get("reservation") and access["status"] == "read":
+        return EXTERNAL_HOLDOUT
+    return "External observation audit"
 
-    This is a comparison representative, not deployment adoption or Final evidence.
-    Input records, invalid predictions and failed runs remain unchanged.
-    """
-    selected = {}
+
+def selection_conditions(row):
+    application = row.get("constraint_application") or {}
+    return {key: application.get(key) for key in (
+        "requirements_ref", "requested", "additional_evaluation_conditions", "search_requirements_ref",
+        "search_response_mode", "search_plan",
+    )}
+
+
+def selection_groups(records, rows):
+    """Group the fixed observations by attempt and scientific applicability."""
+    keys, evaluated = [], {}
     for record, row in zip(records, rows, strict=True):
-        rmse = row.get("metrics", {}).get("selection", {}).get("rmse")
-        if not row.get("eligible") or rmse is None or not math.isfinite(rmse):
-            continue
         origin = record.get("origin", {})
-        key = (origin.get("engine"), origin.get("seed"))
-        previous = selected.get(key)
-        if previous is None or (rmse, record["id"]) < (previous[1]["metrics"]["selection"]["rmse"], previous[0]["id"]):
-            selected[key] = (record, row)
+        attempt = origin.get("attempt_id")
+        schema = row.get("applicable_schema")
+        prefix = (origin.get("engine"), origin.get("seed"), attempt)
+        condition = value_digest([schema, selection_conditions(row)]) if schema is not None else None
+        keys.append((*prefix, condition))
+        if attempt is not None and condition is not None:
+            evaluated.setdefault(prefix, set()).add(condition)
+    groups = {}
+    for index, key in enumerate(keys):
+        if key[-1] is None and len(matches := evaluated.get(key[:3], ())) == 1:
+            # A native-only ledger entry belongs to its attempt's unique evaluated group.
+            key = (*key[:3], next(iter(matches)))
+        groups.setdefault(key, []).append(index)
+    return groups
+
+
+def select_representatives(records, rows, *, groups=None):
+    """Choose the finite eligible minimum for each frozen comparison group."""
+    selected = {}
+    for key, indices in (selection_groups(records, rows) if groups is None else groups).items():
+        eligible = []
+        for index in indices:
+            row = rows[index]
+            rmse = row.get("metrics", {}).get("selection", {}).get("rmse")
+            if row.get("eligible") and rmse is not None and math.isfinite(rmse):
+                eligible.append((rmse, records[index]["id"], index))
+        if eligible:
+            index = min(eligible)[-1]
+            selected[key] = records[index], rows[index]
     return selected
 
 
-def frozen_prediction_comparison(context, representatives):
-    """Bind a declared reference to the existing per-method Selection representative."""
+def reference_group(groups, selector):
+    attempts = [key for key in groups if key[:2] == (selector["engine"], selector["seed"])
+                and ("attempt_id" not in selector or key[2] == selector["attempt_id"])
+                and ("condition_sha256" not in selector or key[3] == selector["condition_sha256"])]
+    if len(attempts) == 1:
+        return attempts[0], None
+    if attempts:
+        return None, "Reference identifies multiple discovery attempts or applicability conditions"
+    return None, "Reference identifies no supplied comparison group"
+
+
+def frozen_prediction_comparison(context, representatives, groups):
+    """Bind the reference to one supplied group and its fixed representative."""
     request = context.get("prediction_comparison")
     if request is None:
         return None
-    reference = request["reference"]
-    representative = representatives.get((reference["engine"], reference["seed"]))
-    return {**request, "reference_id": representative[0]["id"] if representative is not None else None}
+    group, reason = reference_group(groups, request["reference"])
+    representative = representatives.get(group)
+    return {**request, "reference_id": representative[0]["id"] if representative is not None else None,
+            "reference_unavailable_reason": None if representative is not None else
+            reason or "Reference group has no eligible Selection representative"}
+
+
+def missing_reference_answers(subject_ids, reason):
+    """One saved unavailable answer for each requested subject (or the empty cohort)."""
+    return [
+        {"id": identifier, "status": "not_assessable",
+         "reason": reason,
+         "n_joint_valid": None, "reference_rmse": None, "candidate_rmse": None, "rmse_improvement": None}
+        for identifier in subject_ids or [None]
+    ]
+
+
+def matched_rmse_improvement(reference, candidate, *, n_rows, n_joint_valid):
+    """Compare the saved RMSEs only on the same, wholly valid nonempty cohort."""
+    if not n_rows:
+        return None, "No observations in the frozen comparison region"
+    if n_joint_valid != n_rows or reference is None or candidate is None:
+        return None, "Both predictions and RMSE must be valid on every row of the frozen region"
+    return reference - candidate, None
 
 
 def prediction_support(metrics, *, tolerance, coverage=1.0):
@@ -92,7 +207,7 @@ def prediction_support(metrics, *, tolerance, coverage=1.0):
         reason = (
             "Frozen prediction error criterion met on these rows"
             if established
-            else "Audit error exceeds the already predeclared prediction tolerance"
+            else "Evaluated RMSE exceeds the predeclared prediction tolerance"
         )
     return {
         "established": established,
@@ -101,7 +216,7 @@ def prediction_support(metrics, *, tolerance, coverage=1.0):
         "observed_rmse": None if metrics is None else metrics.get("rmse"),
         "valid_coverage": coverage,
         "scope": (
-            "This frozen target predictor and audit rows only; not coefficient/structure identification, future shift "
+            "This frozen target predictor and evaluated rows only; not coefficient/structure identification, future shift "
             "or interval coverage. The criterion check does not establish selection history or observation independence."
         ),
     }
@@ -137,16 +252,62 @@ def load_audit(directory):
     if digest(pool_path) != audit["frozen_pool_sha256"]:
         raise ValueError("Frozen audit pool changed")
     pool = read_json(pool_path)
+    if pool.get("audit_result_schema") != AUDIT_SCHEMA:
+        raise ValueError("Unsupported audit results schema")
+    if audit.get("selection_changed") is not False or audit.get("refit") is not False:
+        raise ValueError("A completed audit must retain the fixed selection and fits")
     if pool["study_sha256"] != audit["study_sha256"]:
         raise ValueError("Final audit study differs from the frozen pool")
+    ids, indices, scope = pool["ids"], pool["scored_indices"], pool["scope"]
+    if (scope not in AUDIT_SCOPE or (pool["decision_sha256"] is None) != (scope == "representatives")
+            or not pool["comparison_sha256"] or not indices or len(ids) != len(set(ids))
+            or len(indices) != len(set(indices))
+            or any(type(index) is not int or not 0 <= index < len(ids) for index in indices)
+            or pool["scored_ids"] != [ids[index] for index in indices]
+            or pool["scored_ids"] != [row["id"] for row in audit["results"]]
+            or (scope == "pool" and indices != list(range(len(ids))))
+            or (scope == "adopted" and (len(indices) != 1 or pool.get("external_observations") is not None))):
+        raise ValueError("Audit scope or scored subjects differ from the frozen pool")
     external = pool.get("external_observations")
     if audit.get("external_observations") != external or (
         external and audit["final_history"] != external["history"]
     ):
         raise ValueError("External audit observations differ from the frozen pool")
-    if (audit.get("final_evidence_role") == "holdout under explicit user declaration"
-            and audit.get("final_history") != "declared_unseen"):
-        raise ValueError("Audit evidence role differs from the declared history")
+    requested_labels, released_labels = pool.get("deferred_final_labels"), audit.get("deferred_final_labels")
+    if (requested_labels is None) != (released_labels is None) or (
+        requested_labels is not None and (external or not isinstance(released_labels, dict)
+            or {key: value for key, value in released_labels.items() if key not in {"sha256", "collection_sha256"}} != requested_labels
+            or not isinstance(released_labels.get("sha256"), str) or len(released_labels["sha256"]) != 64
+            or "collection_sha256" not in released_labels
+            or (released_labels["collection_sha256"] is not None
+                and (not isinstance(released_labels["collection_sha256"], str) or len(released_labels["collection_sha256"]) != 64)))
+    ):
+        raise ValueError("Released Final label evidence differs from the frozen audit request")
+    access = audit.get("exposure")
+    if (not isinstance(access, dict) or access.get("partition") != ("external" if external else "final")
+            or access.get("status") not in {"read", "read_only_or_missing"}):
+        raise ValueError("Audit lacks its frozen observation use evidence")
+    release_access = access.get("released_labels")
+    if (release_access is None) != (released_labels is None) or (
+        release_access is not None and (release_access.get("partition") != "final"
+                                       or release_access.get("status") not in {"read", "read_only_or_missing"})
+    ):
+        raise ValueError("Audit lacks the released label use evidence")
+    use = audit.get("observation_use")
+    access_records = [access] if release_access is None else [access, release_access]
+    if (not isinstance(use, list) or [value_digest(cohort) for cohort in use]
+            != [entry["cohort_sha256"] for entry in access_records]):
+        raise ValueError("Audit observation cohorts differ from the saved read evidence")
+    if audit.get("final_evidence_role") == FINAL_HOLDOUT and (
+        external or audit.get("final_history") != "declared_unseen" or access["status"] != "read"
+        or not access.get("reservation") or access.get("prior_exposure", {}).get("evidence") != []
+        or access.get("prior_use")
+        or (release_access is not None and (not release_access.get("reservation") or release_access.get("prior_use")))
+    ):
+        raise ValueError("Audit evidence role differs from the declared history and recorded observation use")
+    if (external and audit.get("final_evidence_role") != _external_audit_role(external, access)
+            or not external and audit.get("final_evidence_role") == EXTERNAL_HOLDOUT):
+        raise ValueError("External audit role differs from the declared history and recorded observation use")
     comparison = pool.get("prediction_comparison")
     evidence = audit.get("prediction_comparison")
     if (comparison is None) != (evidence is None) or (
@@ -167,10 +328,14 @@ def load_audit(directory):
         raise ValueError("Final audit predictions changed")
     import numpy as np
 
-    if pool.get("audit_result_schema") != 1:
-        raise ValueError("Unsupported audit results schema")
     body = {key: value for key, value in audit.items() if key != "predictions_sha256"}
+    columns = audit.get("observation_columns")
     with np.load(predictions, allow_pickle=False) as arrays:
+        if "public_inputs" not in arrays.files:
+            raise ValueError("Audit requires frozen public source input coordinates")
+        if (not isinstance(columns, dict) or set(columns) != {"input_columns", "input_units", "target_column", "target_unit"}
+                or not {"input_text", "target_text"} <= set(arrays.files)):
+            raise ValueError("Audit requires its original observations and input units")
         if ("audit_result_sha256" not in arrays.files
                 or arrays["audit_result_sha256"].shape != ()
                 or arrays["audit_result_sha256"].item() != value_digest(body)):
@@ -178,119 +343,91 @@ def load_audit(directory):
     return audit, pool
 
 
-def assess_audit_support(audit_dir, decision_dir, *, run_dir):
-    """Apply already frozen criteria to STORED audit results; never reopen Final.
-
-    This records audit support separately from the unchanged Selection/use choice.
-    It cannot choose another candidate or create new predictions.
-    """
-    path = Path(audit_dir) / "audit.json"
-    audit, pool = load_audit(audit_dir)
-    decision_path = Path(decision_dir) / "decision.json"
-    decision = read_json(decision_path)
-    if audit["study_sha256"] != decision["study_sha256"]:
-        raise ValueError("Audit pool/study differs from the displayed choice")
-    if pool["decision_sha256"] not in {digest(decision_path), decision.get("frozen_choice_sha256")}:
-        raise ValueError("Audit was authorized by a different frozen decision")
-    tolerance = decision.get("criteria", {}).get("engineering_tolerance")
-    results = []
-    for row in audit["results"]:
-        results.append(
-            {
-                **row,
-                "prediction_support": prediction_support(
-                    row.get("target_metrics"), tolerance=tolerance, coverage=row.get("coverage", 0)
-                )
-                if decision["purpose"] != "parameter_interpretation"
-                else None,
-            }
-        )
-    directory = new_directory(run_dir)
-    write_json(
-        directory / "audit_support.json",
-        {
-            "schema_version": 1,
-            "study_sha256": decision["study_sha256"],
-            "decision_sha256": digest(decision_path),
-            "subject": decision.get("subject"),
-            "audit_path": str(path.resolve()),
-            "audit_sha256": digest(path),
-            "results": results,
-            "selection_changed": False,
-            "scope": "Stored Final audit matched to predeclared criteria; exposed-data review, not reselection or new independent confirmation",
-        },
-    )
-    return directory
+def load_comparison_audit(directory, comparison, records, *, comparison_hash, decision=None, decision_hash=None):
+    """Read a completed audit bound to the comparison and its frozen subjects."""
+    audit, pool = load_audit(directory)
+    if audit["study_sha256"] != comparison["study_sha256"] or pool["comparison_sha256"] != comparison_hash:
+        raise ValueError("Audit belongs to a different frozen study/comparison")
+    ids = [record["id"] for record in records]
+    scope = pool["scope"]
+    if scope == "representatives":
+        if (comparison["display_rule"] != SELECTION_REPRESENTATIVE_RULE
+                or (audit.get("prediction_comparison") or {}).get("protocol") != comparison.get("prediction_comparison")):
+            raise ValueError("Audit differs from the frozen representative comparison")
+        expected_ids = comparison["display_ids"]
+    else:
+        if decision is None or pool["decision_sha256"] not in {decision_hash, decision.get("frozen_choice_sha256")}:
+            raise ValueError("Audit belongs to a different frozen decision")
+        expected_ids = {
+            "explicit": decision.get("audit_ids"),
+            "adopted": [decision["selected_id"]],
+            "pool": ids,
+        }[scope]
+    if pool["ids"] != ids or pool["scored_ids"] != expected_ids:
+        raise ValueError("Audit subjects differ from the frozen choice")
+    return audit, pool
 
 
-def _same_interval(actual, expected):
-    return isinstance(actual, dict) and {"at": {}, **actual} == {"at": {}, **expected}
+def _required_answer_support(comparison, record, context, *, fitted=None):
+    """Match frozen use criteria against the same answers used by readouts."""
+    from .coordinates import request_coordinates
+    from .equation_evaluation.api import read_evaluation_result
 
-
-def _rational_use_support(comparison, record, request):
-    from .hypotheses import prediction_equations
-
-    evidence = {"established": False, "reason": "No matching rational interval evidence for the frozen subject"}
-    equations = prediction_equations(record)
-    subject = record.get("subject")
-    if len(equations) != 1 or not subject or subject["view"] not in {"value", "projection"}:
-        return {**evidence, "reason": "Required rational interval evidence applies to one explicit prediction equation"}
-    equation_hash = value_digest(equations[0])
-    for analysis in comparison["analyses"]:
-        result = analysis["result"]
-        if (
-            result.get("method") != "interpretation"
-            or result.get("study_sha256") != comparison["study_sha256"]
-            or result.get("outcome") != "ok"
-            or not _same_interval(result.get("options", {}).get("rational_interval"), request)
-        ):
-            continue
-        matching = [row for row in result.get("results", []) if row.get("id") == record["id"]]
-        if len(matching) != 1 or matching[0].get("outcome") != "ok":
-            continue
-        proofs = matching[0].get("rational_interval", [])
-        if len(proofs) != 1:
-            continue
-        proof = proofs[0]
-        if (
-            proof.get("equation_index") != 0
-            or proof.get("subject") != subject
-            or proof.get("working_equation_sha256") != equation_hash
-            or not _same_interval(proof.get("request"), request)
-        ):
-            continue
-        path = Path(analysis["path"])
-        from .equation_evaluation.api import read_evaluation_result
-        try:
-            unchanged = path.is_file() and digest(path) == analysis["sha256"] and read_evaluation_result(path) == result
-        except (OSError, ValueError, KeyError, TypeError):
-            unchanged = False
-        if not unchanged:
-            evidence["reason"] = "Saved rational interval analysis changed or is unavailable"
-            continue
-        status, monotonicity = proof.get("status"), proof.get("monotonicity", {})
-        established = status == "safe" and bool(proof.get("source_slice_equation_sha256"))
-        reason = f"Required rational interval safety was not established: {status}"
-        if established and "monotonicity" in request:
-            established = (monotonicity.get("direction") == request["monotonicity"]
-                           and monotonicity.get("status") == "proven")
-            reason = f"Required rational interval monotonicity was not established: {monotonicity.get('status')}"
-        evidence = {
-            "established": established,
-            "reason": "Required exact rational interval evidence established" if established else reason,
-            "analysis_path": str(path.resolve()), "analysis_sha256": analysis["sha256"], "proof": proof,
-        }
-        if established:
-            break
-    return evidence
+    requirements = (context["required_answers"] if fitted is None else fitted["analysis"]["result"]["fit_requirement_requests"])
+    if fitted is None:
+        requirements = [item for item in requirements if item.get("subject", "source") == "source"]
+    if not requirements:
+        return []
+    units = request_coordinates(context)["public_units"]
+    verified = {}
+    support = []
+    for index, requirement in enumerate(requirements):
+        matches, changed = [], False
+        for analysis in comparison["analyses"] if fitted is None else [fitted["analysis"]]:
+            result = analysis["result"]
+            if (result.get("study_sha256") != comparison["study_sha256"]
+                    or fitted is None and result.get("request", {}).get("coordinates", {}).get("public_units") != units):
+                continue
+            for answer in result.get("answers", []):
+                if (answer["subject_id"] != record["id"] or answer["subject"] != record["subject"]
+                        or any(answer[key] != requirement[key] for key in ("kind", "request"))):
+                    continue
+                if fitted is not None and answer["request_item"] != f"required_fit_answers/{index}":
+                    continue
+                path = Path(analysis["path"])
+                key = (path, analysis["sha256"])
+                if key not in verified:
+                    try:
+                        verified[key] = digest(path) == analysis["sha256"] and read_evaluation_result(path) == result
+                    except (OSError, ValueError, KeyError, TypeError):
+                        verified[key] = False
+                if not verified[key]:
+                    changed = True
+                    continue
+                matches.append({"analysis_sha256": analysis["sha256"],
+                                "answer_id": answer["id"], "status": answer["status"], "reason": answer["reason"],
+                                "evidence_kind": answer["evidence_kind"], "evidence_ref": answer["evidence_ref"]})
+        states = {match["status"] for match in matches}
+        if {"established", "refuted"} <= states:
+            status, reason = "conflicting", "Saved answers disagree for the same required request and subject"
+        elif matches:
+            priorities = ("established", "refuted", "undetermined", "unavailable")
+            status = next(state for state in priorities if state in states)
+            reason = next(match["reason"] for match in matches if match["status"] == status)
+        else:
+            status = "unavailable"
+            reason = ("Saved required analysis changed or is unavailable" if changed else
+                      f"No matching answer for the frozen subject and required {requirement['kind']} request")
+        support.append({"requirement": requirement, "subject": record["subject"], "matches": matches,
+                        **({"fit_sha256": fitted["fit_sha256"]} if fitted is not None else {}),
+                        "status": status, "reason": reason})
+    return support
 
 
 def _audit_pairs(comparison, scored_ids):
     """Keep the saved comparison direction and only pairs in the frozen scoring cohort."""
     scored = set(scored_ids)
-    pairs = [[row["left"], row["right"]]
-             for key in ("pairs", "unavailable_prediction_comparisons") for row in comparison.get(key, [])
-             if {row["left"], row["right"]} <= scored]
+    pairs = [pair for pair in comparison["pair_scope"]["pairs"] if set(pair) <= scored]
     if any(left == right for left, right in pairs) or len(pairs) != len({frozenset(pair) for pair in pairs}):
         raise ValueError("Frozen comparison contains self or duplicate candidate pairs")
     return pairs
@@ -301,10 +438,13 @@ def _verify_coefficient_fits(comparison, context, record):
     from .estimation import fit_binding, read_fit
 
     expected = fit_binding(context)
+    fits = {}
     for analysis in comparison["analyses"]:
         result = analysis["result"]
         if result.get("result_kind") != "evidence.profile/v1":
             continue
+        if result.get("observation_context", {}).get("coefficient_inference") != context["coefficient_inference"]:
+            raise ValueError("Coefficient evidence differs from the frozen inference design")
         for item in result.get("results", []):
             if item.get("id") != record["id"] or item.get("inference_validation", {}).get("status") != "verified":
                 continue
@@ -312,25 +452,92 @@ def _verify_coefficient_fits(comparison, context, record):
             if not path or not item.get("fit_sha256"):
                 raise ValueError("Named coefficient fit is missing or changed")
             read_fit(
-                path, binding=expected, data_sha256=context["data_sha256"], split_sha256=context["split_sha256"],
+                Path(analysis["path"]).parent / path, binding=expected,
+                data_sha256=context["data_sha256"], split_sha256=context["split_sha256"],
                 sha256=item["fit_sha256"],
                 parent={"subject": record.get("subject"), "equation_sha256": value_digest(record["equation"]),
                         "study_sha256": comparison["study_sha256"]},
                 inference_validation=item["inference_validation"],
             )
+            fits.setdefault(item["fit_sha256"], {"analysis": analysis, "fit_sha256": item["fit_sha256"],
+                                                 "item": item})
+    return fits
+
+
+def _precision_evidence(comparison, context, subject):
+    return [
+        {"analysis_sha256": analysis["sha256"], "question": question}
+        for analysis in comparison["analyses"]
+        for question in precision_questions(
+            analysis["result"], subject, precision_requirements(context),
+            estimand=context.get("parameter_target", "conditional_model"),
+        )
+    ]
+
+
+def _coefficient_adoption(comparison, context, record):
+    fits = _verify_coefficient_fits(comparison, context, record)
+    design = context["coefficient_inference"]
+    failures = [design["reason"]] if design["status"] != "eligible" else []
+    requirements = precision_requirements(context)
+    precision = _precision_evidence(comparison, context, record["id"])
+    source_support = _required_answer_support(comparison, record, context)
+    failures.extend(answer["reason"] for answer in source_support if answer["status"] != "established")
+    if not requirements:
+        failures.append("No predeclared physical-quantity precision requirement")
+        return {"failures": failures, "fit": None, "quantity_evidence": precision, "required_answers": source_support}
+    estimand = context.get("parameter_target", "conditional_model")
+    analyses = comparison["analyses"]
+    failures.extend(missing_precision(analyses, record["id"], requirements, estimand=estimand))
+    eligible, assessed = [], []
+    required_fit = [item for item in context["required_answers"] if item.get("subject") in ("fit", "family")]
+    for fingerprint, fit in fits.items():
+        item = fit["item"]
+        fitted = item.get("prediction_record")
+        if fitted is None:
+            continue
+        if fit["analysis"]["result"].get("fit_requirement_requests", []) != required_fit:
+            raise ValueError("Required fitted-subject answers differ from the frozen Study")
+        evidence = [entry for entry in precision if entry["question"]["fit_sha256"] == fingerprint]
+        if not evidence:
+            continue
+        support = _required_answer_support(comparison, fitted, context, fitted=fit)
+        compatibility = item["observational_compatibility"]
+        reasons = missing_precision(analyses, record["id"], requirements, estimand=estimand, fit_sha256=fingerprint)
+        if compatibility["status"] != "compatible":
+            reasons.append(compatibility["reason"])
+        reasons.extend(answer["reason"] for answer in support if answer["status"] != "established")
+        named = {"analysis_sha256": fit["analysis"]["sha256"], "fit_sha256": fingerprint, "subject_id": fitted["id"],
+                 "subject": fitted["subject"], "observational_compatibility": compatibility}
+        assessment = (named, evidence, support, reasons)
+        assessed.append(assessment)
+        if not reasons:
+            eligible.append(assessment)
+    selected = eligible[0] if len(eligible) == 1 else assessed[0] if len(assessed) == 1 else None
+    if selected is not None:
+        named, precision, support, reasons = selected
+        failures.extend(reason for reason in reasons if reason not in failures)
+        source_support.extend(support)
+    else:
+        named = None
+        if not failures:
+            failures.append("More than one exact fit meets the use criteria" if eligible else
+                            "No one exact fit establishes all declared quantity, observation and applicability requirements")
+    return {"failures": failures, "fit": named, "quantity_evidence": precision, "required_answers": source_support}
 
 
 def choose_hypothesis(comparison_dir, *, run_dir, candidate_id=None, reason, retain=(), calibration_plan=None,
                       audit_ids=None):
-    directory = new_directory(run_dir)
+    from .equation_evaluation.numerical import prerequisite_failure
+
     comparison_path = Path(comparison_dir) / "comparison.json"
-    comparison = _read_comparison(comparison_path)
-    context, records, _, _ = load_study(comparison["study"])
+    comparison = read_comparison(comparison_path)
+    with open_study_evidence(comparison["study"], verify_sources=True) as (context, records, rows, _):
+        candidates = {record["id"]: row for record, row in zip(records, rows, strict=True)}
     if digest(Path(comparison["study"]) / "study.json") != comparison["study_sha256"]:
         raise ValueError("Comparison evidence changed")
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("A scientific/user rationale is required")
-    candidates = {r["id"]: r for r in comparison["candidates"]}
     if not set(retain) <= candidates.keys() or (candidate_id is not None and candidate_id not in candidates):
         raise ValueError("Choice/retained IDs must belong to the compared pool")
     if audit_ids is not None and (
@@ -339,25 +546,26 @@ def choose_hypothesis(comparison_dir, *, run_dir, candidate_id=None, reason, ret
         or len(set(audit_ids)) != len(audit_ids) or not set(audit_ids) <= candidates.keys()
     ):
         raise ValueError("Audit IDs must be nonempty, unique and belong to the compared pool")
-    selected, missing, rational_evidence = None, [], None
+    selected, missing, required_support, selection_support, coefficient = None, [], [], None, None
     if candidate_id is not None:
         selected = candidates[candidate_id]
+        record = next(r for r in records if r["id"] == candidate_id)
         purpose = context["purpose"]
         if purpose not in {"local_prediction", "response_comparison", "parameter_interpretation"}:
             raise ValueError("Purpose must be an explicit supported scientific use")
         if purpose == "parameter_interpretation":
-            admissible = selected["requirements_eligible"]
-            if admissible is False:
-                raise ValueError("Required semantics/constraints exclude this coefficient interpretation")
-            if admissible is None:
+            if failure := prerequisite_failure(record, selected, for_refit=True):
+                raise ValueError(failure)
+            if selected["requirements_eligible"] is None:
                 missing.append("Required relation admissibility has not been evaluated for this purpose")
         elif purpose == "local_prediction":
             if not selected["eligible"]:
                 raise ValueError("Cannot adopt a computationally invalid or required-constraint-ineligible predictor")
             tolerance = context["engineering_tolerance"]
+            selection_support = prediction_support(selected["metrics"]["selection"], tolerance=tolerance)
             if tolerance is None:
                 missing.append("No predeclared original-unit engineering tolerance")
-            elif prediction_support({"rmse": selected["rmse"]}, tolerance=tolerance)["established"] is False:
+            elif not selection_support["established"]:
                 missing.append("Validation RMSE exceeds predeclared engineering tolerance")
         elif purpose == "response_comparison":
             if selected["requirements_eligible"] is False:
@@ -367,49 +575,40 @@ def choose_hypothesis(comparison_dir, *, run_dir, candidate_id=None, reason, ret
             support = response_support(selected.get("response_validation"), context.get("response_validation"))
             if support["established"] is not True:
                 missing.append(support["reason"])
-        for method in context["required_analyses"]:
-            available = any(
-                a["result"].get("request", {}).get("kind") == method
-                and a["result"]["outcome"] == "ok"
-                and any(
-                    r.get("id") == candidate_id and r.get("outcome") == "ok" for r in a["result"].get("results", [])
-                )
-                for a in comparison["analyses"]
-            )
-            if not available:
-                missing.append(f"Required analysis did not complete successfully: {method}")
-        if request := context.get("required_rational_interval"):
-            record = next(r for r in records if r["id"] == candidate_id)
-            rational_evidence = _rational_use_support(comparison, record, request)
-            if not rational_evidence["established"]:
-                missing.append(rational_evidence["reason"])
-        if context["purpose"] == "parameter_interpretation":
-            _verify_coefficient_fits(comparison, context, next(r for r in records if r["id"] == candidate_id))
-            quantities = precision_requirements(context)
-            if not quantities:
-                missing.append("No predeclared physical-quantity precision requirement")
-            missing.extend(
-                missing_precision(
-                    comparison["analyses"],
-                    candidate_id,
-                    quantities,
-                    estimand=context.get("parameter_target", "conditional_model"),
-                )
-            )
+        if purpose == "parameter_interpretation":
+            coefficient = _coefficient_adoption(comparison, context, record)
+            required_support = coefficient["required_answers"]
+            missing.extend(coefficient["failures"])
+        else:
+            required_support = _required_answer_support(comparison, record, context)
+            missing.extend(answer["reason"] for answer in required_support if answer["status"] != "established")
     if calibration_plan is not None:
         if context["purpose"] != "local_prediction":
             raise ValueError("Predictive calibration is a separate local_prediction-purpose choice")
-        if selected is None or set(calibration_plan) != {
+        required = {
             "alpha",
             "exchangeability",
             "group_column",
             "observation_model",
             "max_width",
             "unit",
-        }:
+        }
+        if (selected is None or not isinstance(calibration_plan, dict) or not required <= calibration_plan.keys()
+                or set(calibration_plan) - {*required, "observation_identity"}):
             raise ValueError(
                 "Calibration plan fixes a predictor, alpha, independent sampling unit, assumptions and allowed full width/unit"
             )
+        group = calibration_plan["group_column"]
+        validate_observation_labels(context["target"]["column"], group)
+        independent = independent_group_column(context["config"])
+        if independent and group != independent:
+            raise ValueError(f"Calibration must follow the prepared independent group {independent!r}")
+        if (context["config"].get("observation_model") or {}).get("site_scope") == "existing_sites":
+            raise ValueError("Calibration requires independent sites; existing_sites describes repeated site observations")
+        if "observation_identity" in calibration_plan:
+            calibration_plan = {**calibration_plan, "observation_identity": observation_identity(
+                calibration_plan["observation_identity"], context["target"]["column"],
+                calibration_plan["group_column"], replicate_site_column(context["config"]))}
         if (
             not 0 < calibration_plan["alpha"] < 1
             or not math.isfinite(calibration_plan["max_width"])
@@ -418,19 +617,19 @@ def choose_hypothesis(comparison_dir, *, run_dir, candidate_id=None, reason, ret
             raise ValueError("Calibration alpha and full-width criterion must be positive and finite")
     # The Study snapshot predates later audits. Read current target-free access
     # records when freezing a choice, without reopening any Final observations.
-    exposure = final_exposure(
-        context["prepared"], read_json(context["prepared"]["run"]), records,
-        history=context["final_history"],
-    )
+    _, provenance = load_prepared_run(context["prepared"])
+    exposure = final_exposure(provenance, records, history=context["final_history"])
     if (
         selected is not None and context["purpose"] == "local_prediction"
         and context["config"]["evaluation"]["mode"] == "holdout"
-        and exposure["same_data_exposed"]
-        and not context["final_exposure"]["same_data_exposed"]
+        and exposure["evidence"]
+        and not context["final_exposure"]["evidence"]
         and calibration_plan is None
     ):
+        history_change = ("Final was exposed after this holdout Study was frozen" if exposure["same_data_exposed"]
+                          else "Final use became unresolved after this holdout Study was frozen")
         missing.append(
-            "Final was exposed after this holdout Study was frozen; the new choice is exploratory. "
+            history_change + "; the new choice is exploratory. "
             "Freeze an independent calibration policy before local-prediction adoption."
         )
     decision = {
@@ -450,9 +649,9 @@ def choose_hypothesis(comparison_dir, *, run_dir, candidate_id=None, reason, ret
         **({"audit_ids": list(audit_ids), "audit_pairs": _audit_pairs(comparison, audit_ids)}
            if audit_ids is not None else {}),
         "comparison_sha256": digest(comparison_path),
-        "comparison_path": str(comparison_path.resolve()),
+        "comparison_path": relative_reference(Path(run_dir).resolve(), comparison_path),
         "study_sha256": comparison["study_sha256"],
-        "data_role": "selection",
+        "data_role": "train" if context["purpose"] == "parameter_interpretation" else "selection",
         "final_exposure_at_choice": exposure,
         "declared_final_history": context["final_history"],
     }
@@ -463,13 +662,12 @@ def choose_hypothesis(comparison_dir, *, run_dir, candidate_id=None, reason, ret
         decision["applicability_schema"] = selected.get("applicable_schema")
         decision["criteria"] = {
             key: context[key]
-            for key in ("engineering_tolerance", "purpose", "required_analyses", "quantity_tolerances")
+            for key in ("engineering_tolerance", "purpose", "required_answers", "quantity_tolerances")
         }
-        if rational_evidence is not None:
-            decision["criteria"]["required_rational_interval"] = context["required_rational_interval"]
-            decision["rational_interval_support"] = rational_evidence
+        if required_support:
+            decision["required_answer_support"] = required_support
         if context["purpose"] == "response_comparison":
-            decision["criteria"]["response_checks"] = context["config"]["constraints"]["response_checks"]
+            decision["criteria"]["response_checks"] = context["requirements"]["required_responses"]["checks"]
             decision["criteria"].pop("engineering_tolerance")
             decision["criteria"]["response_validation"] = context.get("response_validation")
             decision["response_evidence"] = selected.get("response_validation")
@@ -482,59 +680,71 @@ def choose_hypothesis(comparison_dir, *, run_dir, candidate_id=None, reason, ret
         if context["purpose"] == "parameter_interpretation":
             decision["criteria"].pop("engineering_tolerance")
             decision["criteria"]["parameter_target"] = context.get("parameter_target", "conditional_model")
-            decision["quantity_evidence"] = [
-                {"analysis_path": a["path"], "analysis_sha256": a["sha256"], "question": q}
-                for a in comparison["analyses"]
-                for q in precision_questions(
-                    a["result"], candidate_id, precision_requirements(context),
-                    estimand=context.get("parameter_target", "conditional_model"),
-                )
-            ]
+            decision["coefficient_inference"] = context["coefficient_inference"]
+            decision["use_scope"] = (
+                "Coefficient inference for the named fitted equation, observation model and " + context["coefficient_inference"]["basis"] + " design"
+                if not missing else "Exploratory fixed-equation results; the declared coefficient use remains unresolved"
+            )
+            decision["quantity_evidence"] = coefficient["quantity_evidence"]
+            decision["coefficient_fit"] = coefficient["fit"]
         if record["kind"] == "explicit":
             decision["equation"] = record["equation"]
         if context["purpose"] == "local_prediction":
+            decision["selection_support"] = selection_support
             decision["use_scope"] = (
-                "Exploratory use judgment after recorded prior Final exposure on these data. "
+                "Exploratory use judgment with prior Final exposure recorded or unresolved on these data. "
                 "Saved Selection criteria describe these observations; this choice has no unused Final evidence. "
                 "Any later independent calibration or audit must use separately identified observations."
-                if exposure["same_data_exposed"] else
+                if exposure["evidence"] else
                 "Use judgment against saved Selection criteria and the recorded Final history at choice. "
                 "Audit support and observation independence are assessed separately."
             )
+    directory = new_directory(run_dir)
     write_json(directory / "decision.json", decision)
     return directory
 
 
-def finalize_hypothesis(study_dir, decision_dir, *, run_dir):
+def finalize_hypothesis(study_dir, decision_dir, *, run_dir, final_labels=None):
     """Audit one frozen prediction view; never choose, refit, or flatten native outputs."""
+    with open_study_evidence(study_dir, verify_sources=True) as evidence:
+        return _finalize_hypothesis(study_dir, decision_dir, run_dir, final_labels, evidence)
 
+
+def _finalize_hypothesis(study_dir, decision_dir, run_dir, final_labels, evidence):
     from ml_platform_core.result import RunResult
 
     from .hypotheses import Prediction, save_prediction
 
-    context, records, rows, frozen_arrays = load_study(study_dir)
+    context, records, rows, frozen_arrays = evidence
     decision_path = Path(decision_dir) / "decision.json"
     decision = read_json(decision_path)
     if decision["status"] != "adopt" or decision["study_sha256"] != digest(Path(study_dir) / "study.json"):
         raise ValueError("Final requires an adopted choice bound to this study")
-    if digest(decision["comparison_path"]) != decision["comparison_sha256"]:
+    if decision["purpose"] != context["purpose"]:
+        raise ValueError("Decision purpose differs from the frozen Study")
+    if final_labels is not None and decision["purpose"] != "local_prediction":
+        raise ValueError("Released Final labels are for observation audits of point predictions")
+    comparison_path = decision_path.parent / decision["comparison_path"]
+    if digest(comparison_path) != decision["comparison_sha256"]:
         raise ValueError("Decision comparison evidence changed")
     if decision.get("interval_sha256"):
         from .prediction_intervals import read_interval_evidence
 
         if not decision.get("interval_path"):
             raise ValueError("Provide the calibration artifact assessed by this use decision")
-        read_interval_evidence(decision["interval_path"], decision=decision, decision_sha256=digest(decision_path))
+        read_interval_evidence(decision_path.parent / decision["interval_path"], decision=decision,
+                               decision_sha256=digest(decision_path))
     index = next(i for i, r in enumerate(records) if r["id"] == decision["selected_id"])
     record, row = records[index], rows[index]
     if decision.get("subject") != record.get("subject"):
         raise ValueError("Decision execution view/state differs from its evaluated subject")
-    if request := context.get("required_rational_interval"):
-        comparison = _read_comparison(decision["comparison_path"])
-        support = _rational_use_support(comparison, record, request)
-        if (decision["criteria"].get("required_rational_interval") != request or not support["established"]
-                or support != decision.get("rational_interval_support")):
-            raise ValueError("Adopted use lacks its frozen rational interval evidence")
+    if (requirements := context["required_answers"]) and decision["purpose"] != "parameter_interpretation":
+        comparison = read_comparison(comparison_path)
+        support = _required_answer_support(comparison, record, context)
+        if (decision["criteria"].get("required_answers") != requirements
+                or any(answer["status"] != "established" for answer in support)
+                or support != decision.get("required_answer_support")):
+            raise ValueError("Adopted use lacks its frozen required answer evidence")
     if decision["purpose"] == "response_comparison":
         if (
             row.get("requirements_eligible") is not True
@@ -566,26 +776,45 @@ def finalize_hypothesis(study_dir, decision_dir, *, run_dir):
             extra={"purpose": decision["purpose"], "final_accessed": False},
         )
     if decision["purpose"] == "parameter_interpretation":
+        from .equation_evaluation.numerical import prerequisite_failure
+
         # A coefficient-analysis deliverable is not a deployment predictor. It
         # preserves the exact fit/question references and never opens Final.
-        if row.get("requirements_eligible") is not True or not decision.get("quantity_evidence"):
+        if (row.get("requirements_eligible") is None or prerequisite_failure(record, row, for_refit=True)
+                or not decision.get("quantity_evidence")
+                or decision.get("data_role") != "train"):
             raise ValueError("Adopted coefficient use lacks its evaluated prerequisites/questions")
+        comparison = read_comparison(comparison_path)
+        assessment = _coefficient_adoption(comparison, context, record)
+        if (comparison["study_sha256"] != decision["study_sha256"]
+                or decision["criteria"].get("quantity_tolerances") != context["quantity_tolerances"]
+                or decision["criteria"].get("required_answers") != context["required_answers"]
+                or decision["criteria"].get("parameter_target") != context.get("parameter_target", "conditional_model")
+                or decision.get("coefficient_inference") != context["coefficient_inference"]
+                or assessment["failures"] or decision.get("coefficient_fit") != assessment["fit"]
+                or decision.get("required_answer_support", []) != assessment["required_answers"]
+                or decision["quantity_evidence"] != assessment["quantity_evidence"]):
+            raise ValueError("Adopted coefficient quantities differ from their frozen comparison")
+        analyses = {analysis["sha256"]: analysis["path"] for analysis in comparison["analyses"]}
         for evidence in decision["quantity_evidence"]:
-            if digest(evidence["analysis_path"]) != evidence["analysis_sha256"]:
+            fingerprint = evidence["analysis_sha256"]
+            if fingerprint not in analyses or digest(analyses[fingerprint]) != fingerprint:
                 raise ValueError("Coefficient evidence changed")
             question = evidence["question"]
-            if question.get("fit_artifact") and digest(question["fit_artifact"]) != question.get("fit_sha256"):
+            if (question.get("fit_artifact")
+                    and digest(Path(analyses[fingerprint]).parent / question["fit_artifact"]) != question.get("fit_sha256")):
                 raise ValueError("Named coefficient fit changed")
         directory = new_directory(run_dir)
         result = write_json(
             directory / "coefficient_result.json",
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "kind": "coefficient_analysis",
                 "record": record,
                 "decision": decision,
                 "decision_sha256": digest(decision_path),
                 "quantities": decision["quantity_evidence"],
+                "fit": decision["coefficient_fit"],
                 "final_accessed": False,
                 "scope": "Named conditional/latent estimand only as established by its evidence; not a saved prediction or universal physical identification",
             },
@@ -599,86 +828,102 @@ def finalize_hypothesis(study_dir, decision_dir, *, run_dir):
         )
     if not row["eligible"] or (record["kind"] == "explicit" and decision["equation"] != record["equation"]):
         raise ValueError("Frozen choice differs from its evaluated hypothesis")
-    directory = new_directory(run_dir)
+    tolerance = context["engineering_tolerance"]
+    selection_support = prediction_support(row["metrics"]["selection"], tolerance=tolerance)
+    if (selection_support != decision.get("selection_support") or selection_support["established"] is not True
+            or tolerance != decision["criteria"]["engineering_tolerance"]):
+        raise ValueError("Adopted use lacks its frozen Selection prediction criterion")
     schema = prediction_schema(record)
     if decision["applicability_schema"] != schema:
         raise ValueError("Decision applicability differs from evaluated source/context intersection")
-    provenance = read_json(context["prepared"]["run"])
-    provenance.update(problem_document(context["config"]))
+    _, provenance = load_prepared_run(context["prepared"])
+    if "final" not in context["prepared"] and final_labels is not None:
+        raise ValueError("The prepared split has no Final rows for these labels")
+    provenance.update(bind_problem(context["config"], context["requirements"]))
     provenance["evaluation_constraint_application"] = context["constraint_application"]
-    frozen = write_json(
-        directory / "frozen_prediction.json",
-        {"record": record, "schema": schema, "decision": decision, "decision_sha256": digest(decision_path)},
-    )
+    directory = new_directory(run_dir)
     metrics, audit_artifacts, audit_reference = None, {}, {}
+    final_support = prediction_support(None, tolerance=tolerance)
     role = "No Final partition in the prepared problem"
     if "final" in context["prepared"]:
-        audit_directory = _score_frozen_pool(
-            study_dir, directory / "audit", context, records, rows, frozen_arrays,
-            [index], digest(decision_path),
-        )
-        audit, _ = load_audit(audit_directory)
-        scored, = audit["results"]
-        metrics = {**scored["target_metrics"], "coverage": scored["coverage"]}
-        role = audit["final_evidence_role"]
-        audit_path = audit_directory / "audit.json"
-        audit_reference = {"audit_path": "audit/audit.json", "audit_sha256": digest(audit_path)}
-        audit_artifacts = {
-            "final_audit": audit_path,
-            "final_predictions": audit_directory / "predictions.npz",
-            "frozen_audit_pool": audit_directory / "frozen_pool.json",
-        }
+        try:
+            audit_directory = _score_frozen_pool(
+                study_dir, directory / "audit", context, records, rows, frozen_arrays,
+                [index], scope="adopted", decision_hash=digest(decision_path),
+                comparison_hash=decision["comparison_sha256"], final_labels=final_labels,
+            )
+        except AuditUnavailable as error:
+            role = str(error)
+            final_support["reason"] = role
+        else:
+            audit, _ = load_audit(audit_directory)
+            scored, = audit["results"]
+            metrics = {**scored["target_metrics"], "coverage": scored["coverage"]}
+            final_support = scored["prediction_support"]
+            role = audit["final_evidence_role"]
+            audit_path = audit_directory / "audit.json"
+            audit_reference = {"audit_path": "audit/audit.json", "audit_sha256": digest(audit_path)}
+            audit_artifacts = {
+                "final_audit": audit_path,
+                "final_predictions": audit_directory / "predictions.npz",
+                "frozen_audit_pool": audit_directory / "frozen_pool.json",
+            }
+            origin = record.get("origin", {})
+            receipt = [*origin.get("observation_use", []), *audit["observation_use"]]
+            record = {**record, "origin": {**origin, "observation_use": list({
+                value_digest(cohort): cohort for cohort in receipt}.values())}}
     metadata = {
         "selected_id": record["id"],
-        "origin": record.get("origin", {}),
         "output_kind": record["kind"],
         "decision": decision,
         "provenance": provenance,
         "final_metrics": metrics,
-        "prediction_support": prediction_support(
-            metrics,
-            tolerance=decision["criteria"]["engineering_tolerance"],
-            coverage=metrics.get("coverage", 1.0) if metrics else 1.0,
-        ),
+        "prediction_support": final_support,
         "decision_scope": (
             "The embedded choice preserves its recorded Final exposure and named Selection/calibration criteria. "
             "Each audit's evidence role is separate; an adopt flag does not establish independent confirmation "
             "or universal deployment approval."
         ),
         "final_evidence_role": role,
-        "selected_native_check": record["native_check"],
-        "frozen_prediction_sha256": digest(frozen),
         "evaluation_constraint_application": context["constraint_application"],
         **audit_reference,
     }
     bundle = save_prediction(directory / "prediction.json", Prediction(record, metadata))
+    metadata = {**metadata, "prediction_sha256": digest(bundle)}
     summary = write_json(directory / "result_summary.json", metadata)
     return RunResult(
         directory,
         {"final_" + k: v for k, v in (metrics or {}).items() if isinstance(v, (float, int))},
-        {"model_bundle": bundle, "result_summary": summary, "frozen_model": frozen, **audit_artifacts},
+        {"model_bundle": bundle, "result_summary": summary, **audit_artifacts},
         {},
         extra=metadata,
     )
 
 
-def audit_hypotheses(study_dir, decision_dir, *, run_dir, external=None):
+def audit_hypotheses(study_dir, decision_dir, *, run_dir, external=None, final_labels=None):
     """Audit predeclared subjects (the whole pool by default) without ranking or refit."""
-    context, records, rows, frozen_arrays = load_study(study_dir)
+    with open_study_evidence(study_dir, verify_sources=True) as evidence:
+        return _audit_hypotheses(study_dir, decision_dir, run_dir, external, final_labels, evidence)
+
+
+def _audit_hypotheses(study_dir, decision_dir, run_dir, external, final_labels, evidence):
+    context, records, rows, frozen_arrays = evidence
     decision_path = Path(decision_dir) / "decision.json"
     decision = read_json(decision_path)
-    comparison_path = Path(decision["comparison_path"])
-    comparison = _read_comparison(comparison_path)
+    comparison_path = decision_path.parent / decision["comparison_path"]
+    comparison = read_comparison(comparison_path)
     if (
         decision["study_sha256"] != digest(Path(study_dir) / "study.json")
         or decision["study_sha256"] != comparison["study_sha256"]
         or digest(comparison_path) != decision["comparison_sha256"]
     ):
         raise ValueError("Frozen decision/evidence differs from this study")
+    lookup = {record["id"]: i for i, record in enumerate(records)}
     indices = list(range(len(records)))
+    scope = "pool"
     pair_ids = None
     if "audit_ids" in decision:
-        lookup = {record["id"]: i for i, record in enumerate(records)}
+        scope = "explicit"
         audit_ids = decision["audit_ids"]
         if not audit_ids or len(set(audit_ids)) != len(audit_ids) or not set(audit_ids) <= lookup.keys():
             raise ValueError("Decision audit IDs differ from the frozen study")
@@ -687,83 +932,147 @@ def audit_hypotheses(study_dir, decision_dir, *, run_dir, external=None):
             pair_ids = _audit_pairs(comparison, audit_ids)
             if decision["audit_pairs"] != pair_ids:
                 raise ValueError("Decision audit pairs differ from the frozen comparison")
+    protocol = comparison.get("prediction_comparison")
+    if protocol is not None:
+        fixed_comparison_subjects(comparison, context, lookup)
+        reference = protocol["reference_id"]
+        if reference is not None and lookup[reference] not in indices:
+            protocol = {**protocol, "reference_id": None,
+                        "reference_unavailable_reason": f"The fixed reference {reference!r} is outside the frozen audit subjects"}
+    elif context.get("prediction_comparison") is not None:
+        protocol = {**context["prediction_comparison"], "reference_id": None,
+                    "reference_unavailable_reason": "The audit choice has no frozen by-method Selection reference"}
+    if reason := _audit_blocker(
+        (records[index] for index in indices), protocol, context["engineering_tolerance"], scope=scope,
+    ):
+        raise ValueError(reason)
     return _score_frozen_pool(
-        study_dir, run_dir, context, records, rows, frozen_arrays, indices, digest(decision_path), external=external,
-        comparison_hash=decision["comparison_sha256"] if pair_ids is not None else None, pair_ids=pair_ids,
+        study_dir, run_dir, context, records, rows, frozen_arrays, indices,
+        scope=scope, decision_hash=digest(decision_path), comparison_hash=decision["comparison_sha256"],
+        external=external, final_labels=final_labels, prediction_comparison=protocol, pair_ids=pair_ids,
     )
 
 
-def score_representatives(study_dir, *, run_dir, comparison_dir=None, external=None):
-    """Score fixed Selection representatives on Final or a separate observation table.
+def _residual_view(record):
+    return record["kind"] == "implicit" and record["execution_view"]["name"] == "residual"
 
-    No refit, deployment decision, or ranking by Final. Prior external exposure
-    cannot be established by this function; see the recorded evidence role.
-    Returns None without reading Final when no eligible representative exists.
+
+def _audit_blocker(subjects, protocol, tolerance, *, scope):
+    """Determine whether the declared audit can answer anything before opening observations."""
+    from .hypotheses import prediction_equations
+
+    subjects = tuple(subjects)
+    predictors = {record["id"] for record in subjects if prediction_equations(record)}
+    if not predictors and not any(record["kind"] == "implicit" for record in subjects):
+        return "No frozen audit subjects are available"
+    if scope == "explicit" and any(_residual_view(record) for record in subjects):
+        return None
+    return _prediction_audit_blocker(predictors, protocol, tolerance)
+
+
+def _prediction_audit_blocker(predictors, protocol, tolerance, *, region=None, validity=None):
+    """Check whether a requested prediction criterion can use the frozen inputs."""
+    if tolerance is not None:
+        if not predictors or (validity is not None and not any(mask.any() for mask in validity.values())):
+            return "No frozen predictor is valid on any audit row"
+        return None
+    if protocol is None:
+        return None
+    reference = protocol["reference_id"]
+    if reference is None:
+        return protocol["reference_unavailable_reason"]
+    if reference not in predictors or not predictors - {reference}:
+        return "The relative audit needs its fixed reference and a distinct frozen prediction subject"
+    if region is not None and not region.any():
+        return "No observations in the frozen comparison region"
+    if validity is not None:
+        fully_valid = {identity for identity, mask in validity.items() if mask[region].all()}
+        if reference not in fully_valid or not fully_valid - {reference}:
+            return "No frozen prediction pair covers every comparison row"
+    return None
+
+
+def score_representatives(study_dir, *, run_dir, comparison_dir, external=None, final_labels=None):
+    """Score the representatives in a saved Selection comparison on audit observations.
+
+    Report exposure from the resolved observation evidence and keep Selection frozen.
+    Returns None without reading audit observations when no eligible representative
+    exists, or the only requested criterion has no eligible reference.
     """
-    if external is not None and comparison_dir is None:
-        raise ValueError("External audit needs the original frozen comparison")
-    context, records, rows, arrays = load_study(study_dir)
-    lookup = {record["id"]: i for i, record in enumerate(records)}
-    representatives = select_representatives(records, rows)
-    selected = [record["id"] for record, _ in representatives.values()]
-    prediction_comparison = frozen_prediction_comparison(context, representatives)
-    if prediction_comparison and comparison_dir is None:
-        raise ValueError("A declared prediction comparison needs the original frozen method comparison")
-    comparison_hash, pair_ids = None, None
-    if comparison_dir is not None:
-        comparison_path = Path(comparison_dir) / "comparison.json"
-        comparison = _read_comparison(comparison_path)
+    comparison_path = Path(comparison_dir) / "comparison.json"
+    comparison = read_comparison(comparison_path)
+    with open_study_evidence(study_dir, verify_sources=True) as (context, records, rows, arrays):
+        lookup = {record["id"]: i for i, record in enumerate(records)}
+        selected = comparison.get("display_ids")
+        prediction_comparison = comparison.get("prediction_comparison")
         if comparison["study_sha256"] != digest(Path(study_dir) / "study.json"):
             raise ValueError("Frozen comparison differs from this study")
         if comparison.get("display_rule") != SELECTION_REPRESENTATIVE_RULE:
-            raise ValueError("Final representative audit needs a comparison with fixed method/seed subjects")
-        if comparison.get("display_ids") != selected:
-            raise ValueError("Frozen comparison display subjects differ from the saved Selection rule")
-        if comparison.get("prediction_comparison") != prediction_comparison:
-            raise ValueError("Frozen prediction comparison differs from the saved study plan")
-        comparison_hash = digest(comparison_path)
-        pair_ids = _audit_pairs(comparison, selected)
-    if prediction_comparison and prediction_comparison["reference_id"] is None:
-        raise ValueError("The declared prediction reference has no eligible Selection representative")
-    if not selected:
-        return None
-    indices = [lookup[cid] for cid in selected]
-    return _score_frozen_pool(
-        study_dir, run_dir, context, records, rows, arrays, indices, None,
-        comparison_hash=comparison_hash, external=external, prediction_comparison=prediction_comparison, pair_ids=pair_ids,
-    )
+            raise ValueError("Representative audit needs fixed discovery-attempt and condition subjects")
+        fixed_comparison_subjects(comparison, context, lookup)
+        indices = [lookup[cid] for cid in selected]
+        if _audit_blocker((records[index] for index in indices), prediction_comparison,
+                          context["engineering_tolerance"], scope="representatives"):
+            return None
+        return _score_frozen_pool(
+            study_dir, run_dir, context, records, rows, arrays, indices,
+            scope="representatives", decision_hash=None, comparison_hash=digest(comparison_path),
+            external=external, final_labels=final_labels,
+            prediction_comparison=prediction_comparison, pair_ids=_audit_pairs(comparison, selected),
+        )
+
+
+def fixed_comparison_subjects(comparison, context, subject_ids):
+    """Verify frozen membership and reference without repeating Selection."""
+    fixed = [group["representative_id"] for group in comparison["method_summaries"] if group["representative_id"] is not None]
+    if (comparison["display_ids"] != fixed or len(set(fixed)) != len(fixed)
+            or any(identifier not in subject_ids for identifier in fixed)):
+        raise ValueError("Frozen comparison display subjects differ from the saved comparison groups")
+    protocol = comparison.get("prediction_comparison")
+    if protocol is not None:
+        reference = protocol["reference_id"]
+        if reference is not None and reference not in fixed:
+            raise ValueError("Frozen prediction reference is not a comparison representative")
+        protocol = {k: v for k, v in protocol.items() if k not in {"reference_id", "reference_unavailable_reason"}}
+    if protocol != context.get("prediction_comparison"):
+        raise ValueError("Frozen prediction comparison differs from the saved study plan")
+    return fixed
+
+
+def _prediction_comparison_metrics(row, protocol):
+    if protocol["region"] == "all" and not protocol["bounds"]:
+        return row.get("target_metrics", {})
+    return row.get("regions", {}).get(protocol["region"], {})
 
 
 def _prediction_comparison_rows(protocol, scored_rows, arrays, region):
     reference_id = protocol["reference_id"]
     minimum = protocol["minimum_rmse_improvement"]["value"]
-    name = protocol["region"]
     n_rows = int(region.sum())
-    rmse_by_id = {
-        row["id"]: row.get("regions", {}).get(name, row["target_metrics"])["rmse"] for row in scored_rows
-    }
+    rmse_by_id = {row["id"]: _prediction_comparison_metrics(row, protocol).get("rmse") for row in scored_rows}
+    if reference_id is None:
+        return [{**result, "candidate_rmse": rmse_by_id[result["id"]]}
+                for result in missing_reference_answers(list(rmse_by_id), protocol["reference_unavailable_reason"])]
     reference = next(row for row in scored_rows if row["id"] == reference_id)
     valid_reference = arrays[f"c{reference['source_index']}_valid"][region]
     reference_rmse = rmse_by_id[reference_id]
     results = []
     for row in scored_rows:
         candidate_id = row["id"]
-        valid = arrays[f"c{row['source_index']}_valid"][region]
+        valid = arrays.get(f"c{row['source_index']}_valid")
         rmse = rmse_by_id[candidate_id]
-        joint_count = int((valid & valid_reference).sum())
+        joint_count = int((valid[region] & valid_reference).sum()) if valid is not None else None
         improvement = None
         reason = None
         if candidate_id == reference_id:
             status = "reference"
             if reference_rmse is None:
                 reason = "Reference RMSE unavailable in the frozen region"
-        elif not n_rows:
-            status, reason = "not_assessable", "No observations in the frozen comparison region"
-        elif joint_count != n_rows or rmse is None or reference_rmse is None:
-            status, reason = "not_assessable", "Both predictions and RMSE must be valid on every row of the frozen region"
+        elif valid is None:
+            status, reason = "not_assessable", "Frozen audit subject has no target prediction"
         else:
-            improvement = reference_rmse - rmse
-            status = "threshold_met" if improvement >= minimum else "threshold_not_met"
+            improvement, reason = matched_rmse_improvement(reference_rmse, rmse, n_rows=n_rows, n_joint_valid=joint_count)
+            status = ("not_assessable" if reason else "threshold_met" if improvement >= minimum else "threshold_not_met")
         results.append({
             "id": candidate_id, "status": status, "reason": reason, "n_joint_valid": joint_count,
             "reference_rmse": reference_rmse, "candidate_rmse": rmse, "rmse_improvement": improvement,
@@ -801,11 +1110,15 @@ def _score_audit_pairs(pair_ids, scored_rows, arrays, weights, regions, region_m
     return results
 
 
-def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays, indices, decision_hash,
-                       *, comparison_hash=None, external=None, prediction_comparison=None, pair_ids=None):
+class AuditUnavailable(ValueError):
+    """Frozen input evidence leaves no assessable criterion before any target read."""
+
+
+def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays, indices,
+                       *, scope, decision_hash, comparison_hash, external=None, final_labels=None,
+                       prediction_comparison=None, pair_ids=None):
     import numpy as np
 
-    from .data import load_prepared
     from .equation_evaluation.numerical import (
         group_metrics,
         save_input_distance,
@@ -813,85 +1126,221 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
         study_region_mask,
         train_range_labels,
     )
-    from .hypotheses import evaluate_prediction, prediction_equations, residual_evidence
-    from .metrics import comparison_weights, score_prediction
+    from .hypotheses import (
+        evaluate_observed_prediction, observed_input_valid, observed_residual_evidence, prediction_equations,
+    )
+    from .implicit import residual_quantity
+    from .metrics import comparison_risk_summary, comparison_weights, score_prediction
 
     if external is None and "final" not in context["prepared"]:
         raise ValueError("The prepared split has no Final partition; Selection is not a substitute")
+    if external is not None and final_labels is not None:
+        raise ValueError("Choose separate Final labels or external observations for this audit")
     named_regions = [name for name, bounds in context.get("regions", {}).items() if name != "all" or bounds]
     evaluated_regions = dict.fromkeys(named_regions)
     if prediction_comparison:
         evaluated_regions[prediction_comparison["region"]] = None
-    provenance = read_json(context["prepared"]["run"])
-    external_details = {}
-    if external is not None:
-        external, identity = external_observation_identity(external, provenance, context.get("strata_column"),
-            comparison_group_column=context.get("comparison_risk", {}).get("group_column"))
-        external_details = {"external_observations": external}
+    _, provenance = load_prepared_run(context["prepared"])
     final_groups = None
     if (external is None and (context.get("input_distance") or pair_ids)
             and context.get("group_column")):
         identities = observation_index(provenance)
         final_groups = dict(zip(identities["sample_id"], identities["group"], strict=True))
-    history = external["history"] if external else context["final_history"]
-    comparison_evidence = {}
-    if prediction_comparison:
-        comparison_evidence["prediction_comparison"] = {
-            "protocol": prediction_comparison,
-            "history": history,
-            "partition": "External" if external else "Final",
-        }
     study_hash = digest(Path(study_dir) / "study.json")
-    directory = new_directory(run_dir)
-    frozen = write_json(
-        directory / "frozen_pool.json",
-        {
-            "study_sha256": study_hash,
-            "decision_sha256": decision_hash,
-            "comparison_sha256": comparison_hash,
-            "audit_result_schema": 1,
-            "ids": [r["id"] for r in records],
-            "scored_indices": indices,
-            "scored_ids": [records[i]["id"] for i in indices],
-            **({"pair_ids": pair_ids} if pair_ids is not None else {}),
-            "purpose": "External observation audit only" if external else "Final audit only; not selection or adoption",
-            **external_details,
-            **comparison_evidence,
-        },
-    )
-    frozen_sha256 = digest(frozen)
     strata = None
-    need_source = True  # Preserve public audit inputs for output without re-reading observations.
     gaussian_eiv = ((provenance["config"].get("observation_model") or {}).get("errors") or {}).get("kind") == "gaussian_eiv"
-    if external is None:
-        role = _final_access_role(context, provenance, records, decision_sha256=decision_hash,
-                                  frozen_pool_sha256=frozen_sha256)
-        history_scope = "Local recorded history and declarations only; external prior exposure cannot be verified"
-        X, y, ids, *source = load_prepared(
-            context["prepared"], provenance, "final", include_source=need_source, include_observation_valid=gaussian_eiv,
+    label_evidence = {}
+    predictors = {i: records[i]["id"] for i in indices if prediction_equations(records[i])}
+
+    def evaluate_pool(X, source, input_text, units, observation_valid, unit_definitions):
+        predictions = {}
+        for i in predictors:
+            values, valid = evaluate_observed_prediction(
+                records[i], X, source, input_text, units=units, unit_definitions=unit_definitions,
+            )
+            if observation_valid is not None:
+                valid &= observation_valid
+            predictions[i] = values, valid
+        return predictions
+
+    def can_audit_selected_residual(X, source, input_text, units, observation_valid, unit_definitions):
+        if scope != "explicit":
+            return False
+        for i in indices:
+            record = records[i]
+            if _residual_view(record):
+                schema = prediction_schema(record)
+                valid = observed_input_valid(
+                    schema, X, source, input_text, units=units, unit_definitions=unit_definitions,
+                )
+                if observation_valid is not None:
+                    valid &= observation_valid
+                if valid.any():
+                    return True
+        return False
+
+    with ExitStack() as sources:
+        external_details, comparison_evidence = {}, {}
+        if external is not None:
+            external, identity, cohort, snapshot = external_observation_identity(
+                external, provenance, context.get("strata_column"), sources=sources,
+                comparison_group_column=context.get("comparison_risk", {}).get("group_column"))
+            external_details = {"external_observations": external}
+        history = external["history"] if external else context["final_history"]
+        if prediction_comparison:
+            comparison_evidence["prediction_comparison"] = {
+                "protocol": prediction_comparison, "history": history,
+                "partition": "External" if external else "Final",
+            }
+        if external is None:
+            final = sources.enter_context(open_final_partition(context["prepared"], provenance))
+            X, source_X, ids = (final[name] for name in ("X", "source_X", "row_ids"))
+            input_text = final["input_text"]
+            columns = observation_columns(provenance)
+            observation_valid = final["input_observation_valid"] if gaussian_eiv else None
+            input_reasons = final["input_invalid_reason"] if gaussian_eiv else np.full(len(ids), "", dtype=str)
+            if gaussian_eiv and (observation_valid.dtype.kind != "b" or observation_valid.shape != (len(ids),)
+                                 or input_reasons.dtype.kind != "U" or input_reasons.shape != (len(ids),)
+                                 or not np.array_equal(observation_valid, input_reasons == "")):
+                raise ValueError("EIV preparation requires aligned source-observation validity and reasons")
+        else:
+            X, source_X, observation_valid, input_reasons = external_audit_inputs(
+                external, identity, provenance, gaussian_eiv=gaussian_eiv,
+            )
+            ids = identity.sample_id.to_numpy(dtype=str)
+            columns = observation_columns(provenance, external["units"])
+            input_text = identity.loc[:, columns["input_columns"]].to_numpy(dtype=str)
+            if external["strata_column"]:
+                strata = identity[external["strata_column"]].to_numpy(dtype=str)
+        inputs = {"audit_input_text": input_text}
+        region_context = context
+        if external is not None and external["unit_definitions"]:
+            scoped = context["unit_coordinates"]
+            region_context = {**context, "unit_coordinates": {
+                **scoped, "unit_definitions": {**scoped["unit_definitions"], **external["unit_definitions"]},
+            }}
+        region_masks = {name: study_region_mask(region_context, inputs, "audit", name, observed_units=columns["input_units"])
+                        for name in evaluated_regions}
+        tolerance = context["engineering_tolerance"]
+        predictions = None
+        if tolerance is not None or prediction_comparison is not None:
+            region = None if prediction_comparison is None else region_masks[prediction_comparison["region"]]
+            predictor_ids = set(predictors.values())
+            blocker = _prediction_audit_blocker(predictor_ids, prediction_comparison, tolerance, region=region)
+            if blocker is None:
+                predictions = evaluate_pool(
+                    X, source_X, input_text, columns["input_units"], observation_valid,
+                    external["unit_definitions"] if external else None,
+                )
+                validity = {predictors[i]: valid for i, (_, valid) in predictions.items()}
+                blocker = _prediction_audit_blocker(
+                    predictor_ids, prediction_comparison, tolerance, region=region, validity=validity,
+                )
+            if blocker and not can_audit_selected_residual(
+                    X, source_X, input_text, columns["input_units"], observation_valid,
+                    external["unit_definitions"] if external else None):
+                raise AuditUnavailable(f"{blocker}. Audit labels were not opened")
+
+        label_request = final_label_request(provenance, final_labels) if external is None else None
+        directory = new_directory(run_dir)
+        frozen = write_json(
+            directory / "frozen_pool.json",
+            {
+                "study_sha256": study_hash,
+                "decision_sha256": decision_hash,
+                "comparison_sha256": comparison_hash,
+                "audit_result_schema": AUDIT_SCHEMA,
+                "scope": scope,
+                "ids": [r["id"] for r in records],
+                "scored_indices": indices,
+                "scored_ids": [records[i]["id"] for i in indices],
+                **({"pair_ids": pair_ids} if pair_ids is not None else {}),
+                **({"deferred_final_labels": label_request} if label_request else {}),
+                "purpose": "External observation audit only" if external else "Final audit only; not selection or adoption",
+                **external_details,
+                **comparison_evidence,
+            },
         )
-    else:
-        role = "External observation audit"
-        history_scope = "Checked IDs against the prepared observations; prior use and independence require source evidence"
-        X, y, ids, strata, *source = load_external_observations(
-            external, identity, provenance, include_source=need_source, include_observation_valid=gaussian_eiv,
+        frozen_sha256 = digest(frozen)
+        binding = {"decision_sha256": decision_hash, "frozen_pool_sha256": frozen_sha256}
+        if external is None:
+            cohort = observation_cohort(provenance, "final")
+            role, access = _final_access_role(context, provenance, records, **binding)
+        else:
+            access = observation_access(cohort, reserve=True, binding=binding, scope_source=provenance["observation_source"])
+        history_scope = ("Shared local observation history and declarations; uses outside this scope are unknown"
+                         if access["reservation"] is not None else
+                         "Shared observation history could not be reserved; this audit cannot establish local first use")
+        if external is not None:
+            history_scope = "Checked against prepared IDs. " + history_scope
+        observation_use = [cohort]
+        if external is not None:
+            y = read_external_targets(external, identity, provenance, cohort, access,
+                                      gaussian_eiv=gaussian_eiv, snapshot=snapshot)
+            target_text = identity[columns["target_column"]].to_numpy(dtype=str)
+            access["subject_observation_use"] = inherited_observation_use((records[index] for index in indices), cohort)
+            role = _external_audit_role(external, access)
+        elif label_request:
+            release, checksum = read_final_release(label_request, cohort["sample_ids"])
+            released_cohort = {**cohort, "source": label_request["table"], "data_sha256": checksum,
+                               "collection_sha256": None,
+                               "source_scope_sha256": observation_source_scope(provenance, target_only=True)}
+            released_cohort.pop("source_collection_sha256", None)
+            release_access = observation_access(
+                released_cohort, reserve=True, binding=binding, scope_source=provenance["observation_source"],
+                exclude=(access["reservation"],))
+            y, target_digest, target_text = read_final_targets(final, provenance, ids, release, gaussian_eiv=gaussian_eiv,
+                                                               accesses=(access, release_access))
+            released_cohort["collection_sha256"] = target_digest["sha256"]
+            released_cohort["collection_scope_sha256"] = target_digest["scope_sha256"]
+            record_observation_read(release_access, cohort=released_cohort, exclude=(access["reservation"],))
+            label_evidence["deferred_final_labels"] = {
+                **label_request, "sha256": checksum, "collection_sha256": target_digest["sha256"],
+            }
+            observation_use.append(released_cohort)
+            access["released_labels"] = release_access
+            if not release_access["reservation"] or release_access["prior_use"]:
+                role = FINAL_AUDIT
+        else:
+            y, target_digest, target_text = read_final_targets(final, provenance, ids, gaussian_eiv=gaussian_eiv,
+                                                               accesses=(access,))
+        if external is None:
+            inputs_digest = provenance.get("observation_partitions", {}).get("final", {}).get("inputs")
+            cohort.update(measured_collection_digest(inputs_digest, target_digest))
+            released = access.get("released_labels", {})
+            record_observation_read(access, cohort=cohort, exclude=(released.get("reservation"),))
+            prior_use = {}
+            for event in (*access["prior_use"], *released.get("prior_use", [])):
+                if event["access_id"] not in prior_use or confirmed_observation_overlap(event):
+                    prior_use[event["access_id"]] = event
+            exposure = final_exposure_state(provenance, records, context["final_history"], cohort, prior_use.values())
+            access["prior_exposure"] = exposure
+            if exposure["evidence"]:
+                role = FINAL_AUDIT
+        history_events = [*access.get("prior_use", []), *access.get("subject_observation_use", []),
+                          *access.get("released_labels", {}).get("prior_use", []),
+                          *access.get("prior_exposure", {}).get("evidence", [])]
+        if any(event.get("measurement_history_unresolved") for event in history_events):
+            history_scope += ". Matching source bytes or row IDs did not establish the same physical observations"
+    if predictions is None:
+        predictions = evaluate_pool(
+            X, source_X, input_text, columns["input_units"], observation_valid,
+            external["unit_definitions"] if external else None,
         )
-    observation_valid = source.pop() if gaussian_eiv else None
     if external is None and context.get("strata_column"):
         label_ids, labels = frozen_arrays["strata_ids"], frozen_arrays["frozen_strata"]
         lookup = dict(zip(label_ids, labels, strict=True))
         strata = np.asarray([lookup[key] for key in ids], dtype=str)
     result = []
-    arrays = {"sample_id": ids, "observed": y,
-              "public_inputs": source_public(X, context, source=source[0] if source else None, allow_invalid=True)}
+    arrays = {"sample_id": ids, "observed": y, "input_text": input_text, "target_text": target_text,
+              "public_inputs": source_public(X, context, source=source_X, allow_invalid=True)}
+    arrays["input_invalid_reason"] = np.asarray(["" if reason is None else reason for reason in input_reasons], dtype=str)
     if observation_valid is not None:
         arrays["input_observation_valid"] = observation_valid
-    if pair_ids:
-        arrays["pair_inputs"] = source_public(X, context, source=source[0] if source else None, allow_invalid=True)
     distance_evidence = {}
     if context.get("input_distance"):
         distance_evidence["input_distance"] = save_input_distance(
-            context, frozen_arrays, arrays, X, source=source[0] if source else None,
+            context, frozen_arrays, arrays, X, source=source_X,
         )
     risk = context.get("comparison_risk", {})
     risk_groups = None
@@ -904,11 +1353,6 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
         arrays["risk_groups"] = risk_groups
     weights = comparison_weights(risk, risk_groups, len(y))
     arrays["weights"] = weights
-    region_masks = {}
-    if evaluated_regions:
-        source_X = source[0] if source and source[0] is not None else source_input_values(X, context.get("input_geometry"))
-        inputs = {"audit_X": X, "audit_source_X": source_X}
-        region_masks = {name: study_region_mask(context, inputs, "audit", name) for name in evaluated_regions}
     region_keys = {name: f"audit_region_{i}" for i, name in enumerate(named_regions)}
     arrays.update({key: region_masks[name] for name, key in region_keys.items()})
     range_labels = train_range_labels(X, context["feature_ranges"])
@@ -931,10 +1375,8 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
     for i in indices:
         record = records[i]
         row = {"id": record["id"], "source_index": i, "kind": record["kind"], "selection_eligible": rows[i]["eligible"]}
-        if prediction_equations(record):
-            prediction, valid = evaluate_prediction(record, X)
-            if observation_valid is not None:
-                valid &= observation_valid
+        if i in predictions:
+            prediction, valid = predictions[i]
             row["target_metrics"] = score_prediction(y, prediction, valid=valid, risk=risk, labels=risk_groups,
                                                      tolerance=context.get("engineering_tolerance"))
             row["coverage"] = float(valid.mean())
@@ -973,12 +1415,12 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
             arrays[f"c{i}_residual"] = y - prediction
             arrays[f"c{i}_valid"] = valid
         if record["kind"] == "implicit":
-            evidence, residual, valid = residual_evidence(record, X, y, context["variables"], context["target"])
-            if observation_valid is not None:
-                valid &= observation_valid
-                if not valid.all():
-                    evidence.update(n_finite=int(valid.sum()), residual_rms=None,
-                                    residual_rms_reason="Invalid source-observation or residual coverage; all rows retained")
+            evidence, residual, valid = observed_residual_evidence(
+                record, X, y, source=source_X, readings=input_text, target_readings=target_text, columns=columns,
+                unit_definitions=external["unit_definitions"] if external else None,
+                observation_valid=observation_valid,
+            )
+            evidence["quantity"] = residual_quantity(record["residual"], prediction_schema(record))
             row["native_residual_evidence"] = evidence
             arrays[f"c{i}_native_residual"] = residual
             arrays[f"c{i}_native_residual_valid"] = valid
@@ -990,6 +1432,8 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
             "n_rows": int(region.sum()),
             "evidence_role": role,
             "history_scope": history_scope,
+            "risk": comparison_risk_summary(risk, None if risk_groups is None else risk_groups[region], int(region.sum()),
+                                            group_universe=risk_groups),
             "scope": "Descriptive threshold comparison for fixed predictors on the observed audit rows",
             "results": _prediction_comparison_rows(prediction_comparison, result, arrays, region),
         })
@@ -1005,10 +1449,14 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
         "refit": False,
         "final_history": history,
         "history_scope": history_scope,
+        "exposure": access,
+        "observation_use": observation_use,
+        "observation_columns": columns,
         "train_ranges": train_ranges,
         **({"pairs": pairs} if pair_ids is not None else {}),
         **({"region_masks": region_keys} if region_keys else {}),
         **external_details,
+        **label_evidence,
         **comparison_evidence,
         **distance_evidence,
     }
@@ -1034,6 +1482,9 @@ def assess_prediction_use(decision_dir, interval_dir, *, run_dir):
     interval = load_prediction_interval(interval_dir, decision=decision, decision_sha256=digest(path))
     meta = interval.metadata
     missing = list(decision["missing_support"])
+    calibration_support = meta["calibration_support"]
+    if calibration_support["status"] != "supported_by_declaration":
+        missing.append(calibration_support["reason"])
     with unit_policy(interval.model.schema):
         width = float(convert_width(2 * meta["quantile"], meta["unit"], plan["unit"]))
     if not math.isfinite(width):
@@ -1047,13 +1498,16 @@ def assess_prediction_use(decision_dir, interval_dir, *, run_dir):
         missing_support=missing,
         frozen_choice_sha256=digest(path),
         interval_sha256=digest(Path(interval_dir) / "interval.json"),
-        interval_path=str(Path(interval_dir).resolve()),
+        comparison_path=relative_reference(directory, path.parent / decision["comparison_path"]),
+        interval_path=relative_reference(directory, interval_dir),
         calibrated_full_width=width,
+        calibration_support=calibration_support,
+        calibration_observation_use=meta["observation_cohort"],
         use_scope=decision.get("use_scope", "") + (
             " " if decision.get("use_scope") else ""
         ) + (
-            "Use assessment applies the frozen prediction-error and interval-width criteria only. "
-            "Split-conformal coverage is marginal over calibration and future sampling under exchangeability. "
+            "Use assessment checks the frozen prediction-error criterion, calibration eligibility and interval width. "
+            "Nominal split-conformal coverage is marginal over independent calibration and future sampling under exchangeability. "
             "Conditioning on acceptance by the observed calibration width does not preserve nominal coverage; "
             "adoption is not a coverage guarantee for accepted deployments."
         ),

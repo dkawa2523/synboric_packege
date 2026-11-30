@@ -5,9 +5,11 @@ from copy import deepcopy
 
 import pytest
 from ml_platform_symbolic.data import read_json
+from ml_platform_symbolic.equation_evaluation.backends.interpretation import answer_requests, saved_answers
 from ml_platform_symbolic.expressions import parse_expression
-from ml_platform_symbolic.figure_output import build_plot_data
+from ml_platform_symbolic.question_results import evaluation_answers
 from ml_platform_symbolic.report_data import REPORT_SCHEMA, _declaration_card, _eiv_measurement_tables, _metrics, project_report_view
+from ml_platform_symbolic.report_storage import read_report_document
 from ml_platform_symbolic.reporting import export_output_data, load_report_view
 
 
@@ -30,6 +32,7 @@ def analysis_table(view, name):
 def test_saved_method_front_is_local_and_keeps_fixed_representative_and_all_candidate_ids():
     from ml_platform_symbolic.equation_comparison import _method_groups
     from ml_platform_symbolic.report_data import pack_report_view, resolve_report_view
+    from ml_platform_symbolic.selection import selection_groups
 
     cases = [
         ("A", "pysr", 4, "schema1", True, 9, .1),
@@ -44,14 +47,15 @@ def test_saved_method_front_is_local_and_keeps_fixed_representative_and_all_cand
         ("native_only", "pysr", 6, "schema1", False, None, None),
     ]
     records = [{"id": key, "origin": {"engine": method, "seed": seed,
-        **({"profile_evidence": {"summary_sha256": "same-verified-discovery"}}
+        **({"attempt_id": "same-verified-discovery"}
            if key in {"A", "B", "C", "ineligible", "missing", "native_sibling"} else {}),
         **({"summary": {"status": "oom", "reason": "Native process ran out of memory"}} if key == "native_only" else {})}}
         for key, method, seed, *_ in cases]
     candidates = [{"id": key, "index": index, "applicable_schema": {"identity": schema} if schema else None,
         "eligible": eligible, "n_nodes": nodes, "rmse": rmse}
         for index, (key, _, _, schema, eligible, nodes, rmse) in enumerate(cases)]
-    groups = _method_groups({}, records, candidates, {("pysr", 4): (records[0], candidates[0])})
+    indexed = selection_groups(records, candidates)
+    groups = _method_groups({}, records, candidates, {next(iter(indexed)): (records[0], candidates[0])}, indexed)
     result = independent({}, kind="observation_comparison", candidates=[{"id": key,
         "kind": "native_result" if key in {"native_only", "native_sibling"} else "explicit", "method": method,
         "eligible": eligible, "selection": {"rmse": rmse}, "complexity": {"nodes": nodes},
@@ -89,7 +93,7 @@ def test_method_front_uses_one_saved_working_unit_when_public_metric_is_unrepres
 
 
 def test_fixed_comparison_diagnostics_share_saved_rows_and_partition_scales():
-    from ml_platform_symbolic.report_data import pack_report_view, resolve_report_view
+    from ml_platform_symbolic.report_data import _storage_key, pack_report_view, resolve_report_view
 
     sample_ids = ["s1", "s2"]
     cards = [{
@@ -108,8 +112,10 @@ def test_fixed_comparison_diagnostics_share_saved_rows_and_partition_scales():
                observations={"sets": [{"role": "Selection", "sample_id": sample_ids,
                                        "source_points": [[2.], [3.]], "columns": ["x"], "input_units": {"x": "m"}}]})
     raw["context"].update(target={"column": "y", "unit": "degC"}, data_sha256="saved-source")
-    packed = pack_report_view(project_report_view(raw))
+    projected = project_report_view(raw)
+    packed = pack_report_view(projected)
     view = resolve_report_view(packed)
+    assert _storage_key(view) == _storage_key(projected)
     compare = view["plots"]["comparison"]
     assert compare["active"] and compare["subject_ids"] == ["a", "b"]
     partition, = compare["partitions"]
@@ -124,10 +130,17 @@ def test_fixed_comparison_diagnostics_share_saved_rows_and_partition_scales():
         assert residual["axes"]["y"] == {"quantity": "residual", "unit": "degC", "label": "ΔdegC"}
         for figure in (parity, residual):
             assert "row_storage" not in original[figure["id"]]
-            assert figure["rows"] == tables(view)[figure["source_table"]]["rows"]
+            assert figure["rows"] is tables(view)[figure["source_table"]]["rows"]
             assert [row["sample_id"] for row in figure["rows"]] == sample_ids
             assert [row["inputs"] for row in figure["rows"]] == [{"x": 2.}, {"x": 3.}]
             assert figure["rows"][0]["plotted"] is (entry["subject_id"] == "a")
+        by_input = next(figure for figure in figures.values()
+                        if figure["kind"] == "residual_by_input" and figure["candidate_id"] == entry["subject_id"])
+        overlay = tables(packed)[by_input["source_table"]]
+        assert overlay["row_base"] == residual["source_table"]
+        assert "sample_id" not in overlay["row_storage"]["keys"] and "inputs" not in overlay["row_storage"]["keys"]
+        assert [(row["sample_id"], row["x"], row["y"], row["valid"]) for row in by_input["rows"]] == [
+            (row["sample_id"], row["inputs"]["x"], row["y"], row["valid"]) for row in residual["rows"]]
 
 
 def test_formula_comparison_links_ordered_states_and_saved_path_across_a_guard(tmp_path):
@@ -154,7 +167,7 @@ def test_formula_comparison_links_ordered_states_and_saved_path_across_a_guard(t
 
 
 def test_measurement_rows_csv_and_text_share_saved_values_and_failures(tmp_path):
-    result = {"result_kind": "measurement.design/v1", "outcome": "partial", "results": [
+    result = {"result_kind": "measurement.design/v2", "outcome": "partial", "results": [
         {"id": "generator", "measurement_id": "request:upper", "request_id": "request", "kind": "rival_refit",
          "outcome": "partial", "point": {"at": {"x": 3.2}, "cost": {"value": 2, "unit": "measurement"}},
          "protocol": {"columns": ["x", "y"], "units": {"x": "m", "y": "m"}}, "rivals": [
@@ -173,7 +186,7 @@ def test_measurement_rows_csv_and_text_share_saved_values_and_failures(tmp_path)
     assert len(table["rows"]) == 2
     assert table["rows"][0]["real_train_increment"] == 66.13608979317729
     assert table["rows"][1]["status"] == "unavailable" and not table["rows"][1]["valid"]
-    [figure] = build_plot_data(view)["figures"]
+    [figure] = view["plots"]["figures"]
     assert (figure["detail_kind"], figure["source_table"], figure["subject_ids"]) == ("rival_refit", table["id"], ["generator", "rival"])
     assert figure["rows"][0]["x"] == table["rows"][0]["total_increment"]
     assert figure["answer_refs"] == [{"table_id": table["id"], "row_indices": [0]}]
@@ -184,9 +197,8 @@ def test_measurement_rows_csv_and_text_share_saved_values_and_failures(tmp_path)
     assert float(rows[0]["total_increment"]) == table["rows"][0]["total_increment"]
     assert rows[1]["reason"] == "No feasible refit" and rows[1]["total_increment"] == ""
     assert "1021.518173476627" in (output / "metadata" / (table["id"] + ".txt")).read_text(encoding="utf-8")
-    assert not (output / "tables/analysis_readouts.csv").exists()
     assert load_report_view(output) == view
-    assert read_json(output / "metadata/analysis_evidence.json")[0]["result"] == original
+    assert load_report_view(output)["attachments"][0]["result"] == original
 
 
 def test_report_reuses_explicit_transformation_identity_even_when_asts_match():
@@ -215,7 +227,7 @@ def test_report_reuses_explicit_transformation_identity_even_when_asts_match():
 
 def test_residual_bias_is_signed_while_absolute_quantities_use_width_without_offset():
     schema = {"variables": [], "target": {"column": "y", "unit": "1"},
-              "unit_coordinates": {"columns": {"y": {"source_unit": "1", "problem_unit": "1", "scale": -2., "offset": 1e16}}}}
+              "unit_coordinates": {"columns": {"y": {"origin": "calibration", "source_unit": "1", "problem_unit": "1", "scale": -2., "offset": 1e16}}}}
     saved = {"rmse": 8., "mae": 6., "risk": {"loss": "squared_error", "aggregation": "equal_groups", "n_groups": 2},
              "residual_summary": {"n_rows": 7, "n_valid": 7, "bias": 2., "tolerance": 6., "exceedance_fraction": .25,
                                   "absolute_error_quantiles": [{"probability": .9, "value": 4.}]}}
@@ -230,8 +242,10 @@ def test_residual_bias_is_signed_while_absolute_quantities_use_width_without_off
     raw["context"] = schema
     raw["interval"] = {"alpha": .1, "exchangeability": "exchangeable_rows", "n_calibration_units": 10,
         "heldout": {"schema": schema, "n_rows": 1, "rows": {"sample_id": ["one"], "group": ["one"],
-            "inputs": {}, "input_units": {}, "observed": [1e16 + 4], "prediction": [1e16 + 8],
+            "inputs": {}, "input_units": {}, "observed_source": [-2.], "observed_source_unit": "1",
+            "observed": [1e16 + 4], "prediction": [1e16 + 8],
             "lower": [1e16 + 6], "upper": [1e16 + 10], "valid": [True], "covered": [False],
+            "observation_valid": [True], "observation_invalid_reason": [None], "prediction_invalid_reason": [None],
             "unit": "1", "coordinates": "working target"}}}
     view = project_report_view(raw)
     [figure] = [figure for figure in view["plots"]["figures"] if figure.get("evaluation_quantity") == "prediction_interval_audit"]
@@ -264,7 +278,7 @@ def test_coverage_table_keeps_names_and_denominators_without_changing_values():
     rows = tables(view)["interval_coverage"]["rows"]
     assert [row["name"] for row in rows] == [f"group{i}" for i in range(17)]
     assert all(row["n_rows"] == 3 and row["row_coverage"] == 2 / 3 for row in rows)
-    assert not any(figure["kind"] == "coverage" for figure in build_plot_data(view)["figures"])
+    assert not any(figure["kind"] == "coverage" for figure in view["plots"]["figures"])
 
 
 def test_pure_formula_quantities_keep_unbound_and_declared_values_without_observations():
@@ -287,8 +301,8 @@ def test_formula_owner_to_all_outputs_and_detached_same_subject_prediction(tmp_p
     import pandas as pd
     from ml_platform_symbolic import analyze_formula, bind_formula, export_outputs, export_result, load_result
 
-    plan = {"id": "declared_line", "variables": [{"id": "x", "column": "length", "unit": "m", "domain": [0, 2]}],
-            "target": {"column": "force", "unit": "N"}, "expression": "a*length+b",
+    plan = {"id": "declared_line", "schema": {"variables": [{"id": "x", "column": "length", "unit": "m", "domain": [0, 2]}],
+            "target": {"column": "force", "unit": "N"}}, "expression": "a*length+b",
             "parameters": {"a": {"role": "free", "unit": "N/m", "bounds": [0, 5]},
                            "b": {"role": "fixed", "unit": "N", "value": 1}},
             "options": {"quantities": {"slope": {"definition": {"expression": "a"}, "unit": "N/m"}},
@@ -312,7 +326,6 @@ def test_formula_owner_to_all_outputs_and_detached_same_subject_prediction(tmp_p
     reloaded = load_report_view(output)
     assert reloaded["sections"] == view["sections"]
     assert (output / "report.html").is_file()
-    assert not (output / "graphs.html").exists()
     figures = {figure["detail_kind"]: figure for figure in reloaded["plots"]["figures"]}
     assert set(figures) == {"path", "secants"}
     assert (figures["path"]["x_label"], figures["path"]["y_label"]) == ("length [m]", "Predicted force [N]")
@@ -421,7 +434,7 @@ def test_audit_quantity_difference_and_interval_primary_columns_keep_conditions_
     assert not {"criteria", "applicability_schema", "equation", "history"}.intersection(use["primary_columns"])
 
 
-def test_subject_identity_requests_and_rows_have_one_presentation_owner():
+def test_subject_identity_requests_and_rows_have_one_presentation_owner(tmp_path):
     schema = {"variables": [{"id": "x", "column": "x", "unit": "1"}], "target": {"column": "y", "unit": "1"}}
     card = _declaration_card("line", parse_expression("x+1", schema["variables"], trainable=False), schema,
                              method="manual", origin="Explicit independent hypothesis")
@@ -447,6 +460,14 @@ def test_subject_identity_requests_and_rows_have_one_presentation_owner():
     reordered["subject"]["relation_ref"] = "another-local-id"
     other = project_report_view(independent({}, candidates=[reordered]))
     assert other["subjects"][0]["label"] == subject["label"]
+    reordered["prediction_scatter"]["observed"] = [3., 4.]
+    shared = project_report_view(independent(owner, candidates=[card, reordered]))
+    output = export_output_data(shared, output_dir=tmp_path / "shared-state", figures=False, include_html=False)
+    saved = load_report_view(output)
+    attachments = {a["id"]: a for a in saved["attachments"]}
+    assert [attachments[s["evidence_id"]]["subject_ids"] for s in saved["subjects"]] == [["line"], ["a-new-local-id"]]
+    assert [attachments[s["evidence_id"]]["result"]["prediction_scatter"]["observed"]
+            for s in saved["subjects"]] == [[1., 2.], [3., 4.]]
 
 
 def test_export_never_reprojects_an_already_frozen_answer(tmp_path, monkeypatch):
@@ -461,34 +482,6 @@ def test_export_never_reprojects_an_already_frozen_answer(tmp_path, monkeypatch)
     assert load_report_view(tmp_path / "saved") == before
 
 
-@pytest.mark.parametrize("result_kind", ["quantity.values/v1", "measurement.design/v1", "evidence.bootstrap/v1", "native profile output"])
-def test_analysis_result_file_uses_its_existing_owner_reader(tmp_path, monkeypatch, result_kind):
-    from ml_platform_symbolic import report_data
-    source = tmp_path / "result.json"
-    source.write_text(json.dumps({"result_kind": result_kind}), encoding="utf-8")
-    (tmp_path / "manifest.json").write_text(json.dumps({"kind": "equation_evaluation"}), encoding="utf-8")
-    owner = "equation_evaluation"
-    called = []
-    def existing_reader(path, kind):
-        called.append((path, kind))
-        return independent({}, kind=kind)
-    monkeypatch.setattr(report_data, "_evaluation_artifact_view", existing_reader)
-    view = report_data.build_statistical_view(source)
-    assert called == [(source.resolve(), owner)]
-    assert view["artifact_kind"] == owner and view["schema_version"] == REPORT_SCHEMA
-
-
-def test_unknown_analysis_file_never_falls_back_to_an_eiv_fit(tmp_path, monkeypatch):
-    from ml_platform_symbolic import report_data
-    source = tmp_path / "result.json"
-    source.write_text(json.dumps({"result_kind": "unsupported-result"}), encoding="utf-8")
-    def forbidden(*args, **kwargs):
-        raise AssertionError("An unknown owner must not be interpreted as an EIV fit")
-    monkeypatch.setattr(report_data, "_eiv_view", forbidden)
-    with pytest.raises(ValueError, match="Unsupported statistical result file"):
-        report_data.build_statistical_view(source)
-
-
 @pytest.mark.parametrize("saved_request", [{"kind": "interval", "method": "profile"},
     {"kind": "measurement"}, {"kind": "unknown_extension"}])
 def test_failed_analysis_preserves_request_and_reason_without_fabricating_a_figure(saved_request):
@@ -496,7 +489,7 @@ def test_failed_analysis_preserves_request_and_reason_without_fabricating_a_figu
     view = project_report_view(independent(result, kind="equation_evaluation"))
     assert any(section.get("reason") == result["reason"] for section in view["sections"])
     assert view["requests"][0]["request"] == saved_request
-    assert not build_plot_data(view)["figures"]
+    assert not view["plots"]["figures"]
 
 
 
@@ -522,7 +515,7 @@ def test_profile_main_answer_distinguishes_request_point_from_saved_fit_optimum(
     points = analysis_table(view, "profile_fit_points")["rows"]
     assert [(row["parameter"], row["requested_value"], row["profile_fit_value"]) for row in points] == [("a", 2., 5.), ("b", 3., -2.)]
     assert all(row["fit_sha256"] == "saved-fit-sha" and row["unit"] == "1" for row in points)
-    figure = next(f for f in build_plot_data(view)["figures"] if f["kind"] == "profile")
+    figure = next(f for f in view["plots"]["figures"] if f["kind"] == "profile")
     assert figure["optimum_value"] == 5. and figure["rows"][0]["x"] == -1.
     assert result == original and equation["parameters"]["a"]["value"] == 2.
 
@@ -543,6 +536,7 @@ def test_requested_interval_items_use_accepted_endpoints_and_keep_unestablished_
         {"kind": "conditional_interval", "question_id": "I3", "quantity": "slope", "definition": {"expression": "a"},
          "unit": "1", "confidence_level": .8, "status": "undetermined", "endpoints": None, "reason": "No feasible baseline fit"}]
     result = {"request": request, "results": [{"id": "line", "questions": questions}]}
+    result["answers"] = evaluation_answers(result, {"line": {}})
     original = deepcopy(result)
     view = project_report_view(independent(result, candidates=[card]))
     section = next(section for section in view["sections"] if section.get("request_kind") == "interval")
@@ -550,6 +544,7 @@ def test_requested_interval_items_use_accepted_endpoints_and_keep_unestablished_
     assert [item["request_item"] for item in items] == ["questions/I2", "questions/I1", "questions/I3"]
     table = analysis_table(view, "intervals")
     assert [item["answer_refs"][0]["row_indices"] for item in items] == [[1], [0], [2]]
+    assert [item["saved_answer_refs"][0]["id"] for item in items] == [answer["id"] for answer in result["answers"]]
     accepted, unresolved, missing = table["rows"]
     assert accepted["status"] == "established"
     assert (accepted["lower"], accepted["upper"], accepted["optimum_value"]) == (1., 2., 1.5)
@@ -574,7 +569,7 @@ def test_profile_uses_explicit_sampling_and_keeps_failed_scan_attempts_as_gaps(s
     result = {"request": {"kind": "interval", "method": "profile"}, "results": [{"id": "line", "native": {"quantities": [profile]}}]}
     original = deepcopy(result)
     view = project_report_view(independent(result, candidates=[card]))
-    figures = [f for f in build_plot_data(view)["figures"] if f["kind"] == "profile"]
+    figures = [f for f in view["plots"]["figures"] if f["kind"] == "profile"]
     main = figures[0]
     assert main["curve_sampling"] == profile["curve_sampling"]
     monotone = coordinates == [0., .75, 1.]
@@ -697,7 +692,7 @@ def test_quantity_uses_original_display_names_while_retaining_internal_math_evid
 def test_failed_method_remains_identifiable_in_the_main_comparison():
     source = independent({})
     source.update(selection_rows=10, method_summaries=[{"engine": "example_native", "status": "oom",
-        "reason": "Native memory limit", "representative_id": None}])
+        "reason": "Native memory limit", "representative_id": None, "candidate_ids": []}])
     projected = project_report_view(source)
     table = tables(projected)["observation_summary"]
     assert "method" in table["primary_columns"]
@@ -840,9 +835,9 @@ def test_math_pair_preserves_owner_orientation_conditions_and_unresolved_evidenc
         "whole_domain_substitution": {"status": "refuted", "reason": "The retained left guard excludes x=1"}}
     view = independent({})
     view["pairs"] = [{"left": "a", "right": "b", "mathematics": [owner, guarded],
-                      "equivalence": "inconclusive", "equivalence_scope": "No domain-qualified algebraic proof performed"},
+                      "frozen_state_equal": False},
                      {"left": "a", "right": "a-copy", "prediction_rms_difference": 0.,
-                      "equivalence": "identical frozen AST", "equivalence_scope": "identical saved equation and applicable schema, including arithmetic and parameters"}]
+                      "frozen_state_equal": True}]
     saved = deepcopy(view)
     projected = project_report_view(view)
     row, domain_row = tables(projected)["math_pair"]["rows"]
@@ -856,9 +851,8 @@ def test_math_pair_preserves_owner_orientation_conditions_and_unresolved_evidenc
     assert {"frozen_state_check_display", "mathematics_display"}.isdisjoint(pair_table["primary_columns"])
     assert {"frozen_state_check_display", "mathematics_display"} <= {column["key"] for column in pair_table["columns"]}
     assert "equivalence" not in pair_table["primary_columns"] and "equivalence_scope" not in pair_table["primary_columns"]
-    assert [(row["equivalence"], row["equivalence_scope"]) for row in pair_table["rows"]] == [
-        (row["equivalence"], row["equivalence_scope"]) for row in saved["pairs"]]
-    assert "数学的な" not in pair_table["rows"][1]["frozen_state_check_display"] and "同一" in pair_table["rows"][1]["frozen_state_check_display"]
+    assert [row.get("frozen_state_equal") for row in pair_table["rows"]] == [row.get("frozen_state_equal") for row in saved["pairs"]]
+    assert pair_table["rows"][1]["frozen_state_check_display"] == "保存状態が一致"
     assert "共通実定義域の値" in pair_table["rows"][0]["mathematics_display"]
     assert "等しさを証明" in pair_table["rows"][0]["mathematics_display"] and "指定D全域では代替不可" in pair_table["rows"][0]["mathematics_display"]
 
@@ -875,7 +869,7 @@ def test_public_math_and_quantity_answers_link_actual_retained_hard_conditions_a
         "a": {"value": 1., "trainable": True, "unit": "1", "bounds": [-1, 1]}})
     condition = {"points": [{"x": 1.}], "bounds": [0., None], "enforcement": "hard"}
     prediction = Prediction.bind({"id": "retained-law", "kind": "explicit", "equation": equation,
-        "source_constraints": {}}, schema, metadata={"constraint_application": {"additional": condition}})
+        "source_constraints": condition}, schema)
     analysis = analyze_formula({"source": prediction, "options": {
         "properties": [{"id": "positive-family", "kind": "sign", "relation": "nonnegative", "coefficients": "family"}],
         "quantities": {"slope": {"unit": "1", "definition": {"expression": "a"}}}}}, run_dir=tmp_path / "analysis")
@@ -976,7 +970,7 @@ def test_profile_axes_name_the_defined_quantity_and_level_with_compact_display_o
         "results": [{"id": "line", "questions": [question], "native": {"quantities": [profile]}}]}
     original = deepcopy(result)
     view = project_report_view(independent(result, candidates=[{"id": "line", "method": "manual"}]))
-    figure = next(f for f in build_plot_data(view)["figures"] if f["kind"] == "profile")
+    figure = next(f for f in view["plots"]["figures"] if f["kind"] == "profile")
     assert figure["quantity_definition"] == "dF/dx | x=0.0（両側）"
     assert figure["quantity_calculation"] == "a"
     assert figure["x_label"] == "初期勾配 [1]" and figure["confidence_level"] == .8
@@ -1006,6 +1000,7 @@ def test_requested_quantities_retain_each_missing_answer_without_inventing_a_sta
         "results": [{"id": "line", "outcome": "partial", "reason": "Saved worker stopped before the second quantity",
                      "quantities": [{"quantity_id": "given", "definition": {"expression": "a"},
                                      "value": 2.5, "valid": True, "unit": "m", "status": "computed"}]}]}
+    result["answers"] = evaluation_answers(result, {"line": {}})
     original = deepcopy(result)
     schema = {"variables": [{"id": "x0", "column": "x", "unit": "1"}], "target": {"column": "y", "unit": "m"}}
     card = _declaration_card("line", parse_expression("a*x0 + b", schema["variables"], parameters={
@@ -1022,6 +1017,7 @@ def test_requested_quantities_retain_each_missing_answer_without_inventing_a_sta
     with (out / "tables" / (table["id"] + ".csv")).open(encoding="utf-8", newline="") as stream:
         rows = list(csv.DictReader(stream))
     assert rows[1]["answer_available"] == "False" and rows[1]["answer_reason"] == missing["answer_reason"]
+    assert [row["saved_answer_id"] for row in rows] == [answer["id"] for answer in result["answers"]]
     assert result == original
 
 
@@ -1077,6 +1073,7 @@ def test_response_purpose_uses_saved_pair_answers_and_folds_absolute_prediction_
 def test_conditions_catalog_keeps_inherited_hard_separate_from_public_execution_guard():
     import numpy as np
     from ml_platform_symbolic.hypotheses import Prediction
+    from ml_platform_symbolic.profile_evidence import observed_search_application
 
     schema = {"variables": [{"id": "x0", "column": "x", "unit": "1", "domain": [0, 2]}], "target": {"column": "y", "unit": "1"},
               "execution_domain": {"kind": "box", "columns": ["x"], "bounds": [[.25, 1.25]]}}
@@ -1093,8 +1090,13 @@ def test_conditions_catalog_keeps_inherited_hard_separate_from_public_execution_
     native = _declaration_card("searched", equation, schema, method="native", origin="saved native search")
     native["record"] = Prediction.bind({"id": "searched", "kind": "explicit", "equation": equation,
         "source_constraints": requested}, schema).record
+    plan = {"units": "structural unit check before fitting",
+            "response_enforcement": {"requested": "hard", "effective": "hard"}}
+    execution = {"evaluated": True, "count": 2, "unit": "bounded joint Train coefficient fit"}
+    application = observed_search_application(plan, {
+        "native_execution_status": "completed", "constraint_activity": {"required_responses": execution}})
     native["constraint_application"] = {"requested": requested, "search_conditions_match": True,
-        "search_application": {"units": "structural unit check before fitting", "response_bounds": "bounded joint Train coefficient fit"},
+        "search_plan": plan, "search_application": application,
         "native_declaration": {"response_bounds": "supports constrained coefficient fitting"},
         "evaluation": [{"name": "domain_prediction_validity", "status": "pass", "method": "finite domain points"}]}
     view = project_report_view(independent({}, candidates=[card, native]))
@@ -1111,7 +1113,13 @@ def test_conditions_catalog_keeps_inherited_hard_separate_from_public_execution_
     source_condition = next(row for row in native_conditions if row.get("condition_kind") == "応答値の宣言条件")
     assert source_condition["application_stage"] == "source_request" and source_condition["search_application"] == native["constraint_application"]["search_application"]
     assert "postcheck only" not in source_condition["actual_application"]
-    assert any(row.get("application_stage") == "search" and row.get("quantity") == "response_bounds" and row["actual_application"] == "bounded joint Train coefficient fit" for row in native_conditions)
+    observed = {row["quantity"]: row for row in native_conditions if row.get("application_stage") == "search"}
+    assert "bounded joint Train coefficient fit" in observed["response_enforcement"]["actual_application"]
+    assert observed["native_execution_status"]["text"] == "completed"
+    assert observed["native_execution_status"]["actual_application"] is None
+    planned_units = next(row for row in native_conditions
+                         if row.get("application_stage") == "search_plan" and row.get("quantity") == "units")
+    assert planned_units["actual_application"] is None
     assert any(row.get("application_stage") == "postcheck" and row["owner_status"] == "pass" for row in native_conditions)
     assert any(row.get("application_stage") == "native_capability" and row["actual_application"] is None for row in native_conditions)
     model = next(model for model in view["plots"]["models"] if model["candidate_id"] == "line")
@@ -1129,16 +1137,21 @@ def test_conditions_catalog_keeps_inherited_hard_separate_from_public_execution_
     assert mask.tolist() == [False, True, False], "Execution bounds reject .1; the original guard independently rejects 1"
 
 
-def test_uncomputed_nested_mathematics_keeps_each_requested_item_and_the_original_reason():
+@pytest.mark.parametrize("declaration_unavailable", [False, True])
+def test_uncomputed_nested_mathematics_keeps_each_requested_item_and_the_original_reason(declaration_unavailable):
+    reason = "formula representation unavailable" if declaration_unavailable else "dependency unavailable"
     result = {"request": {"kind": "interpretation", "ids": ["line"], "math": {
         "properties": [{"id": "positive", "kind": "sign", "relation": "nonnegative"}],
         "quantities": {"slope": {"definition": {"expression": "a"}, "unit": "1"}},
         "compare": [{"subject": "rival"}]}},
         "results": [{"id": "line", "outcome": "failed", "reason": "dependency unavailable"}]}
+    if declaration_unavailable:
+        result["results"][0]["math"] = {"outcome": "unavailable", "reason": reason}
+    result["answers"] = saved_answers(result, answer_requests({"variables": []}, result["request"]), [{"id": "line"}])
     view = project_report_view(independent(result, candidates=[{"id": "line"}, {"id": "rival"}]))
     rows = analysis_table(view, "unanswered")["rows"]
     assert {row["request_item"] for row in rows} == {"math/properties/0", "math/quantities/slope", "math/compare/0"}
-    assert all(row["subject_id"] == "line" and row["answer_reason"] == "dependency unavailable" for row in rows)
+    assert all(row["subject_id"] == "line" and row["answer_reason"] == reason for row in rows)
     assert all(row["answer_available"] is False and "status" not in row for row in rows)
     section = next(section for section in view["sections"] if section["request_kind"] == "interpretation")
     assert section["id"] in view["reading_order"] and section["answer_items"]
@@ -1176,7 +1189,7 @@ def test_display_storage_preserves_complete_equations_and_independent_coefficien
                 "residual_scatter": [{"sample_id": "first", "residual": -0.0, "inputs": {"length": 1.0}}]}
     view = project_report_view(independent(evidence, candidates=cards))
     packed = pack_report_view(view)
-    assert packed["equation_display"]["parameters"]["row_storage"]["row_count"] < sum(
+    assert len(packed["equation_display"]["parameters"]) < sum(
         len(card["equation_output"]["parameters"]) + len(card["equation_output"]["readable"]["symbols"]) for card in cards)
     restored = resolve_report_view(json.loads(json.dumps(packed, allow_nan=False)))
     assert _storage_key(restored) == _storage_key(view)
@@ -1227,18 +1240,21 @@ def test_request_snapshot_reuses_only_its_exact_frozen_state_and_rejects_changed
         resolve_report_view(broken)
 
 
-def test_normal_media_references_resolve_from_their_actual_saved_owner(tmp_path):
+def test_normal_media_references_resolve_from_their_actual_saved_owner(tmp_path, monkeypatch):
+    from ml_platform_symbolic import report_storage
     from ml_platform_symbolic.data import digest, value_digest
 
+    monkeypatch.setattr(report_storage, "INLINE_BYTES", 400)
+    monkeypatch.setattr(report_storage, "REPORT_BLOCK_BYTES", 512)
     schema = {"variables": [{"id": "x0", "column": "x", "unit": "1"}], "target": {"column": "y", "unit": "1"}}
     card = _declaration_card("law", parse_expression("x0+1", schema["variables"], trainable=False), schema,
                              method="manual", origin="declared")
     card["source"].update(status="completed", wall_seconds=1.25,
         rejected_exports=[{"stage": "native_check", "value": -0.0, "unchanged": True}],
-        profile_evidence={"native_train_loss": -0.0}, source_complexity_budget={"max_nodes": 9, "families": [{"included": False}]})
+        profile_evidence={"native_train_loss": -0.0, "signed_reference_values": [float(i) / 7 for i in range(160)]},
+        source_complexity_budget={"max_nodes": 9, "families": [{"included": False}]})
     view = project_report_view(independent({}, candidates=[card]))
     output = export_output_data(view, output_dir=tmp_path / "normal", figures=False, include_html=False)
-    saved = read_json(output / "metadata/report.json")
     loaded = load_report_view(output)
     [equation] = read_json(output / "metadata/equations.json")
     assert "readable" not in equation and equation["public_text"] == view["subjects"][0]["equation_output"]["public_text"]
@@ -1258,24 +1274,150 @@ def test_normal_media_references_resolve_from_their_actual_saved_owner(tmp_path)
     assert row["status"] == "completed" and float(row["wall_seconds"]) == 1.25
     for field in ("rejected_exports", "profile_evidence", "source_complexity_budget"):
         reference = json.loads(row[field])
-        assert reference["reader"] == "read_json" and digest(output / reference["artifact"]) == reference["sha256"]
-        value = saved
-        for step in reference["path"]:
-            value = value[step]
+        assert reference["reader"] == "read_report_document" and digest(output / reference["artifact"]) == reference["sha256"]
+        value = read_report_document(output / reference["artifact"], path=reference["path"])
         assert value_digest(value) == reference["value_sha256"] == value_digest(card["source"][field])
     text = (output / "metadata/execution_states.txt").read_text(encoding="utf-8")
     assert "value_sha256" in text and "metadata/report.json" in text
 
 
+def test_named_read_verifies_only_its_transitive_report_evidence(tmp_path, monkeypatch):
+    from ml_platform_symbolic import read_report_evidence, report_storage, verify_report
+    from ml_platform_symbolic.data import digest, write_json
+    from ml_platform_symbolic.hypotheses import Prediction
+
+    monkeypatch.setattr(report_storage, "INLINE_BYTES", 256)
+    schema = {"variables": [{"id": "x0", "column": "x", "unit": "1"}], "target": {"column": "y", "unit": "1"}}
+    cards = []
+    for i, identifier in enumerate(("observed", "other"), 1):
+        equation = parse_expression(f"{i}*x0+1", schema["variables"], trainable=False)
+        card = _declaration_card(identifier, equation, schema, method="manual", origin="declared")
+        budget = {"max_nodes": i + 3, "families": []}
+        card["source"]["source_complexity_budget"] = budget
+        card["equation_output"]["semantic_notes"] = [identifier * 120]
+        card["record"] = Prediction.bind({"id": identifier, "kind": "explicit", "equation": equation,
+            "origin": {"kind": "declaration", "summary": {"source_complexity_budget": budget},
+                       "native_evidence": {"original": identifier * 150}}}, schema).record
+        cards.append(card)
+    view = project_report_view(independent({}, candidates=cards))
+    for identifier in ("observed", "other"):
+        for suffix in ("", "_details"):
+            view["sections"][0]["tables"].append({"id": identifier + suffix, "title": identifier, "role": "evidence",
+                "columns": [{"key": "value", "label": "Value"}], "rows": [{"value": identifier * 80}]})
+    output = export_output_data(view, output_dir=tmp_path / "published", figures=False, include_html=False)
+    full = load_report_view(output)
+    assert verify_report(output)["integrity_scope"] == "complete_inventory_bytes"
+    expected = read_report_evidence(output, subjects=["observed"], tables=["observed"])
+    assert expected["subjects"]["observed"] == full["subjects"][0]
+    assert expected["tables"]["observed"] == tables(full)["observed"]
+    assert expected["subjects"]["observed"]["source"]["source_complexity_budget"]["max_nodes"] == 4
+    assert expected["tables"]["observed"]["rows"] == [{"value": "observed" * 80}]
+
+    packed = read_report_document(output)
+    stale = deepcopy(packed)
+    stale["hypotheses"]["records"][0]["record"]["equation"]["ast"] = {"const": 99}
+    rehashed = tmp_path / "rehashed"
+    rehashed.mkdir()
+    hashes = {}
+    report_path = report_storage.write_report_document(rehashed, stale, file_hashes=hashes)
+    hashes[report_storage.REPORT_NAME] = digest(report_path)
+    write_json(rehashed / report_storage.INDEX_NAME, {"layout_version": report_storage.OUTPUT_LAYOUT, "files": hashes})
+    assert verify_report(rehashed)["integrity_scope"] == "complete_inventory_bytes"
+    with pytest.raises(ValueError, match="Independent hypothesis state checksum differs"):
+        read_report_evidence(rehashed, subjects=["observed"])
+    stale_index = read_json(report_path)
+    stale_index["evidence_blocks"][0]["path"][-1] = -1
+    write_json(report_path, stale_index)
+    hashes[report_storage.REPORT_NAME] = digest(report_path)
+    write_json(rehashed / report_storage.INDEX_NAME, {"layout_version": report_storage.OUTPUT_LAYOUT, "files": hashes})
+    with pytest.raises(ValueError, match="Invalid saved report evidence owner"):
+        verify_report(rehashed)
+
+    other_display = packed["subjects"][1]["equation_output"]["display_fields"]["semantic_notes"]
+    descriptor = read_json(output / report_storage.REPORT_NAME)
+    owners = {tuple(owner["path"]): owner["parts"] for owner in descriptor["evidence_blocks"]}
+    other_context = packed["hypotheses"]["records"][1]["context"]
+    shared = packed["shared_table_values"].index("other" * 80)
+    unrelated = [("hypotheses", "contexts", other_context), ("equation_display", "texts", other_display),
+                 ("shared_table_values", shared), ("subjects", 1)]
+
+    def remove_block(path):
+        name = owners[path][-1]["sha256"] + ".bin"
+        block = output / report_storage.EVIDENCE_DIRECTORY / name
+        block.rename(tmp_path / name)
+
+    for path in unrelated:
+        remove_block(path)
+    assert read_report_evidence(output, subjects=["observed"], tables=["observed"]) == expected
+    with pytest.raises(ValueError, match="missing"):
+        verify_report(output)
+    with pytest.raises(ValueError, match="Saved report entry missing"):
+        load_report_view(output)
+    remove_block(("shared_table_values", packed["shared_table_values"].index("observed" * 80)))
+    with pytest.raises(ValueError, match="Saved report entry missing"):
+        read_report_evidence(output, tables=["observed"])
+
+
+def test_named_answer_reads_only_requested_physical_blocks_inside_a_table(tmp_path, monkeypatch):
+    from ml_platform_symbolic import analyze_formula, read_report_evidence, report_storage, verify_report
+
+    run = analyze_formula({
+        "id": "law", "expression": "x", "parameters": {},
+        "schema": {"variables": [{"id": "x0", "column": "x", "unit": "1"}], "target": {"column": "y", "unit": "1"}},
+        "options": {"paths": [{"id": "path", "at": {"x": 0}, "direction": {"x": 1}, "steps": [0, 1], "path_unit": "1"}]},
+    }, run_dir=tmp_path / "formula")
+    view = load_report_view(run)
+    section = next(section for section in view["sections"] if section["answer_items"])
+    answer = section["answer_items"][0]
+    rows = [{"sample_id": str(i), "value": None if i == 512 else float(i)} for i in range(1025)]
+    section["tables"].append({"id": "many-rows", "title": "Saved observations", "role": "evidence",
+                              "columns": [{"key": "sample_id", "label": "Observation"}], "rows": rows})
+    answer["detail_refs"].append({"table_id": "many-rows", "row_indices": [512]})
+    output = export_output_data(view, output_dir=tmp_path / "output", figures=False, include_html=False)
+    document = read_json(output / report_storage.REPORT_NAME)
+    path = tuple(document["evidence_index"]["tables"]["many-rows"])
+    chunks = {owner["path"][-1]: [report_storage._block_name(part["sha256"]) for part in owner["parts"]]
+              for owner in document["evidence_blocks"] if tuple(owner["path"][:-1]) == (*path, "row_storage", "chunks")}
+    assert set(chunks) == {0, 1, 2}
+    assert read_report_evidence(output, tables=["many-rows"])["tables"]["many-rows"]["rows"] == rows
+
+    read_entry = report_storage._read_entry
+    opened = set()
+
+    def record(*args):
+        opened.add(args[2])
+        return read_entry(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(report_storage, "_read_entry", record)
+        focused = read_report_evidence(output, answers=[answer["id"]])
+    assert focused["tables"]["many-rows"]["row_indices"] == [512]
+    assert focused["tables"]["many-rows"]["rows"] == [rows[512]]
+    assert set(chunks[1]) <= opened
+    assert not opened.intersection([*chunks[0], *chunks[2]])
+
+    unrelated = output / chunks[0][0]
+    unrelated.rename(tmp_path / "unrelated.bin")
+    assert read_report_evidence(output, answers=[answer["id"]]) == focused
+    with pytest.raises(ValueError, match="missing"):
+        verify_report(output)
+    (output / chunks[1][0]).rename(tmp_path / "selected.bin")
+    with pytest.raises(ValueError, match="missing"):
+        read_report_evidence(output, answers=[answer["id"]])
+
+
 @pytest.mark.parametrize("saved", [False, True])
 def test_requested_interpretation_path_keeps_its_saved_answer_or_failure(saved):
+    from ml_platform_symbolic.equation_evaluation.backends.interpretation import saved_answers
+
     path = {"id": "response", "at": {"x": 0}, "direction": {"x": 1}, "steps": [0, 1], "path_unit": "1"}
     row = {"id": "line", "outcome": "ok" if saved else "unavailable", "reason": None if saved else "X-only prediction unavailable"}
     if saved:
-        row["paths"] = [{**path, "source_points": [[0], [1]], "prediction": [0, None], "valid": [True, False],
+        row["paths"] = [{**path, "source_columns": ["x"], "source_points": [[0], [1]], "prediction": [0, None], "valid": [True, False],
                          "invalid_reason": [None, "original guard excludes point"], "unit": "1"}]
     result = {"result_kind": "interpretation.readout/v3", "request": {"kind": "interpretation", "ids": ["line"], "paths": [path]},
               "results": [row]}
+    result["answers"] = saved_answers(result, [{"kind": "path_execution", "request_item": "paths/0", "request": path}], [{"id": "line"}])
     original = deepcopy(result)
     view = project_report_view(independent(result, candidates=[{"id": "line", "method": "manual"}]))
     section = next(section for section in view["sections"] if section["request_kind"] == "interpretation")
@@ -1286,6 +1428,7 @@ def test_requested_interpretation_path_keeps_its_saved_answer_or_failure(saved):
         assert [item["valid"] for item in answer["rows"]] == [True, False]
         assert answer["rows"][1]["reason"] == row["paths"][0]["invalid_reason"][1]
     else:
-        assert answer["rows"][0]["answer_available"] is False
+        assert answer["rows"][0]["answer_available"] is True
+        assert answer["rows"][0]["answer_status"] == "unavailable"
         assert answer["rows"][0]["answer_reason"] == row["reason"]
     assert result == original

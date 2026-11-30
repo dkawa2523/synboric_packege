@@ -126,6 +126,8 @@ def test_full_y_hard_response_enters_native_fit_with_negative_scale(tmp_path, de
     result = discover(r, c)
     assert result.status == "ok", result.summary
     assert result.summary["response_search"]["subset_counts"]["feasible"] > 0
+    execution = result.summary["response_search"]["execution"]
+    assert execution["evaluated"] and execution["count"] > 0
     eq = result.candidates[0].equation
     assert response_feasible(evaluate(eq, np.asarray(cp["points"]), r.variables), cp)
     assert np.mean((evaluate(eq, r.X, r.variables)-r.y)**2) > .1
@@ -297,8 +299,10 @@ def test_distinct_call_design_does_not_average_arguments_or_hide_invalidity(tmp_
     assert not budget.admissible([1], costs)
     r.equation_template["ast"]["args"][1]["args"][1] = {
         "op": "mul", "args": [{"const": 2.}, r.equation_template["ast"]["args"][1]["args"][1]]}
-    with pytest.raises(NotImplementedError, match="same fixed gain"):
-        LinearSlot(r, c)
+    unequal = LinearSlot(r, c)
+    assert unequal.gains == [-1., -2.]
+    expected = left**2 / 3 + 2 * right**2 / 3
+    np.testing.assert_allclose(unequal.design(torch.as_tensor(unequal.X**2)).numpy()[:, 0], expected)
 
 
 @pytest.mark.native
@@ -332,3 +336,86 @@ def test_distinct_call_native_joint_fit_and_reload(tmp_path, hard_constraint):
     points = np.array([[0.5, 2.], [2.8, 0.1]])
     np.testing.assert_array_equal(load_prediction(saved).predict(pd.DataFrame(points, columns=["right", "left"])),
                                   evaluate(eq, points, r.variables))
+
+
+@pytest.mark.native
+@pytest.mark.parametrize("case", ["unequal", "zero_sum", "zero_sum_hard", "constant_direction"])
+def test_signed_shared_calls_in_public_discovery_study_and_prediction(tmp_path, case):
+    import pandas as pd
+
+    from ml_platform_symbolic import compare_equations, create_study, export_result, predict_csv, prepare_problem, run_discovery
+    from ml_platform_symbolic.data import read_json
+    from ml_platform_symbolic.equation_evaluation import load_study
+
+    nonzero_sum = case == "unequal"
+    constant = case == "constant_direction"
+    gains = np.array([2., -3., 0.5] if nonzero_sum else [3., -3.] if constant else [2., -.5, -1.5])
+    names = [f"x{i}" for i in range(len(gains))]
+    X = np.random.default_rng(81).uniform(.4, 2.4, (60, len(gains)))
+    if constant:
+        # After the weighted composition, the identity descriptor is constant
+        # and nonzero. Centering the column would destroy the fit direction.
+        X[:, 1] = X[:, 0] + 1.
+    known, slope, slot_offset = 2., 1.3, .7
+    transform = (lambda data: data) if constant else np.square
+    y = known + transform(X) @ gains * slope + gains.sum() * slot_offset
+    table, split = tmp_path / "observations.csv", tmp_path / "split.csv"
+    frame = pd.DataFrame(X, columns=names).assign(sample_id=[f"r{i}" for i in range(len(X))], y=y)
+    frame.to_csv(table, index=False)
+    frame[["sample_id"]].assign(partition=["train"] * 44 + ["selection"] * 8 + ["final"] * 8).to_csv(split, index=False)
+    operators = ["add", "mul"] if constant else ["add", "mul", "pow_int"]
+    ast = {"const": known}
+    for name, gain in zip(names, gains, strict=True):
+        call = {"slot": "f", "args": [{"var": name}]}
+        ast = {"op": "add", "args": [ast, {"op": "mul", "args": [{"const": float(gain)}, call]}]}
+    template = {"coordinate_space": "working", "ast": ast, "knowledge": {"kind": "hypothesis", "statement": "Fixed affine shared calls"},
+                "slots": {"f": {"arguments": [{"name": "u", "unit": "1"}], "unit": "1",
+                                "max_nodes": 8, "allowed_operators": operators}}}
+    requirements = {"allowed_operators": operators, "require_units": True, "max_nodes": 120,
+                    "max_free_parameters": 2 if nonzero_sum else 1, "equation_template": template}
+    hard = case == "zero_sum_hard"
+    if hard:
+        point = np.array([2., 1., 1.5])
+        original = known + transform(point) @ gains * slope
+        limits = [original + .4, original + .5]
+        requirements["required_responses"] = {"points": [dict(zip(names, point.tolist(), strict=True))],
+                                              "bounds": limits, "enforcement": "hard"}
+    problem = {"data": {"local_path": str(table), "feature_columns": names, "target_column": "y",
+                        "units": dict.fromkeys([*names, "y"], "1")},
+               "split": {"file": str(split)}, "requirements": requirements,
+               "search": {"engines": ["torchsisso"], "seeds": [7], "max_wall_seconds": 60,
+                          "engine_options": {"torchsisso": {"dimensional": True, "n_expansion": 1 if constant else 2,
+                                                             "n_term": 1, "k": 8}}}}
+    prepared = prepare_problem(problem, run_dir=tmp_path / "prepare")
+    native = run_discovery(prepared, "torchsisso", 7, tmp_path / "native")
+    summary = read_json(native["summary"])
+    assert summary["status"] == "ok", summary
+    reduction = summary["equation_template"]
+    assert reduction["fixed_slot_gains"] == gains.tolist()
+    assert reduction["joint_observation_rows"] == 44
+    assert reduction["slot_intercept"].startswith("fitted" if nonzero_sum else "unidentifiable")
+    study = create_study({"prepared_run": prepared["run"], "sources": [{"discovery": native["summary"]}]},
+                         run_dir=tmp_path / "study")
+    context, records, _, _ = load_study(study)
+    [record] = records
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison")
+    package = export_result(comparison, run_dir=tmp_path / "package", subjects={"frozen": record["id"]}, figures=False)
+    fresh = np.random.default_rng(82).uniform(.4, 2.4, (12, len(gains)))
+    file = tmp_path / "fresh.csv"
+    pd.DataFrame(fresh, columns=names).assign(sample_id=[f"p{i}" for i in range(len(fresh))]).to_csv(file, index=False)
+    run = predict_csv(package, file, run_dir=tmp_path / "receive", subject="frozen")
+    predicted = pd.read_csv(run / "predictions.csv")
+    assert predicted.valid.all()
+    if hard:
+        native_fit = read_json(tmp_path / "native/torchsisso_response.json")
+        assert native_fit["subset_counts"]["feasible"] > 0
+        [fitted_response] = evaluate(record["equation"], point[None, :], context["variables"])
+        assert limits[0] <= fitted_response <= limits[1]
+    else:
+        train = transform(X[:44]) @ gains
+        received = transform(fresh) @ gains
+        train, received = train[:, None], received[:, None]
+        if nonzero_sum:
+            train, received = (np.c_[col, np.ones(len(col)) * gains.sum()] for col in (train, received))
+        coefficients = np.linalg.lstsq(train, y[:44] - known, rcond=None)[0]
+        np.testing.assert_allclose(predicted.prediction, known + received @ coefficients, atol=1e-10, rtol=0)

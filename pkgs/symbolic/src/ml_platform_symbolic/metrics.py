@@ -1,6 +1,23 @@
 """Common unit-scaled numerical summaries and error/complexity dominance."""
 
+import math
+from fractions import Fraction
+
 import numpy as np
+
+
+def empirical_tail_ranks(count, confidence):
+    """Return the one-based equal-tail inverse-CDF ranks and expected tail count."""
+    tail_count = count * (1 - Fraction(str(confidence))) / 2
+    if tail_count < 1 or 2 * tail_count >= count:
+        raise ValueError("Insufficient planned draws to resolve both requested percentile tails")
+    return (math.ceil(tail_count), math.ceil(count - tail_count)), float(tail_count)
+
+
+def empirical_endpoints(values, ranks):
+    """Select the two observed draw values without interpolation."""
+    indices = np.asarray(ranks) - 1
+    return np.partition(values, indices)[indices].tolist()
 
 
 def comparison_weights(risk, labels, n_rows):
@@ -27,7 +44,42 @@ def comparison_risk_summary(risk, labels, n_rows, *, group_universe=None):
     return result
 
 
-def residual_summary(y, prediction, *, valid, weights=None, tolerance=None):
+def _inverse_cdf_indices(weights, probabilities, group_sizes=None):
+    if np.all(weights == weights[0]):
+        return [math.ceil(len(weights) * probability) - 1 for probability in probabilities]
+
+    cdf = np.cumsum(weights / weights.max())
+    total = cdf[-1]
+    # Check exact mass only within the rounding envelope around a rank boundary.
+    margin = 4 * len(weights) * np.finfo(float).eps * total
+    exact_total = None
+
+    def exact_mass(stop):
+        if group_sizes is not None:
+            sizes, counts = np.unique(group_sizes[:stop], return_counts=True)
+            return sum(Fraction(int(count), int(size)) for size, count in zip(sizes, counts, strict=True))
+        return sum(Fraction(float(weight)) for weight in weights[:stop])
+
+    indices = []
+    for probability in probabilities:
+        target = float(probability) * total
+        low = int(np.searchsorted(cdf, target - margin, side="left"))
+        high = min(int(np.searchsorted(cdf, target + margin, side="left")), len(weights) - 1)
+        if low < high:
+            if exact_total is None:
+                exact_total = exact_mass(len(weights))
+            exact_target = probability * exact_total
+            while low < high:
+                middle = (low + high) // 2
+                if exact_mass(middle + 1) >= exact_target:
+                    high = middle
+                else:
+                    low = middle + 1
+        indices.append(low)
+    return indices
+
+
+def residual_summary(y, prediction, *, valid, weights=None, tolerance=None, group_sizes=None):
     """Bias, absolute-error tails and declared exceedance on every target row."""
     y, prediction, valid = np.asarray(y), np.asarray(prediction), np.asarray(valid, dtype=bool)
     result = {"n_rows": int(len(y)), "n_valid": int(valid.sum()), "residual_definition": "observed minus predicted",
@@ -50,17 +102,13 @@ def residual_summary(y, prediction, *, valid, weights=None, tolerance=None):
     result["bias"] = float(bias) if np.isfinite(bias) else None
     absolute = abs(residual) if direct else abs(error)
     order = np.argsort(absolute, kind="stable")
-    # Extended precision avoids underflow of small positive masses when possible;
-    # quantiles retain their explicit empirical, numerical meaning.
-    raw_weights = np.ones(len(y)) if weights is None else np.asarray(weights)
-    masses = raw_weights[active][order].astype(np.longdouble)
-    cdf = np.cumsum(masses / masses.max())
-    total = cdf[-1]
-    for probability in (.5, .9, .95, .99):
-        index = min(int(np.searchsorted(cdf, probability * total, side="left")), len(order) - 1)
+    probabilities = [Fraction(percent, 100) for percent in (50, 90, 95, 99)]
+    masses = np.ones(len(order)) if weights is None else np.asarray(weights)[active][order]
+    sizes = None if group_sizes is None else group_sizes[active][order]
+    for probability, index in zip(probabilities, _inverse_cdf_indices(masses, probabilities, sizes), strict=True):
         with np.errstate(over="ignore", under="ignore"):
             value = absolute[order[index]] if direct else absolute[order[index]] * scale
-        result["absolute_error_quantiles"].append({"probability": probability, "value": float(value) if np.isfinite(value) else None})
+        result["absolute_error_quantiles"].append({"probability": float(probability), "value": float(value) if np.isfinite(value) else None})
     if tolerance is not None:
         result["exceedance_fraction"] = _mean((absolute > (tolerance if direct else tolerance / scale)).astype(float), roots[active], mass)
     if result["bias"] is None or any(q["value"] is None for q in result["absolute_error_quantiles"]):
@@ -70,9 +118,14 @@ def residual_summary(y, prediction, *, valid, weights=None, tolerance=None):
 
 def score_prediction(y, prediction, *, valid, risk, labels=None, tolerance=None, group_universe=None):
     weights = comparison_weights(risk, labels, len(y))
+    sizes = None
+    if risk.get("aggregation", "rows") == "equal_groups":
+        _, inverse, counts = np.unique(labels, return_inverse=True, return_counts=True)
+        sizes = counts[inverse]
     return {**prediction_metrics(y, prediction, valid=valid, weights=weights),
             "risk": comparison_risk_summary(risk, labels, len(y), group_universe=group_universe),
-            "residual_summary": residual_summary(y, prediction, valid=valid, weights=weights, tolerance=tolerance)}
+            "residual_summary": residual_summary(y, prediction, valid=valid, weights=weights,
+                                                 tolerance=tolerance, group_sizes=sizes)}
 
 
 def _weight_roots(weights, shape):

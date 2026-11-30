@@ -52,7 +52,7 @@ def test_official_installed_cico_scope_and_saved_fit_roundtrip(tmp_path):
         "linear-basis": "adopt",
         "curved-basis": "adopt",
         "sin-full": "defer",
-        "sin-local": "adopt",
+        "sin-local": "defer",
         "coefficient-curve": "adopt",
         "coefficient-zero": "adopt",
         "coefficient-bound-local": "adopt",
@@ -141,7 +141,7 @@ def test_real_reggression_preserves_frozen_sources(synthetic_problem, tmp_path):
         },
     ]
     study = create_study(config, run_dir=tmp_path / "study")
-    before = read_json(study / "hypotheses.json")
+    before = (study / "evidence.zip").read_bytes()
     result = evaluate_equations(study, {'kind': 'structure'}, run_dir=tmp_path / "structure")
     data = read_json(result / "result.json")
     assert data["outcome"] == "ok", data
@@ -149,7 +149,7 @@ def test_real_reggression_preserves_frozen_sources(synthetic_problem, tmp_path):
         len({r["native_eclass"] for r in data["results"] if r["outcome"] == "ok"}) == 3
     )
     assert data["native_pattern_queries"].startswith("unsupported")
-    assert read_json(study / "hypotheses.json") == before
+    assert (study / "evidence.zip").read_bytes() == before
 
 
 @pytest.mark.skipif(
@@ -381,7 +381,8 @@ def test_real_likelihood_tied_bound_and_failed_optimization(synthetic_problem, t
     [question] = item["questions"]
     assert question["status"] == "established"
     assert question["scope"]["extent"] == "full_parameter_domain"
-    assert "independent outer dual" in question["scope"]["basis"]
+    assert question["statistical_support"]["method"] == "known_variance_affine_joint_enclosure"
+    assert question["numerical_endpoints"] is None
     job = read_json(result / "job_0.json")
     design, observed = np.asarray(job["X"])[:, 0] + 1., np.asarray(job["y"])
     information = float(design @ design) / job["sigma"] ** 2
@@ -391,9 +392,11 @@ def test_real_likelihood_tied_bound_and_failed_optimization(synthetic_problem, t
     radius = np.sqrt((center - 1.) ** 2 + chi2.ppf(.95, 1) / information)
     expected = [2 * max(0., center-radius), 2.]
     np.testing.assert_allclose(question["endpoints"], expected, rtol=0, atol=1e-8)
-    assert item["native"]["quantities"][0]["accepted_endpoints"]["right"] == 2.
-    assert item["native"]["quantities"][0]["affine_interval"]["certified_endpoints"]["right"] >= 2.
-    fit = read_json(item["fit_artifact"])
+    enclosure = item["native"]["quantities"][0]["affine_interval"]
+    assert enclosure["endpoint_validation"]["all_verified"]
+    assert enclosure["native_endpoints"]["right"] == 2.
+    assert enclosure["certified_endpoints"]["right"] >= 2.
+    fit = read_json(result / item["fit_artifact"])
     assert fit["equation"]["parameters"]["a"]["value"] <= 1
     assert fit["equation"]["parameters"]["b"]["value"] <= 1
     assert read_json(result / "job_0.json")["upper"] == [1]

@@ -6,7 +6,7 @@ from sys import float_info
 import numpy as np
 
 from ..data import input_variables, public_unit
-from .numerical import public_points, public_prediction
+from .numerical import public_prediction
 
 
 def validate_sobol_request(request, schema):
@@ -57,8 +57,7 @@ def sobol_indices(request, prediction, schema):
     evaluations = {}
 
     def evaluate(name, points):
-        coordinates, _ = public_points(points, schema)
-        values, valid, *_ = public_prediction(prediction.record, coordinates, schema)
+        values, valid, *_ = public_prediction(prediction.record, None, schema, source_points=points)
         evaluations[name] = {"n_valid": int(valid.sum()), "invalid_indices": np.flatnonzero(~valid).tolist()}
         return values
 

@@ -344,11 +344,12 @@ def comparative_evidence(options, records, results, schema, paths, surfaces):
                 if complete:
                     mean, spread = _spread(np.asarray([values[identifier][i] for identifier in contributing]), numeric_weights, schema)
                 valid = mean is not None and spread is not None
-                rows.append({"point_index": i, "point": dict(zip(columns, point, strict=True)), "mean": mean, "spread": spread,
+                rows.append({"point_index": i, "point": dict(zip(columns, point, strict=True)),
+                             "input_reading": dict(zip(columns, template["input_readings"][i], strict=True)), "mean": mean, "spread": spread,
                              "valid": valid, "valid_subject_ids": valid_ids, "reason": None if valid else (
                                  "At least one positive-weight subject is invalid at the point" if not complete
                                  else "The public mean or spread is not representable")})
-            grids.append({**{key: template[key] for key in ("surface_identity", "axes", "at", "input_units", "source_columns",
+            grids.append({**{key: template[key] for key in ("surface_identity", "axes", "at", "input_units", "input_reading_units", "source_columns",
                                                            "grid_shape", "unit")}, "surface_id": name, "weights": weights,
                           "subject_ids": ids, "rows": rows, "n_total": len(rows), "n_used": sum(row["valid"] for row in rows),
                           "subject_reasons": failures})

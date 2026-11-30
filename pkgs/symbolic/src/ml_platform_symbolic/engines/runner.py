@@ -17,15 +17,16 @@ from pathlib import Path
 import numpy as np
 
 from ..assets import verify_assets
-from ..candidate_pool import allocate_candidates
+from ..candidate_pool import allocate_candidates, response_fit_check
 from ..constraints import check_constraints
-from ..coordinates import execution_constraints, execution_region
-from ..data import digest, load_partition, load_prepared_run, read_json, value_digest, write_json, write_jsonl
+from ..coordinates import execution_region
+from ..data import (digest, load_partition, load_prepared, load_prepared_run, observation_index,
+                    read_json, relative_reference, value_digest, write_json, write_jsonl)
 from ..domains import validation_constraints, within_bounds
 from ..expressions import evaluate, inspect_equation
-from ..metrics import prediction_metrics
-from ..problem import problem_config, requirement_reference
-from ..profile_evidence import search_application
+from ..metrics import comparison_weights, prediction_metrics
+from ..problem import problem_requirements, requirement_reference, working_limits
+from ..profile_evidence import observed_search_application, search_application
 from ..response_search import requested_response_constraints, response_enforcement
 from ..units import unit_policy
 from ..worker_process import stop_worker, worker_process
@@ -34,10 +35,25 @@ from .progress import load_progress, save_progress
 from .registry import get_engine
 
 
+def _projected_observation_issue(job):
+    count = job.get("train_observation_projection_count", 0)
+    if count:
+        return (f"{count} frozen Train measurements leave the declared latent input domain or chart. "
+                "Ordinary discovery requires their original coordinates; use an explicit EIV fit of a declared equation.")
+    return None
+
+
 def engine_input_issues(job, capabilities):
     """Check declared adapter compatibility without starting native code or loading assets."""
     with unit_policy(job):
+        if reason := _projected_observation_issue(job):
+            return [{"status": "unsupported", "reason": reason}]
         issues = []
+        if job.get("fit_risk", "rows") not in capabilities.get("fit_risks", ["rows"]):
+            issues.append({"status": "unsupported", "reason":
+                f"Adapter cannot optimize the declared Train fit_risk={job['fit_risk']}; no row-weight substitution"})
+        if job["limits"].get("search_target_domain") and "search_target_domain" not in capabilities.get("search_constraints", []):
+            issues.append({"status": "unsupported", "reason": "Requested target-domain bounds cannot act in this adapter's search"})
         if job["limits"].get("unit_search", False):
             support = capabilities.get("unit_search")
             reason = None
@@ -75,6 +91,12 @@ def engine_input_issues(job, capabilities):
                     "reason": "Required equation template is unsupported by this adapter; no native execution or unconstrained fallback",
                 }
             )
+        if template and template.get("slots"):
+            from ..equation_templates import has_finite_template_guards
+
+            if has_finite_template_guards(template) and not capabilities.get("template_guards"):
+                issues.append({"status": "unsupported", "reason":
+                               "Explicit guards on unknown template slots require hard native objective and constant fitting support"})
         device = job.get("device", "cpu")
         if device.split(":")[0] not in capabilities.get("devices", ["cpu"]):
             issues.append({"status": "failed", "reason": f"Unsupported device {device} for {job['engine']}"})
@@ -97,11 +119,26 @@ def engine_input_issues(job, capabilities):
         return issues
 
 
-def discovery_request(job):
+def discovery_request(job, *, record_use=True, capabilities=None):
     """Build the Train-only request and native operator subset for every entry point."""
-    X, y, ids = load_partition(job["train"])
-    supported = get_engine(job["engine"]).capabilities()["operators"]
-    return DiscoveryRequest(
+    if reason := _projected_observation_issue(job):
+        raise ValueError(reason)
+    if digest(job["prepared_run"]) != job["prepared_sha256"]:
+        raise ValueError("Discovery prepared evidence changed")
+    _, provenance = load_prepared_run(job["prepared_run"])
+    X, y, ids = load_prepared({"train": job["train"]}, provenance, "train", record_use=record_use)
+    weights = None
+    if job.get("fit_risk") == "equal_groups":
+        index = observation_index(provenance)
+        by_id = dict(zip(index["sample_id"], index["group"], strict=True))
+        weights = comparison_weights({"aggregation": "equal_groups"}, [by_id[sample] for sample in ids], len(ids))
+        weights.setflags(write=False)
+    # Standard adapters consume the owned frozen observations. Native calls
+    # that need a writable array must receive their own working copy.
+    if capabilities is None:
+        capabilities = get_engine(job["engine"]).capabilities()
+    supported = capabilities["operators"]
+    request = DiscoveryRequest(
         X,
         y,
         ids,
@@ -114,7 +151,14 @@ def discovery_request(job):
         job.get("fixed_constants", {}),
         domain=job.get("execution_domain"),
         equation_template=job["limits"].get("equation_template"),
+        weights=weights,
+        input_geometry=job.get("input_geometry"),
     )
+    if job["engine"] in {"pysr", "parfam", "torchsisso", "e2e", "physo"}:
+        request._frozen_inputs = X, y, ids
+        for array in request._frozen_inputs:
+            array.setflags(write=False)
+    return request
 
 
 def discovery_context(job, directory, assets_dir=None, asset_info=None):
@@ -134,6 +178,62 @@ def discovery_context(job, directory, assets_dir=None, asset_info=None):
     )
 
 
+def resolve_discovery_inputs(job, directory, *, execute=False):
+    """Resolve the Train request and reuse its adapter lowering in this process."""
+    module = get_engine(job["engine"])
+    capabilities = module.capabilities()
+    declared_issues = engine_input_issues(job, capabilities)
+    asset_issues, adapter_issues = [], []
+    assets_dir = asset_info = None
+    manifest = job.get("asset_manifest")
+    if manifest and (not execute or not declared_issues):
+        try:
+            assets_dir, asset_info = verify_assets(manifest, capabilities.get("asset_engine", job["engine"]))
+        except (ValueError, OSError) as exc:
+            asset_issues.append({"status": "failed", "reason": str(exc)})
+    context = discovery_context(job, directory, assets_dir, asset_info)
+    plan = search_application(job, capabilities)
+    context.constraint_plan = plan
+    validator = getattr(module, "validate_request", None)
+    request = None
+    if _projected_observation_issue(job) or (execute and (declared_issues or asset_issues)):
+        validation = "blocked"
+    else:
+        validation = "not_available"
+        if execute or callable(validator):
+            try:
+                request = discovery_request(job, record_use=execute, capabilities=capabilities)
+                if callable(validator):
+                    context._validation = request, validator, validator(request, context)
+                    validation = "passed"
+            except (ValueError, TypeError, NotImplementedError) as exc:
+                validation = "blocked"
+                adapter_issues.append({
+                    "status": "unsupported" if isinstance(exc, NotImplementedError) else "failed",
+                    "reason": str(exc),
+                })
+    plan["adapter_validation"] = validation
+    plan["admission"] = "blocked" if declared_issues or asset_issues or adapter_issues else "accepted"
+    context.provenance["constraint_plan"] = plan
+    review = {
+        "declared_input_issues": declared_issues,
+        "adapter_input_issues": adapter_issues,
+        "adapter_validation": validation,
+        "asset_input_issues": asset_issues,
+        "asset_verification": {
+            "status": "blocked" if asset_issues else "passed" if asset_info else "not_requested",
+            "manifest_sha256": asset_info["manifest_sha256"] if asset_info else None,
+            "files_verified": len(asset_info["files"]) if asset_info else 0,
+        },
+        "capabilities": capabilities,
+        "constraint_application": plan,
+        "effective_operator_subset": [op for op in job["operators"] if op in capabilities["operators"]],
+        "native_input_columns": [v["column"] for v in effective_input_variables(job, capabilities)],
+        "input_projection": capabilities.get("input_projection", False),
+    }
+    return module, request, context, review
+
+
 def _worker(job_path, *, recover=False):
     job = read_json(job_path)
     with unit_policy(job):
@@ -143,35 +243,23 @@ def _worker(job_path, *, recover=False):
         summary_path = Path(job_path).with_name("native_recovery_status.json" if recover else "engine_summary.json")
         result = None
         stage = "initialization"
+        resolved = None
         checkpoint_errors = {"count": 0}
         try:
-            initialize_runtime_extensions(job.get("runtime_extensions", []))
-            request = discovery_request(job)
-            module = get_engine(job["engine"])
-            capabilities = module.capabilities()
-            issues = engine_input_issues(job, capabilities)
+            initialize_runtime_extensions(job["runtime_extensions"])
+            module, request, context, resolved = resolve_discovery_inputs(job, Path(job_path).parent, execute=True)
+            issues = resolved["declared_input_issues"] or resolved["asset_input_issues"] or resolved["adapter_input_issues"]
             if issues:
                 write_json(
                     summary_path,
-                    {**issues[0], "native_execution_status": "not_started", "engine": job["engine"], "seed": job["seed"]},
+                    {**issues[0], "native_execution_status": "not_started", "engine": job["engine"], "seed": job["seed"],
+                     "failure_stage": stage, "capability_declaration": resolved["capabilities"],
+                     "constraint_plan": resolved["constraint_application"],
+                     **({"status": "blocked"} if issues is resolved["adapter_input_issues"] else {})},
                 )
                 return
             requested_operators = job["operators"]
-            asset_directory, asset_info = None, None
-            if job.get("asset_manifest"):
-                asset_directory, asset_info = verify_assets(job["asset_manifest"], capabilities.get("asset_engine", job["engine"]))
-            context = discovery_context(job, Path(job_path).parent, asset_directory, asset_info)
-            validator = getattr(module, "validate_request", None)
-            if callable(validator):
-                try:
-                    validator(request, context)
-                except (ValueError, TypeError, NotImplementedError) as exc:
-                    write_json(summary_path, {
-                        "status": "blocked", "native_execution_status": "not_started",
-                        "failure_stage": stage, "reason": str(exc),
-                        "engine": job["engine"], "seed": job["seed"],
-                    })
-                    return
+            asset_info = context.provenance["assets"]
             context.deadline = (
                 start + request.limits["max_wall_seconds"] - min(5.0, request.limits["max_wall_seconds"] * 0.1)
             )
@@ -216,12 +304,17 @@ def _worker(job_path, *, recover=False):
             if result is not None:
                 summary["converted_candidates"] = len(result.candidates)
                 summary["details"] = result.summary
+                summary["constraint_activity"] = result.summary.get("constraint_activity", {})
+                summary["native_work"] = result.summary.get("native_work")
                 # A partial multi-file publication has no confirmed portable count.
                 summary["exported_candidates"] = None
             if isinstance(exc, OSError) and (
                 result is not None or exc.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", -1), errno.EROFS}
             ):
                 summary["storage_error"] = {"stage": stage, "errno": exc.errno, "reason": _failure_reason(exc)}
+        if resolved is not None:
+            summary["capability_declaration"] = resolved["capabilities"]
+            summary["constraint_plan"] = resolved["constraint_application"]
         if checkpoint_errors["count"]:
             summary["checkpoint_io_error"] = checkpoint_errors
         summary["wall_seconds"] = time.monotonic() - start
@@ -262,16 +355,21 @@ def _persist_result(result, job_path, job, request, context, asset_info, request
         request.target,
         X,
         domain=request.domain,
+        observed_train=True,
     )
     qualities = {}
 
     def rank(candidate):
         equation = candidate["equation"]
         prediction = evaluate(equation, X, request.variables)
-        metrics = prediction_metrics(y, prediction)
+        metrics = prediction_metrics(y, prediction, weights=request.weights)
         checks = check_constraints(equation, request.variables, request.target, requested_operators, constraints, context={**(context.provenance or {}), "variables": request.variables, "target": request.target})
+        fit_check = response_fit_check(candidate["native_check"], request.limits)
+        if fit_check is not None:
+            checks.append(fit_check)
         eligible = (
             all(c["status"] == "pass" for c in checks if c["required"])
+            and candidate["native_check"].get("passed") is not False
             and np.isfinite(prediction).all()
             and within_bounds(prediction, request.target.get("domain")).all()
         )
@@ -297,6 +395,7 @@ def _persist_result(result, job_path, job, request, context, asset_info, request
     write_jsonl(path, records)
     summary = {
         **result.summary,
+        "constraint_plan": context.provenance.get("constraint_plan"),
         "assets": asset_info,
         "python": platform.python_version(),
         "python_executable": sys.executable,
@@ -409,7 +508,8 @@ def _container_oom_kills():
 def discovery_job(refs, provenance, engine, seed):
     """One canonical prepared job for input review and the actual worker."""
     with unit_policy(provenance):
-        cfg = problem_config(provenance)
+        cfg = provenance["config"]
+        requirements = problem_requirements(provenance)
         get_engine(engine)  # Configuration error, not a partial engine failure.
         runtime = cfg["search"].get("runtimes", {}).get(engine, {})
         asset = cfg.get("model_assets", {}).get(engine, {})
@@ -417,27 +517,29 @@ def discovery_job(refs, provenance, engine, seed):
 
         job = {
             "runtime_extensions": runtime_extensions(),
+            "prepared_run": refs["run"],
             "prepared_sha256": digest(refs["run"]),
             "split_seed": cfg["split"]["seed"],
             "public_units": cfg["data"].get("source_units", {}),
             "unit_coordinates": provenance.get("unit_coordinates"),
             "input_geometry": provenance.get("input_geometry"),
             "execution_domain": execution_region(provenance.get("input_geometry"), provenance["variables"]),
-            "fixed_constants": cfg["data"]["fixed_constants"],
+            "fixed_constants": requirements["fixed_constants"],
             "requirements_ref": requirement_reference(provenance),
             "train": refs["train"],
             "variables": provenance["variables"],
             "target": provenance["target"],
-            "operators": cfg["search"]["operators"],
+            "operators": requirements["allowed_operators"],
             "limits": {
-                **execution_constraints(cfg["constraints"], provenance.get("input_geometry"), provenance["variables"]),
+                **working_limits(requirements, provenance),
                 "max_wall_seconds": cfg["search"]["max_wall_seconds"],
-                "response_mode": cfg["search"].get("response_mode", "filter"),
+                "response_mode": requirements["required_responses"]["mode"],
             },
             "seed": seed,
             "engine": engine,
             "options": cfg["search"]["engine_options"].get(engine, {}),
             "max_export_candidates": cfg["search"]["max_export_candidates"],
+            "fit_risk": cfg["fit_risk"],
             "candidate_pool_policy": cfg["search"]["candidate_pool_policy"],
             "device": runtime.get("device", "cpu"),
             "asset_manifest": str(Path(asset["manifest_file"]).resolve()) if asset else None,
@@ -447,13 +549,20 @@ def discovery_job(refs, provenance, engine, seed):
             # alter a stored request's options, or silently override explicit choices.
             support = get_engine(engine).capabilities().get("unit_search", {})
             job["options"] = {**support.get("defaults", {}), **job["options"]}
-        # Add domain validity points without widening explicitly declared response points.
-        # Selection/Final never enter search. Domain-only jobs remain unchanged.
-        if requested_response_constraints(job["limits"]):
-            train_X, _, _ = load_partition(refs["train"])
+        train_X = None
+        if ((cfg.get("observation_model") or {}).get("errors") or {}).get("kind") == "gaussian_eiv":
+            train_X, _, _, valid = load_prepared(refs, provenance, "train", include_observation_valid=True, record_use=False)
+            job["train_observation_projection_count"] = int(np.count_nonzero(~valid))
+            job["observation_scope"] = "Frozen measured input rows, conditional prediction. A latent relation requires a named EIV fit."
+        # The standalone target support has a Train-derived finite scope.
+        # Response points and derivative stencils retain their own conditions.
+        if job["limits"].get("search_target_domain"):
+            if train_X is None:
+                train_X, _, _ = load_partition(refs["train"])
             job["limits"] = validation_constraints(
                 {"constraints": job["limits"], "split": cfg["split"]},
                 job["variables"], job["target"], train_X, domain=job["execution_domain"],
+                observed_train=True,
             )
         return job
 
@@ -503,7 +612,7 @@ def recover_container_discovery(prepared, engine, seed, directory, original):
             and (not capacity_stop or cleanup.get("stopped_confirmed") is True)
             and original.get("termination_reason") in {"container_oom_kill", "container_exit", "storage_capacity"}):
         raise ValueError("Container progress recovery requires the pinned image and confirmed stopped writer")
-    cfg = problem_config(provenance)
+    cfg = provenance["config"]
     if engine not in cfg["search"]["engines"] or seed not in cfg["search"]["seeds"]:
         raise ValueError("Recovery engine/seed is not in the prepared plan")
     prepared_sha256 = digest(refs["run"])
@@ -558,7 +667,7 @@ def run_discovery(prepared, engine, seed, directory):
         raise ValueError("Discovery needs an engine name and an integer seed from the prepared plan")
     refs, provenance = load_prepared_run(prepared)
     directory = Path(directory)
-    cfg = problem_config(provenance)
+    cfg = provenance["config"]
     if engine not in cfg["search"]["engines"] or seed not in cfg["search"]["seeds"]:
         raise ValueError("Discovery engine/seed is not in the prepared plan")
     if digest(refs["train"]) != provenance["partition_hashes"]["train"]:
@@ -566,15 +675,18 @@ def run_discovery(prepared, engine, seed, directory):
     job = discovery_job(refs, provenance, engine, seed)
     directory.mkdir(parents=True)
     job_path = write_json(directory / "job.json", job)
-    blocked = discovery_state(refs)["blocked"].get(engine)
-    if blocked:
+    projection_issue = _projected_observation_issue(job)
+    blocked = _blocked_discoveries(refs, (engine,)).get(engine)
+    if blocked or projection_issue:
+        reason = projection_issue or blocked
+        status = "unsupported" if projection_issue else "blocked"
         result = _finalize_discovery({
-            "status": "blocked", "native_execution_status": "not_started",
+            "status": status, "native_execution_status": "not_started",
             "failure_stage": "initialization", "engine": engine, "seed": seed,
-            "reason": blocked, "exported_candidates": 0,
+            "reason": reason, "exported_candidates": 0,
         }, job_path, job)
         if not cfg["search"]["allow_partial_engines"]:
-            raise RuntimeError(f"{engine}/{seed} blocked: {blocked}; {result['summary']}")
+            raise RuntimeError(f"{engine}/{seed} {status}: {reason}; {result['summary']}")
         return result
     oom_before = _container_oom_kills()
     timed_out = False
@@ -652,7 +764,9 @@ def _finalize_discovery(summary, job_path, job):
     summary_path = directory / "engine_summary.json"
     summary.setdefault("runtime_image_id", os.environ.get("SYMBOLIC_CONTAINER_IMAGE_ID"))
     if summary["status"] == "failed" and summary.get("native_execution_status") == "completed":
-        summary.setdefault("reason", "Native execution completed but no faithfully portable candidates survived export")
+        reason = ("Native execution returned no candidates" if summary.get("native_candidates") == 0 else
+                  "Native execution completed without a confirmed portable candidate")
+        summary.setdefault("reason", reason)
     summary["prepared_sha256"] = job["prepared_sha256"]
     summary["job_sha256"] = digest(job_path)
     summary["requested_constraints"] = job["limits"]
@@ -660,9 +774,17 @@ def _finalize_discovery(summary, job_path, job):
     summary["resolved_native_profile"] = {
         key: job[key] for key in ("options", "operators", "device", "candidate_pool_policy")
     }
-    summary["response_mode"] = job["limits"].get("response_mode", "filter")
-    summary["capability_declaration"] = get_engine(job["engine"]).capabilities()
-    summary["constraint_application"] = search_application(job, summary["capability_declaration"])
+    summary["response_mode"] = job["limits"]["response_mode"]
+    summary["fit_risk"] = job["fit_risk"]
+    if "observation_scope" in job:
+        summary["observation_scope"] = job["observation_scope"]
+    if "capability_declaration" not in summary:
+        summary["capability_declaration"] = get_engine(job["engine"]).capabilities()
+    planned = summary.pop("constraint_plan", None)
+    if planned is None:
+        planned = search_application(job, summary["capability_declaration"]) | {"admission": "not_established"}
+    summary["resolved_native_profile"]["constraint_application"] = planned
+    summary["constraint_application"] = observed_search_application(planned, summary)
     summary["response_enforcement"] = summary["constraint_application"].get("response_enforcement", {"effective": "not_requested"})
     summary["readiness_scope"] = (
         "this profile/run only; execution, fidelity, common admissibility and scientific adequacy are distinct"
@@ -670,10 +792,9 @@ def _finalize_discovery(summary, job_path, job):
     if summary["status"] in {"ok", "partial"}:
         summary["candidates_sha256"] = digest(directory / "candidates.jsonl")
     write_json(summary_path, summary)
-    result = {"summary": str(summary_path.resolve()), "candidates": str((directory / "candidates.jsonl").resolve())}
-    archive = summary.get("portable_candidates")
-    if archive is not None and Path(archive).is_file():
-        result["all_candidates"] = str(Path(archive).resolve())
+    result = {"summary": str(summary_path.resolve())}
+    if summary["status"] in {"ok", "partial"}:
+        result["candidates"] = str((directory / "candidates.jsonl").resolve())
     return result
 
 
@@ -684,23 +805,27 @@ def _failure_reason(exc):
         return f"{type(exc).__name__}: exception message unavailable (native runtime); inspect worker.log"
 
 
-def discovery_state(prepared):
+def _blocked_discoveries(refs, engines):
+    review = read_json(refs["review"])["engines"] if "review" in refs else {}
+    blocked = {}
+    for engine in engines:
+        reasons = [issue["reason"]
+                   for key in ("declared_input_issues", "adapter_input_issues", "asset_input_issues")
+                   for issue in review.get(engine, {}).get(key, [])]
+        if reasons:
+            blocked[engine] = " | ".join(dict.fromkeys(reasons))
+    return blocked
+
+
+def discovery_state(prepared, *, root):
     """Project one prepared problem and its saved review into the execution schedule."""
-    from ..data import load_prepared_run
     from ..domains import runtime_extensions
 
     refs, provenance = load_prepared_run(prepared)
-    cfg = problem_config(provenance)
-    engines = read_json(refs["review"])["engines"] if "review" in refs else {}
-    blocked = {}
-    for engine in cfg["search"]["engines"]:
-        reasons = [issue["reason"]
-                   for key in ("declared_input_issues", "adapter_input_issues", "asset_input_issues")
-                   for issue in engines.get(engine, {}).get(key, [])]
-        if reasons:
-            blocked[engine] = " | ".join(dict.fromkeys(reasons))
+    search = provenance["config"]["search"]
     plan = read_json(refs["study_plan"]) if "study_plan" in refs else {}
-    return {"prepare": refs, "search": cfg["search"], "preflight": engines, "blocked": blocked,
+    return {"prepare": relative_reference(root, refs["run"]), "prepared_sha256": digest(refs["run"]),
+            "search": search, "blocked": _blocked_discoveries(refs, search["engines"]),
             "study_plan": plan, "study_plan_sha256": value_digest(plan),
             "runtime_extensions": runtime_extensions()}
 
@@ -710,7 +835,7 @@ def discovery_records(prepared, root):
     from ..data import load_prepared_run
 
     _, provenance = load_prepared_run(prepared)
-    cfg = problem_config(provenance)
+    cfg = provenance["config"]
     root = Path(root)
     discoveries, summaries = [], {}
     for engine in cfg["search"]["engines"]:
@@ -758,8 +883,8 @@ def summarize_discoveries(prepared, root):
 
     refs, provenance = load_prepared_run(prepared)
     root = Path(root)
-    schedule = discovery_state(refs)
-    search = schedule["search"]
+    search = provenance["config"]["search"]
+    blocked = _blocked_discoveries(refs, search["engines"])
     execution = root / "container_execution.json"
     host_failures = read_json(execution).get("attempt_failures", {}) if execution.is_file() else {}
     prepared_sha256 = digest(refs["run"])
@@ -770,9 +895,9 @@ def summarize_discoveries(prepared, root):
             if (cleanup.get("attempted") or cleanup.get("error")) and cleanup.get("confirmed") is not True:
                 raise ValueError(f"Cannot summarize {engine}/{seed} while the discovery writer may still be active")
             failure = container_failure(facts) if facts is not None else None
-            if failure is None and engine in schedule["blocked"]:
+            if failure is None and engine in blocked:
                 failure = {"status": "blocked", "native_execution_status": "not_started",
-                           "reason": schedule["blocked"][engine]}
+                           "reason": blocked[engine]}
             summary = root / "discover" / engine / str(seed) / "engine_summary.json"
             if failure is None or published_discovery(summary, prepared_sha256, engine, seed):
                 continue

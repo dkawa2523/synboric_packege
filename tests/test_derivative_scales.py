@@ -18,6 +18,20 @@ from ml_platform_symbolic.expressions import parse_expression
 from ml_platform_symbolic.hypotheses import Prediction, evaluate_prediction
 
 
+def test_study_file_slice_keeps_the_original_decimal_at_a_boundary(synthetic_problem, tmp_path):
+    import json
+
+    synthetic_problem["data"]["domain"] = {"x": [.3, 4]}
+    problem = {"problem": synthetic_problem, "sources": [{"manual": {"id": "identity", "expression": "x"}}],
+               "slices": {"origin": {"feature": "x", "grid": [.3, .4]}}}
+    request = tmp_path / "study.json"
+    request.write_text(json.dumps(problem).replace('"grid": [0.3, 0.4]', '"grid": [0.299999999999999999, 0.4]'), encoding="utf-8")
+    context, _, _, arrays = load_study(create_study(request, run_dir=tmp_path / "saved"))
+    assert context["slices"]["origin"]["source_points"] == [[.3], [.4]]
+    assert arrays["c0_slice_origin_valid"].tolist() == [False, True]
+    assert arrays["c0_slice_origin_prediction"][1] == .4
+
+
 def derivative(expression, X, *, step=None, automatic=True, domain=None, parameters=None):
     X = np.asarray(X, dtype=float).reshape(-1, 1)
     variables = [{"id": "x0", "column": "x", "unit": "1", "domain": domain}]
@@ -29,7 +43,7 @@ def derivative(expression, X, *, step=None, automatic=True, domain=None, paramet
     step = default_derivative_step(X[:, 0], domain) if step is None else step
     context = {
         "variables": variables, "target": target, "derivative_steps": [step],
-        "source_derivative_deltas": [step], "derivative_step_policy": "scale-aware-central/v1",
+        "derivative_step_policy": "scale-aware-central/v1",
         "automatic_derivative_steps": [automatic],
     }
     return _source_jacobian(record, X, X, valid, context)[:, 0], record, context, X, valid
@@ -115,28 +129,43 @@ def test_formula_analytic_partials_preserve_original_hole_and_abs_cusp(tmp_path)
         read_formula_analysis(analysis)
 
 
-def test_analytic_derivative_respects_frozen_public_offsets_and_increment_units(tmp_path):
+@pytest.mark.parametrize(
+    ("public_unit", "definitions", "predictions", "slope", "kelvin_per_increment"),
+    [
+        ("degF", [], [76.73, 58.73, 44.33], 28.8, (5, 9)),
+        ("lab:s2", [{"id": "lab:s2", "symbols": ["probetemp"], "reference": "K",
+                     "multiplier": "0.5", "offset": "100", "source": "Synthetic temperature sensor"}],
+         [396, 376, 360], 32., (1, 2)),
+    ],
+)
+def test_analytic_derivative_respects_frozen_public_offsets_and_increment_units(
+    tmp_path, public_unit, definitions, predictions, slope, kelvin_per_increment,
+):
+    from fractions import Fraction
+
     from ml_platform_symbolic.formula import read_formula_analysis
-    from ml_platform_symbolic.units import unit_spec
+    from ml_platform_symbolic.units import quantity_coefficients, unit_policy
 
     schema = {"variables": [{"id": "x0", "column": "x", "unit": "m", "domain": [0, 3]}],
               "target": {"column": "y", "unit": "K", "coordinate_role": "value"},
-              "public_units": {"x": "cm", "y": "degC"},
+              "public_units": {"x": "m", "y": public_unit}, "unit_definitions": definitions,
               "unit_coordinates": {"columns": {
-                  "x": {"source_unit": "cm", "problem_unit": "m", "scale": .01, "offset": 0.},
-                  "y": {"source_unit": "degC", "problem_unit": "K", "scale": 1., "offset": 273.15}}}}
-    p = {"id": "affine", "schema": schema, "expression": "a*x+b", "parameters": {
-        "a": {"role": "free", "value": 2., "unit": "delta_K/m", "bounds": [1, 3]},
+                  "x": {"origin": "calibration", "source_unit": "m", "problem_unit": "m", "scale": -2., "offset": 3.}}}}
+    p = {"id": "affine", "schema": schema, "expression": "a*x*x+b", "parameters": {
+        "a": {"role": "free", "value": 2., "unit": "delta_K/m^2", "bounds": [1, 3]},
         "b": {"role": "fixed", "value": 280., "unit": "K", "coordinate_role": "value"}},
         "options": {"paths": [{"id": "temperature", "at": {"x": 0}, "direction": {"x": 1},
-                               "steps": [0, 100, 300], "path_unit": "cm", "analytic_orders": [1, 2]}]}}
-    [path] = read_formula_analysis(analyze_formula(p, run_dir=tmp_path / "formula"))[1]["paths"]
+                               "steps": [0, .5, 1.5], "path_unit": "m", "analytic_orders": [1, 2]}]}}
+    declaration, result = read_formula_analysis(analyze_formula(p, run_dir=tmp_path / "formula"))
+    [path] = result["paths"]
     first, second = path["analytic_derivatives"]
-    assert path["prediction"] == pytest.approx([6.85, 8.85, 12.85])
+    assert path["prediction"] == pytest.approx(predictions)
     assert first["valid"] == second["valid"] == [False, True, False]
-    assert first["values"][1] == pytest.approx(.02) and second["values"][1] == 0
-    assert unit_spec(first["unit"]) == unit_spec("delta_degC/cm")
-    assert unit_spec(second["unit"]) == unit_spec("delta_degC/cm^2")
+    assert first["values"][1] == pytest.approx(-slope) and second["values"][1] == pytest.approx(slope)
+    expected = Fraction(*kelvin_per_increment), 0
+    with unit_policy(declaration["schema"]):
+        assert quantity_coefficients(first["unit"], "K/m", "difference", require_exact=True) == expected
+        assert quantity_coefficients(second["unit"], "K/m^2", "difference", require_exact=True) == expected
 
 
 def test_study_sensitivity_and_mixed_derivative_are_separate_grid_quantities(tmp_path):
@@ -160,7 +189,6 @@ def test_study_sensitivity_and_mixed_derivative_are_separate_grid_quantities(tmp
     assert derivative["values"] == [-.75, 1.25, -1.75, .25]
     assert mixed["values"] == [-1.] * 4
     assert surface["interaction"]["values"] == [-.125, .125, .375, -.375]
-    assert not list(tmp_path.rglob("final_access.json"))
 
 
 @pytest.mark.parametrize("unit,scale", [("m", 1.0), ("nm", 1e-9)])
@@ -192,7 +220,6 @@ def test_nanoscale_study_matches_analytic_derivative_and_saved_masks(tmp_path, u
     for key in arrays:
         if "jacobian" in key:
             np.testing.assert_array_equal(replay[key], arrays[key])
-    assert not list(study.rglob("final_access.json"))
 
 
 def test_large_offset_uses_actual_representable_stencil_separation():
@@ -256,6 +283,6 @@ def test_sparse_equation_reports_zero_for_unused_input_with_frozen_identity_geom
     _, valid = evaluate_prediction(record, X)
     steps = [default_derivative_step(column) for column in X.T]
     context = {"variables": variables, "target": target, "input_geometry": geometry,
-               "derivative_steps": steps, "source_derivative_deltas": steps,
+               "derivative_steps": steps,
                "derivative_step_policy": "scale-aware-central/v1", "automatic_derivative_steps": [True, True]}
     np.testing.assert_allclose(_source_jacobian(record, X, X, valid, context), [[1.0, 0.0], [1.0, 0.0]])

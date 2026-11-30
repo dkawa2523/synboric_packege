@@ -53,11 +53,11 @@ def test_source_ast_affine_chart_simultaneous_not_recursive():
 
 def test_source_ast_temperature_offset_and_residual():
     c = {
-        "variables": [{"id": "x0", "column": "temperature", "unit": "K", "coordinate_role": "absolute"}],
-        "target": {"column": "response", "unit": "K", "coordinate_role": "absolute"},
+        "variables": [{"id": "x0", "column": "temperature", "unit": "K", "coordinate_role": "value"}],
+        "target": {"column": "response", "unit": "K", "coordinate_role": "value"},
         "unit_coordinates": {
             "columns": {
-                k: {"source_unit": "degC", "problem_unit": "K", "scale": 1.0, "offset": 273.15}
+                k: {"source_unit": "degC", "problem_unit": "K", "scale": 1.0, "offset": 273.15, "origin": "unit"}
                 for k in ["temperature", "response"]
             }
         },

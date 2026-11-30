@@ -12,7 +12,8 @@ from .expression_graph import expanded_equation
 from .expressions import evaluate, inspect_equation
 from .operators import DIMENSION_RULES
 from .parameters import fixed_scalar, free_parameter_names, parameter_coordinate_role
-from .response_search import response_denominator, response_stencil, stencil_difference
+from .response_arithmetic import declared_response_number, stencil_response
+from .response_search import exact_response_denominator, response_denominator, response_stencil, scientific_stencil
 from .units import ONE, operation_role, quantity_role, same_coordinate, unit_spec
 
 
@@ -51,26 +52,19 @@ def _unknown_unit_errors(equation, variables, target):
 
     def equal(left, right, origin):
         try:
-            weights, _ = product(left, right, -1)
-            rhs = right[1].product(left[1], -1)
+            reversed_weights, rhs = product(right, left, -1)
+            weights = {name: -value for name, value in reversed_weights.items()}
             origins = {origin}
-            tolerance_weight = Fraction(1)
             while weights:
                 name = min(weights)
                 factor = weights[name]
                 if name not in pivots:
-                    pivots[name] = (power((weights, rhs), 1 / factor), origins, tolerance_weight / abs(factor))
+                    pivots[name] = (power((weights, rhs), 1 / factor), origins)
                     return
-                (other, known), previous, previous_tolerance = pivots[name]
+                (other, known), previous = pivots[name]
                 origins |= previous
-                tolerance_weight += abs(factor) * previous_tolerance
                 weights, rhs = product((weights, rhs), power((other, known), factor), -1)
-            # Combining approximate coordinate equalities must not amplify a
-            # tolerated rounding difference into a new contradiction. Basic
-            # and cycle exponents are still exact; only scale gets this budget.
-            compatible = (not rhs.dimensions and not rhs.cycle and rhs.scale > 0
-                          and _same_numeric_units(rhs.power(1 / tolerance_weight), ONE))
-            if not compatible:
+            if not _same_numeric_units(rhs, ONE):
                 errors.append("Known unit-coordinate requirements conflict across unknown expressions: "
                               + "; ".join(sorted(origins)))
         except (ValueError, OverflowError, ZeroDivisionError, TypeError):
@@ -134,6 +128,42 @@ def equation_unit(equation, variables):
     """Infer coordinates without guessing unknown declarations or quantity kinds."""
     result, _, errors = _equation_quantity(equation, variables)
     return result, errors
+
+
+def declared_quantity_kind(equation, variables):
+    """Propagate explicit kind labels through operations that preserve them."""
+    equation = expanded_equation(equation)
+    kinds = {variable["id"]: variable.get("quantity_kind") for variable in variables}
+
+    def untyped_scalar(node):
+        if "const" in node:
+            return True
+        if "param" in node:
+            parameter = equation["parameters"][node["param"]]
+            return parameter.get("quantity_kind") is None and unit_spec(parameter.get("unit")) == ONE
+        return False
+
+    def visit(node):
+        if "var" in node:
+            return kinds[node["var"]]
+        if "param" in node:
+            return equation["parameters"][node["param"]].get("quantity_kind")
+        if "const" in node:
+            return None
+        arguments = node["args"]
+        rule = DIMENSION_RULES[node["op"]]
+        if rule == "preserve":
+            return visit(arguments[0])
+        if rule == "additive":
+            left, right = map(visit, arguments)
+            return left if left == right else None
+        if rule in {"product", "quotient"} and untyped_scalar(arguments[1]):
+            return visit(arguments[0])
+        if rule == "product" and untyped_scalar(arguments[0]):
+            return visit(arguments[1])
+        return None
+
+    return visit(equation["ast"])
 
 
 def _equation_quantity(equation, variables, *, target=None):
@@ -241,28 +271,55 @@ def dimensions(equation, variables, target):
     return "pass", []
 
 
-def response_check(equation, variables, target, request, *, predict=None):
+def response_check(equation, variables, target, request, *, predict=None, authored_readings=None,
+                   equations=None, response_view=None, exact_target=None):
     """A declared finite-step response question, not a global derivative proof."""
     columns = [v["column"] for v in variables]
     feature = columns.index(request["feature"]) if "feature" in request else None
     stencil, _ = response_stencil(variables, request)
     step, order = request["step"], request["order"]
     predictor = predict if predict is not None else lambda points: evaluate(equation, points, variables)
-    a, center, b = (predictor(points) for points in stencil)
+    if authored_readings is None:
+        a, center, b = (predictor(points) for points in stencil)
+    else:
+        a, center, b = (predictor(points, readings) for points, readings in zip(stencil, authored_readings, strict=True))
     valid = np.isfinite(a) & np.isfinite(center) & np.isfinite(b)
     for values in (a, center, b):
         valid &= within_bounds(values, target.get("domain"))
-    response = stencil_difference(a, center, b, order, response_denominator(step, order))
-    valid &= np.isfinite(response)
-    with np.errstate(over="ignore", invalid="ignore"):
-        violation = np.maximum(0, -request["sign"] * response - request["tolerance"])
+    response_denominator(step, order)
+    exact_stencil, exact_step = scientific_stencil(variables, request)
+    denominator = exact_response_denominator(exact_step, order)
+    lower = -declared_response_number(request.get("exact_tolerance", request["tolerance"]))
+    bounds = (lower, None) if request["sign"] == 1 else (None, -lower)
+    equations = equations if equation is None else [equation]
+    variable_ids = [variable["id"] for variable in variables]
+    response = np.full(len(center), np.nan)
+    violation = np.zeros(len(center))
+    states = np.full(len(center), "invalid", dtype=object)
+    for index in np.flatnonzero(valid):
+        if not equations:
+            states[index] = "unknown"
+            continue
+        value, states[index], amount = stencil_response(
+            equations, variable_ids, tuple(batch[index] for batch in exact_stencil), order, denominator, bounds,
+            domain=target.get("domain") if exact_target is None else exact_target, **(response_view or {}),
+        )
+        if value is not None:
+            response[index] = value
+        if states[index] == "fail":
+            violation[index] = max(np.nextafter(0., 1.), amount)
+    unresolved = states == "unknown"
+    valid = (states == "pass") | (states == "fail")
     worst = int(np.argmax(np.where(valid, violation, np.inf)))
+    status = ("fail" if np.any(valid & (violation > 0)) or not (valid | unresolved).all() else
+              "unknown" if unresolved.any() else "pass")
     return {
         "name": request.get("name", f"response_{request.get('feature', 'declared_path')}_{request['order']}"),
-        "status": "pass" if valid.all() and not np.any(violation > 0) else "fail",
-        "required": True,
-        "method": "central finite-step sampled response; no global guarantee",
-        "reason": None if valid.all() else "Invalid response rows retained; none dropped",
+        "status": status,
+        "method": "central finite-step response with enclosed arithmetic; no global guarantee",
+        "reason": (None if valid.all() else
+                   "Arithmetic enclosure could not resolve the response or a guard" if unresolved.any()
+                   else "Invalid response rows retained; none dropped"),
         "feature": request.get("feature"),
         "direction": request.get("source_direction", request.get("direction")),
         "working_direction": request.get("direction"),
@@ -274,6 +331,7 @@ def response_check(equation, variables, target, request, *, predict=None):
         "response_unit": f"({target.get('unit')})/({request.get('path_unit') if feature is None else variables[feature].get('unit')})^{request['order']}",
         "n_points": len(center),
         "n_valid": int(valid.sum()),
+        "n_roundoff_unresolved": int(unresolved.sum()),
         **response_statistics(violation, valid),
         "worst_point": request["points"][worst],
         "worst_response": float(response[worst]) if valid[worst] else None,
@@ -281,7 +339,8 @@ def response_check(equation, variables, target, request, *, predict=None):
     }
 
 
-def check_constraints(equation, variables, target, operators, constraints, *, include_response=True, context=None):
+def check_constraints(equation, variables, target, operators, constraints, *, include_response=True, context=None,
+                      response_mode=None):
     """Enforce source AST size; direct expressions without a map use their declared AST."""
     stats = inspect_equation(equation, variables)
     records = []
@@ -322,20 +381,65 @@ def check_constraints(equation, variables, target, operators, constraints, *, in
         records.extend(template_checks(equation, variables, target, constraints.get("equation_template")))
     if include_response:
         records.extend(
-            prediction_constraints(lambda points: evaluate(equation, points, variables), variables, target, constraints)
+            prediction_constraints(lambda points: evaluate(equation, points, variables), variables, target, constraints,
+                                   equations=[equation],
+                                   response_mode=response_mode)
         )
     return records
 
 
-def prediction_constraints(predict, variables, target, constraints):
+def prediction_constraints(predict, variables, target, constraints, *, response_mode=None,
+                           predict_authored=None, authored_batches=None, equations=None, response_view=None):
     """Checks of one prediction view, separate from component AST admissibility."""
+    from .response_search import point_excess, response_intent
+
     records = []
+    enforcement = response_intent(constraints, response_mode)
 
     def record(name, passed, method="structural"):
         records.append(
-            {"name": name, "status": "pass" if passed else "fail", "required": True, "method": method, "reason": None}
+            {"name": name, "status": passed if isinstance(passed, str) else "pass" if passed else "fail",
+             "required": True, "method": method, "reason": None}
         )
 
+    def point_results(X, prediction, limits, *, domain=None, exact_domain=None, exact=None,
+                      exact_limits=None, hard=True):
+        values = np.asarray(prediction, dtype=float).copy()
+        valid = within_bounds(values, domain)
+        amounts = np.broadcast_to(point_excess(values, limits), values.shape).copy()
+        states = np.where(valid, np.where(amounts > 0, "fail", "pass"), "invalid")
+        if equations and (list(limits) != [None, None] or domain is not None):
+            from .units import _read_coefficient
+
+            variable_ids = [variable["id"] for variable in variables]
+            for index in np.flatnonzero(valid):
+                point = X[index] if exact is None else [_read_coefficient(part) for part in exact[index]]
+                value, state, amount = stencil_response(
+                    equations, variable_ids, [point], 0, 1., limits if exact_limits is None else exact_limits,
+                    domain=domain if exact_domain is None else exact_domain, **(response_view or {}),
+                )
+                if hard and amounts[index] > 0 and state != "invalid":
+                    state = "fail"
+                    amount = max(amounts[index], amount or 0.)
+                elif not hard:
+                    values[index] = np.nan if value is None else value
+                states[index] = state
+                amounts[index] = 0. if amount is None else amount
+        status = ("fail" if np.isin(states, ("fail", "invalid")).any() else
+                  "unknown" if (states == "unknown").any() else "pass")
+        amounts = np.where(states == "fail", np.maximum(amounts, np.nextafter(0., 1.)), 0.)
+        return values, states, status, amounts
+
+    def sampled(result, points):
+        result.update(response_enforcement=enforcement, required=enforcement != "soft", points=points)
+        if enforcement == "soft":
+            # A finite violation is a soft preference. Undefined arithmetic or
+            # a prediction outside physical support has no finite penalty.
+            valid = result["n_points"] == result["n_valid"]
+            record(result["name"] + "_validity", valid, method="finite response at declared points")
+            records[-1].update(n_points=result["n_points"], n_valid=result["n_valid"], reason=result["reason"])
+
+    exact_target = constraints.get("exact_target_domain")
     if constraints.get("domain_probes"):
         # Automatic validity coverage is NOT an expansion of explicit response bounds.
         X = np.asarray([[p[v["column"]] for v in variables] for p in constraints["domain_probes"]], dtype=float)
@@ -345,53 +449,58 @@ def prediction_constraints(predict, variables, target, constraints):
                method="automatic domain points; finite prediction only, no response-bound expansion")
         records[-1].update(n_points=len(X), n_valid=int(valid.sum()))
         if target.get("domain") is not None:
-            record("target_domain_validity", bool(valid.all() and within_bounds(prediction, target["domain"]).all()),
+            _, _, status, _ = point_results(X, prediction, target["domain"], exact_limits=exact_target)
+            record("target_domain_validity", status,
                    method="automatic domain points; declared target domain only")
     if constraints.get("probes"):
         X = np.asarray([[p[v["column"]] for v in variables] for p in constraints["probes"]], dtype=float)
-        prediction = predict(X)
-        passed = bool(np.isfinite(prediction).all())
+        prediction = predict(X) if predict_authored is None else predict_authored(X, authored_batches["probes"])
         limits = constraints.get("response_bounds", [None, None])
-        if limits[0] is not None:
-            passed = passed and bool((prediction >= limits[0]).all())
-        if limits[1] is not None:
-            passed = passed and bool((prediction <= limits[1]).all())
+        domain = target.get("domain")
+        exact = constraints.get("exact_probes")
+        checked, states, status, violation = point_results(
+            X, prediction, limits, domain=domain, exact_domain=exact_target,
+            exact=exact, exact_limits=constraints.get("exact_response_bounds"), hard=enforcement != "soft",
+        )
         record(
             "probe_response",
-            passed,
+            status,
             method=constraints.get("probe_method", "explicit sampled probes; no global guarantee"),
         )
-        valid = np.isfinite(prediction)
-        violation = np.zeros(len(prediction))
-        with np.errstate(over="ignore", invalid="ignore"):
-            if limits[0] is not None:
-                violation = np.maximum(violation, limits[0] - prediction)
-            if limits[1] is not None:
-                violation = np.maximum(violation, prediction - limits[1])
+        valid = np.isin(states, ("pass", "fail"))
         worst = int(np.argmax(np.where(valid, violation, np.inf)))
+        reason = None
+        if not valid.all():
+            reason = ("Arithmetic enclosure could not resolve a probe or guard" if (states == "unknown").any()
+                      else "Invalid probe rows retained; none dropped")
+        elif enforcement != "soft" and states[worst] == "fail":
+            reason = ("Executable prediction violates the sampled bound"
+                      if point_excess(checked[worst], limits) > 0
+                      else "Scientific enclosure places the point outside the sampled bound")
         records[-1].update(
             n_points=len(X), n_valid=int(valid.sum()),
             **response_statistics(violation, valid),
             response_unit=target.get("unit"), response_bounds=limits,
             worst_point=constraints["probes"][worst],
-            worst_prediction=float(prediction[worst]) if valid[worst] else None,
-            reason=None if valid.all() else "Invalid probe rows retained; none dropped",
+            worst_prediction=float(checked[worst]) if valid[worst] else None,
+            reason=reason,
         )
-    if target.get("domain") is not None:
-        # Domain endpoints are physical task assumptions, distinct from train ranges.
-        X = np.asarray([[p[v["column"]] for v in variables] for p in constraints.get("probes", [])], dtype=float)
-        if len(X):
-            prediction = predict(X)
+        sampled(records[-1], constraints["probes"])
+        if domain is not None:
+            _, _, status, _ = point_results(X, prediction, domain, exact=exact, exact_limits=exact_target)
             record(
                 "target_domain_probes",
-                bool(np.isfinite(prediction).all() and within_bounds(prediction, target["domain"]).all()),
+                status,
                 method="explicit sampled probes; no global guarantee",
             )
-    records.extend(
-        response_check(None, variables, target, request, predict=predict)
-        for request in constraints.get("response_checks", [])
-    )
-    return records
+    checks = constraints.get("response_checks", [])
+    for index, request in enumerate(checks):
+        result = response_check(None, variables, target, request, predict=predict_authored or predict,
+                                equations=equations, response_view=response_view, exact_target=exact_target,
+                                authored_readings=None if authored_batches is None else authored_batches["response_checks"][index])
+        records.append(result)
+        sampled(result, request["points"])
+    return [{**item, "fit_dependent": True} for item in records]
 
 
 def artifact_size_coordinate(payload):
@@ -420,38 +529,27 @@ def response_statistics(violation, valid):
     }
 
 
-def response_evaluation(predict, variables, target, constraints, origin, *, additional_values=None):
+def response_evaluation(variables, prepared, additional):
     """Describe existing study checks by point origin; no independent-Test claim.
 
     Additional study conditions participate in Selection eligibility. Their external
     history is not knowable here, and shared points are explicitly counted.
     """
-    n_probes, n_checks = origin["discovery_probes"], origin["discovery_checks"]
-    probes, checks = constraints.get("probes", []), constraints.get("response_checks", [])
-    discovery_points = probes[:n_probes] + [p for c in checks[:n_checks] for p in c["points"]]
+    discovery_points = [p for result in prepared for p in result.get("points", [])]
     rows = []
-    limits = constraints.get("response_bounds", [None, None])
-    for name, points, requests, bounds in (
-        ("prepared_problem", probes[:n_probes], checks[:n_checks], limits),
-        ("additional_study", probes[n_probes:] if additional_values is None else additional_values["probes"],
-         checks[n_checks:], limits if additional_values is None else additional_values["response_bounds"]),
-    ):
-        selected = {"probes": points, "response_checks": requests,
-                    "response_bounds": bounds}
-        results = prediction_constraints(predict, variables, target, selected)
-        # Target-domain checks are a separate requirement, not response violations.
-        results = [r for r in results if r["name"] != "target_domain_probes"]
+    for name, checks in (("prepared_problem", prepared), ("additional_study", additional)):
+        results = [result for result in checks if "response_enforcement" in result]
         if not results:
             results = [{"status": "not_evaluated", "reason": "No response evaluation points specified"}]
-        for i, result in enumerate(results):
-            point_rows = points if points and i == 0 else requests[i - bool(points)]["points"] if requests else []
+        for result in results:
+            point_rows = result.get("points", [])
             rows.append({**result, "point_origin": name,
-                "data_role": "Selection eligibility; not independent Test",
+                "data_role": ("Selection response diagnostic; not independent Test" if result.get("response_enforcement") == "soft"
+                              else "Selection eligibility; not independent Test"),
                 "independence": "not_asserted; external reuse history unknown",
                 "coordinates": "working; canonical units and frozen input geometry",
                 "point_units": {v["column"]: v.get("unit") for v in variables},
-                "bounds_scope": ("current study conditions, including additional restrictions" if additional_values is None
-                                 else "bounds apply only to the points declared in this condition"),
+                "bounds_scope": "bounds apply only to the points declared in this condition",
                 "overlap_with_prepared_points": (sum(p in discovery_points for p in point_rows)
                                                  if name == "additional_study" else None),
                 "points": point_rows})

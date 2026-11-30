@@ -72,7 +72,7 @@ def run_example(directory, *, effects=None):
             "kind": "effects", "ids": compared_ids, "method": effects, "bins": 4, "centering": "zero_integral",
         }, run_dir=calculation / "effects"))
     comparison = compare_equations(study, run_dir=calculation / "comparison", evaluations=evaluations,
-                                   pair_ids=compared_ids)
+                                   pairs=[compared_ids])
     decision = choose_hypothesis(
         comparison, run_dir=calculation / "choice", candidate_id=None,
         audit_ids=compared_ids,

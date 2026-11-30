@@ -1,5 +1,7 @@
 from importlib import import_module
 
+from ..domains import extension_members, register_extension_member
+
 ENGINES = {
     "mean": ".dictionary",
     "linear": ".dictionary",
@@ -33,10 +35,16 @@ def register_engine(name, module):
     native = import_module(module)
     if not callable(getattr(native, "discover", None)) or not callable(getattr(native, "capabilities", None)):
         raise ValueError("Adapter must implement capabilities and discover")
-    ENGINES[name] = module
+    register_extension_member("engine", name, module,
+                              duplicate="New engine needs a unique name and fully qualified installed module")
+
+
+def engine_modules():
+    return {**ENGINES, **{name: module for name, (module, _) in extension_members("engine").items()}}
 
 
 def get_engine(name):
-    if name not in ENGINES:
-        raise ValueError(f"Unsupported engine {name}; available: {sorted(ENGINES)}")
-    return import_module(ENGINES[name], __package__)
+    engines = engine_modules()
+    if name not in engines:
+        raise ValueError(f"Unsupported engine {name}; available: {sorted(engines)}")
+    return import_module(engines[name], __package__)

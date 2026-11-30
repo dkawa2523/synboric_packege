@@ -4,7 +4,9 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from ml_platform_symbolic.config import resolve_config
 from ml_platform_symbolic.constraints import prediction_constraints
+from ml_platform_symbolic.expressions import evaluate, parse_expression
 from ml_platform_symbolic.response_search import compile_response_constraints, response_penalty
 
 
@@ -23,9 +25,12 @@ def test_search_penalty_matches_existing_checker_at_same_points(sign, order):
     r = request(sign, order)
     compiled = compile_response_constraints(r)
     for slope in (-1, 1):
-        def predict(x, slope=slope):
-            return slope * x[:, 0]**order
-        checks = prediction_constraints(predict, r.variables, r.target, r.limits)
+        equation = parse_expression(f"{slope} * x0 ** {order}", r.variables, trainable=False)
+
+        def predict(points):
+            return evaluate(equation, points, r.variables)
+
+        checks = prediction_constraints(predict, r.variables, r.target, r.limits, equations=[equation])
         loss = response_penalty(predict(np.asarray(compiled["points"])), compiled)
         assert (loss == 0) == all(c["status"] == "pass" for c in checks)
 
@@ -35,6 +40,40 @@ def test_invalid_points_never_improve_search_score():
     values = np.zeros(len(compiled["points"]))
     values[-1] = np.nan
     assert np.isinf(response_penalty(values, compiled))
+
+
+@pytest.mark.parametrize("point,bounds,nominal,violation,reason", [
+    (1., [.5, None], 0., .5, "Executable prediction"),
+    (-1., [None, -.5], 0., .5, "Executable prediction"),
+    (-1., [0., None], 0., 1., "Scientific enclosure"),
+    (2., [2., 2.], 2., 0., None),
+])
+def test_hard_point_requires_enclosed_and_executable_bounds(point, bounds, nominal, violation, reason):
+    from ml_platform_symbolic.estimation import fit_response_checks
+    from ml_platform_symbolic.response_search import response_feasible, response_residuals, response_values
+
+    r = request()
+    r.target["domain"] = None
+    r.limits = {"probes": [{"x": point}], "response_bounds": bounds}
+    compiled = compile_response_constraints(r)
+    equation = parse_expression("(1e16 + x0) - 1e16", r.variables, trainable=False)
+
+    def predict(points):
+        return evaluate(equation, points, r.variables)
+
+    values = predict(np.asarray(compiled["points"]))
+    assert values.tolist() == [nominal]
+    assert response_feasible(values, compiled, equation=equation, variables=r.variables) == (violation == 0.)
+    [checked] = prediction_constraints(predict, r.variables, r.target, r.limits, equations=[equation])
+    assert checked["status"] == ("pass" if violation == 0. else "fail")
+    assert checked["worst_prediction"] == nominal and checked["max_violation"] == violation
+    assert checked["reason"] is None if reason is None else checked["reason"].startswith(reason)
+    if point == 1.:
+        assert response_values(values, compiled, normalized=False, equation=equation,
+                               variables=r.variables).tolist() == [0.]
+        assert not response_feasible([1.], compiled, equation=equation, variables=r.variables, check_portable=True)
+        assert response_residuals(values, compiled, equation=equation, variables=r.variables).tolist() == [0.]
+        assert fit_response_checks(equation, r.variables, compiled, "soft") == {"soft": True}
 
 
 def test_search_scale_does_not_use_selection_or_final():
@@ -57,15 +96,14 @@ def test_unsupported_search_constraints_are_not_silently_filtered():
     assert engine_input_issues(job, capability) == []
 
 
-def test_discovery_and_common_check_share_domain_points(synthetic_config, tmp_path):
-    from ml_platform_symbolic.config import _resolve_config as resolve_config
+def test_response_probes_do_not_add_undeclared_domain_search(synthetic_problem, tmp_path):
     from ml_platform_symbolic.data import load_partition, prepare, read_json
     from ml_platform_symbolic.domains import validation_constraints
     from ml_platform_symbolic.engines.runner import discovery_job
 
-    synthetic_config["data"]["domain"] = {"x": [0, 4]}
-    synthetic_config["constraints"].update(probes=[{"x": 0.5}], response_bounds=[0, 40])
-    refs = prepare(resolve_config(synthetic_config), tmp_path / "prepared")
+    synthetic_problem["data"]["domain"] = {"x": [0, 4]}
+    synthetic_problem["requirements"]["required_responses"].update(points=[{"x": 0.5}], bounds=[0, 40])
+    refs = prepare(resolve_config(synthetic_problem), tmp_path / "prepared")
     provenance = read_json(refs["run"])
     job = discovery_job(refs, provenance, "dictionary", 42)
     X, _, _ = load_partition(refs["train"])
@@ -77,7 +115,7 @@ def test_discovery_and_common_check_share_domain_points(synthetic_config, tmp_pa
     check_points = {tuple(row.values()) for row in checked["probes"]}
     assert search_points == check_points
     assert search_points == {(0.5,)}
-    assert job["limits"]["domain_probes"] == checked["domain_probes"]
+    assert "domain_probes" not in job["limits"]
     validity_points = {tuple(row.values()) for row in checked["domain_probes"]}
     assert (0.0,) in validity_points and (4.0,) in validity_points
 
@@ -135,8 +173,8 @@ def test_derivative_stencil_outside_declared_domain_is_rejected():
         compile_response_constraints(r)
 
 
-def test_large_offset_derivative_uses_same_difference_in_search_and_postcheck():
-    from ml_platform_symbolic.response_search import response_feasible
+def test_large_offset_derivative_distinguishes_opaque_samples_and_frozen_expression():
+    from ml_platform_symbolic.response_search import response_feasible, response_values
 
     r = request()
     r.target["domain"] = None
@@ -149,10 +187,22 @@ def test_large_offset_derivative_uses_same_difference_in_search_and_postcheck():
     def predict(points):
         return np.where(points[:, 0] <= 1., high_offset, next_lower)
 
-    observed = prediction_constraints(predict, r.variables, r.target, r.limits)[0]
-    assert observed["worst_response"] == (next_lower - high_offset) / 0.02 < 0
-    assert observed["status"] == "fail"
-    assert not response_feasible(predict(np.asarray(compiled["points"])), compiled)
+    points = np.asarray(compiled["points"])
+    nominal = predict(points)
+    assert response_values(nominal, compiled, normalized=False)[0] == (next_lower - high_offset) / 0.02 < 0
+    opaque = prediction_constraints(predict, r.variables, r.target, r.limits)[0]
+    assert opaque["status"] == "unknown" and opaque["worst_response"] is None
+    assert not response_feasible(nominal, compiled)
+
+    equation = parse_expression(f"{high_offset!r} - 1e-9 * (x0 - 1)", r.variables, trainable=False, declared=True)
+
+    def frozen(points):
+        return evaluate(equation, points, r.variables)
+
+    assert np.all(frozen(points) == high_offset)
+    [observed] = prediction_constraints(frozen, r.variables, r.target, r.limits, equations=[equation])
+    assert observed["status"] == "fail" and observed["worst_response"] == -1e-9
+    assert not response_feasible(frozen(points), compiled, equation=equation, variables=r.variables)
 
 
 def test_stencil_that_rounds_to_same_center_is_rejected_in_search_and_postcheck():
@@ -218,8 +268,6 @@ def test_explicit_response_scope_is_not_widened_by_domain_validity(target_domain
 
 
 def test_public_box_sampling_is_data_free_and_deterministic(synthetic_problem):
-    from ml_platform_symbolic.config import resolve_config
-
     cfg = deepcopy(synthetic_problem)
     cfg['data'].update(local_path='never-read.csv', units={'x': 'cm', 'y': 'm'}, domain={'x': [0, 100]})
     spec = {'domain': {'x': [0, 100]}, 'points': 8, 'corners': 2, 'seed': 17}
@@ -228,12 +276,12 @@ def test_public_box_sampling_is_data_free_and_deterministic(synthetic_problem):
                     'tolerance': 0, 'sampling': spec, 'points': [{'x': 50}]}]}}
     resolved = resolve_config(cfg)
     assert cfg['requirements']['required_responses']['points'] == [{'x': 50}, {'x': 50}]
-    assert resolved['constraints']['probes'][:2] == [{'x': .5}, {'x': .5}]
+    assert resolved['constraints']['probes'][:2] == [{'x': 50}, {'x': 50}]
     assert len(resolved['constraints']['probes']) == 12
     check = resolved['constraints']['response_checks'][0]
-    assert check['step'] == .1
-    assert min(p['x'] for p in check['points']) == pytest.approx(.1)
-    assert max(p['x'] for p in check['points']) == pytest.approx(.9)
+    assert check['step'] == 10
+    assert min(p['x'] for p in check['points']) == pytest.approx(10)
+    assert max(p['x'] for p in check['points']) == pytest.approx(90)
     assert resolve_config(cfg) == resolved
     assert 'sampling' not in check and 'probe_sampling' not in resolved['constraints']
     assert resolved['_sampling_provenance'][0]['declaration'] == spec
@@ -266,22 +314,20 @@ def test_sampling_rejects_invalid_budgets_and_empty_stencil_box(change):
 
 
 def test_sampling_provenance_survives_in_memory_prepare(synthetic_problem, tmp_path):
-    from ml_platform_symbolic.config import resolve_config
     from ml_platform_symbolic.data import prepare, read_json
-    from ml_platform_symbolic.problem import problem_config
 
     raw = deepcopy(synthetic_problem)
     raw['requirements'] = {'required_responses': {'sampling': {
         'domain': {'x': [-1, 1]}, 'points': 4, 'corners': 2, 'seed': 8}}}
     cfg = resolve_config(raw)
     refs = prepare(cfg, tmp_path/'sampled')
-    stored = problem_config(read_json(refs['run']))
-    assert stored['_sampling_provenance'] == cfg['_sampling_provenance']
-    assert stored['constraints']['probes'] == cfg['constraints']['probes']
+    stored = read_json(refs['run'])
+    assert stored['config']['_sampling_provenance'] == cfg['_sampling_provenance']
+    assert stored['requirements']['required_responses']['points'] == cfg['constraints']['probes']
 
 
-def test_sampling_affine_temperature_coordinates_preserve_stencil(synthetic_problem):
-    from ml_platform_symbolic.config import resolve_config
+def test_sampling_affine_temperature_coordinates_preserve_stencil(synthetic_problem, tmp_path):
+    from ml_platform_symbolic.data import prepare, read_json
 
     raw = deepcopy(synthetic_problem)
     raw['data'].update(units={'x': 'degC', 'y': 'm'}, domain={'x': [0, 100]}, coordinate_roles={'x': 'value'})
@@ -289,11 +335,15 @@ def test_sampling_affine_temperature_coordinates_preserve_stencil(synthetic_prob
         'sign': 1, 'step': 10, 'tolerance': 0, 'sampling': {
             'domain': {'x': [0, 100]}, 'points': 4, 'corners': 2, 'seed': 1}}]}}
     cfg = resolve_config(raw)
-    check = cfg['constraints']['response_checks'][0]
+    prepared = read_json(prepare(cfg, tmp_path / 'temperature')["run"])
+    [check] = prepared['requirements']['required_responses']['checks']
     assert cfg['data']['units']['x'] == 'K'
     assert check['step'] == 10
     assert min(p['x'] for p in check['points']) == pytest.approx(283.15)
     assert max(p['x'] for p in check['points']) == pytest.approx(363.15)
+    low, _, high = np.asarray(check['working_stencil'])
+    assert np.min(low) == pytest.approx(273.15)
+    assert np.max(high) == pytest.approx(373.15)
 
 
 @pytest.mark.parametrize('box,step', [([-1e308, 1e308], .1), ([0, .2], .1)])

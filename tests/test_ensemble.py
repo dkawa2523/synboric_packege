@@ -25,7 +25,7 @@ def save_ensemble(tmp_path, weights):
         ],
         "operators": ["mul"],
         "constraints": {"max_nodes": 30, "require_units": True},
-        "metadata": {"uncertainty_scope": "structure, conditional on native fitted coefficients"},
+        "metadata": {"engine": "pysips", "seed": 42, "uncertainty_scope": "structure, conditional on native fitted coefficients"},
     }
     payload["schema"] = _frozen_units(payload["schema"], payload["members"])
     payload["complexity_coordinate"] = "source"
@@ -45,18 +45,68 @@ def test_native_multiplicity_weighted_predictions_and_structural_quantiles(tmp_p
         model.predict(pd.DataFrame({"x": [-1.0]}))
 
 
+def test_ensemble_views_share_observed_admission_after_a_chart_rounds(tmp_path):
+    from ml_platform_symbolic import create_study, predict_csv
+    from ml_platform_symbolic.equation_evaluation.api import load_study
+
+    table, split = tmp_path / "observations.csv", tmp_path / "split.csv"
+    table.write_text("sample_id,x,y\na,1,2\nb,2,2\nc,3,2\nd,4,2\n", encoding="utf-8")
+    split.write_text("sample_id,partition\na,train\nb,train\nc,selection\nd,final\n", encoding="utf-8")
+    problem = {
+        "data": {"local_path": str(table), "feature_columns": ["x"], "target_column": "y",
+                 "units": {"x": "1", "y": "1"}, "domain": {"x": [1, None]}},
+        "split": {"file": str(split)},
+        "search": {"engines": ["linear"]},
+        "input_map": {"kind": "affine_chart", "target_columns": ["u"], "target_units": {"u": "1"},
+                      "forward": {"matrix": [[1]], "offset": [-1e16]},
+                      "inverse": {"matrix": [[1]], "offset": [1e16]}},
+    }
+    study = create_study(
+        {"problem": problem, "sources": [{"manual": {"id": "reference", "expression": "2"}}]},
+        run_dir=tmp_path / "study",
+    )
+    _, [reference], _, arrays = load_study(study)
+    schema = Prediction(reference, {}).schema
+    assert arrays["train_source_X"][0, 0] == 1
+    assert arrays["train_X"][0, 0] + 1e16 == 0
+    members = [{"equation": parse_expression(str(v), schema["variables"], trainable=False), "weight": .5}
+               for v in (1, 3)]
+    model = FormulaEnsemble(schema, members, {})
+    in_domain = pd.DataFrame({"x": ["1"]})
+    np.testing.assert_array_equal(model.predict(in_domain), [2.0])
+    np.testing.assert_array_equal(model.predict_members(in_domain), [[1.0, 3.0]])
+    np.testing.assert_array_equal(model.structural_quantiles(in_domain, [.25, .75]), [[1.0, 3.0]])
+    saved = save_prediction(tmp_path / "prediction.json", model._prediction())
+    request = tmp_path / "new.csv"
+    request.write_text("sample_id,x\non,1\nbelow,.99\n", encoding="utf-8")
+    output = predict_csv(saved, request, run_dir=tmp_path / "prediction")
+    rows = pd.read_csv(output / "predictions.csv")
+    assert rows.valid.tolist() == [True, False]
+    assert rows.prediction.iloc[0] == 2.
+    assert rows.invalid_reason.iloc[1] == "outside_declared_input_domain"
+
+
 def test_missing_weight_mass_is_not_silently_reweighted(tmp_path):
     with pytest.raises(ValueError, match="weights"):
         load_ensemble(save_ensemble(tmp_path, [0.2, 0.3, 0.2]))
 
 
-def test_required_invalid_member_is_not_removed_from_posterior(tmp_path):
+def test_required_invalid_member_is_not_removed_from_posterior(synthetic_problem, tmp_path):
+    from ml_platform_symbolic import create_study
+    from ml_platform_symbolic.equation_evaluation import load_study
+
     path = save_ensemble(tmp_path, [0.2, 0.6, 0.2])
+    request = {"problem": synthetic_problem, "sources": [{"ensemble": str(path)}]}
+    study = create_study(request, run_dir=tmp_path / "valid")
+    _, [record], _, _ = load_study(study)
+    assert (record["origin"]["engine"], record["origin"]["seed"]) == ("pysips", 42)
     payload = json.loads(path.read_text())
     payload["operators"] = []
     path.write_text(json.dumps(payload))
     with pytest.raises(ValueError, match="constraints"):
         load_ensemble(path)
+    with pytest.raises(ValueError, match="constraints"):
+        create_study(request, run_dir=tmp_path / "study")
 
 
 def calibrated_ensemble(expressions, weights, *, scale=1.0, offset=0.0):
@@ -66,7 +116,7 @@ def calibrated_ensemble(expressions, weights, *, scale=1.0, offset=0.0):
     schema = _frozen_units({
         "variables": variables, "target": {"column": "y", "unit": "1"},
         "unit_coordinates": {"columns": {"y": {
-            "source_unit": "1", "problem_unit": "1", "scale": scale, "offset": offset,
+            "source_unit": "1", "problem_unit": "1", "scale": scale, "offset": offset, "origin": "calibration",
         }}},
     }, members)
     return FormulaEnsemble(schema, members, {})

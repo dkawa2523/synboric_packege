@@ -4,7 +4,9 @@ import json
 import os
 import shutil
 import subprocess
+from itertools import islice
 from pathlib import Path
+from tempfile import TemporaryFile
 
 from .math_render import figure_glyph_atlas, validate_math_svg
 
@@ -16,25 +18,50 @@ def renderer_source():
 
 
 def glyph_atlas(figures):
-    characters = call_renderer({"operation": "glyphs", "figures": list(figures)})
-    return figure_glyph_atlas([characters])
+    # The Node/browser renderer owns the visible labels. Collect their union
+    # without asking Node to parse all saved observations in one JSON document.
+    with TemporaryFile(mode="w+", encoding="utf-8", newline="\n") as requests:
+        for figure in figures:
+            metadata = {key: value for key, value in figure.items() if key != "rows"}
+            rows = iter(figure.get("rows", ()))
+            batch = list(islice(rows, 2048))
+            while True:
+                requests.write(_request({"operation": "glyphs", "figures": [{**metadata, "rows": batch}]}))
+                batch = list(islice(rows, 2048))
+                if not batch:
+                    break
+        requests.seek(0)
+        output = _run_renderer(stdin=requests)
+    return figure_glyph_atlas(_response(line) for line in output.splitlines())
 
 
-def call_renderer(payload):
+def _request(payload):
+    return json.dumps(payload, ensure_ascii=True, allow_nan=False) + "\n"
+
+
+def _run_renderer(**input_options):
     node = shutil.which("node")
     if node is None:
         raise RuntimeError("Figures/HTML require the existing Node 24.18.0 profile; text/CSV remain available")
     environment = {key: value for key, value in os.environ.items() if key not in {"NODE_PATH", "NODE_OPTIONS"}}
     completed = subprocess.run([node, "--max-old-space-size=512", str(DIRECTORY / "figure_render.mjs")],
-        input=json.dumps(payload, ensure_ascii=True, allow_nan=False) + "\n", capture_output=True,
+        **input_options, capture_output=True,
         text=True, encoding="utf-8", env=environment, timeout=120, check=False)
     if completed.returncode:
         raise RuntimeError("Saved figure rendering failed: " + completed.stderr[-6000:])
-    result = json.loads(completed.stdout)
+    return completed.stdout
+
+
+def _response(line):
+    result = json.loads(line)
     if "error" in result:
         error = ValueError if result["error"]["kind"] == "Error" else RuntimeError
         raise error("Saved figure rendering failed: " + result["error"]["message"])
     return result["result"]
+
+
+def call_renderer(payload):
+    return _response(_run_renderer(input=_request(payload)))
 
 
 def _axis_notation(figure, target):
@@ -111,8 +138,8 @@ def prepare_axes(figures, view):
             for identifier, axes in specifications.items() if axes}
 
 
-def render_figure(figure, csv_name, csv_sha256, *, width=1000, axes=None, equation_ids=(), equation_header=0):
-    svg = call_renderer({"figure": figure, "font": glyph_atlas([figure]),
+def render_figure(figure, csv_name, csv_sha256, *, width=1000, axes=None, equation_ids=(), equation_header=0, font=None):
+    svg = call_renderer({"figure": figure, "font": glyph_atlas([figure]) if font is None else font,
         "options": {"width": width, "csv": csv_name, "sha": csv_sha256, "axisMath": axes,
                     "equationIds": equation_ids, "equationHeader": equation_header}})
     return validate_math_svg(svg, "figure-" + figure["id"])

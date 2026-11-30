@@ -17,7 +17,7 @@ def request(limits,options=None):
 
 
 def candidate(r,text,name='raw',kind='NoRef'):
- return Candidate(name,'e2e',17,export_candidate(text,r.variables,[0.],[1.]),{'passed':True,'refinement_type':kind})
+ return Candidate(name,'e2e',17,export_candidate(text,r.variables,[0.],[2.]),{'passed':True,'refinement_type':kind})
 
 
 def fit(r,pool,tmp_path):
@@ -30,6 +30,7 @@ def test_response_coefficient_search_changes_fit_not_native_and_saves(tmp_path):
  original=deepcopy(pool)
  variants,meta=fit(r,pool,tmp_path)
  assert len(variants)==1 and meta['supplied']==meta['attempted']==1
+ assert meta['execution']['evaluated'] and meta['execution']['count']>0
  assert not meta['decoder_conditioned_on_response'] and pool==original
  v=variants[0]
  assert v.equation['arithmetic']=='strict_real'
@@ -95,6 +96,7 @@ def test_filter_path_unchanged_and_deadline_does_not_hide_unattempted(tmp_path):
  variants,meta=fit_responses(pool,r,DiscoveryContext(tmp_path,deadline=0.),prepare_response_fit(r))
  assert variants==[] and pool==original
  assert meta['supplied']==2 and meta['attempted']==0 and not meta['complete']
+ assert meta['execution']['evaluated'] is False and meta['execution']['count']==0
  assert all(x['status']=='not_attempted_deadline' for x in meta['attempts'])
 
 
@@ -122,7 +124,7 @@ def test_e2e_checkpoints_exported_candidates_then_completed_hard_fit(tmp_path, r
      run_discovery,
      select_representatives,
     )
-    from ml_platform_symbolic.config import _resolve_config
+    from ml_platform_symbolic.config import resolve_config
     from ml_platform_symbolic.data import prepare, read_json, write_json
     from ml_platform_symbolic.engines.e2e import discover
     from ml_platform_symbolic.engines.progress import load_progress, save_progress
@@ -153,20 +155,7 @@ def test_e2e_checkpoints_exported_candidates_then_completed_hard_fit(tmp_path, r
         tmp_path / "split.csv", index=False,
     )
     config = {'data': {'local_path': str(tmp_path / 'table.csv'), 'target_column': 'y', 'feature_columns': ['x'], 'units': {'x': '1', 'y': '1'}, 'domain': {'x': [-2, 2]}}, 'split': {'file': str(tmp_path / 'split.csv')}, 'search': {'engines': ['e2e'], 'seeds': [r.seed], 'response_mode': 'search', 'engine_options': {'e2e': r.options}}, 'requirements': {'max_nodes': 40, 'require_units': False, 'allowed_operators': r.operators, 'required_responses': {'points': r.limits['probes'], 'bounds': r.limits['response_bounds']}}}
-    # The direct adapter fixture exercises its default enforcement, while the
-    # public worker below freezes the same hard intent at the public boundary.
-    cfg = _resolve_config({
-        "data": deepcopy(config["data"]),
-        "split": deepcopy(config["split"]),
-        "search": {
-            "engines": ["e2e"], "seeds": [r.seed], "response_mode": "search",
-            "engine_options": {"e2e": r.options}, "operators": r.operators,
-        },
-        "constraints": {
-            "max_nodes": 40, "require_units": False,
-            "probes": r.limits["probes"], "response_bounds": r.limits["response_bounds"],
-        },
-    })
+    cfg = resolve_config(config)
     refs = prepare(cfg, tmp_path / "prepared")
     provenance = read_json(refs["run"])
     job = discovery_job(refs, provenance, "e2e", r.seed)
@@ -231,13 +220,9 @@ def test_e2e_checkpoints_exported_candidates_then_completed_hard_fit(tmp_path, r
         assert worker_job["train"] == public_refs["train"]
         assert worker_job["asset_manifest"] == str(assets / "manifest.json")
         assert worker_job["options"] == worker_summary["resolved_native_profile"]["options"] == job["options"]
-        # Public input freezes the same hard intent instead of relying on the
-        # E2E adapter's default used by the direct numerical fixture above.
-        assert job["limits"]["response_enforcement"] is None
-        assert worker_job["limits"]["response_enforcement"] == "hard"
         assert worker_summary["response_enforcement"]["effective"] == read_json(summary_path)["response_enforcement"]["effective"] == "hard"
-        assert {key: value for key, value in worker_job["limits"].items() if key != "response_enforcement"} == {
-            key: value for key, value in job["limits"].items() if key != "response_enforcement"}
+        assert worker_job["limits"] == job["limits"]
+        assert worker_job["limits"]["response_enforcement"] == "hard"
         assert worker_job["operators"] == job["operators"]
         assert worker_job["max_export_candidates"] == job["max_export_candidates"]
         assert worker_job["candidate_pool_policy"] == job["candidate_pool_policy"] == "all"
@@ -261,8 +246,9 @@ def test_e2e_checkpoints_exported_candidates_then_completed_hard_fit(tmp_path, r
         assert all("final" not in key.split("_") for key in public_arrays)
         assert all("final" not in row["metrics"] for row in public_rows)
         representatives = select_representatives(public_records, public_rows)
-        assert set(representatives) == {("e2e", r.seed)}
-        selected, _ = representatives[("e2e", r.seed)]
+        [key] = representatives
+        assert key[:2] == ("e2e", r.seed)
+        selected, _ = representatives[key]
         assert selected["native_check"]["response_fit_applied"]
         public_comparison = compare_equations(public_study, run_dir=public_root / "comparison", by_method=True)
         assert read_json(public_comparison / "comparison.json")["display_ids"] == [selected["id"]]
@@ -275,4 +261,3 @@ def test_e2e_checkpoints_exported_candidates_then_completed_hard_fit(tmp_path, r
             values, valid = predictor.evaluate_working(public_arrays[partition + "_X"])
             np.testing.assert_array_equal(values, public_arrays[f"c{index}_{partition}_prediction"])
             np.testing.assert_array_equal(valid, public_arrays[f"c{index}_{partition}_valid"])
-        assert not list(tmp_path.rglob("final_access.json"))

@@ -3,8 +3,7 @@ from copy import deepcopy
 
 import pytest
 from current_flow import prepare_discover
-from ml_platform_symbolic.config import _resolve_config as resolve_config
-from ml_platform_symbolic.config import resolve_config as resolve_public_config
+from ml_platform_symbolic.config import resolve_config
 from ml_platform_symbolic.constraints import check_constraints
 from ml_platform_symbolic.data import prepare, read_json
 from ml_platform_symbolic.equation_comparison import compare_equations
@@ -70,8 +69,8 @@ def test_parameter_cap_counts_independent_used_coordinates_not_literals_or_alias
 
 
 @pytest.mark.parametrize("mutation", ["outside", "unknown_column", "zero_step"])
-def test_invalid_response_requests_fail_before_discovery(synthetic_config, mutation):
-    cfg = deepcopy(synthetic_config)
+def test_invalid_response_requests_fail_before_discovery(synthetic_problem, mutation, tmp_path):
+    cfg = deepcopy(synthetic_problem)
     cfg["data"]["domain"] = {"x": [0.1, 10]}
     request = {**question(), "feature": "x", "points": [{"x": 1.0}]}
     if mutation == "outside":
@@ -80,13 +79,13 @@ def test_invalid_response_requests_fail_before_discovery(synthetic_config, mutat
         request["feature"] = "not_a_column"
     else:
         request["step"] = 0
-    cfg["constraints"]["response_checks"] = [request]
+    cfg["requirements"]["required_responses"]["checks"] = [request]
     with pytest.raises(ValueError):
-        resolve_config(cfg)
+        prepare(resolve_config(cfg), tmp_path / "rejected")
 
 
 def test_independent_postcheck_studies_preserve_one_source_and_never_open_final(synthetic_problem, tmp_path):
-    cfg = resolve_public_config(synthetic_problem)
+    cfg = resolve_config(synthetic_problem)
     refs = prepare(cfg, tmp_path / "source")
     source_bytes = (tmp_path / "source/run.json").read_bytes()
     plan = {
@@ -124,14 +123,13 @@ def test_independent_postcheck_studies_preserve_one_source_and_never_open_final(
     assert added["prepared_sha256"] == ctx["prepared_sha256"]
     assert "postcheck only" in added["constraint_application"]["kind"]
     assert (tmp_path / "source/run.json").read_bytes() == source_bytes
-    assert not (tmp_path / "source/final_access.json").exists()
     source_problem = read_json(refs["run"])
     assert source_problem["requirements"]["required_responses"]["checks"] == []
     assert "constraints" not in source_problem["config"]
 
 
 def test_added_study_constraints_cannot_weaken_source(synthetic_problem, tmp_path):
-    cfg = resolve_public_config(synthetic_problem)
+    cfg = resolve_config(synthetic_problem)
     refs = prepare(cfg, tmp_path / "source")
     with pytest.raises(ValueError, match="cannot increase"):
         create_study(
@@ -156,7 +154,33 @@ def test_value_bounds_are_kept_with_their_separate_points(synthetic_problem, tmp
     assert rows[0]["eligible"]
     assert (prepared["status"], prepared["response_bounds"], prepared["points"]) == ("pass", [0., 1.], [{"x": 0.}])
     assert (additional["status"], additional["response_bounds"], additional["points"]) == ("pass", [2., 3.], [{"x": 1.}])
-    assert context["config"]["constraints"]["response_bounds"] == [0., 1.]
+    assert context["requirements"]["required_responses"]["bounds"] == [0., 1.]
+
+
+def test_soft_prepared_constraint_and_hard_study_request_at_same_point(synthetic_problem, tmp_path):
+    problem = synthetic_problem
+    problem["requirements"]["required_responses"].update(
+        points=[{"x": 1.}], bounds=[0., .9], enforcement="soft",
+    )
+    sources = [{"manual": {"id": "line", "expression": "x"}},
+               {"manual": {"id": "hole", "expression": "1/(x-1)"}}]
+    plan = {"problem": problem, "sources": sources}
+    study = create_study(plan, run_dir=tmp_path / "soft")
+    _, _, (line, hole), _ = load_study(study)
+    assert line["eligible"] and not hole["eligible"]
+    row = line["response_evaluation"][0]
+    assert (row["status"], row["required"], row["response_enforcement"]) == ("fail", False, "soft")
+    assert row["max_violation"] == pytest.approx(.1)
+    assert "probe_response_validity:fail" in hole["requirement_failures"]
+
+    study = create_study({**plan, "additional_constraints": {"probes": [{"x": 1.}], "response_bounds": [0., .9]}},
+                         run_dir=tmp_path / "postcheck")
+    _, _, (line, _), _ = load_study(study)
+    prepared, additional = line["response_evaluation"]
+    assert not line["eligible"] and line["requirement_failures"] == ["probe_response:fail"]
+    assert prepared["point_origin"] == "prepared_problem" and not prepared["required"]
+    assert additional["point_origin"] == "additional_study" and additional["required"]
+    assert additional["response_enforcement"] == "filter" and additional["overlap_with_prepared_points"] == 1
 
 
 def test_export_retains_effective_postcheck_requirements(synthetic_problem, tmp_path):
@@ -176,12 +200,14 @@ def test_export_retains_effective_postcheck_requirements(synthetic_problem, tmp_
     )
     result = finalize_hypothesis(study, choice, run_dir=tmp_path / "finalize")
     model = load_prediction(result.artifacts["model_bundle"])
-    from ml_platform_symbolic.problem import problem_config
-
-    config = problem_config(model.metadata["provenance"])
-    assert config["constraints"]["response_checks"] == [request]
-    assert config["constraints"]["max_free_parameters"] == 0
-    assert "postcheck" in model.metadata["provenance"]["evaluation_constraint_application"]["kind"]
+    requirements = model.metadata["provenance"]["requirements"]
+    assert requirements["required_responses"]["checks"] == []
+    assert requirements["max_free_parameters"] == 0
+    application = model.metadata["provenance"]["evaluation_constraint_application"]
+    assert "postcheck" in application["kind"]
+    assert application["additional"]["response_checks"] == [request]
+    [resolved] = application["additional_response_constraints"]["response_checks"]
+    assert resolved["working_stencil"] == [[[.9]], [[1.]], [[1.1]]]
 
 
 def test_explicit_native_context_allows_method_settings_not_information_changes(synthetic_problem, tmp_path):

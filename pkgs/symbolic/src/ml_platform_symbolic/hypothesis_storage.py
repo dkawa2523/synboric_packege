@@ -16,6 +16,11 @@ from .data import digest, read_json, write_json
 MAX_HYPOTHESIS_BYTES = 100_000_000
 
 
+def discovery_subject_id(native_id, attempt_id, kind):
+    """Name a Study subject using the native-local ID and the published attempt."""
+    return f"{native_id}~{attempt_id[:16]}@{kind}"
+
+
 def bundle_subject_id(path):
     """Name the receiving Study subject without losing its saved source identity."""
     path = Path(path)
@@ -187,6 +192,32 @@ def pack_hypotheses(records):
             "context_sha256s": context_digests, "records": entries}
 
 
+def checked_context_digest(context, expected):
+    if not isinstance(context, dict) or set(context) - _CONTEXT_FIELDS:
+        raise ValueError("Invalid shared hypothesis context")
+    actual = _checksum(context)
+    if actual != expected:
+        raise ValueError("Shared hypothesis context checksum differs")
+    return actual
+
+
+def resolve_hypothesis_entry(entry, context):
+    """Resolve a private state using its already verified shared context."""
+    if not isinstance(entry, dict) or set(entry) != {"context", "record", "sha256"}:
+        raise ValueError("Invalid hypothesis entry")
+    reference, candidate = entry["context"], entry["record"]
+    if type(reference) is not int or reference < 0:
+        raise ValueError("Invalid hypothesis context reference")
+    if not isinstance(candidate, dict) or set(candidate) & _CONTEXT_FIELDS:
+        raise ValueError("Candidate cannot override shared context")
+    shared, context_sha256 = context(reference)
+    record = {**shared, **candidate}
+    checksum = record_state_digest(record, context_sha256=context_sha256)
+    if entry["sha256"] != checksum:
+        raise ValueError("Independent hypothesis state checksum differs")
+    return record, checksum
+
+
 def unpack_hypotheses(payload, *, with_digests=False):
     """Read each immutable context once and keep candidate state separate.
 
@@ -206,29 +237,24 @@ def unpack_hypotheses(payload, *, with_digests=False):
     ):
         raise ValueError("Unsupported hypothesis storage format")
     contexts = payload["contexts"]
-    if any(not isinstance(context, dict) or set(context) - _CONTEXT_FIELDS for context in contexts):
-        raise ValueError("Invalid shared hypothesis context")
-    context_digests = [_checksum(context) for context in contexts]
-    if context_digests != payload["context_sha256s"]:
+    if len(contexts) != len(payload["context_sha256s"]):
         raise ValueError("Shared hypothesis context checksum differs")
+    context_digests = [checked_context_digest(context, expected)
+                       for context, expected in zip(contexts, payload["context_sha256s"], strict=True)]
     memo = {}
     contexts = [_shared(context, memo) for context in contexts]
     records, digests, used = [], [], set()
-    for entry in payload["records"]:
-        if not isinstance(entry, dict) or set(entry) != {"context", "record", "sha256"}:
-            raise ValueError("Invalid hypothesis entry")
-        reference, candidate = entry["context"], entry["record"]
-        if type(reference) is not int or not 0 <= reference < len(contexts):
+
+    def context(reference):
+        if reference >= len(contexts):
             raise ValueError("Invalid hypothesis context reference")
-        if not isinstance(candidate, dict) or set(candidate) & _CONTEXT_FIELDS:
-            raise ValueError("Candidate cannot override shared context")
-        record = {**contexts[reference], **candidate}
-        checksum = record_state_digest(record, context_sha256=context_digests[reference])
-        if entry["sha256"] != checksum:
-            raise ValueError("Independent hypothesis state checksum differs")
+        return contexts[reference], context_digests[reference]
+
+    for entry in payload["records"]:
+        record, checksum = resolve_hypothesis_entry(entry, context)
         records.append(record)
         digests.append(checksum)
-        used.add(reference)
+        used.add(entry["context"])
     if used != set(range(len(contexts))):
         raise ValueError("Unreferenced hypothesis context")
     _check_records(records, unique=False)
@@ -250,12 +276,16 @@ def read_hypotheses(path):
     records = unpack_hypotheses(read_json(path))
     _check_records(records, unique=True)
     for record in records:
-        if record.get("kind") == "native_result" and record.get("native_output_id"):
-            from .profile_evidence import native_output_evidence
-
-            native_output_evidence(record)
-        if record.get("kind") == "native_result" and record.get("formal_declaration") is not None:
-            from .formula import _validate_declaration
-
-            _validate_declaration(record["formal_declaration"])
+        validate_hypothesis(record)
     return records
+
+
+def validate_hypothesis(record):
+    if record.get("kind") == "native_result" and record.get("native_output_id"):
+        from .profile_evidence import native_output_evidence
+
+        native_output_evidence(record)
+    if record.get("kind") == "native_result" and record.get("formal_declaration") is not None:
+        from .formula import _validate_declaration
+
+        _validate_declaration(record["formal_declaration"])

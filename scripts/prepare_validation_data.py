@@ -14,30 +14,23 @@ import json
 import math
 import random
 import zipfile
+from collections import Counter
 from pathlib import Path
 from urllib.request import urlopen
 
-SOURCES = {
-    "yacht": {
-        "id": 243,
-        "slug": "yacht+hydrodynamics",
-        "member": "yacht_hydrodynamics.data",
-        "rows": 308,
-        "columns": [
-            "buoyancy_position",
-            "prismatic_coefficient",
-            "length_displacement_ratio",
-            "beam_draught_ratio",
-            "length_beam_ratio",
-            "froude",
-            "resistance",
-        ],
-        "units": ["1"] * 7,
-        "group_indices": [0, 1, 2, 3, 4],
-        "doi": "10.24432/C5XG7R",
-    },
-
-}
+SOURCE_URL = "https://archive.ics.uci.edu/static/public/243/yacht+hydrodynamics.zip"
+SOURCE_MEMBER = "yacht_hydrodynamics.data"
+FIXED_SOURCE_SHA256 = "aa52b68f88c4bb552187a53ef4c5753fa178f6a36035a3771c5bc04e078487ac"
+COLUMNS = [
+    "buoyancy_position",
+    "prismatic_coefficient",
+    "length_displacement_ratio",
+    "beam_draught_ratio",
+    "length_beam_ratio",
+    "froude",
+    "resistance",
+]
+GROUP_COLUMNS = COLUMNS[:5]
 
 
 def sha256(data: bytes) -> str:
@@ -45,7 +38,8 @@ def sha256(data: bytes) -> str:
 
 
 def write_json(path: Path, obj: object) -> None:
-    path.write_text(json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+                    encoding="utf-8", newline="\n")
 
 
 def write_csv(path: Path, columns: list[str], rows: list[list[object]]) -> None:
@@ -55,7 +49,7 @@ def write_csv(path: Path, columns: list[str], rows: list[list[object]]) -> None:
         writer.writerows(rows)
 
 
-def fetch_archive(folder: Path, url: str, offline: bool) -> bytes:
+def fetch_archive(folder: Path, offline: bool) -> bytes:
     archive = folder / "source.zip"
     checksum = folder / "source.sha256"
     if archive.exists():
@@ -65,7 +59,7 @@ def fetch_archive(folder: Path, url: str, offline: bool) -> bytes:
         return data
     if offline:
         raise FileNotFoundError(f"Offline source is missing: {archive}")
-    with urlopen(url, timeout=45) as response:
+    with urlopen(SOURCE_URL, timeout=45) as response:
         data = response.read(10_000_001)
     if len(data) > 10_000_000:
         raise ValueError("Unexpected archive size")
@@ -77,34 +71,36 @@ def fetch_archive(folder: Path, url: str, offline: bool) -> bytes:
     return data
 
 
-def read_rows(name: str, spec: dict, archive: bytes) -> list[list[float]]:
+def read_rows(archive: bytes) -> list[list[float]]:
     with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
-        matches = [p for p in zipped.namelist() if Path(p).name == spec["member"]]
+        matches = [p for p in zipped.namelist() if Path(p).name == SOURCE_MEMBER]
         if len(matches) != 1:
-            raise ValueError(f"Expected one {spec['member']}, got {matches}")
+            raise ValueError(f"Expected one {SOURCE_MEMBER}, got {matches}")
         raw = zipped.read(matches[0])
     rows = [[float(v) for v in line.split()] for line in raw.decode("utf-8-sig").splitlines() if line.strip()]
-    if len(rows) != spec["rows"]:
-        raise ValueError(f"Unexpected row count for {name}: {len(rows)}")
-    if any(len(row) != len(spec["columns"]) or not all(math.isfinite(v) for v in row) for row in rows):
-        raise ValueError(f"Invalid numeric table: {name}")
+    if len(rows) != 308:
+        raise ValueError(f"Unexpected Yacht row count: {len(rows)}")
+    if any(len(row) != len(COLUMNS) or not all(math.isfinite(v) for v in row) for row in rows):
+        raise ValueError("Invalid Yacht numeric table")
     return rows
 
 
-def group_id(row: list[float], indices: list[int]) -> str:
+def group_id(row: list[float]) -> str:
     # Keep source numeric precision; do not round near-but-distinct designs together.
-    key = json.dumps([row[i] for i in indices], separators=(",", ":"))
+    key = json.dumps(row[:len(GROUP_COLUMNS)], separators=(",", ":"))
     return hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
-def prepare(name: str, root: Path, seed: int, offline: bool) -> dict:
-    spec = SOURCES[name]
-    folder = root / name
+def prepare(root: Path, seed: int, offline: bool) -> dict:
+    folder = root / "yacht"
     folder.mkdir(parents=True, exist_ok=True)
-    url = f"https://archive.ics.uci.edu/static/public/{spec['id']}/{spec['slug']}.zip"
-    archive = fetch_archive(folder, url, offline)
-    rows = read_rows(name, spec, archive)
-    groups = [group_id(row, spec["group_indices"]) for row in rows]
+    for name in ("table.csv", "split.csv", "metadata.json"):
+        path = folder / name
+        if path.exists():
+            raise FileExistsError(f"Use a new Yacht preparation output: {path}")
+    archive = fetch_archive(folder, offline)
+    rows = read_rows(archive)
+    groups = [group_id(row) for row in rows]
     unique = sorted(set(groups))
     random.Random(seed).shuffle(unique)
     final_n = max(1, math.ceil(0.2 * len(unique)))
@@ -115,60 +111,55 @@ def prepare(name: str, root: Path, seed: int, offline: bool) -> dict:
         g: ("final" if i < final_n else "selection" if i < final_n + selection_n else "train")
         for i, g in enumerate(unique)
     }
-    by_split = {key: [] for key in ["train", "selection", "final"]}
     split_rows = []
     table = []
     for index, (row, group) in enumerate(zip(rows, groups, strict=True)):
-        sample = f"{name}-{index:05d}"
+        sample = f"yacht-{index:05d}"
         split = membership[group]
         table.append([sample, group, *row])
         split_rows.append([sample, split])
-        by_split[split].append(row)
-    write_csv(folder / "table.csv", ["sample_id", "group_id", *spec["columns"]], table)
+    write_csv(folder / "table.csv", ["sample_id", "group_id", *COLUMNS], table)
     write_csv(folder / "split.csv", ["sample_id", "partition"], split_rows)
-    baseline = {}
-    for split, values in by_split.items():
-        baseline[split] = {
-            "n_rows": len(values),
-            "n_groups": sum(v == split for v in membership.values()),
-        }
+    row_counts = Counter(partition for _, partition in split_rows)
+    group_counts = Counter(membership.values())
+    partitions = {name: {"n_rows": row_counts[name], "n_groups": group_counts[name]}
+                  for name in ("train", "selection", "final")}
+    archive_sha256 = sha256(archive)
     meta = {
-        "dataset": name,
-        "uci_id": spec["id"],
-        "doi": spec["doi"],
+        "dataset": "yacht",
+        "uci_id": 243,
+        "doi": "10.24432/C5XG7R",
         "license": "CC-BY-4.0",
-        "source_url": url,
-        "source_sha256": sha256(archive),
+        "source_url": SOURCE_URL,
+        "source_sha256": archive_sha256,
         "table_sha256": sha256((folder / "table.csv").read_bytes()),
         "split_sha256": sha256((folder / "split.csv").read_bytes()),
         "seed": seed,
-        "target": spec["columns"][-1],
-        "features": spec["columns"][:-1],
-        "units": dict(zip(spec["columns"], spec["units"], strict=True)),
-        "group_features": [spec["columns"][i] for i in spec["group_indices"]],
+        "target": COLUMNS[-1],
+        "features": COLUMNS[:-1],
+        "units": dict.fromkeys(COLUMNS, "1"),
+        "group_features": GROUP_COLUMNS,
         "group_definition": "Derived exact feature tuple; not an original experiment identifier",
         "rows": len(rows),
         "groups": len(unique),
         "exact_duplicate_rows": len(rows) - len(set(tuple(row) for row in rows)),
         "split_rule": "Group shuffle seed; ceil(0.2*G) final, ceil(0.2*remaining_G) selection",
-        "partitions": baseline,
+        "partitions": partitions,
         "truth_formula": None,
         "pretraining_overlap": "unknown; public dataset is not guaranteed unseen",
+        "final_history": "known_exposed" if archive_sha256 == FIXED_SOURCE_SHA256 else "unknown",
     }
     write_json(folder / "metadata.json", meta)
-    return {"dataset": name, "rows": len(rows), "groups": len(unique), "partitions": baseline}
+    return {"dataset": "yacht", "rows": len(rows), "groups": len(unique), "partitions": partitions}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=Path("data"))
-    parser.add_argument("--dataset", choices=list(SOURCES), default="yacht")
+    parser.add_argument("--out", type=Path, required=True, help="New output root for the Yacht table and split")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--offline", action="store_true")
     args = parser.parse_args()
-    names = [args.dataset]
-    for name in names:
-        print(json.dumps(prepare(name, args.out, args.seed, args.offline), ensure_ascii=False))
+    print(json.dumps(prepare(args.out, args.seed, args.offline), ensure_ascii=False))
 
 
 if __name__ == "__main__":

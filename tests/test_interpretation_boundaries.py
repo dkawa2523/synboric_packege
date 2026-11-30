@@ -4,8 +4,8 @@ from copy import deepcopy
 
 import numpy as np
 import pandas as pd
+from ml_platform_symbolic.report_storage import read_report_document
 from ml_platform_symbolic import (
-    assess_audit_support,
     audit_hypotheses,
     choose_hypothesis,
     compare_equations,
@@ -20,8 +20,8 @@ from ml_platform_symbolic.ensemble import FormulaEnsemble, weighted_formula_quan
 from ml_platform_symbolic.equation_evaluation.api import load_study
 from ml_platform_symbolic.execution_views import bind_view
 from ml_platform_symbolic.expressions import parse_expression
-from ml_platform_symbolic.hypotheses import Prediction, predict_working, save_prediction
-from ml_platform_symbolic.question_results import conditional_request, missing_precision, same_question
+from ml_platform_symbolic.hypotheses import Prediction, save_prediction
+from ml_platform_symbolic.question_results import conditional_request, same_question
 from problem_fixtures import report_subject_evidence
 
 
@@ -50,9 +50,7 @@ def test_quantity_identity_does_not_substitute_definition_confidence_or_noise():
         endpoints=[1.0, 1.01],
         request=request,
     )
-    required = {"plateau": dict(unit="MPa", max_width=0.1, request=request)}
-    analyses = [{"result": {"method": "replacement_evaluator", "results": [{"id": "law", "questions": [question]}]}}]
-    assert not missing_precision(analyses, "law", required)
+    assert same_question(question, deepcopy(question))
     for definition, confidence, sigma in [
         ({"prediction_at": {"x": 1}}, 0.95, 0.01),
         ({"expression": "plateau"}, 0.5, 0.01),
@@ -65,7 +63,6 @@ def test_quantity_identity_does_not_substitute_definition_confidence_or_noise():
             observation_model={"family": "iid_gaussian_known_sigma", "sigma": sigma, "unit": "MPa"},
         ) | {"definition": definition}
         assert not same_question(question, other)
-        assert missing_precision([{"result": {"results": [{"id": "law", "questions": [other]}]}}], "law", required)
 
 
 def test_quantile_roundoff_and_zero_mass_share_saved_execution(tmp_path):
@@ -84,15 +81,16 @@ def test_quantile_roundoff_and_zero_mass_share_saved_execution(tmp_path):
         ),
         dict(name="weighted_quantile", settings={"q": 0.999999999999}),
     )
-    X = np.array([[1.0]])
+    frame = pd.DataFrame({"x": [1.]})
     before = deepcopy(record)
     expected = FormulaEnsemble({"variables": variables, "target": record["target"]}, members, {}).structural_quantiles(
-        pd.DataFrame({"x": [1.0]}), [0.999999999999]
+        frame, [0.999999999999]
     )[:, 0]
     np.testing.assert_array_equal(expected, [10.0])
-    np.testing.assert_array_equal(predict_working(record, X, variables)[0], expected)
-    path = save_prediction(tmp_path / "prediction.json", Prediction.bind(record, {"variables": variables, "target": record["target"], "feature_ranges": [[0, 2]]}, {}))
-    np.testing.assert_array_equal(load_prediction(path).predict(pd.DataFrame({"x": [1.0]})), expected)
+    prediction = Prediction.bind(record, {"variables": variables, "target": record["target"], "feature_ranges": [[0, 2]]})
+    np.testing.assert_array_equal(prediction.predict(frame), expected)
+    path = save_prediction(tmp_path / "prediction.json", prediction)
+    np.testing.assert_array_equal(load_prediction(path).predict(frame), expected)
     assert record == before
     np.testing.assert_array_equal(
         weighted_formula_quantiles(np.array([[-100.0, 0.0, 10.0]]), [0, 0.5, 0.5], [0, 1]), [[0.0, 10.0]]
@@ -127,27 +125,22 @@ def test_report_binds_actual_selected_id_and_stored_final_without_predicting(syn
         comparison, run_dir=tmp_path / "choice", candidate_id="good@manual", reason="Technical fixture only"
     )
     audit = audit_hypotheses(study, choice, run_dir=tmp_path / "audit")
-    support = assess_audit_support(audit, choice, run_dir=tmp_path / "support")
     from ml_platform_symbolic import hypotheses
-    from ml_platform_symbolic.equation_evaluation.backends import interpretation
 
-    # Load the analysis owner before patching rendering boundaries; do not
-    # cache the temporary sentinel in another module through a lazy import.
-    assert interpretation.evaluate_prediction is hypotheses.evaluate_prediction
+    def predict_during_render(*args, **kwargs):
+        raise AssertionError("The report must use its saved predictions")
 
-    monkeypatch.setattr(
-        hypotheses, "evaluate_prediction", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("renderer must not predict"))
-    )
+    monkeypatch.setattr(hypotheses, "_prediction_evaluation", predict_during_render)
     report = render_report(
         comparison,
         output=tmp_path / "report.html",
         decision_dir=choice,
-        audit_dir=support,
+        audit_dir=audit,
         show_ids=["bad@manual"],
     )
     from ml_platform_symbolic.report_data import build_report_view
 
-    view = build_report_view(comparison, decision_dir=choice, audit_dir=support, show_ids=["bad@manual"])
+    view = build_report_view(comparison, decision_dir=choice, audit_dir=audit, show_ids=["bad@manual"])
     assert "good@manual" in view["display_ids"]
     assert view["audit"]["rows"]["good@manual"]["prediction_support"]["established"] is True
     chosen = next(c for c in view["subjects"] if c["id"] == "good@manual")
@@ -244,7 +237,7 @@ def test_nested_formula_conditions_survive_saved_comparison_and_text_export(synt
     output = export_outputs(
         comparison, output_dir=tmp_path / "output", figures=False, show_ids=[selected],
     )
-    saved = read_json(output / "metadata/report.json")
+    saved = read_report_document(output)
     assert report_subject_evidence(saved, saved["subjects"][0]["id"])["interpretations"][0]["conditions"] == readout["conditions"]
     with (output / "tables/domain_conditions.csv").open(encoding="utf-8", newline="") as stream:
         rows = list(csv.DictReader(stream))
@@ -318,11 +311,11 @@ def test_frozen_rational_interval_keeps_public_units_and_fixed_input_scope(synth
         "sources": [
             {"manual": {"id": "safe", "expression": "x/(z+1)"}},
             {"manual": {"id": "hole", "expression": "x*(x-a*z)/(x-a*z)",
-                        "parameters": {"a": {"value": 0.02, "unit": "m", "trainable": False}}}},
+                        "parameters": {"a": {"value": 0.015625, "unit": "m", "trainable": False}}}},
         ],
     }, run_dir=tmp_path / "study")
     options = {"rational_interval": {
-        "column": "x", "unit": "cm", "interval": [1, 4], "at": {"z": 2}, "monotonicity": "nondecreasing",
+        "column": "x", "unit": "cm", "interval": [1, 3.125], "at": {"z": 2}, "monotonicity": "nondecreasing",
     }}
     evidence = evaluate_equations(study, {'kind': 'interpretation', **options}, run_dir=tmp_path / "evidence")
     readout = read_json(evidence / "result.json")
@@ -337,7 +330,7 @@ def test_frozen_rational_interval_keeps_public_units_and_fixed_input_scope(synth
     output = export_outputs(
         comparison, output_dir=tmp_path / "output", figures=False, show_ids=["safe@manual", "hole@manual"],
     )
-    saved = read_json(output / "metadata/report.json")
+    saved = read_report_document(output)
     assert report_subject_evidence(saved, saved["subjects"][1]["id"])["interpretations"][0]["rational_interval"] == [hole]
     assert "unsafe" in (output / "metadata/domain_intervals.txt").read_text(encoding="utf-8")
     with (output / "tables/domain_intervals.csv").open(encoding="utf-8", newline="") as stream:
@@ -406,7 +399,8 @@ def test_observation_distances_align_selection_and_both_audits(synthetic_problem
     evidence = context["selection_input_distance"]
     assert evidence["n_distinct_designs"] == 5 and evidence["n_reference_rows"] == 36
     assert evidence["input_units"] == {"x": "cm", "z": "cm", "w": "1"}
-    assert all(not evidence[key] for key in ("train_recovered_from_chart", "observations_recovered_from_chart"))
+    np.testing.assert_array_equal(arrays["selection_source_X"][1], [.25, .75, 5])
+    np.testing.assert_array_equal(arrays["selection_X"][1], [1, -.5, 5])
     assert evidence["ranges"][0]["max"] == 100
     np.testing.assert_allclose(arrays["selection_input_distance"][:2], [0, np.sqrt(.125)])
     assert arrays["selection_input_distance_outside_marginal_range"][:2].tolist() == [0, 0]
@@ -451,39 +445,42 @@ def test_observation_distance_retains_unrepresentable_and_empty_rows():
               "unit_coordinates": {"columns": {"x": {
                   "scale": .001, "offset": 0, "source_unit": "mm", "problem_unit": "m",
               }}}}
-    reference = {"train_X": np.array([[0.0], [1.0], [1.0]])}
+    def distance(schema, train, points, outputs):
+        train, points = np.asarray(train).reshape(-1, 1), np.asarray(points).reshape(-1, 1)
+        return save_input_distance(schema, {"train_X": train, "train_source_X": train}, outputs, points, source=points)
+
     arrays = {}
-    evidence = save_input_distance(schema, reference, arrays, np.array([[.5], [1e306], [np.nan]]))
+    evidence = distance(schema, [0.0, 1.0, 1.0], [.5, 1e306, np.nan], arrays)
     assert evidence["status_counts"] == {"computed": 1, "invalid_inputs": 1, "public_input_unrepresentable": 1}
     assert arrays["input_distance"][0] == .5 and np.isnan(arrays["input_distance"][1:]).all()
     assert evidence["n_distinct_designs"] == 2 and evidence["n_reference_rows"] == 3
-    empty = save_input_distance(schema, reference, {}, np.empty((0, 1)))
+    empty = distance(schema, [0.0, 1.0, 1.0], [], {})
     assert empty["n_rows"] == 0 and empty["max_nearest_distance"] is None
-    constant = save_input_distance(schema, {"train_X": np.array([[1.0], [1.0]])}, arrays, np.array([[2.0]]))
+    constant = distance(schema, [1.0, 1.0], [2.0], arrays)
     assert constant["reference_neighbor_spacing"] is None and arrays["input_distance"].tolist() == [0]
     assert arrays["input_distance_constant_feature_changed"].tolist() == [1]
     temperature = {"variables": [{"id": "t", "column": "t", "unit": "K", "coordinate_role": "value"}],
                    "unit_coordinates": {"columns": {"t": {
                        "scale": 1, "offset": 273.15, "source_unit": "degC", "problem_unit": "K",
                    }}}}
-    collapsed = save_input_distance(temperature, {"train_X": np.array([[0.0], [1e-15]])}, arrays, np.array([[0.0]]))
+    collapsed = distance(temperature, [0.0, 1e-15], [0.0], arrays)
     assert collapsed["status_counts"] == {"reference_unavailable": 1} and np.isnan(arrays["input_distance"][0])
-    rounded = save_input_distance(temperature, {"train_X": np.array([[0.0], [1.0]])}, arrays, np.array([[1e-15]]))
+    rounded = distance(temperature, [0.0, 1.0], [1e-15], arrays)
     assert rounded["status_counts"] == {"distance_unavailable": 1} and rounded["max_nearest_distance"] is None
 
 
-def test_whole_output_and_additive_parts_use_generic_coordinate_roles(synthetic_config, tmp_path, monkeypatch):
-    from ml_platform_symbolic.config import _resolve_config as resolve_config
-    from ml_platform_symbolic.data import load_prepared, prepare, read_json
+def test_whole_output_and_additive_parts_use_generic_coordinate_roles(synthetic_problem, tmp_path, monkeypatch):
+    from ml_platform_symbolic.config import resolve_config
+    from ml_platform_symbolic.data import load_prepared, load_prepared_run, prepare
     from ml_platform_symbolic.equation_evaluation.backends.interpretation import _term_values
     from ml_platform_symbolic.units import ATOMS, ZERO, Unit
 
-    monkeypatch.setitem(ATOMS, "sensor_readout", Unit(ZERO, scale=3.0, offset=-7.0))
-    cfg = deepcopy(synthetic_config)
+    monkeypatch.setitem(ATOMS, "sensor_readout", Unit(ZERO, scale_exact=3.0, offset_exact=-7.0))
+    cfg = deepcopy(synthetic_problem)
     cfg["data"]["units"] = {"x": "1", "y": "sensor_readout"}
     cfg["data"]["coordinate_roles"] = {"y": "value"}
     refs = prepare(resolve_config(cfg), tmp_path / "prepare")
-    context = read_json(refs["run"])
+    _, context = load_prepared_run(refs)
     X, _, ids = load_prepared(refs, context, "selection")
     schema = {k: context[k] for k in ("variables", "target", "unit_coordinates")}
     arrays = {"selection_X": X, "selection_ids": ids}

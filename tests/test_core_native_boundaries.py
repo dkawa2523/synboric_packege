@@ -187,26 +187,14 @@ def test_atomic_completed_progress_is_bound_to_job_and_preserves_native_values(t
         progress.load_progress(job, V)
 
 
-def test_saved_replay_equality_does_not_override_signal_adequacy_or_seed_denominators():
+def test_saved_replay_equality_does_not_override_signal_adequacy():
     from ml_platform_symbolic.numerical_fidelity import compare_replay
-    from ml_platform_symbolic.result_statistics import summarize_seed_metrics
 
     unresolved = np.array([1.0e9, 1.0e9 + np.spacing(1.0e9)])
     check = compare_replay(unresolved, unresolved, scale=np.spacing(1.0e9))
     assert check["serialization_check_passed"] and check["resolution_limited"] and not check["passed"]
     lost = compare_replay(np.array([1.0e-20, 2.0e-20]), np.zeros(2), scale=0.5e-20)
     assert not lost["serialization_check_passed"]
-    report = summarize_seed_metrics(
-        [
-            {"seed": 0, "scored": True, "n_rows": 140, "n_valid": 140, "rmse": 0.01},
-            {"seed": 1, "scored": True, "n_rows": 140, "n_valid": 133, "rmse": None},
-            {"seed": 2, "scored": True, "n_rows": 140, "n_valid": 140, "rmse": 0.11},
-        ],
-        expected_seeds=[0, 1, 2],
-        unit="m",
-    )
-    assert report["valid_seeds"] == [0, 2] and report["invalid_seeds"] == [1]
-    assert report["median"] == pytest.approx(0.06) and report["n_valid"] == 2
 
 
 def test_sparse_polynomial_keeps_zero_terms_and_shared_basis_without_faking_complexity():

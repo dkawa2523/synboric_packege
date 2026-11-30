@@ -7,7 +7,7 @@ import pytest
 from ml_platform_symbolic import audit_hypotheses, choose_hypothesis, compare_equations, create_study, fit_hypotheses
 from ml_platform_symbolic.data import digest, read_json, write_json
 from ml_platform_symbolic.equation_evaluation import load_study
-from ml_platform_symbolic.metrics import residual_summary
+from ml_platform_symbolic.metrics import residual_summary, score_prediction
 from ml_platform_symbolic.units import canonical_unit
 
 
@@ -20,6 +20,18 @@ def problem(tmp_path):
     table.to_csv(tmp_path / "data.csv", index=False)
     table[["sample_id"]].assign(partition=np.repeat(["train", "selection", "final"], 10)).to_csv(tmp_path / "split.csv", index=False)
     return {'data': {'local_path': str(tmp_path / 'data.csv'), 'feature_columns': ['x'], 'target_column': 'y', 'units': {'x': '1', 'y': '1'}}, 'split': {'file': str(tmp_path / 'split.csv'), 'group_column': 'site'}, 'search': {'engines': []}, 'evaluation': {'mode': 'holdout'}, 'requirements': {'max_nodes': 30}}
+
+
+def test_residual_percentiles_keep_exact_empirical_mass_boundaries():
+    observed = np.r_[np.arange(1., 10.), 1000.]
+    result = score_prediction(observed, np.zeros(10), valid=np.ones(10, bool), risk={"aggregation": "rows"})
+    assert result["residual_summary"]["absolute_error_quantiles"][1] == {"probability": .9, "value": 9.}
+
+    # One of two equally weighted groups has all three residuals at or below 3.
+    observed = np.array([1., 2., 3., 1000.])
+    result = score_prediction(observed, np.zeros(4), valid=np.ones(4, bool),
+                              risk={"aggregation": "equal_groups"}, labels=["a", "a", "a", "b"])
+    assert result["residual_summary"]["absolute_error_quantiles"][0] == {"probability": .5, "value": 3.}
 
 
 def test_public_equal_group_risk_changes_ranking_and_survives_fixed_audit(tmp_path):

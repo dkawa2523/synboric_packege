@@ -9,13 +9,13 @@ import hashlib
 from pathlib import Path
 import numpy as np
 from ..expressions import evaluate
-from ..fitting import fit_coefficients
+from ..fitting import fit_coefficients, fit_constraints
 from ..response_search import response_bounds, response_values, response_feasible
 
 
 def prepare(request):
     from .physo import capabilities
-    from ..response_search import response_enforcement, requested_response_constraints, compile_response_constraints
+    from ..response_search import response_enforcement, requested_response_constraints, compile_response_constraints, response_input_domain
     from ..domains import validate_input_domain, region_mask
     response_enforcement(request.limits, capabilities())
     if request.limits.get('response_mode', 'search') != 'search' or not requested_response_constraints(request.limits):
@@ -23,13 +23,11 @@ def prepare(request):
     if request.domain is not None and request.domain['columns'] != [v['column'] for v in request.variables]:
         raise ValueError('PhySO response domain column order differs')
     validate_input_domain(request.X, request.variables)
-    if not region_mask(request.X, request.domain).all():
+    if not region_mask(request.X, response_input_domain(request)).all():
         raise ValueError('PhySO Train outside declared joint domain')
     compiled = compile_response_constraints(request)
     if not compiled['terms']:
         raise ValueError('PhySO response search has no bounded terms')
-    if not region_mask(np.asarray(compiled['points']), request.domain).all():
-        raise ValueError('PhySO response stencil outside declared joint domain')
     lower, upper = response_bounds(compiled)
     if not np.any(np.isfinite(lower) | np.isfinite(upper)):
         raise NotImplementedError('PhySO constrained coefficient fitting needs finite bounds')
@@ -45,6 +43,7 @@ class ResponseReward:
         self.examples = []
         self.batches = []
         self.factory_calls = 0
+        self.constraint_evaluations = 0
 
     def factory(self, reward_function, zero_out_unphysical=False, zero_out_duplicates=False,
                 keep_lowest_complexity_duplicate=False, parallel_mode=False, n_cpus=None):
@@ -68,8 +67,13 @@ class ResponseReward:
             raise NotImplementedError('PhySO response fit does not support weighted Train objectives')
         rewards = np.zeros(programs.batch_size)
         points = np.asarray(self.compiled['points'], float)
-        lower, upper = response_bounds(self.compiled)
+        fit_values, lower, upper = fit_constraints(self.compiled, "hard", self.request.variables)
         batch_counts = Counter()
+
+        def constraint_values(equation):
+            self.constraint_evaluations += 1
+            return fit_values(equation)
+
         for i in range(programs.batch_size):
             row = {'index': i, 'solver': {}}
             if not programs.is_complete[i] or (self.zero_out_unphysical and not programs.is_physical[i]):
@@ -79,7 +83,7 @@ class ResponseReward:
             try:
                 equation = self.export(program)
                 fitted = fit_coefficients(equation, self.request.X, self.request.y, self.request.variables,
-                    constraints=(lambda eq: response_values(evaluate(eq, points, self.request.variables), self.compiled), lower, upper),
+                    constraints=(constraint_values, lower, upper),
                     data_scale=self.compiled['data_scale'], diagnostics=row['solver'],
                     max_nfev=self.request.options.get('response_max_nfev', 200))
                 # Only native class constants used by this program are changed. Fixed tokens stay immutable.
@@ -97,7 +101,9 @@ class ResponseReward:
                 portable_probe = evaluate(fitted, points, self.request.variables)
                 if not (np.allclose(pred, portable, rtol=1e-8, atol=1e-10) and np.allclose(probe, portable_probe, rtol=1e-8, atol=1e-10)):
                     raise ValueError('PhySO constrained coefficient native/portable prediction mismatch')
-                if not np.isfinite(pred).all() or not response_feasible(probe, self.compiled):
+                if not np.isfinite(pred).all() or not response_feasible(
+                    probe, self.compiled, equation=fitted, variables=self.request.variables,
+                ):
                     raise ValueError('PhySO constrained native prediction failed finite-point recheck')
                 reward = float(self.reward_function(y_target=y_target, y_pred=torch.as_tensor(pred, dtype=y_target.dtype, device=y_target.device), y_weights=y_weights))
                 if not np.isfinite(reward) or reward <= 0:
@@ -105,7 +111,9 @@ class ResponseReward:
                 rewards[i] = reward
                 batch_counts['feasible'] += 1
                 batch_counts['solver_converged' if row['solver'].get('success') else 'feasible_without_convergence_claim'] += 1
-                row.update(status='feasible', reward=reward, equation=fitted, response_values=response_values(probe, self.compiled).tolist())
+                row.update(status='feasible', reward=reward, equation=fitted, response_values=response_values(
+                    probe, self.compiled, equation=fitted, variables=self.request.variables,
+                ).tolist())
             except (ValueError, FloatingPointError, OverflowError) as exc:
                 batch_counts['no_accepted_fit'] += 1
                 row.update(status='no_accepted_fit', reason=str(exc))
@@ -124,6 +132,8 @@ class ResponseReward:
                 'native_reward_equal_duplicate_elimination': False,
                 'native_duplicate_setting_overridden': getattr(self, 'native_duplicate_requested', None),
                 'factory_calls': self.factory_calls, 'counts': dict(self.counts),
+                'execution': {'evaluated': self.constraint_evaluations > 0, 'count': self.constraint_evaluations,
+                              'unit': 'constraint evaluations before native reward'},
                 'count_scope': 'program visits across reward batches; repeated structures count again',
                 'batches': self.batches, 'examples': self.examples,
                 'max_nfev_per_program': self.request.options.get('response_max_nfev', 200)}

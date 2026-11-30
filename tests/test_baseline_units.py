@@ -5,14 +5,16 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from ml_platform_symbolic.constraints import dimensions
+from ml_platform_symbolic.engines.base import DiscoveryRequest
 from ml_platform_symbolic.engines.dictionary import discover
 
 
 @pytest.mark.parametrize("target_unit", ["m", "1/s"])
 def test_mean_has_target_units_even_when_inputs_have_different_units(target_unit):
-    request = SimpleNamespace(
+    request = DiscoveryRequest(
         X=np.linspace(1, 4, 20)[:, None],
         y=np.linspace(3, 9, 20),
+        row_ids=np.arange(20).astype(str),
         seed=0,
         options={},
         variables=[{"id": "x0", "column": "temperature", "unit": "K", "domain": [1, 4]}],

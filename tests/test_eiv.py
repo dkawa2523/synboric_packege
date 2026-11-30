@@ -24,11 +24,14 @@ from problem_fixtures import interval_request
 def eiv_study(directory, *, covariance=None, response=None, questions=False, measurement_requests=None, target_only=False,
               outside_measurements=False, replicates=False, question_confidence=.9, expression="a*x+b", quantity_expressions=None,
               parameter_overrides=None, rival_expression="a*x*x+b", rival_id="quadratic", target_unit="1", quantity_units=None,
-              extra_sources=None, infer_quantities=True):
+              extra_sources=None, infer_quantities=True, observations=None, max_slope_width=None, domains=None,
+              operators=None):
     directory.mkdir(parents=True)
     frame = pd.DataFrame(dict(sample_id=[f"r{i}" for i in range(8)],
                               x=[.1, .9, 2.2, 2.8, 4, 5, 6, 7],
                               y=[1.05, 2.95, 5.05, 6.95, 9, 11, 13, 15]))
+    if observations is not None:
+        frame[["x", "y"]] = np.asarray(observations).T
     n_train = 4
     if replicates:
         x = np.repeat([.5, 1.5, 2.5], 4) + np.tile([-.1, .1, -.05, .05], 3)
@@ -47,14 +50,22 @@ def eiv_study(directory, *, covariance=None, response=None, questions=False, mea
                    split=dict(file=str(directory / "split.csv")), search=dict(engines=[]),
                    observation_model=dict(target_meaning="latent_relation_response", errors=errors,
                                           assumptions="Independent Gaussian measurement rows, fixed source design"))
+    if replicates:
+        # Selection and Final are repeated observations at the same fourth site.
+        problem["observation_model"]["site_scope"] = "existing_sites"
     if response:
-        requested = dict(points=[{"x": 2.8}], bounds=[9, None])
-        problem["search"]["response_mode"] = "filter" if response == "filter" else "search"
-        if response != "filter":
-            requested["enforcement"] = response
+        requested = deepcopy(response) if isinstance(response, dict) else dict(points=[{"x": 2.8}], bounds=[9, None])
+        intent = response if isinstance(response, str) else requested["enforcement"]
+        problem["search"]["response_mode"] = "filter" if intent == "filter" else "search"
+        if intent != "filter":
+            requested["enforcement"] = intent
         problem["requirements"] = {"required_responses": requested}
+    if operators is not None:
+        problem.setdefault("requirements", {})["allowed_operators"] = operators
     if outside_measurements:
         problem["data"]["domain"] = {"x": [0, None], "y": [0, None]}
+    if domains is not None:
+        problem["data"]["domain"] = domains
     parameters = {name: dict(value=value, trainable=True, unit=target_unit, bounds=[-20, 20]) for name, value in (("a", 1.8), ("b", 1.2))}
     for name, change in (parameter_overrides or {}).items():
         parameters[name].update(change)
@@ -67,6 +78,11 @@ def eiv_study(directory, *, covariance=None, response=None, questions=False, mea
     inference = {name: conditional_request(name, confidence_level=question_confidence,
         observation_model={"family": "gaussian_eiv", "errors": errors}, scope={"extent": "local_numerical"})
         for name in definitions} if infer_quantities else {}
+    if max_slope_width is not None:
+        plan.update(purpose="parameter_interpretation",
+            coefficient_inference={"basis": "prespecified", "reason": "The synthetic equation and quantity were set in this experiment."},
+            quantity_tolerances={"slope": {"unit": quantities["slope"]["unit"], "max_width": max_slope_width,
+                               "quantity": quantities["slope"], "request": inference["slope"]}})
     write_json(directory / "evaluation_inputs.json", dict(quantities=quantities, inference=inference,
                                                         measurements=measurement_requests or {}))
     if measurement_requests:
@@ -84,6 +100,225 @@ def eiv_request(study, kind, *, questions=(), method="profile", **settings):
     if kind == "measurement":
         return dict(kind=kind, quantities=inputs["quantities"], requests=inputs["measurements"], **settings)
     return dict(kind=kind, quantities=inputs["quantities"], **settings)
+
+
+def test_eiv_latent_point_can_share_a_noncoherent_unit_boundary(tmp_path):
+    from ml_platform_symbolic.eiv import read_eiv_fit
+
+    samples = [f"r{i}" for i in range(8)]
+    table, split = tmp_path / "table.csv", tmp_path / "split.csv"
+    pd.DataFrame({"sample_id": samples, "x": [33, 34, 35, 34, 35, 34, 35, 33], "y": [.7] * 8}).to_csv(table, index=False)
+    pd.DataFrame({"sample_id": samples, "partition": ["train"] * 4 + ["selection"] * 2 + ["final"] * 2}).to_csv(split, index=False)
+    study = create_study({
+        "problem": {"data": {"local_path": str(table), "feature_columns": ["x"], "target_column": "y",
+                             "units": {"x": "cm", "y": "m"}, "domain": {"x": [25, 35]}},
+                    "split": {"file": str(split)}, "search": {"engines": []},
+                    "observation_model": {"target_meaning": "latent_relation_response", "errors": {
+                        "kind": "gaussian_eiv", "columns": ["x", "y"], "units": {"x": "cm", "y": "m"},
+                        "covariance": {"kind": "known", "values": [[1., 0], [0, .01]]},
+                        "latent_bounds": {"x": [35, None]}}}},
+        "parameter_target": "latent_relation",
+        "sources": [{"manual": {"id": "line", "expression": "a*x",
+                                "parameters": {"a": {"value": 2., "trainable": True, "unit": "1", "bounds": [0, 5]}}}}],
+    }, run_dir=tmp_path / "study")
+    result = fit_hypotheses(study, ids=["line@manual"], estimator="eiv", run_dir=tmp_path / "fit")
+    fit = read_eiv_fit(result / "fit_0.json")
+    assert fit["eiv"]["real_problem"]["source_bounds"] == [[.35, .35]]
+    np.testing.assert_array_equal(fit["eiv"]["latent_X"], np.full((4, 1), .35))
+    assert fit["equation"]["parameters"]["a"]["value"] == pytest.approx(.7 / .35, abs=1e-8)
+
+
+def test_constant_large_residual_energy_preserves_eiv_fit_and_profile(tmp_path):
+    from scipy.stats import chi2
+
+    study = eiv_study(
+        tmp_path / "observations", target_only=True, covariance={"kind": "known", "values": [[1.]]},
+        observations=([0., 0., 1., 1., 2., 3., 4., 5.], [1e10, -1e10, 2., 2., 4., 6., 8., 10.]),
+        expression="a*x", parameter_overrides={"a": {"value": 1., "bounds": [None, None]}}, questions=True,
+    )
+    options = {"tolerance": 1e-6, "max_wall_seconds": 45}
+    fit = fit_hypotheses(study, ids=["line@manual"], estimator="eiv", options=options, run_dir=tmp_path / "fit")
+    fitted = read_json(fit / "fit_0.json")
+    assert fitted["equation"]["parameters"]["a"]["value"] == pytest.approx(2., abs=1e-6)
+    assert fitted["eiv"]["residual"][:2] == [[1e10], [-1e10]]
+
+    request = eiv_request(study, "interval", questions=[{"id": "slope", "range": [0., 4.]}], **options)
+    result = read_evaluation_result(evaluate_equations(study, request, run_dir=tmp_path / "profile"))
+    [answer] = result["results"][0]["questions"]
+    # The two cells at x=0 add a constant. The other two contribute (a-2)^2.
+    radius = np.sqrt(chi2.ppf(.9, 1) / 2)
+    assert answer["status"] == "established"
+    assert answer["endpoints"] == pytest.approx([2 - radius, 2 + radius], abs=1e-5)
+
+
+def test_eiv_profile_better_feasible_point_withdraws_answers_from_shared_fit(tmp_path):
+    from ml_platform_symbolic import export_outputs
+
+    study = eiv_study(
+        tmp_path / "observations", target_only=True, covariance={"kind": "known", "values": [[1.]]},
+        observations=(np.arange(8.), np.zeros(8)),
+        expression="1+a*a-5*exp(-100*(a-2)*(a-2))",
+        parameter_overrides={"a": {"value": 0., "bounds": [-10., 10.]}}, questions=True, question_confidence=.8,
+        operators=["add", "sub", "mul", "neg", "exp"],
+    )
+    request = eiv_request(study, "interval", questions=[{"id": "slope", "range": [-1., 1.]}], max_wall_seconds=90)
+    request["questions"]["wide"] = {**request["questions"]["slope"], "range": [-1., 3.], "step": .1}
+    result = read_evaluation_result(evaluate_equations(study, request, run_dir=tmp_path / "profile"))
+    [item] = result["results"]
+    assert [answer["status"] for answer in item["questions"]] == ["undetermined", "undetermined"]
+    for answer in item["questions"]:
+        assert answer["endpoints"] is None
+        assert "improves the named EIV baseline" in answer["endpoint_validation"]["reasons"]["left"]
+        assert answer["endpoint_validation"]["reasons"]["left"] in answer["reason"]
+    witness = item["native"]["profiles"][1]
+    point = int(np.argmin(abs(np.asarray(witness["x"]) - 2.)))
+    assert witness["valid"][point] and witness["x"][point] == pytest.approx(2.)
+    assert witness["delta_nll"][point] == pytest.approx(-2.)
+    outputs = export_outputs(tmp_path / "profile", output_dir=tmp_path / "report", figures=False, include_html=False)
+    with (outputs / "tables/analysis_001_intervals.csv").open(encoding="utf-8", newline="") as stream:
+        rows = {row["question_id"]: row for row in csv.DictReader(stream)}
+    for answer in item["questions"]:
+        assert rows[answer["question_id"]]["status"] == "undetermined"
+        assert rows[answer["question_id"]]["reason"] == answer["reason"]
+
+
+def test_eiv_interval_uses_the_named_optimum_component_with_or_without_a_curve(tmp_path):
+    from scipy.stats import chi2
+    from ml_platform_symbolic import export_outputs
+
+    study = eiv_study(
+        tmp_path / "observations", target_only=True, covariance={"kind": "known", "values": [[1.]]},
+        observations=(np.arange(8.), np.zeros(8)),
+        expression="a*a-1", parameter_overrides={"a": {"value": 1., "bounds": [-10., 10.]}},
+        questions=True, question_confidence=.8,
+    )
+    # Four zero responses with known variance 1 give ΔNLL(a) = 2(a²-1)².
+    threshold = chi2.ppf(.8, 1) / 2
+    right = float(np.sqrt(1 + np.sqrt(threshold / 2)))
+    positive_left = float(np.sqrt(1 - np.sqrt(threshold / 2)))
+    scan = [-right, 1.3]
+    request = eiv_request(study, "interval", questions=[{"id": "slope", "range": scan, "step": right / 10}],
+                          max_wall_seconds=90)
+    request["questions"]["no_curve"] = {key: value for key, value in request["questions"]["slope"].items() if key != "step"}
+    request["questions"]["local"] = {**request["questions"]["no_curve"], "range": [0., 1.3]}
+    result = evaluate_equations(study, request, run_dir=tmp_path / "profile")
+    [item] = read_evaluation_result(result)["results"]
+    for answer in item["questions"]:
+        assert answer["optimum_value"] == 1. and answer["status"] == "undetermined"
+        assert answer["endpoints"] is None
+        assert answer["numerical_endpoints"] == pytest.approx([positive_left, right])
+    wide, no_curve, _ = item["questions"]
+    assert wide["curve_sampling"]["step"] == right / 10
+    assert no_curve["curve_sampling"]["step"] is None
+
+    profile = item["native"]["profiles"][0]
+    zero = int(np.argmin(abs(np.asarray(profile["x"]))))
+    assert profile["x"][zero] == pytest.approx(0., abs=1e-12)
+    assert profile["delta_nll"][zero] == pytest.approx(2.)
+    outputs = export_outputs(result, output_dir=tmp_path / "report", figures=False, include_html=False)
+    with (outputs / "tables/analysis_001_intervals.csv").open(encoding="utf-8", newline="") as stream:
+        rows = {row["question_id"]: row for row in csv.DictReader(stream)}
+    assert set(rows) == {"slope", "no_curve", "local"}
+    for row in rows.values():
+        assert row["status"] == "undetermined"
+
+    # Reinstating the old left crossing contradicts the original saved scan,
+    # even with its exact fit, valid per-point objective and updated inventory.
+    data = read_json(result / "result.json")
+    [item] = data["results"]
+    profile = item["native"]["profiles"][0]
+    old_left = int(np.argmin(abs(np.asarray(profile["x"]) + right)))
+    assert profile["x"][old_left] == pytest.approx(-right)
+    validation = profile["endpoint_validation"]
+    profile["accepted_endpoints"]["left"] = profile["native_endpoints"]["left"] = profile["x"][old_left]
+    profile["retcodes"]["left"] = "ThresholdCrossing"
+    profile["crossing_status"] = "verified threshold crossings; local likelihood-difference set"
+    validation["all_verified"] = True
+    validation["delta_nll"]["left"] = profile["delta_nll"][old_left]
+    validation["endpoint_kinds"]["left"] = "likelihood_threshold"
+    validation["reasons"]["left"] = None
+    native = result / item["native_artifact"]
+    write_json(native, item["native"])
+    item["native_sha256"] = digest(native)
+    write_json(result / "result.json", data)
+    manifest = read_json(result / "manifest.json")
+    for name in (native.name, "result.json"):
+        manifest["files"][name] = digest(result / name)
+    write_json(result / "manifest.json", manifest)
+    with pytest.raises(ValueError, match="exceeds the likelihood threshold before this crossing"):
+        read_evaluation_result(result)
+
+
+def test_eiv_requested_samples_refine_a_narrow_crossing_in_each_quantity_coordinate(tmp_path):
+    from scipy.optimize import brentq
+    from scipy.stats import chi2
+    from ml_platform_symbolic import export_outputs
+
+    study = eiv_study(
+        tmp_path / "observations", target_only=True, covariance={"kind": "known", "values": [[1.]]},
+        observations=(np.arange(8.), np.zeros(8)),
+        expression="a-1+2*exp(-100000*(a-0.9)*(a-0.9))", parameter_overrides={"a": {"value": 1., "bounds": [-2., 3.]}},
+        questions=True, quantity_expressions={"double": "2*a"}, question_confidence=.8,
+    )
+    request = eiv_request(study, "interval", questions=[
+        {"id": "slope", "range": [0., 2.], "step": .1}, {"id": "double", "range": [0., 4.], "step": .2},
+    ], max_wall_seconds=90)
+    result = evaluate_equations(study, request, run_dir=tmp_path / "profile")
+    [item] = read_evaluation_result(result)["results"]
+    # Four zero responses with independent variance 1 give ΔNLL = 2 f(a)².
+    threshold_height = np.sqrt(chi2.ppf(.8, 1) / 4)
+    left = brentq(lambda a: a - 1 + 2 * np.exp(-100000 * (a - .9)**2) - threshold_height, .9, 1.)
+    for scale, question in zip((1., 2.), item["questions"], strict=True):
+        assert question["status"] == "undetermined" and question["endpoints"] is None
+        assert question["numerical_endpoints"] == pytest.approx([scale * left, scale * (1 + threshold_height)])
+        assert question["scope"]["extent"] == "local_numerical"
+        assert 0 < question["endpoint_validation"]["maximum_unprobed_gap"]["left"] <= scale * .1
+    parameter_profile, functional_profile = item["native"]["profiles"]
+    assert functional_profile["definition"] == {"expression": "2*a"}
+    assert parameter_profile["delta_nll"][parameter_profile["x"].index(.9)] == pytest.approx(2 * 1.9**2)
+    output = export_outputs(result, output_dir=tmp_path / "report", figures=False, include_html=False)
+    with (output / "tables/analysis_001_intervals.csv").open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 2
+    for row, question in zip(rows, item["questions"], strict=True):
+        assert row["question_id"] == question["question_id"]
+        gaps = question["endpoint_validation"]["maximum_unprobed_gap"]
+        assert json.loads(row["endpoint_validation"])["maximum_unprobed_gap"] == gaps
+        assert "指定水準の信頼集合は未確定" in row["result_display"]
+        assert "局所の尤度差による数値交差" in row["result_display"]
+        assert all(f"最大未評価幅≈{gap:.6g}" in row["result_display"] for gap in gaps.values())
+    assert "最大未評価幅" in (output / "README.txt").read_text(encoding="utf-8")
+
+
+def test_precise_new_measurement_preserves_information_in_other_directions(tmp_path):
+    from ml_platform_symbolic.measurement_design import read_measurement_result
+
+    protocol = {"columns": ["y"], "units": {"y": "1"}, "covariance": {"kind": "known", "values": [[1e-12]]}}
+    requests = {"local": dict(kind="parameter_information", ids=["line@manual"], quantity_ids=["slope"],
+                               points=[dict(id="next", at={"x": 0.}, cost=dict(value=1, unit="measurement"))],
+                               input_units={"x": "1"}, protocol=protocol)}
+    x = np.arange(8.)
+    study = eiv_study(tmp_path / "observations", target_only=True, covariance={"kind": "known", "values": [[.01]]},
+                      observations=(x, 1 + 2 * x),
+                      quantity_expressions={"slope": "a", "unknown": "absent"}, infer_quantities=False, measurement_requests=requests)
+    request = eiv_request(study, "measurement", max_wall_seconds=45)
+    result = read_measurement_result(evaluate_equations(study, request, run_dir=tmp_path / "measure"))
+    [row] = result["results"]
+    assert row["before"]["rank"] == row["after"]["rank"] == 2
+    [slope] = row["quantities"]
+    design = np.column_stack((x[:4], np.ones(4))) / .1
+    updated = np.vstack((design, [0., 1e6]))
+    for status, factor in (("before", design), ("after", updated)):
+        _, triangular = np.linalg.qr(factor)
+        direction = np.linalg.solve(triangular.T, [1., 0.])
+        assert slope[status]["variance_proxy"] == pytest.approx(direction @ direction, rel=1e-7)
+    request["requests"]["local"]["quantity_ids"].append("unknown")
+    result = read_measurement_result(evaluate_equations(study, request, run_dir=tmp_path / "missing_quantity"))
+    [row] = result["results"]
+    assert row["outcome"] == "unavailable"
+    slope, unknown = row["quantities"]
+    assert slope["after"]["status"] == "ok"
+    assert unknown["after"]["status"] == "unavailable" and "absent" in unknown["after"]["reason"]
 
 
 def test_contrast_covariance_excludes_site_means_and_records_support():
@@ -118,7 +353,7 @@ def test_public_eiv_matches_independent_affine_deming_and_preserves_parent(tmp_p
     from ml_platform_symbolic.reporting import load_report_view
 
     study = eiv_study(tmp_path / "data")
-    before = (study / "hypotheses.json").read_bytes()
+    before = (study / "evidence.zip").read_bytes()
     context, records, _, arrays = load_study(study)
     expected, _ = deming_line(records[0]["equation"], arrays["train_X"], arrays["train_y"], context["variables"], context["target"],
                              dict(feature="x", slope="a", intercept="b", sigma_x=.2, sigma_y=.1, sigma_x_unit="1", sigma_y_unit="1"))
@@ -131,12 +366,12 @@ def test_public_eiv_matches_independent_affine_deming_and_preserves_parent(tmp_p
     assert artifact["eiv"]["sample_ids"] == ["r0", "r1", "r2", "r3"]
     assert artifact["eiv"]["response_feasible"] is True
     assert artifact["eiv"]["covariance_kind"] == "known"
-    assert (study / "hypotheses.json").read_bytes() == before
+    assert (study / "evidence.zip").read_bytes() == before
     imported = create_study(dict(prepared_run=context["prepared"]["run"], parameter_target="latent_relation",
                                 sources=[{"derived": read_json(result / "fits.json")["artifacts"][0]}]), run_dir=tmp_path / "imported")
     _, replay, _, _ = load_study(imported)
     assert replay[0]["equation"] == artifact["equation"]
-    assert artifact["fit_schema_version"] == 2
+    assert artifact["fit_response"]["enforcement"] == "none"
     observations = artifact["observation_context"]
     assert observations["available_rows"]["train"]["sample_ids"] == ["r0", "r1", "r2", "r3"]
     assert observations["data_roles"]["evidence_fit"] == "train"
@@ -180,8 +415,13 @@ def test_public_eiv_matches_independent_affine_deming_and_preserves_parent(tmp_p
 
 
 def test_known_eiv_profile_has_the_independent_latent_affine_likelihood(tmp_path):
-    study = eiv_study(tmp_path / "profile-data", questions=True)
-    result = evaluate_equations(study, eiv_request(study, 'interval', **dict(ids=["line@manual"], questions=[dict(id="slope", range=[1, 3])],
+    from ml_platform_symbolic import choose_hypothesis, compare_equations, export_outputs
+    from scipy.optimize import brentq
+    from scipy.stats import chi2
+
+    study = eiv_study(tmp_path / "profile-data", questions=True, quantity_expressions={"offset": "b"}, max_slope_width=.8)
+    result = evaluate_equations(study, eiv_request(study, 'interval', **dict(ids=["line@manual"],
+                                             questions=[dict(id="slope", range=[1, 3]), dict(id="offset", range=[10, 12])],
                                              max_wall_seconds=120, max_evaluations=20000, tolerance=1e-5)), run_dir=tmp_path / "profile")
     data = read_json(result / "result.json")
     assert data["outcome"] == "ok", data
@@ -195,22 +435,90 @@ def test_known_eiv_profile_has_the_independent_latent_affine_likelihood(tmp_path
     assert profile["endpoint_validation"]["all_verified"] is True
     question = item["questions"][0]
     assert question["status"] == "established"
+    def fixed_slope_test(a):
+        residual = y - a * x
+        return np.sum((residual - residual.mean())**2) / (.01 + a*a*.04)
+
+    cutoff = chi2.ppf(.9, len(x)-1)
+    exact = [brentq(lambda a: fixed_slope_test(a) - cutoff, *bracket) for bracket in ((1., 2.), (2., 4.))]
+    assert question["statistical_support"]["degrees_of_freedom"] == 3
+    assert question["endpoints"] == pytest.approx(exact, abs=1e-10)
+    assert question["numerical_endpoints"] != pytest.approx(exact)
+    assert np.ptp(question["numerical_endpoints"]) < .8 < np.ptp(question["endpoints"])
+    deming_options = {"feature": "x", "slope": "a", "intercept": "b"}
+    deming = create_study({"problem": {
+        "data": {"local_path": str(study.parent / "table.csv"), "feature_columns": ["x"], "target_column": "y",
+                 "units": {"x": "1", "y": "1"}},
+        "split": {"file": str(study.parent / "split.csv")}, "search": {"engines": []},
+        "observation_model": {"target_meaning": "latent_relation_response",
+            "errors": {"kind": "independent_additive_known_sigma", "inputs": {"x": {"value": .2, "unit": "1"}},
+                       "target": {"value": .1, "unit": "1"}},
+            "assumptions": "Independent Gaussian measurement rows, fixed source design"}},
+        "sources": [{"manual": {"id": "line", "expression": "a*x+b",
+            "parameters": {name: {"value": value, "unit": "1", "trainable": True, "bounds": [-20, 20]}
+                           for name, value in (("a", 1.8), ("b", 1.2))}}}]}, run_dir=tmp_path / "deming-study")
+    deming_fit = fit_hypotheses(deming, run_dir=tmp_path / "deming-fit", ids=["line@manual"],
+                               estimator="linear_deming", options=deming_options)
+    deming_subject = create_study({"prepared_run": load_study(deming)[0]["prepared"]["run"],
+        "parameter_target": "latent_relation", "sources": [{"derived": str(deming_fit / "fit_0.json")}]},
+        run_dir=tmp_path / "deming-subject")
+    deming_request = conditional_request("slope", confidence_level=.9,
+        observation_model={"family": "linear_deming_known_sigma", **deming_options,
+                           "sigma_x": .2, "sigma_y": .1, "input_unit": "1", "unit": "1"})
+    deming_result = evaluate_equations(deming_subject, interval_request({"slope": {"unit": "1", "definition": {"expression": "a"}}},
+        {"slope": deming_request}, [{"id": "slope", "range": [1, 3]}]), run_dir=tmp_path / "deming-profile")
+    [deming_item] = read_evaluation_result(deming_result)["results"]
+    [deming_answer] = deming_item["questions"]
+    assert deming_answer["statistical_support"]["method"] == question["statistical_support"]["method"]
+    assert deming_answer["statistical_support"]["degrees_of_freedom"] == 3
+    assert deming_answer["endpoints"] == pytest.approx(exact, abs=1e-10)
+    assert question["real_problem_sha256"] == item["native"]["eiv"]["real_problem_sha256"]
+    unavailable = item["questions"][1]
+    assert unavailable["question_id"] == "offset"
+    assert unavailable["status"] == "unavailable" and unavailable["execution_status"] == "failed"
+    assert unavailable["endpoints"] is None and unavailable["fit_sha256"] == question["fit_sha256"]
+    assert "scan must contain the named optimum" in unavailable["reason"]
+    outputs = export_outputs(result, output_dir=tmp_path / "profile-output", figures=False)
+    with (outputs / "tables/analysis_001_intervals.csv").open(encoding="utf-8", newline="") as stream:
+        rows = {row["question_id"]: row for row in csv.DictReader(stream)}
+    assert rows["slope"]["status"] == "established"
+    assert json.loads(rows["slope"]["statistical_support"]) == question["statistical_support"]
+    assert json.loads(rows["slope"]["numerical_endpoints"]) == question["numerical_endpoints"]
+    assert "90% 信頼集合" in (outputs / "report.html").read_text(encoding="utf-8")
+    assert rows["offset"]["reason"] == unavailable["reason"]
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", evaluations=[result])
+    selection = choose_hypothesis(comparison, run_dir=tmp_path / "selection", candidate_id="line@manual", reason="Fixed slope precision")
+    decision = read_json(selection / "decision.json")
+    assert decision["status"] == "defer" and not decision["quantity_evidence"]
+    from ml_platform_symbolic.equation_evaluation.api import _interrupted_evaluation
+    checkpoint = tmp_path / "stopped-after-slope"
+    checkpoint.mkdir()
+    partial = read_json(result / "progress.json")
+    partial["results"][0]["native"]["unavailable_profiles"][0].update(execution_status="running", reason="Question running")
+    write_json(checkpoint / "progress.json", partial)
+    recovered = _interrupted_evaluation(checkpoint, "worker timeout")
+    assert recovered["outcome"] == "failed"
+    assert recovered["results"][0]["questions"][0] == question
+    assert recovered["results"][0]["questions"][1]["execution_status"] == "interrupted"
     assert 1 <= profile["accepted_endpoints"]["left"] <= profile["optimum_value"] <= profile["accepted_endpoints"]["right"] <= 3
     assert question["endpoint_kinds"] == {"left": "likelihood_threshold", "right": "likelihood_threshold"}
     assert question["accepted_endpoints"] == profile["accepted_endpoints"]
     assert question["endpoint_validation"] == profile["endpoint_validation"]
-    assert question["crossing_status"] == "verified threshold crossings; conditional interval"
+    assert question["crossing_status"] == "verified threshold crossings; local likelihood-difference set"
     assert question["endpoint_validation"]["scope"] == profile["numerical_scope"]
-    assert "No global" in question["endpoint_validation"]["validation_scope"]
-    assert read_json(item["native_artifact"]) == item["native"]
+    for side, gap in question["endpoint_validation"]["maximum_unprobed_gap"].items():
+        assert 0 < gap < abs(question["accepted_endpoints"][side] - question["optimum_value"])
+    native_path = result / item["native_artifact"]
+    assert read_json(native_path) == item["native"]
     reread = read_evaluation_result(result)["results"][0]
     assert reread["questions"] == item["questions"]
     assert reread["native"] == item["native"]
     assert np.ptp([state[0][0] for state in profile["latent_states"]]) > .01
 
-    original_raw = read_json(item["native_artifact"])
+    original_raw = read_json(native_path)
     original_job = read_json(result / "job.json")
-    changes = ("endpoint_kinds", "crossing_status", "objective", "wrong_side", "outside_range", "native_reference", "native_attachment")
+    changes = ("endpoint_kinds", "crossing_status", "statistical_support", "objective", "sampling_gap", "wrong_side", "outside_range",
+               "native_reference", "native_attachment")
     for change in changes:
         changed = deepcopy(data)
         native = changed["results"][0]["native"]
@@ -220,11 +528,19 @@ def test_known_eiv_profile_has_the_independent_latent_affine_likelihood(tmp_path
         elif change == "crossing_status":
             native["profiles"][0]["crossing_status"] = None
             expected = "crossing status"
+        elif change == "statistical_support":
+            support = native["profiles"][0]["statistical_support"]
+            support["components"] = [[2., 2.]]
+            changed["results"][0]["questions"][0].update(statistical_support=deepcopy(support), endpoints=[2., 2.])
+            expected = "statistical support differs"
         elif change == "objective":
             current = native["profiles"][0]
             index = current["x"].index(current["accepted_endpoints"]["left"])
             current["objective"][index] += current["threshold_increment"]
             expected = "saved feasible point or objective"
+        elif change == "sampling_gap":
+            native["profiles"][0]["endpoint_validation"]["maximum_unprobed_gap"]["left"] *= 2
+            expected = "sampling gap disagrees with the retained profile points"
         elif change == "wrong_side":
             current, answer = native["profiles"][0], changed["results"][0]["questions"][0]
             left = current["accepted_endpoints"]["left"]
@@ -255,19 +571,19 @@ def test_known_eiv_profile_has_the_independent_latent_affine_likelihood(tmp_path
         else:
             raw = deepcopy(original_raw)
             raw["profiles"][0]["crossing_status"] = "unverified"
-            write_json(item["native_artifact"], raw)
-            changed["results"][0]["native_sha256"] = digest(item["native_artifact"])
+            write_json(native_path, raw)
+            changed["results"][0]["native_sha256"] = digest(native_path)
             expected = "saved native artifact"
-        if change in {"wrong_side", "outside_range"}:
-            write_json(item["native_artifact"], native)
-            changed["results"][0]["native_sha256"] = digest(item["native_artifact"])
+        if change in {"wrong_side", "outside_range", "statistical_support"}:
+            write_json(native_path, native)
+            changed["results"][0]["native_sha256"] = digest(native_path)
         write_json(result / "result.json", changed)
         manifest = read_json(result / "manifest.json")
         manifest["files"] = {name: digest(result / name) for name in manifest["files"]}
         write_json(result / "manifest.json", manifest)
         with pytest.raises(ValueError, match=expected):
             read_evaluation_result(result)
-        write_json(item["native_artifact"], original_raw)
+        write_json(native_path, original_raw)
         write_json(result / "job.json", original_job)
     write_json(result / "result.json", data)
     manifest["files"] = {name: digest(result / name) for name in manifest["files"]}
@@ -275,16 +591,265 @@ def test_known_eiv_profile_has_the_independent_latent_affine_likelihood(tmp_path
     assert read_evaluation_result(result)["results"][0]["questions"] == item["questions"]
 
 
+def test_eiv_confidence_and_adoption_require_the_original_quantity_domain(tmp_path):
+    from ml_platform_symbolic import choose_hypothesis, compare_equations, export_outputs
+
+    study = eiv_study(tmp_path / "observations", questions=True, max_slope_width=1.,
+                      quantity_expressions={"slope": "a+0*log(2.3-a)", "hole": "a+0/(a-2.3)",
+                                            "defined": "a+0*log(a+21)", "plain": "a"})
+    questions = [dict(id=name, range=[1., 2.2]) for name in ("slope", "hole", "defined", "plain")]
+    result = evaluate_equations(study, eiv_request(study, "interval", questions=questions,
+                                                  max_wall_seconds=120, max_evaluations=20000, tolerance=1e-5),
+                                run_dir=tmp_path / "interval")
+    item = read_evaluation_result(result)["results"][0]
+    answers = {answer["question_id"]: answer for answer in item["questions"]}
+    assert answers["defined"]["status"] == answers["plain"]["status"] == "established"
+    assert answers["defined"]["endpoints"] == answers["plain"]["endpoints"]
+    low, high = answers["plain"]["endpoints"]
+    assert low < 2.3 < high
+    for name in ("slope", "hole"):
+        answer = answers[name]
+        assert answer["status"] == "undetermined" and answer["endpoints"] is None
+        assert answer["accepted_endpoints"]["left"] is not None
+        assert "original quantity" in answer["statistical_support"]["reason"]
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", evaluations=[result])
+    selected = choose_hypothesis(comparison, run_dir=tmp_path / "selected", candidate_id="line@manual",
+                                 reason="Require precision for the defined measurement quantity")
+    decision = read_json(selected / "decision.json")
+    assert decision["status"] == "defer" and not decision["quantity_evidence"]
+    output = export_outputs(result, output_dir=tmp_path / "output", figures=False)
+    with (output / "tables/analysis_001_intervals.csv").open(encoding="utf-8", newline="") as stream:
+        rows = {row["question_id"]: row for row in csv.DictReader(stream)}
+    for name, answer in answers.items():
+        assert rows[name]["status"] == answer["status"]
+        assert json.loads(rows[name]["statistical_support"]) == answer["statistical_support"]
+
+
+@pytest.mark.parametrize("case", ["conflict", "fixed_intercept", "free_intercept", "unsupported_intercept"])
+def test_eiv_confidence_uses_the_hard_response_family_of_its_named_fit(tmp_path, case):
+    from fractions import Fraction
+
+    from ml_platform_symbolic import choose_hypothesis, compare_equations, export_outputs
+    from scipy.stats import chi2
+
+    x = np.array([.1, .9, 2.2, 2.8, 4., 5., 6., 7.])
+    fixed = case in {"conflict", "fixed_intercept"}
+    y = (2. if case != "fixed_intercept" else 3.3) * x + (0 if fixed else 2.1)
+    point, lower = (2.8, 9.) if fixed else (2., 6.)
+    overrides = {"a": {"value": 3.4 if fixed else 2.},
+                 "b": {"value": 0., "trainable": False} if fixed else {"value": 2.1, "bounds": [0., 2.25]}}
+    if case == "unsupported_intercept":
+        overrides["b"] = {"value": 2.1 ** .5, "bounds": [.25, 2.]}
+    response = {"points": [{"x": point}], "bounds": [lower, None], "enforcement": "hard"}
+    guarded = case == "fixed_intercept"
+    study = eiv_study(tmp_path / "observations", questions=True, response=response, observations=(x, y),
+                      expression="a*x+b*b" if case == "unsupported_intercept" else "a*x+b",
+                      parameter_overrides=overrides, max_slope_width=1.,
+                      quantity_expressions={"slope": "a+0*log(a-3)", "plain": "a",
+                                            "hole": "a+0/(a-3.5)"} if guarded else None)
+    scan = {"conflict": [3., 3.23], "fixed_intercept": [3.28, 3.32],
+            "free_intercept": [1.98, 2.02], "unsupported_intercept": [1.98, 2.02]}[case]
+    result = evaluate_equations(study, eiv_request(study, "interval",
+        questions=[dict(id=name, range=scan) for name in (("slope", "plain", "hole") if guarded else ("slope",))],
+        max_wall_seconds=120, max_evaluations=5000, tolerance=3e-5),
+        run_dir=tmp_path / "interval")
+    [item] = read_evaluation_result(result)["results"]
+    answers = {answer["question_id"]: answer for answer in item["questions"]}
+    answer = answers["slope"]
+    assert item["outcome"] == "ok", answer.get("reason")
+    support = answer["statistical_support"]
+    assert item["native"]["eiv"]["response_checks"]["hard"]
+    if case == "unsupported_intercept":
+        assert support["status"] == "unavailable" and "requires an affine intercept" in support["reason"]
+        assert answer["endpoints"] is None and answer["status"] == "undetermined"
+    else:
+        highest_intercept = 0. if fixed else overrides["b"]["bounds"][1]
+        feasible_minimum = (Fraction(lower) - Fraction(highest_intercept)) / Fraction(point)
+        assert support["feasible_slope_regions"] == [[str(feasible_minimum), "20"]]
+        assert support["fit_problem_sha256"] == item["native"]["eiv"]["real_problem_sha256"]
+        # Independent inversion: sum((observed_y - slope*observed_x)²) over
+        # the four Train rows divided by the variance of the residual contrast.
+        u, v = x[:4], y[:4]
+        if not fixed:
+            u, v = u - u.mean(), v - v.mean()
+        threshold = chi2.ppf(.9, 4 if fixed else 3)
+        raw = np.roots([u @ u - .04 * threshold, -2 * (u @ v), v @ v - .01 * threshold])
+        raw.sort()
+        if case == "conflict":
+            assert raw[1] < float(feasible_minimum)
+            assert answer["optimum_value"] >= float(feasible_minimum)
+            assert support["status"] == "established" and support["components"] == []
+            assert "feasible family" in support["reason"]
+            assert answer["endpoints"] is None and answer["status"] == "undetermined"
+        else:
+            assert raw[0] < float(feasible_minimum) < raw[1]
+            assert answer["endpoints"] == pytest.approx([float(feasible_minimum), raw[1]])
+            assert answer["status"] == "established"
+    if guarded:
+        assert answers["plain"]["endpoints"] == answer["endpoints"]
+        assert answer["endpoints"][0] < 3.5 < answer["endpoints"][1]
+        assert answers["hole"]["status"] == "undetermined" and answers["hole"]["endpoints"] is None
+        assert "original quantity" in answers["hole"]["statistical_support"]["reason"]
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", evaluations=[result])
+    selection = choose_hypothesis(comparison, run_dir=tmp_path / "selection", candidate_id="line@manual",
+                                  reason="Require inference about the constrained latent relation")
+    decision = read_json(selection / "decision.json")
+    expected = "adopt" if case in {"fixed_intercept", "free_intercept"} else "defer"
+    assert decision["status"] == expected
+    output = export_outputs(result, output_dir=tmp_path / "output", figures=False, include_html=False)
+    with (output / "tables/analysis_001_intervals.csv").open(encoding="utf-8", newline="") as stream:
+        rows = {row["question_id"]: row for row in csv.DictReader(stream)}
+    for name, current in answers.items():
+        assert rows[name]["status"] == current["status"]
+        assert json.loads(rows[name]["statistical_support"]) == current["statistical_support"]
+
+
+def test_eiv_zero_residual_start_does_not_override_a_required_response(tmp_path):
+    from ml_platform_symbolic.eiv import read_eiv_fit
+
+    x = np.array([.1, .9, 2.2, 2.8, 4., 5., 6., 7.])
+    study = eiv_study(tmp_path / "observations", target_only=True, covariance={"kind": "known", "values": [[.04]]},
+                      response={"points": [{"x": 2.8}], "bounds": [9., None], "enforcement": "hard"},
+                      observations=(x, 2 * x),
+                      parameter_overrides={"a": {"value": 2.}, "b": {"value": 0., "trainable": False}})
+    output = fit_hypotheses(study, run_dir=tmp_path / "fit", ids=["line@manual"], estimator="eiv",
+                            options=dict(max_wall_seconds=120, max_evaluations=10000, tolerance=3e-5))
+    fit = read_eiv_fit(output / "fit_0.json")
+    assert fit["equation"]["parameters"]["a"]["value"] >= 9. / 2.8
+    assert fit["eiv"]["response_checks"]["hard"]
+    assert np.square(fit["eiv"]["whitened_residual"]).sum() > 0
+
+
+def test_eiv_preserves_the_zero_residual_fit_at_the_upper_latent_bound(tmp_path):
+    from ml_platform_symbolic.eiv import read_eiv_fit
+
+    x = np.array([1.005, 1.015, 1.025, 1.035, 1.01, 1.02, 1.03, 1.034])
+    study = eiv_study(tmp_path / "observations", observations=(x, 3.8 * x),
+                      domains={"x": [1., 1.035], "y": [0., 4.]},
+                      parameter_overrides={"a": {"value": 3.8}, "b": {"value": 0., "trainable": False}})
+    output = fit_hypotheses(study, run_dir=tmp_path / "fit", ids=["line@manual"], estimator="eiv",
+                            options=dict(max_wall_seconds=120, max_evaluations=10000, tolerance=3e-5))
+    fit = read_eiv_fit(output / "fit_0.json")
+    assert fit["equation"]["parameters"]["a"]["value"] == 3.8
+    np.testing.assert_array_equal(fit["eiv"]["latent_X"], x[:4, None])
+    np.testing.assert_array_equal(fit["eiv"]["whitened_residual"], np.zeros((4, 2)))
+
+
+def test_eiv_retains_the_fixed_slope_set_when_the_numerical_scan_is_interrupted(tmp_path, monkeypatch):
+    from ml_platform_symbolic.equation_evaluation.api import _interrupted_evaluation
+    from ml_platform_symbolic.equation_evaluation.backends import eiv_profiles
+    from ml_platform_symbolic.question_results import precision_questions
+    from scipy.stats import chi2
+
+    x = np.array([1., 1.015, 1.025, 1.035, 1.01, 1.02, 1.03, 1.034])
+    y = 3.8 * x
+    study = eiv_study(tmp_path / "observations", observations=(x, y), domains={"x": [1., 1.035], "y": [0., 4.]},
+                      questions=True, max_slope_width=2.,
+                      parameter_overrides={"a": {"value": 3.8}, "b": {"value": 0., "trainable": False}})
+    context, records, rows, arrays = load_study(study)
+    scans = [dict(id="slope", range=[3.76, 3.84])]
+    _, options, declarations, _ = resolve_evaluation_request(context, records, eiv_request(study, "interval", questions=scans))
+    context.update(declarations)
+    context.update(study_sha256=digest(study / "study.json"), observation_context=_observation_context(context, arrays))
+    solve = eiv_profiles.solve_eiv
+
+    def interrupt_scanning(*args, reference=None, **kwargs):
+        if reference is not None:
+            raise KeyboardInterrupt
+        return solve(*args, **kwargs)
+
+    monkeypatch.setattr(eiv_profiles, "solve_eiv", interrupt_scanning)
+    directory = tmp_path / "interrupted"
+    directory.mkdir()
+    with pytest.raises(KeyboardInterrupt):
+        eiv_profiles.run(context, records, rows, arrays, directory, options)
+    recovered = _interrupted_evaluation(directory, "worker timeout")
+    [item] = recovered["results"]
+    [answer] = item["questions"]
+    assert recovered["outcome"] == "failed" and answer["execution_status"] == "interrupted"
+    assert answer["status"] == "unavailable" and answer["endpoints"] is None and answer["numerical_endpoints"] is None
+    assert answer["optimum_value"] == 3.8
+    u, v, cutoff = x[:4], y[:4], chi2.ppf(.9, 4)
+    roots = np.sort(np.roots([u @ u - .04 * cutoff, -2 * (u @ v), v @ v - .01 * cutoff]))
+    assert roots[0] < 4 < roots[1]
+    [component] = answer["statistical_support"]["components"]
+    assert component == pytest.approx([roots[0], 4.])
+    native = read_json(directory / item["native_artifact"])
+    assert answer["statistical_support"] == native["unavailable_profiles"][0]["statistical_support"]
+    assert answer["fit_sha256"] == digest(directory / item["fit_artifact"])
+    assert not precision_questions(recovered, item["id"], context["quantity_tolerances"], estimand="latent_relation")
+
+
+@pytest.mark.parametrize("case", ["exact_x", "measured_x", "near_measured_boundary", "lower_measured_bound"])
+def test_eiv_confidence_respects_target_support_on_original_input_space(tmp_path, case):
+    from scipy.stats import chi2
+
+    x_measured = case != "exact_x"
+    boundary = case in {"near_measured_boundary", "lower_measured_bound"}
+    if boundary:
+        x = np.array([1.005, 1.015, 1.025, 1.035, 1.01, 1.02, 1.03, 1.034])
+        slope, input_limits, projected_max = 3.8, [1., 3.], 4.
+        if case == "lower_measured_bound":
+            x[0] = input_limits[0]
+    elif case == "measured_x":
+        x = np.array([1.1, 1.12, 1.14, 1.16, 1.11, 1.13, 1.15, 1.17])
+        slope, input_limits, projected_max = 3.35, [1., 3.], 4.
+    else:
+        x = np.array([.25, 1., 1.8, 2., .5, 1., 1.5, 2.])
+        slope, input_limits, projected_max = 1.95, [0., 3.], 2.
+    if x_measured:
+        covariance = {"kind": "known", "values": [[.04, 0], [0, .01]]}
+    else:
+        covariance = {"kind": "known", "values": [[.04]]}
+    y = slope * x
+    study = eiv_study(tmp_path / "observations", questions=True, observations=(x, y), target_only=not x_measured,
+                      covariance=covariance, domains={"x": input_limits, "y": [0., 4.]}, expression="a*x+b",
+                      parameter_overrides={"a": {"value": slope}, "b": {"value": 0., "trainable": False}})
+    scan = [slope - .04, slope + .04] if x_measured else [slope - .01, slope + .01]
+    tolerance = 1e-6 if case == "measured_x" else 3e-5
+    result = evaluate_equations(study, eiv_request(study, "interval",
+        questions=[dict(id="slope", range=scan)], max_wall_seconds=120, max_evaluations=10000, tolerance=tolerance),
+        run_dir=tmp_path / "interval")
+    [item] = read_evaluation_result(result)["results"]
+    [answer] = item["questions"]
+    assert item["outcome"] == "ok", answer.get("reason")
+    threshold = chi2.ppf(.9, 4 if x_measured else 1)
+    u, v = x[:4], y[:4]
+    if x_measured:
+        raw = np.roots([u @ u - .04 * threshold, -2 * (u @ v), v @ v - .01 * threshold])
+        raw.sort()
+    else:
+        radius = np.sqrt(threshold * .04 / (u @ u))
+        raw = [slope-radius, slope+radius]
+    assert raw[0] < projected_max < raw[1]
+    support = answer["statistical_support"]
+    assert support["status"] == "established"
+    assert support["feasible_slope_regions"] == [["0", str(int(projected_max))]]
+    [component] = support["components"]
+    assert component == pytest.approx([raw[0], projected_max])
+    assert answer["status"] == "established" and answer["endpoints"] == component
+    if boundary:
+        # Nonnegative measurement loss attains zero at the named affine fit.
+        fit = item["native"]["eiv"]
+        assert answer["optimum_value"] == slope
+        np.testing.assert_array_equal(fit["prediction"], np.asarray(fit["observed_y"]))
+        np.testing.assert_array_equal(fit["latent_X"], np.asarray(fit["observed_X"]))
+        np.testing.assert_array_equal(fit["whitened_residual"], np.zeros((4, 2)))
+
+
 @pytest.mark.parametrize("scan, accepted_side", [([2., 2.2], None), ([1., 2.2], "left")])
-def test_eiv_scan_limit_below_threshold_retains_partial_crossings_without_an_interval(tmp_path, scan, accepted_side):
-    study = eiv_study(tmp_path / "partial-data", questions=True)
+def test_eiv_short_scan_retains_partial_crossings_and_independent_confidence_set(tmp_path, scan, accepted_side):
+    from ml_platform_symbolic import choose_hypothesis, compare_equations
+
+    study = eiv_study(tmp_path / "partial-data", questions=True, max_slope_width=1.)
     result = evaluate_equations(study, eiv_request(study, "interval", questions=[dict(id="slope", range=scan)],
                                                  max_wall_seconds=120, max_evaluations=20000, tolerance=1e-5),
                                 run_dir=tmp_path / "partial-profile")
     item = read_evaluation_result(result)["results"][0]
     assert item["outcome"] == "ok", item
     profile, question = item["native"]["profiles"][0], item["questions"][0]
-    assert question["status"] == "undetermined" and question["endpoints"] is None
+    assert question["status"] == "established" and question["endpoints"] == question["statistical_support"]["components"][0]
+    assert question["scope"]["extent"] == "full_parameter_domain"
     assert question["numerical_endpoints"] is None
     assert question["accepted_endpoints"] == profile["accepted_endpoints"]
     assert question["endpoint_validation"]["all_verified"] is False
@@ -300,24 +865,81 @@ def test_eiv_scan_limit_below_threshold_retains_partial_crossings_without_an_int
             assert question["endpoint_kinds"][side] == "unavailable"
             assert "Scan limit is reached below" in question["endpoint_validation"]["reasons"][side]
     assert all(state is None or len(state) == 4 for state in profile["latent_states"])
-    assert not list(tmp_path.rglob("final_access.json"))
+    if accepted_side is None:
+        comparison = compare_equations(study, run_dir=tmp_path / "comparison", evaluations=[result])
+        selection = choose_hypothesis(comparison, run_dir=tmp_path / "selection", candidate_id="line@manual", reason="Fixed slope precision")
+        decision = read_json(selection / "decision.json")
+        assert decision["status"] == "adopt"
+        assert decision["quantity_evidence"][0]["question"]["statistical_support"] == question["statistical_support"]
 
 
-def test_failed_eiv_scan_is_not_promoted_to_a_physical_endpoint(tmp_path, monkeypatch):
+def test_eiv_does_not_turn_an_unobserved_free_coefficient_into_a_constant(tmp_path):
+    from ml_platform_symbolic import choose_hypothesis, compare_equations
+
+    study = eiv_study(tmp_path / "observations", questions=True, expression="a*x", max_slope_width=2.,
+                      quantity_expressions={"slope": "a+b", "observed": "a"})
+    result = evaluate_equations(study, eiv_request(study, "interval",
+        questions=[dict(id="slope", range=[1, 6]), dict(id="observed", range=[1, 6])],
+        max_wall_seconds=120, max_evaluations=20000, tolerance=1e-5), run_dir=tmp_path / "interval")
+    item = read_evaluation_result(result)["results"][0]
+    answers = {answer["question_id"]: answer for answer in item["questions"]}
+    assert item["prediction_record"]["equation"]["parameters"]["b"]["trainable"]
+    assert answers["observed"]["status"] == "established"
+    assert answers["slope"]["status"] == "unavailable" and answers["slope"]["endpoints"] is None
+    assert "outside the fitted model: b" in answers["slope"]["reason"]
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", evaluations=[result])
+    selected = choose_hypothesis(comparison, run_dir=tmp_path / "selected", candidate_id="line@manual",
+                                 reason="The unused coefficient is still a declared free quantity contribution")
+    decision = read_json(selected / "decision.json")
+    assert decision["status"] == "defer" and not decision["quantity_evidence"]
+
+
+@pytest.mark.parametrize(("expression", "quantity", "reason"), [
+    ("a*x+b", "(a+1e20-1e20)+a", "quantity cannot verify the affine map at the named EIV fit"),
+    ("a*x+b", "a+0*exp(707.2+a)", "quantity cannot verify the affine map at a finite confidence-set endpoint"),
+    ("(1e20+a*x-1e20)+a*x+b", "a", "Float equation disagrees with the affine model at the named EIV fit"),
+])
+def test_eiv_confidence_maps_must_replay_the_original_float_state(tmp_path, expression, quantity, reason):
+    from ml_platform_symbolic import choose_hypothesis, compare_equations
+
+    study = eiv_study(tmp_path / "observations", questions=True, expression=expression, max_slope_width=2.,
+                      quantity_expressions={"slope": quantity})
+    result = evaluate_equations(study, eiv_request(study, "interval", questions=[dict(id="slope", range=[1., 2.2])],
+        max_wall_seconds=120, max_evaluations=1500, tolerance=1e-5), run_dir=tmp_path / "interval")
+    [answer] = read_evaluation_result(result)["results"][0]["questions"]
+    assert answer["status"] == "undetermined" and answer["endpoints"] is None
+    assert answer["accepted_endpoints"]["left"] == pytest.approx(1.8075528828, abs=1e-6)
+    assert reason in answer["statistical_support"]["reason"]
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", evaluations=[result])
+    selected = choose_hypothesis(comparison, run_dir=tmp_path / "selected", candidate_id="line@manual",
+                                 reason="Only infer from an affine map of the original executable equation and quantity")
+    decision = read_json(selected / "decision.json")
+    assert decision["status"] == "defer" and not decision["quantity_evidence"]
+
+
+@pytest.mark.parametrize("failed_point", [None, 2.05])
+def test_failed_eiv_scan_remains_unresolved_before_an_endpoint(tmp_path, monkeypatch, failed_point):
     from ml_platform_symbolic.equation_evaluation.backends import eiv_profiles
 
-    study = eiv_study(tmp_path / "failed-scan-data", questions=True)
+    x = np.arange(8.)
+    study = eiv_study(tmp_path / "failed-scan-data", questions=True, target_only=True,
+                      covariance={"kind": "known", "values": [[.04]]}, observations=(x, 1 + 2*x))
     context, records, rows, arrays = load_study(study)
     context["study_sha256"] = digest(study / "study.json")
+    scan = dict(id="slope", range=[1., 3.], scan_tolerance=1e-6)
+    if failed_point is not None:
+        scan["step"] = .05
     _, options, declarations, _ = resolve_evaluation_request(context, records,
-        eiv_request(study, "interval", questions=[dict(id="slope", range=[1., 3.])],
+        eiv_request(study, "interval", questions=[scan],
                     max_wall_seconds=120, max_evaluations=20000, tolerance=1e-5))
     context.update(declarations)
     context["observation_context"] = _observation_context(context, arrays)
     original_solve, baseline = eiv_profiles.solve_eiv, {}
 
     def fail_right(*args, **kwargs):
-        if kwargs.get("quantity") is not None and kwargs["quantity_value"] > baseline["center"]:
+        value = kwargs.get("quantity_value")
+        if value is not None and (np.isclose(value, failed_point, rtol=0, atol=1e-12) if failed_point is not None
+                                  else value > baseline["center"]):
             raise ValueError("Controlled numerical failure; physical feasibility not determined")
         solution = original_solve(*args, **kwargs)
         if kwargs.get("quantity") is None:
@@ -331,19 +953,25 @@ def test_failed_eiv_scan_is_not_promoted_to_a_physical_endpoint(tmp_path, monkey
     item = result["results"][0]
     assert item["outcome"] == "ok", item
     profile, question = item["native"]["profiles"][0], item["questions"][0]
-    assert question["status"] == "undetermined" and question["endpoints"] is None
+    from scipy.stats import chi2
+
+    radius = np.sqrt(chi2.ppf(.9, 1) * .04 / 5.)
+    assert question["endpoints"] == pytest.approx([2. - radius, 2. + radius])
+    assert question["numerical_endpoints"] is None
     assert profile["accepted_endpoints"]["left"] is not None
     assert profile["accepted_endpoints"]["right"] is None
     assert question["endpoint_kinds"] == {"left": "likelihood_threshold", "right": "unavailable"}
     assert "No verified likelihood-threshold bracket" in question["endpoint_validation"]["reasons"]["right"]
+    if failed_point is not None:
+        assert any(valid and planned > failed_point and delta > profile["threshold_increment"]
+                   for valid, planned, delta in zip(profile["valid"], profile["x"], profile["delta_nll"], strict=True))
     failed = [i for i, valid in enumerate(profile["valid"]) if not valid]
     assert failed
     for index in failed:
         assert "Controlled numerical failure" in profile["invalid_reason"][index]
         assert all(profile[key][index] is None for key in
                    ("actual_x", "objective", "delta_nll", "parameters", "latent_states"))
-    assert read_json(item["native_artifact"]) == item["native"]
-    assert not list(tmp_path.rglob("final_access.json"))
+    assert read_json(directory / item["native_artifact"]) == item["native"]
 
 
 def test_gaussian_measurements_can_leave_latent_domains_without_truncation(tmp_path):
@@ -385,9 +1013,12 @@ def test_finite_measurement_refits_rival_and_saves_a_readonly_explicit_plan(tmp_
     assert generator["rivals"][0]["minimum_objective_increment"] == pytest.approx(expected, rel=2e-4, abs=2e-4)
     plan = save_measurement_plan(result, ["discriminate:far"], reason="Explicit finite candidate, no experiment performed", run_dir=tmp_path / "plan")
     stored = read_measurement_plan(plan)
-    assert stored["schema_version"] == 2 and stored["request"] == data["request"]
+    assert stored["schema_version"] == 3 and stored["request"] == data["request"]
     assert stored["observation_context"] == data["observation_context"]
     assert stored["request_subjects"] == data["request_subjects"] and stored["subjects"] == data["subjects"]
+    assert stored["real_fits"] == data["real_fits"]
+    assert set(data["real_fits"]) == set(data["subjects"])
+    assert all("real_fit" not in row for row in data["results"])
     assert stored["ids"] == ["discriminate:far"] and len(stored["selected"]) == 2
     assert stored["selected"][0]["protocol"] == protocol
     from ml_platform_symbolic import export_outputs
@@ -452,16 +1083,20 @@ def test_finite_measurement_refits_rival_and_saves_a_readonly_explicit_plan(tmp_
 
 
 def test_raw_replicate_bootstrap_reestimates_covariance_and_retains_all_scheduled_draws(tmp_path):
+    from ml_platform_symbolic import choose_hypothesis, compare_equations, finalize_hypothesis
     from ml_platform_symbolic.eiv import read_eiv_fit
     from ml_platform_symbolic.equation_evaluation.backends.replicate_uncertainty import read_replicate_result
 
-    study = eiv_study(tmp_path / "replicate-data", replicates=True, questions=True, question_confidence=.8, quantity_units={"slope": "pct"})
-    result = evaluate_equations(study, eiv_request(study, 'interval', method='bootstrap', **dict(ids=["line@manual"], questions=[dict(id="slope", range=[0, 400])], draws=10,
-                                             seed=19, max_wall_seconds=120, max_evaluations=20000, tolerance=1e-5)), run_dir=tmp_path / "bootstrap")
+    study = eiv_study(tmp_path / "replicate-data", replicates=True, questions=True, question_confidence=.7,
+                      quantity_units={"slope": "pct"}, max_slope_width=25)
+    request = eiv_request(study, 'interval', method='bootstrap', ids=["line@manual"], questions=[dict(id="slope", range=[0, 400])],
+                          draws=20, seed=19, max_wall_seconds=120, max_evaluations=20000, tolerance=1e-5)
+    request["questions"]["tight_tail"] = {**request["questions"]["slope"], "confidence_level": .9000000000000001}
+    result = evaluate_equations(study, request, run_dir=tmp_path / "bootstrap")
     data = read_replicate_result(result)
     item = data["results"][0]
     assert item["outcome"] == "ok", item
-    assert len(item["draws"]) == 10 and all(draw["status"] == "ok" for draw in item["draws"])
+    assert len(item["draws"]) == 20 and all(draw["status"] == "ok" for draw in item["draws"])
     original = np.asarray(item["eiv"]["covariance"])[0]
     for draw in item["draws"]:
         observed = np.column_stack([draw["observed_X"], draw["observed_y"]])
@@ -471,15 +1106,31 @@ def test_raw_replicate_bootstrap_reestimates_covariance_and_retains_all_schedule
         assert not np.array_equal(draw["fit"]["covariance"][0], original)
         assert len(draw["fit"]["latent_sites"]) == 3
     q = item["questions"][0]
-    expected = np.quantile([draw["quantities"]["slope"] for draw in item["draws"]], [.1, .9], method="inverted_cdf")
-    np.testing.assert_array_equal(q["endpoints"], expected)
-    assert q["status"] == "established" and q["percentile_method"] == "inverted_cdf"
-    assert q["monte_carlo_resolution"] == .1 and q["successful_draws"] == 10
+    unavailable = item["questions"][1]
+    assert unavailable["question_id"] == "tight_tail" and unavailable["status"] == "unavailable"
+    assert unavailable["endpoints"] is None and "percentile tails" in unavailable["reason"]
+    assert all(set(draw["quantities"]) == {"slope"} for draw in item["draws"])
+    ordered = sorted(draw["quantities"]["slope"] for draw in item["draws"])
+    assert ordered[2] < ordered[3]
+    assert q["numerical_endpoints"] == [ordered[2], ordered[16]]
+    assert q["endpoints"] is None and q["status"] == "undetermined" and q["percentile_method"] == "inverted_cdf"
+    assert q["statistical_support"]["status"] == "unavailable"
+    assert np.ptp(q["numerical_endpoints"]) < 25
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", evaluations=[result])
+    choice = choose_hypothesis(comparison, run_dir=tmp_path / "choice", candidate_id="line@manual",
+                               reason="Use the prespecified coefficient width")
+    decision = read_json(choice / "decision.json")
+    assert decision["coefficient_inference"]["status"] == "eligible"
+    assert decision["status"] == "defer" and not decision["quantity_evidence"]
+    assert any("precision" in reason for reason in decision["missing_support"])
+    with pytest.raises(ValueError, match="requires an adopted choice"):
+        finalize_hypothesis(study, choice, run_dir=tmp_path / "final")
+    assert q["monte_carlo_resolution"] == .05 and q["successful_draws"] == 20 and q["tail_expected_draws"] == 3
     fit_path = result / "fit_0.json"
     fit = read_eiv_fit(fit_path)
     assert q["fit_sha256"] == item["fit_sha256"] == digest(fit_path)
     assert q["inference_validation"] == item["inference_validation"] and q["optimum_value_reason"] is None
-    assert q["unit"] == "pct" and q["compiled_definition"]["coordinate_conversion"]["scale"] == 100
+    assert q["unit"] == "pct"
     # Independent generalized TLS on equally replicated site means, in the saved covariance metric.
     measured = np.column_stack([item["eiv"]["observed_X"], item["eiv"]["observed_y"]])
     sites = np.asarray(item["eiv"]["replicate_sites"])
@@ -496,23 +1147,39 @@ def test_raw_replicate_bootstrap_reestimates_covariance_and_retains_all_schedule
     view = load_report_view(result)
     tables = [table for section in view["sections"] for table in section["tables"]]
     interval = next(table for table in tables if table["id"].endswith("_intervals"))
-    [interval_row] = interval["rows"]
-    assert interval_row["optimum_value"] == q["optimum_value"] and interval_row["status"] == "established"
-    assert interval_row["unit"] == "pct" and [interval_row["lower"], interval_row["upper"]] == q["endpoints"]
+    interval_row, unavailable_row = interval["rows"]
+    assert unavailable_row["question_id"] == "tight_tail" and unavailable_row["reason"] == unavailable["reason"]
+    assert interval_row["optimum_value"] == q["optimum_value"] and interval_row["status"] == "undetermined"
+    assert interval_row["unit"] == "pct" and [interval_row["lower"], interval_row["upper"]] == [None, None]
+    assert interval_row["numerical_endpoints"] == q["numerical_endpoints"]
     assert interval_row["fit_subject_id"] == item["prediction_record"]["id"]
     assert interval_row["request"] == q["request"] and interval_row["scope"] == q["scope"]
     assert interval_row["assumptions"] == q["assumptions"] and interval_row["meaning"] == q["meaning"]
-    assert interval_row["planned_draws"] == interval_row["successful_draws"] == 10
+    assert interval_row["planned_draws"] == interval_row["successful_draws"] == 20
     draws = next(table for table in tables if table["id"].endswith("_draws"))
-    assert [(row["draw"], row["value"], row["valid"]) for row in draws["rows"]] == [
+    assert [(row["draw"], row["value"], row["valid"]) for row in draws["rows"] if row["question_id"] == "slope"] == [
         (draw["index"], draw["quantities"]["slope"], True) for draw in item["draws"]]
-    assert {row["question_id"] for row in draws["rows"]} == {q["question_id"]}
+    assert {row["question_id"] for row in draws["rows"]} == {"slope", "tight_tail"}
     output = export_output_data(view, output_dir=tmp_path / "bootstrap-output", figures=False, include_html=False)
     with (output / "tables" / (draws["id"] + ".csv")).open(encoding="utf-8", newline="") as stream:
         saved_draws = list(csv.DictReader(stream))
-    assert [float(row["value"]) for row in saved_draws] == [draw["quantities"]["slope"] for draw in item["draws"]]
+    assert [float(row["value"]) for row in saved_draws if row["question_id"] == "slope"] == [draw["quantities"]["slope"] for draw in item["draws"]]
     assert "plug-in潜在設計を固定" in (output / "README.txt").read_text(encoding="utf-8")
     assert read_replicate_result(result) == data
+    result_path, manifest_path = result / "result.json", result / "manifest.json"
+    result_bytes, manifest_bytes = result_path.read_bytes(), manifest_path.read_bytes()
+    try:
+        forged, manifest = read_json(result_path), read_json(manifest_path)
+        question = forged["results"][0]["questions"][0]
+        question["numerical_endpoints"] = [ordered[3], ordered[16]]
+        write_json(result_path, forged)
+        manifest["files"]["result.json"] = digest(result_path)
+        write_json(manifest_path, manifest)
+        with pytest.raises(ValueError, match="endpoints disagree.*scheduled draws"):
+            read_replicate_result(result)
+    finally:
+        result_path.write_bytes(result_bytes)
+        manifest_path.write_bytes(manifest_bytes)
     study.parent.rename(tmp_path / "hidden-replicate-data")
     assert read_eiv_fit(fit_path) == fit
     for label in ("replicate_sites", "error_groups"):
@@ -587,7 +1254,7 @@ def test_parameter_information_matches_independent_affine_nuisance_projection(tm
     data = read_measurement_result(result)
     item = data["results"][0]
     assert item["outcome"] == "ok", item
-    fitted = item["real_fit"]
+    fitted = data["real_fits"][item["candidate_id"]]
     a = item["parameter_scales"][0]
     scales = np.diag(item["parameter_scales"])
     variance = .01 if target_only else .01 + a*a*.04 - 2*a*.005
@@ -603,10 +1270,11 @@ def test_parameter_information_matches_independent_affine_nuisance_projection(tm
 def test_estimated_covariance_rejects_uncalibrated_wilks_and_insufficient_tail_resolution(tmp_path):
     study = eiv_study(tmp_path / "estimated-data", replicates=True, questions=True, question_confidence=.95)
     profile = evaluate_equations(study, eiv_request(study, 'interval', **dict(questions=[dict(id="slope", range=[0, 4])])), run_dir=tmp_path / "no-wilks")
-    assert "uncalibrated Wilks" in read_json(profile / "result.json")["results"][0]["reason"]
+    assert "Estimated covariance is outside the known-covariance profile" in read_json(profile / "result.json")["results"][0]["reason"]
     bootstrap = evaluate_equations(study, eiv_request(study, 'interval', method='bootstrap', **dict(questions=[dict(id="slope", range=[0, 4])], draws=10, seed=19, tolerance=1e-5)), run_dir=tmp_path / "too-few-draws")
     item = read_json(bootstrap / "result.json")["results"][0]
-    assert item["questions"] == [] and "percentile tails" in item["reason"]
+    [question] = item["questions"]
+    assert question["status"] == "unavailable" and "percentile tails" in question["reason"]
     assert len(item["draws"]) == 10 and all(draw["status"] == "not_started" for draw in item["draws"])
 
 
@@ -719,6 +1387,105 @@ def test_eiv_retains_distinct_hard_soft_filter_meanings(tmp_path, response):
             assert at_probe == pytest.approx(expected @ [2.8, 1], abs=1e-5)
 
 
+def test_imported_exact_response_constrains_nonlinear_eiv_and_profile(tmp_path, monkeypatch):
+    from scipy.stats import chi2
+
+    from ml_platform_symbolic import compare_equations, export_result, load_result
+    from ml_platform_symbolic.eiv import read_eiv_fit, solve_eiv
+
+    x = np.arange(1., 9.)
+    y = 2 * x*x + 3
+    ids = [f"r{i}" for i in range(len(x))]
+    table, split = tmp_path / "data.csv", tmp_path / "split.csv"
+    pd.DataFrame(dict(sample_id=ids, x=x, y=y)).to_csv(table, index=False)
+    pd.DataFrame(dict(sample_id=ids, partition=["train"] * 4 + ["selection"] * 2 + ["final"] * 2)).to_csv(split, index=False)
+    noise = {"kind": "gaussian_eiv", "columns": ["y"], "units": {"y": "1"},
+             "covariance": {"kind": "known", "values": [[.01]]}}
+    problem = {"data": {"local_path": str(table), "feature_columns": ["x"], "target_column": "y", "units": {"x": "1", "y": "1"}},
+               "split": {"file": str(split)}, "search": {"engines": []}, "observation_model": {
+                   "target_meaning": "latent_relation_response", "errors": noise, "assumptions": "Independent Gaussian target errors",
+               }}
+
+    def declaration(enforcement, value):
+        return {"required_responses": {"points": [{"x": 0.}], "bounds": [value, value], "enforcement": enforcement}}
+
+    parameter = {"value": 1., "unit": "1", "trainable": True, "bounds": [-20., 20.]}
+    manual = {"manual": {"id": "quadratic", "expression": "a*x*x+b", "parameters": {"a": parameter, "b": parameter}}}
+    original = create_study({"problem": {**problem, "requirements": declaration("hard", 0.)}, "parameter_target": "latent_relation",
+                             "sources": [manual]}, run_dir=tmp_path / "original")
+    comparison = compare_equations(original, pair_ids=[], run_dir=tmp_path / "comparison")
+    bundle = export_result(comparison, subjects={"quadratic": "quadratic@manual"}, figures=False, run_dir=tmp_path / "bundle")
+    imports = load_result(bundle)["sources"]
+    receiver = {**problem, "data": {**problem["data"], "domain": {"x": [1., 8.]}}}
+    study = create_study({"problem": receiver, "sources": imports, "parameter_target": "latent_relation"}, run_dir=tmp_path / "receiver")
+    [record] = load_study(study)[1]
+    identifier = record["id"]
+    fit = fit_hypotheses(study, run_dir=tmp_path / "target-only-fit", ids=[identifier], estimator="eiv")
+    saved = read_eiv_fit(fit / "fit_0.json")
+    slope = x[:4]**2
+    expected = slope @ y[:4] / (slope @ slope)
+    params = saved["equation"]["parameters"]
+    assert params["a"]["value"] == pytest.approx(expected, abs=1e-6) and params["b"]["value"] == 0.
+    assert saved["fit_response"]["checks"] == {"hard": True}
+    quantities = {"slope": {"unit": "1", "definition": {"expression": "a"}}}
+    confidence = .9
+    inference = {"slope": conditional_request("slope", confidence_level=confidence,
+                  observation_model={"family": "gaussian_eiv", "errors": noise}, scope={"extent": "local_numerical"})}
+    profile = evaluate_equations(study, interval_request(quantities, inference, [{"id": "slope", "range": [2., 3.]}],
+                                 ids=[identifier], max_evaluations=20000, tolerance=1e-5), run_dir=tmp_path / "profile")
+    [item] = read_evaluation_result(profile)["results"]
+    [answer] = item["questions"]
+    radius = np.sqrt(chi2.ppf(confidence, 1) * .01 / (slope @ slope))
+    assert answer["status"] == "undetermined" and answer["endpoints"] is None
+    np.testing.assert_allclose(answer["numerical_endpoints"], [expected - radius, expected + radius], atol=2e-5, rtol=0)
+    assert all(parameters[1] == 0. for parameters in item["native"]["profiles"][0]["parameters"] if parameters is not None)
+
+    mixed = create_study({"problem": {**problem, "requirements": declaration("soft", 1.)}, "sources": imports,
+                          "parameter_target": "latent_relation"}, run_dir=tmp_path / "mixed")
+    context, [model], _, arrays = load_study(mixed)
+    mixed_fit = fit_hypotheses(mixed, run_dir=tmp_path / "soft-hard", ids=[identifier], estimator="eiv")
+    penalized = read_eiv_fit(mixed_fit / "fit_0.json")
+    assert penalized["fit_response"]["checks"] == {"hard": True, "soft": False}
+    assert penalized["eiv"]["objective"] > penalized["eiv"]["measurement_nll"]
+
+    def unexpected_solver(*args, **kwargs):
+        raise AssertionError("Penalized fit reached a likelihood optimizer")
+
+    monkeypatch.setattr("ml_platform_symbolic.fitting.sparse_minimum", unexpected_solver)
+    with pytest.raises(ValueError, match="Soft response penalties are not an observation likelihood"):
+        solve_eiv(model, context, arrays, likelihood_only=True)
+
+
+def test_eiv_output_support_does_not_depend_on_the_latent_start(tmp_path):
+    from ml_platform_symbolic.eiv import read_eiv_fit
+
+    x = np.array([.9, .82, .8, .7, .65, .62, .7, .5])
+    y = np.array([.1, .2, .25, .3, .65, .62, .7, .5])
+    ids = [f"r{i}" for i in range(len(x))]
+    table, split = tmp_path / "table.csv", tmp_path / "split.csv"
+    pd.DataFrame(dict(sample_id=ids, x=x, y=y)).to_csv(table, index=False)
+    pd.DataFrame(dict(sample_id=ids, partition=["train"] * 4 + ["selection"] * 2 + ["final"] * 2)).to_csv(split, index=False)
+    problem = dict(data=dict(local_path=str(table), feature_columns=["x"], target_column="y", units={"x": "1", "y": "1"},
+                             domain={"x": [0, 2], "y": [0, 1]}), split=dict(file=str(split)), search=dict(engines=[]),
+                   observation_model=dict(target_meaning="latent_relation_response", assumptions="Independent Gaussian errors",
+                                          errors=dict(kind="gaussian_eiv", columns=["x", "y"], units={"x": "1", "y": "1"},
+                                                      covariance=dict(kind="known", values=[[.04, 0], [0, .04]]))))
+    study = create_study(dict(problem=problem, parameter_target="latent_relation",
+                             sources=[{"manual": {"id": "line", "expression": "x"}}]), run_dir=tmp_path / "study")
+    fits = []
+    for index, start in enumerate((.5, 1.5)):
+        output = fit_hypotheses(study, run_dir=tmp_path / f"fit{index}", ids=["line@manual"], estimator="eiv",
+                                options={"initial_latent": [[start]] * 4, "tolerance": 1e-6})
+        fits.append(read_eiv_fit(output / "fit_0.json")["eiv"])
+    expected = (x[:4] + y[:4]) / 2
+    assert fits[0]["real_problem_sha256"] == fits[1]["real_problem_sha256"]
+    assert fits[0]["solver"]["initial_state"] != fits[1]["solver"]["initial_state"]
+    assert fits[1]["real_problem"]["target_bounds"] == [0, 1]
+    for evidence in fits:
+        np.testing.assert_allclose(np.asarray(evidence["latent_X"])[:, 0], expected, rtol=0, atol=1e-5)
+        np.testing.assert_allclose(evidence["prediction"], expected, rtol=0, atol=1e-5)
+
+
 def test_nonlinear_eiv_matches_independent_whitened_least_squares(tmp_path):
     from ml_platform_symbolic.eiv import read_eiv_fit
     from scipy.optimize import least_squares
@@ -787,13 +1554,24 @@ def test_reduced_composition_eiv_uses_source_measurements_and_exact_latent_manif
     study = create_study(dict(problem=problem, parameter_target="latent_relation", sources=[
         {"manual": dict(id="composition", expression="a*u+b", parameters=parameters)}]), run_dir=directory / "study")
     _, _, rows, arrays = load_study(study)
-    with np.load(study / "numerical.npz", allow_pickle=False) as saved:
-        assert not saved["c0_train_valid"][0]
-        np.testing.assert_array_equal(saved["c0_train_valid"], arrays["train_input_observation_valid"])
+    assert not arrays["c0_train_valid"][0]
+    np.testing.assert_array_equal(arrays["c0_train_valid"], arrays["train_input_observation_valid"])
     assert rows[0]["metrics"]["train"]["rmse"] is None
     np.testing.assert_allclose(arrays["train_source_X"], observed[:4], rtol=0, atol=2e-16)
     with pytest.raises(ValueError, match="projection"):
         fit_hypotheses(study, run_dir=directory / "ordinary-fit", ids=["composition@manual"])
+    from ml_platform_symbolic import prepare_problem, run_discovery
+    from ml_platform_symbolic.input_review import review_prepared
+
+    problem["search"] = {"engines": ["linear"], "allow_partial_engines": True}
+    prepared = prepare_problem(problem, run_dir=directory / "prepare-discovery")
+    review = review_prepared(prepared)
+    assert review["status"] == "blocked"
+    assert "3 frozen Train measurements" in review["engines"]["linear"]["declared_input_issues"][0]["reason"]
+    attempt = run_discovery(prepared, "linear", 42, directory / "discovery")
+    summary = read_json(attempt["summary"])
+    assert summary["status"] == "unsupported" and summary["native_execution_status"] == "not_started"
+    assert not (directory / "discovery/worker.log").exists()
     result = fit_hypotheses(study, run_dir=directory / "fit", ids=["composition@manual"], estimator="eiv",
                             options=dict(max_wall_seconds=60, max_evaluations=50000, tolerance=1e-5))
     item = read_eiv_fit(result / "fit_0.json")
@@ -842,7 +1620,8 @@ def test_fixed_rival_profiles_virtual_latent_inputs_and_independent_future_proto
                             options=dict(max_wall_seconds=60, max_evaluations=30000, tolerance=1e-6))
     assert read_json(fitted / "fit_0.json")["eiv"]["parameter_names"] == []
     result = evaluate_equations(study, eiv_request(study, 'measurement', **dict(max_wall_seconds=60, max_evaluations=30000, tolerance=1e-6)), run_dir=tmp_path / "fixed-measurements")
-    rows = read_measurement_result(result)["results"]
+    measured = read_measurement_result(result)
+    rows = measured["results"]
     item = next(row for row in rows if row["id"] == "line@manual")
     assert item["outcome"] == "ok", item
     rival = item["rivals"][0]
@@ -853,7 +1632,7 @@ def test_fixed_rival_profiles_virtual_latent_inputs_and_independent_future_proto
     assert virtual["measurement_columns"] == columns
     assert virtual["latent_X"][0][0] == pytest.approx(1. if columns == ["y"] else .6, abs=1e-5)
     if real_target_only:
-        assert item["real_fit"]["solver"]["termination"] == "No independent optimization coordinates"
+        assert measured["real_fits"][item["candidate_id"]]["solver"]["termination"] == "No independent optimization coordinates"
 
 
 def test_bootstrap_preallocates_all_candidates_before_an_interrupt(tmp_path, monkeypatch):
@@ -895,6 +1674,8 @@ def test_known_eiv_profile_is_invariant_to_pa_mpa_quantity_coordinates(tmp_path)
     assert pa["endpoint_validation"]["all_verified"] and mpa["endpoint_validation"]["all_verified"]
     for side in ("left", "right"):
         assert pa["accepted_endpoints"][side] == pytest.approx(1e6*mpa["accepted_endpoints"][side], abs=1e-7)
+    assert np.asarray(pa["statistical_support"]["components"]) == pytest.approx(
+        1e6*np.asarray(mpa["statistical_support"]["components"]), abs=1e-10)
     for profile in (pa, mpa):
         tolerance = profile["scan_tolerance"]
         assert all(not valid or abs(actual - requested) <= tolerance for requested, actual, valid in
@@ -914,7 +1695,7 @@ def test_known_repeats_keep_exact_input_value_instead_of_rounded_average(tmp_pat
     assert model["centers"][0, 0] == .1
 
 
-@pytest.mark.parametrize("kind,method", [("interval", "bootstrap"), ("measurement", None)])
+@pytest.mark.parametrize("kind,method", [("interval", "bootstrap"), ("interval", "profile"), ("measurement", None)])
 def test_public_startup_timeout_keeps_complete_schedule_and_readonly_outputs(tmp_path, kind, method):
     from ml_platform_symbolic import export_outputs
     from ml_platform_symbolic.equation_evaluation.backends.replicate_uncertainty import read_replicate_result
@@ -924,15 +1705,21 @@ def test_public_startup_timeout_keeps_complete_schedule_and_readonly_outputs(tmp
     request = {"finite": dict(kind="rival_refit", ids=["line@manual", "quadratic@manual"],
                                points=[dict(id=name, at={"x": x}, cost=dict(value=1, unit="measurement")) for name, x in (("one", 1), ("two", 2))],
                                input_units={"x": "1"}, protocol=protocol)}
-    study = eiv_study(tmp_path / "startup-data", replicates=True, questions=True, measurement_requests=request, question_confidence=.8)
+    study = eiv_study(tmp_path / "startup-data", replicates=method != "profile", questions=True, measurement_requests=request, question_confidence=.8)
     options = dict(max_wall_seconds=1e-9)
     if kind == "interval":
-        options.update(questions=[dict(id="slope", range=[0, 4])], draws=10, seed=1)
+        options.update(questions=[dict(id="slope", range=[0, 4])])
+        if method == "bootstrap":
+            options.update(draws=10, seed=1)
     result = evaluate_equations(study, eiv_request(study, kind, method=method, **options), run_dir=tmp_path / "startup-timeout")
-    saved = read_replicate_result(result) if kind == "interval" else read_measurement_result(result)
+    saved = (read_replicate_result(result) if method == "bootstrap" else read_evaluation_result(result)
+             if method == "profile" else read_measurement_result(result))
     if kind == "interval":
         assert [item["id"] for item in saved["results"]] == ["line@manual", "quadratic@manual"]
-        assert all(len(item["draws"]) == 10 and all(draw["status"] == "not_started" for draw in item["draws"]) for item in saved["results"])
+        assert all(item["questions"][0]["question_id"] == "slope" and item["questions"][0]["execution_status"] == "not_started"
+                   for item in saved["results"])
+        if method == "bootstrap":
+            assert all(len(item["draws"]) == 10 and all(draw["status"] == "not_started" for draw in item["draws"]) for item in saved["results"])
     else:
         assert len(saved["results"]) == 4 and all(row["status"] == "not_started" for row in saved["results"])
     assert all(item["outcome"] == "unavailable" for item in saved["results"])
@@ -980,7 +1767,8 @@ def test_measurement_and_quantity_coordinates_reject_finite_underflow():
 
     record = {"equation": {"schema_version": 3, "ast": {"param": "a"}, "parameters": {
         "a": dict(value=1e-320, unit="Pa", trainable=False, origin="user_declared")}}}
-    function = quantity_function(dict(definition={"expression": "a"}, X=[], ast={"param": "a"}, coordinate_conversion=dict(scale=1e-6, offset=0.)), {})
+    function = quantity_function(dict(definition={"expression": "a"}, X=[], ast={"param": "a"},
+                                      coordinate_conversion=dict(scale="1/1000000", offset="0", basis="exact")), {})
     with pytest.raises(ValueError, match="underflow"):
         function(record)
     request = dict(input_units={"x": "ms"}, protocol=dict(columns=["y"], units={"y": "1"}, covariance=dict(kind="known", values=[[1.]])))
@@ -1036,21 +1824,34 @@ def test_final_and_external_audits_preserve_eiv_source_observation_masks(tmp_pat
     residual = parse_expression("target-2*" + schema["variables"][0]["id"] + "-1",
         [*schema["variables"], {**schema["target"], "id": "target"}], trainable=False)
     relation = ImplicitRelation.bind({"id": "relation", "kind": "implicit", 'residual': residual, 'predictor': None}, schema, {}).save(tmp_path / "relation.json")
-    study = create_study({"prepared_run": context["prepared"]["run"], "sources": [*sources,
-        {"relation": str(relation), "candidate_id": "relation"}], "engineering_tolerance": {"value": .5, "unit": "1"}},
-        run_dir=tmp_path / "study")
-    _, records, _, _ = load_study(study)
-    ids = [record["id"] for record in records]
-    comparison = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=ids)
-    choice = choose_hypothesis(comparison, audit_ids=ids, reason="Fixed observations and subjects, no adoption", run_dir=tmp_path / "choice")
+    plan = {"prepared_run": context["prepared"]["run"],
+            "sources": [*sources, {"relation": str(relation), "candidate_id": "relation"}]}
+
+    def frozen_audit(directory, study_plan):
+        study = create_study(study_plan, run_dir=directory / "study")
+        ids = [record["id"] for record in load_study(study)[1]]
+        comparison = compare_equations(study, run_dir=directory / "comparison", pair_ids=ids)
+        choice = choose_hypothesis(comparison, audit_ids=ids, reason="Fixed observations and subjects, no adoption",
+                                   run_dir=directory / "choice")
+        return study, choice
+
+    threshold = frozen_audit(tmp_path / "threshold", {**plan, "engineering_tolerance": {"value": .5, "unit": "1"}})
+    rejected = tmp_path / "unavailable-final"
+    with pytest.raises(ValueError, match="No frozen predictor is valid"):
+        audit_hypotheses(*threshold, run_dir=rejected)
+    assert not rejected.exists()
+    descriptive = frozen_audit(tmp_path / "descriptive", plan)
     external = frame.iloc[-2:].copy()
     external["sample_id"] = ["new1", "new2"]
     external.loc[external.index[-1], ["w", "y"]] = [.25, -.1]  # A valid input with noisy target outside the latent target domain.
     external.to_csv(tmp_path / "external.csv", index=False)
     request = write_json(tmp_path / "external.json", {"table": "external.csv", "source": "Independent Gaussian measurements",
         "units": {name: "1" for name in ("x", "z", "w", "y")}, "history": "known_exposed"})
-    for name, options, expected in (("final", {}, [False, False]), ("external", {"external": request}, [False, True])):
-        audit = audit_hypotheses(study, choice, run_dir=tmp_path / name, **options)
+    for name, fixed, options, expected in (
+        ("final", descriptive, {}, [False, False]),
+        ("external", threshold, {"external": request}, [False, True]),
+    ):
+        audit = audit_hypotheses(*fixed, run_dir=tmp_path / name, **options)
         saved = read_json(audit / "audit.json")
         with np.load(audit / "predictions.npz", allow_pickle=False) as arrays:
             np.testing.assert_array_equal(arrays["input_observation_valid"], expected)
@@ -1058,7 +1859,7 @@ def test_final_and_external_audits_preserve_eiv_source_observation_masks(tmp_pat
             assert np.isfinite(arrays["c0_prediction"]).all()  # The projection is numerically usable, but does not authorize the source rows.
             np.testing.assert_array_equal(arrays["public_inputs"], measured[-2:] if name == "final" else external[["x", "z", "w"]].to_numpy())
         assert saved["results"][0]["target_metrics"]["rmse"] is None
-        assert saved["results"][0]["prediction_support"]["established"] is False
+        assert saved["results"][0]["prediction_support"]["established"] is (False if name == "external" else None)
         assert saved["results"][2]["native_residual_evidence"]["residual_rms"] is None
         assert saved["pairs"][0]["paired_mse_difference"] is None
     missing = tmp_path / "missing-mask.npz"

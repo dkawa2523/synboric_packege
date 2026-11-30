@@ -11,8 +11,8 @@ from ..data import write_json
 from ..domains import domain_variables, expression_bounds, region_mask, validate_input_domain
 from ..equation_templates import instantiate_template, slot_schema, validate_template
 from ..expressions import evaluate, inspect_equation
-from ..fitting import fit_coefficients
-from ..response_search import response_bounds, response_feasible, response_values
+from ..fitting import fit_coefficients, fit_constraints
+from ..response_search import response_feasible, response_input_domain
 from .base import DiscoveryResult, checked_candidate, rejected_export
 from .e2e_response import prepare_response_fit
 
@@ -27,7 +27,7 @@ def prepare_known_affine(request, context):
     validate_input_domain(request.X, request.variables)
     if request.domain is not None and request.domain["columns"] != [v["column"] for v in request.variables]:
         raise ValueError("Original domain column order differs")
-    if not region_mask(request.X, request.domain).all():
+    if not region_mask(request.X, response_input_domain(request)).all():
         raise ValueError("Original Train is outside the declared joint domain")
     template = deepcopy(request.equation_template)
     if not isinstance(template, dict) or not isinstance(template.get("slots"), dict) or len(template["slots"]) != 1:
@@ -238,40 +238,49 @@ def fit_known_affine_candidate(native_equation, request, plan, *, max_nfev=1000,
     ):
         raise ValueError("Expanded source-coordinate complexity exceeded")
     compiled = plan["compiled_response"]
-    constraints = None
-    if compiled is not None:
-        points = np.asarray(compiled["points"])
-        constraints = (
-            lambda eq: response_values(evaluate(eq, points, request.variables), compiled),
-            *response_bounds(compiled),
-        )
     diagnostics = {} if diagnostics is None else diagnostics
-    fitted = fit_coefficients(
-        equation,
-        request.X,
-        request.y,
-        request.variables,
-        max_nfev=max_nfev,
-        constraints=constraints,
-        diagnostics=diagnostics,
-        iterate_acceptance=plan.get("domain_admission"),
-    )
+    constraints = fit_constraints(compiled, "hard", request.variables)
+    calls = 0
+    if constraints is not None:
+        fit_values, lower, upper = constraints
+
+        def observed_values(eq):
+            nonlocal calls
+            calls += 1
+            return fit_values(eq)
+
+        constraints = observed_values, lower, upper
+    try:
+        fitted = fit_coefficients(
+            equation,
+            request.X,
+            request.y,
+            request.variables,
+            max_nfev=max_nfev,
+            constraints=constraints,
+            diagnostics=diagnostics,
+            iterate_acceptance=plan.get("domain_admission"),
+        )
+    finally:
+        if compiled is not None:
+            diagnostics["response_constraint_evaluations"] = calls
     if not np.isfinite(evaluate(fitted, request.X, request.variables)).all():
         raise ValueError("Full original Train prediction is not finite")
-    if compiled is not None and not response_feasible(evaluate(fitted, points, request.variables), compiled):
+    if compiled is not None and not response_feasible(
+        evaluate(fitted, np.asarray(compiled["points"]), request.variables), compiled,
+        equation=fitted, variables=request.variables,
+    ):
         raise ValueError("Original response constraints failed without relaxation")
     return fitted, diagnostics
 
 
-def discover_known_affine(request, context):
+def discover_known_affine(request, context, proposed, plan, prepared):
     """Use native E2E on identified observations, then fit the original outer AST."""
     from . import e2e
 
-    proposed, plan = prepare_known_affine(request, context)
     directory = context.work_dir / "known_affine_native"
     directory.mkdir(parents=True, exist_ok=True)
-    native = e2e._run(proposed, replace(context, work_dir=directory, checkpoint=None),
-                      slot_max_nodes=plan["slot_working_node_budget"])
+    native = e2e._run(proposed, replace(context, work_dir=directory, checkpoint=None), prepared)
     native_outputs = deepcopy(native.summary.get("native_outputs", []))
     slot_equations = {candidate.candidate_id: candidate.equation for candidate in native.candidates}
     for output in native_outputs:
@@ -331,6 +340,8 @@ def discover_known_affine(request, context):
         "fidelity": "native parity belongs to archived slot candidates; assembled strict-real variants use common evaluator consistency only",
         "numerical_scope": "MSE proportionality is algebraic, not invariant pretrained proposals, BFGS tolerances, convergence or performance",
         "native_summary": native.summary,
+        "input_rows": native.summary.get("input_rows"),
+        "native_work": native.summary.get("native_work"),
         "attempts": attempts,
     }
     artifacts = {
@@ -350,6 +361,12 @@ def discover_known_affine(request, context):
             attempted_candidates=len(attempts),
             unattempted_candidates=len(native.candidates) - len(attempts),
         )
+        if plan["compiled_response"] is not None:
+            calls = sum(item["solver"].get("response_constraint_evaluations", 0) for item in attempts)
+            summary["constraint_activity"] = {"required_responses": {
+                "evaluated": calls > 0, "count": calls,
+                "unit": "original-y fit constraint callback evaluations",
+            }}
         partial = (termination in {"wall_budget", "in_progress", "gate_budget"} or native.status == "partial"
                    or (plan.get("domain_admission") is not None and plan["domain_admission"].budget_denials > 0))
         if not candidates:

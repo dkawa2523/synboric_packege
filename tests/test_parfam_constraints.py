@@ -56,14 +56,24 @@ def test_native_data_objective_and_masked_gradient():
 
 
 def test_native_search_uses_response_objective_not_only_final_filter(tmp_path):
+    from dataclasses import replace
+
     from ml_platform_symbolic.engines.base import DiscoveryContext
     from ml_platform_symbolic.engines.parfam import discover
     from ml_platform_symbolic.expressions import evaluate
 
-    constrained = request()
-    control = request()
+    def projected_request():
+        r = request()
+        r.limits["allowed_variables"] = ["x"]
+        for point in r.limits["probes"] + r.limits["response_checks"][0]["points"]:
+            point["z"] = .3
+        variables = [{"id": "z", "column": "z", "unit": "1"}, *r.variables]
+        return replace(r, X=np.column_stack([r.X[:, 0] ** 2, r.X]), variables=variables)
+
+    constrained = projected_request()
+    control = projected_request()
     control.limits["response_mode"] = "filter"
-    unconstrained = request()
+    unconstrained = projected_request()
     unconstrained.limits["probes"] = []
     unconstrained.limits["response_checks"] = []
     results = [discover(r, DiscoveryContext(tmp_path/name))
@@ -71,17 +81,56 @@ def test_native_search_uses_response_objective_not_only_final_filter(tmp_path):
     slopes = []
     for result in results:
         assert result.candidates
-        values = [evaluate(c.equation, np.array([[-0.01], [0.01]]), constrained.variables)
+        assert result.summary["native_input_columns"] == ["x"]
+        values = [evaluate(c.equation, np.array([[.3, -0.01], [.3, 0.01]]), constrained.variables)
                   for c in result.candidates]
         slopes.append([float((v[1]-v[0])/0.02) for v in values])
-    assert results[0].summary["response_search"]["response_objective_calls"] == 0
-    assert results[1].summary["response_search"]["response_objective_calls"] == 0
-    assert results[2].summary["response_search"]["response_objective_calls"] > 0
+    assert "execution" not in results[0].summary["response_search"]
+    assert "execution" not in results[1].summary["response_search"]
+    execution = results[2].summary["response_search"]["execution"]
+    assert execution["evaluated"] and execution["count"] > 0
     assert min(abs(v+1) for v in slopes[0]) < 0.05
     assert min(abs(v+1) for v in slopes[1]) < 0.05
     assert min(abs(v) for v in slopes[2]) < 0.05
     # Deliberately contradictory data and monotonic assumption: this checks
     # search influence, not that the fitted law is scientifically true.
+
+
+@pytest.mark.parametrize("finite_difference", [True, False])
+def test_native_family_score_rejects_violation_hidden_by_large_intercept(finite_difference):
+    import torch
+    from parfam.parfam_torch import Evaluator, ParFamTorch
+    from ml_platform_symbolic.engines.parfam import _export
+    from ml_platform_symbolic.engines.parfam_objective import ResponseObjective
+    from ml_platform_symbolic.engines.torch_runtime import torch_dtype_scope
+    from ml_platform_symbolic.response_search import compile_response_constraints
+
+    r = request()
+    if finite_difference:
+        r.limits["response_checks"][0]["step"] = .25
+    else:
+        r.limits.update(response_checks=[], probes=[{"x": .25}], response_bounds=[None, 1.e16])
+    compiled = compile_response_constraints(r)
+    model = ParFamTorch(n_input=1, degree_input_numerator=1, degree_output_numerator=1,
+                        functions=[], function_names=[], degree_input_denominator=0,
+                        degree_output_denominator=0, width=1, device="cpu", stabilize_denominator=False)
+    objective = ResponseObjective(compiled, variables=r.variables,
+        candidate_equation=lambda fitted, values: _export(fitted, values, r.variables, []))
+    objective.enforce = True
+    points = torch.tensor(compiled["points"], dtype=torch.float64)
+    target = torch.full((len(points),), 1.e16, dtype=torch.float64)
+    with torch_dtype_scope("float64"):
+        evaluator = Evaluator(points, target, model=model, lambda_0=0, lambda_1=0, n_params=2,
+                              custom_loss=objective)
+        for slope in (-1., 0., 1.):
+            coefficients = torch.tensor([1.e16, slope], dtype=torch.float64)
+            values = model.predict(coefficients, points)
+            torch.testing.assert_close(values, target, atol=0, rtol=0)
+            passes = slope >= 0. if finite_difference else slope <= 0.
+            score = objective.score_loss(values, target, model, coefficients)
+            assert bool(torch.isfinite(score)) is passes
+            returned = objective.constrained_fit(evaluator, 2, 1, coefficients)
+            assert (returned is not None) is passes
 
 
 @pytest.mark.parametrize("scope", ["completed_families", "winner"])

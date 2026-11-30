@@ -24,7 +24,7 @@ def initialize():
 
     register_region("demo_disconnected", __version__, contains=contains, validation_points=validation_points)
     register_engine("numpy_polynomial_demo", __name__)
-    register_evaluator("region_membership_demo", axis="domain_membership", module=__name__, options=set())
+    register_evaluator("region_membership_demo", axis="domain_membership", module=__name__, options={"points"})
 
 
 def capabilities():
@@ -90,23 +90,35 @@ def discover(request, context):
 
 
 def run(context, records, rows, arrays, directory, options):
+    import pandas as pd
+
+    from ml_platform_symbolic import Prediction
     from ml_platform_symbolic.coordinates import execution_region
     from ml_platform_symbolic.domains import region_mask
 
     region = execution_region(context.get("input_geometry"), context["variables"])
-    mask = region_mask(arrays["domain_X"], region)
+    reference_mask = region_mask(arrays["domain_X"], region)
+    points = options["points"]
+    if not isinstance(points, list) or not points or not all(type(x) in (float, int) and np.isfinite(x) for x in points):
+        raise ValueError("Declare a nonempty list of finite input points")
+    column = context["variables"][0]["column"]
+    frame = pd.DataFrame({column: points})
+    results = []
+    for record in records:
+        values, valid = Prediction(record, {}).evaluate(frame)
+        answer = dict(
+            kind="extension_sampled_response",
+            status="established" if valid.all() else "undetermined",
+            points=[{column: value} for value in points],
+            values=[float(value) if ok else None for value, ok in zip(values, valid, strict=True)],
+            valid=valid.tolist(),
+            unit="1",
+        )
+        results.append(dict(id=record["id"], outcome="ok", n_points=len(reference_mask),
+                            all_feasible=bool(reference_mask.all()), questions=[answer]))
     return dict(
         outcome="ok",
         result_kind="domain.membership/v1",
-        results=[
-            dict(
-                id=r["id"],
-                outcome="ok",
-                n_points=len(mask),
-                all_feasible=bool(mask.all()),
-                questions=[],
-                scope="Explicit initialized region evaluated in this separate worker",
-            )
-            for r in records
-        ],
+        results=results,
+        scope="Declared finite points checked against the frozen extension region and formula",
     )

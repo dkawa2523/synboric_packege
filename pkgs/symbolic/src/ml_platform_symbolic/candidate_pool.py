@@ -4,6 +4,23 @@ import json
 from collections import defaultdict
 
 from .expression_graph import expanded_equation
+from .response_search import requested_response_constraints
+
+
+def response_fit_check(native_check, constraints, *, response_mode=None):
+    """Check candidate lineage separately from agreement at the requested points."""
+    applied = native_check.get("response_fit_applied")
+    if applied is None:
+        return None
+    if response_mode is None:
+        response_mode = constraints.get("response_mode", "search")
+    return {
+        "name": "native_response_fit",
+        "status": "pass" if applied else "not_applied",
+        "required": response_mode == "search" and bool(requested_response_constraints(constraints)),
+        "reason": "Completed response-constrained coefficient stage" if applied
+        else "Native predictor was saved before response-constrained coefficient fitting",
+    }
 
 
 def structure_key(equation):

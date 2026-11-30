@@ -5,6 +5,7 @@ from copy import deepcopy
 
 import numpy as np
 import pytest
+from ml_platform_symbolic.report_storage import read_report_document
 from ml_platform_symbolic import compare_equations, create_study, export_outputs, export_result, load_result
 from ml_platform_symbolic.data import digest, read_json
 from ml_platform_symbolic.equation_output import equation_outputs, equation_rows, format_equation
@@ -176,7 +177,6 @@ def test_outputs_save_reload_without_model_evaluation_or_final(synthetic_problem
     assert {p.name for p in output.iterdir()} == {"README.txt", "equations.txt", "report.html", "figures", "tables", "metadata"}
     assert list((output / "figures" / "comparison").glob("*.png"))
     assert {p.suffix for p in (output / "figures").rglob("*") if p.is_file()} == {".png", ".svg"}
-    assert not (output / "metadata/plot_data.json").exists()
     index = read_json(output / "metadata/output_index.json")
     assert all(digest(output / name) == sha for name, sha in index["files"].items())
     equations = read_json(output / "metadata/equations.json")
@@ -188,12 +188,11 @@ def test_outputs_save_reload_without_model_evaluation_or_final(synthetic_problem
         assert "coverage" not in reader.fieldnames
         assert "id" in reader.fieldnames and "label" in reader.fieldnames
     assert all(digest(path) == sha for path, sha in before.items())
-    assert not list(tmp_path.rglob("final_access.json"))
     with pytest.raises(ValueError, match="already exists"):
         export_outputs(package, output_dir=output)
     focused = export_outputs(package, output_dir=tmp_path / "focused", show_ids=["quadratic@manual"],
                              figures=False, include_html=False)
-    focused_view = resolve_report_view(read_json(focused / "metadata/report.json"))
+    focused_view = resolve_report_view(read_report_document(focused))
     assert focused_view["display_ids"] == ["quadratic@manual"]
     assert {key: value for key, value in focused_view.items() if key not in {"display_ids", "display_rule"}} == {
         key: value for key, value in normalize_report_data(result["view"]).items() if key not in {"display_ids", "display_rule"}}
@@ -210,7 +209,7 @@ def test_outputs_save_reload_without_model_evaluation_or_final(synthetic_problem
     assert timing_rows[0]["run_wall_seconds"] == "12.5"
     assert timing_rows[1]["run_wall_seconds"] == ""
     assert "partition" not in timing_rows[0]
-    assert resolve_report_view(read_json(tmp_path / "no-figures" / "metadata/report.json")) == normalize_report_data(result["view"])
+    assert resolve_report_view(read_report_document(tmp_path / "no-figures")) == normalize_report_data(result["view"])
 
 
 def test_saved_output_can_be_rerendered_without_sources_and_detects_tampering(tmp_path):
@@ -219,7 +218,7 @@ def test_saved_output_can_be_rerendered_without_sources_and_detects_tampering(tm
     assert {p.name for p in original.iterdir()} == {"README.txt", "equations.txt", "report.html", "tables", "metadata"}
     replay = export_outputs(original, output_dir=tmp_path / "new", figures=False, include_html=True)
     assert (replay / "report.html").is_file()
-    assert resolve_report_view(read_json(replay / "metadata/report.json")) == view
+    assert resolve_report_view(read_report_document(replay)) == view
     without_html = export_output_data(view, output_dir=tmp_path / "without-html", figures=False, include_html=False)
     assert not (without_html / "report.html").exists()
     guide = (without_html / "README.txt").read_text(encoding="utf-8")
@@ -240,9 +239,11 @@ def test_report_uses_saved_observation_context_without_final_or_train_outcomes(
         {"manual": {"id": "linear", "expression": "2*x+1"}},
     ]}, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=["quadratic@manual", "linear@manual"])
-    with np.load(study / "numerical.npz", allow_pickle=False) as arrays:
+    from ml_platform_symbolic.equation_evaluation.api import open_study_evidence
+
+    with open_study_evidence(study) as (_, _, _, arrays):
         archive_class = type(arrays)
-        assert "train_y" in arrays.files
+        assert "train_y" in arrays
     read_keys = []
     original = archive_class.__getitem__
 
@@ -266,7 +267,7 @@ def test_report_uses_saved_observation_context_without_final_or_train_outcomes(
     assert other_evidence["prediction_scatter"]["valid"] is not other_evidence["residual_scatter"]["valid"]
     output = export_outputs(comparison, output_dir=tmp_path / "files", figures=False, show_ids=[first["id"]])
     replay = export_outputs(output, output_dir=tmp_path / "replay", figures=False, include_html=True)
-    saved = read_json(replay / "metadata/report.json")
+    saved = read_report_document(replay)
     assert saved["display_ids"] == [first["id"]]
     before_evidence = next(a["result"] for a in view["attachments"] if a["id"] == other["evidence_id"])
     after_evidence = next(a["result"] for a in saved["attachments"] if a["id"] == saved["subjects"][1]["evidence_id"])
@@ -287,7 +288,7 @@ def test_failed_render_does_not_leave_a_partial_result_directory(tmp_path, monke
     assert not list(tmp_path.iterdir())
 
 
-def test_result_can_share_a_directory_with_calculation_records(tmp_path, monkeypatch):
+def test_result_is_published_beside_existing_calculation_records(tmp_path):
     from ml_platform_symbolic.reporting import load_report_view
     view = project_report_view({"question": "Saved", "candidates": [], "display_ids": [], "unit": "1"})
     root = tmp_path / "experiment"
@@ -296,18 +297,14 @@ def test_result_can_share_a_directory_with_calculation_records(tmp_path, monkeyp
     evidence = records / "state.json"
     evidence.write_text('{"untouched": true}', encoding="utf-8")
     before = digest(evidence)
-    def failed(*args, **kwargs):
-        raise RuntimeError("Renderer unavailable")
-    with monkeypatch.context() as patch:
-        patch.setattr("ml_platform_symbolic.reporting.render_report_data", failed)
-        with pytest.raises(RuntimeError, match="Renderer unavailable"):
-            export_output_data(view, output_dir=root, figures=False, include_html=True)
-    assert list(root.iterdir()) == [records]
-    export_output_data(view, output_dir=root, figures=False)
-    assert digest(evidence) == before
-    assert load_report_view(root) == view
     with pytest.raises(ValueError, match="already exists"):
         export_output_data(view, output_dir=root, figures=False)
+    assert list(root.iterdir()) == [records]
+    output = export_output_data(view, output_dir=root / "outputs", figures=False)
+    assert digest(evidence) == before
+    assert load_report_view(output) == view
+    with pytest.raises(ValueError, match="already exists"):
+        export_output_data(view, output_dir=output, figures=False)
 
 
 def test_graph_csv_is_in_tables_and_svg_references_its_exact_bytes(tmp_path):
@@ -387,7 +384,7 @@ def test_unavailable_template_keeps_reason_without_inventing_parts():
 
 def test_public_guards_use_the_same_frozen_coordinate_ast_as_the_public_equation():
     schema = context()
-    schema["unit_coordinates"] = {"columns": {"a": {"source_unit": "1", "problem_unit": "1", "scale": -2., "offset": 3.}}}
+    schema["unit_coordinates"] = {"columns": {"a": {"origin": "calibration", "source_unit": "1", "problem_unit": "1", "scale": -2., "offset": 3.}}}
     equation = parse_expression("1 + x0", schema["variables"], trainable=False)
     equation["guards"] = [{"expression": {"op": "sub", "args": [{"var": "x0"}, {"const": 1}]},
                             "relation": "nonzero", "lower": 0}]

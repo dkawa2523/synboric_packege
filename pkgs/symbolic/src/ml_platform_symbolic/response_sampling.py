@@ -5,6 +5,7 @@ its sole numerical authority; consumed sampling specifications never regenerate.
 """
 import math
 from copy import deepcopy
+from fractions import Fraction
 from itertools import product
 
 
@@ -80,7 +81,7 @@ def _points(spec, columns, check=None):
     return [dict(zip(columns, row, strict=True)) for row in rows]
 
 
-def materialize_response_sampling(config):
+def materialize_response_sampling(config, *, source_responses=None):
     """Consume sampling only; leave all explicit point rows and other settings intact."""
     cfg = deepcopy(config)
     constraints = cfg.get("constraints", {})
@@ -91,11 +92,12 @@ def materialize_response_sampling(config):
         isinstance(c, dict) and "sampling" in c for c in checks))
     if not active:
         return cfg
+    source_responses = source_responses or {}
     columns = cfg.get("data", {}).get("feature_columns", [])
     if not columns or len(set(columns)) != len(columns):
         raise ValueError("Response sampling requires explicit distinct feature_columns")
 
-    def expand(owner, key, field, check=None, target="probes"):
+    def expand(owner, key, field, check=None, target="probes", *, source_points=None):
         if key not in owner:
             return
         declaration = owner.pop(key)
@@ -103,11 +105,20 @@ def materialize_response_sampling(config):
         explicit = owner.get(field, [])
         if not isinstance(explicit, list):
             raise ValueError("Explicit response points must be a list")
-        # Preserve explicit rows exactly. Avoid adding duplicate generated rows.
+        # An authored decimal can differ from a generated point despite the same Float64 projection.
+        def point_key(point):
+            try:
+                return tuple(Fraction(str(point[column])) for column in columns)
+            except (KeyError, TypeError, ValueError, ZeroDivisionError):
+                return None  # Invalid explicit fields are checked by configuration validation.
+
         combined = list(explicit)
+        seen = {point_key(point) for point in (explicit if source_points is None else source_points)}
         for point in generated:
-            if point not in combined:
+            identity = point_key(point)
+            if identity not in seen:
                 combined.append(point)
+                seen.add(identity)
         owner[field] = combined
         cfg.setdefault("_sampling_provenance", []).append({
             "target": target, "declaration": deepcopy(declaration),
@@ -118,9 +129,12 @@ def materialize_response_sampling(config):
             "role": "Input shorthand provenance only; resolved response points are authoritative",
         })
 
-    expand(constraints, "probe_sampling", "probes")
+    expand(constraints, "probe_sampling", "probes", source_points=source_responses.get("points"))
+    source_checks = source_responses.get("checks", [])
     if isinstance(checks, list):
         for index, check in enumerate(checks):
             if isinstance(check, dict):
-                expand(check, "sampling", "points", check, f"response_checks[{index}].points")
+                source = source_checks[index] if isinstance(source_checks, list) and index < len(source_checks) else {}
+                points = source.get("points") if isinstance(source, dict) else None
+                expand(check, "sampling", "points", check, f"response_checks[{index}].points", source_points=points)
     return cfg

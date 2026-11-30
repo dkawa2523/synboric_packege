@@ -3,9 +3,9 @@ from copy import deepcopy
 import numpy as np
 import pandas as pd
 import pytest
+from current_flow import frozen_interval_fixture
 from ml_platform_symbolic import create_study, load_prediction_interval
-from ml_platform_symbolic.config import _resolve_config as resolve_config
-from ml_platform_symbolic.config import resolve_config as resolve_public_config
+from ml_platform_symbolic.config import resolve_config
 from ml_platform_symbolic.data import digest, prepare, read_json, write_json
 from ml_platform_symbolic.equation_evaluation.api import open_study_evidence
 from ml_platform_symbolic.expressions import parse_expression
@@ -17,7 +17,7 @@ from ml_platform_symbolic.units import UNIT_RESOLVER, unit_policy, unit_spec
 def test_current_prepare_study_and_model_freeze_unit_definitions(synthetic_problem, tmp_path):
     config = deepcopy(synthetic_problem)
     config["data"]["units"] = {"x": "J", "y": "J"}
-    refs = prepare(resolve_public_config(config), tmp_path / "prepare")
+    refs = prepare(resolve_config(config), tmp_path / "prepare")
     provenance = read_json(refs["run"])
     coordinates = provenance["unit_coordinates"]
     assert coordinates["unit_resolver"] == UNIT_RESOLVER
@@ -62,18 +62,14 @@ def _interval_file(directory, schema, quantile, unit):
     decision = write_json(directory / "choice.json", choice)
     point = save_prediction(directory / "prediction.json", Prediction(frozen.record, {
         "decision": choice, "decision_sha256": digest(decision)}))
-    return write_json(directory / "interval.json", {
-        "schema_version": 1, "kind": "split_conformal_observation_interval", "prediction_sha256": digest(point),
-        "quantile": quantile, "unit": unit, "alpha": .1, "candidate_id": "f",
-        "decision_sha256": digest(decision), "study_sha256": choice["study_sha256"],
-    })
+    return frozen_interval_fixture(point, decision, quantile=quantile, unit=unit)
 
 
 def test_prediction_interval_width_uses_frozen_custom_definitions(tmp_path, monkeypatch):
     from ml_platform_symbolic.units import ATOMS, Unit
 
     monkeypatch.setitem(ATOMS, "saved_work", Unit({"length": 1}))
-    monkeypatch.setitem(ATOMS, "saved_width", Unit({"length": 1}, scale=.5))
+    monkeypatch.setitem(ATOMS, "saved_width", Unit({"length": 1}, scale_exact=.5))
     schema = {
         "variables": [{"id": "x0", "column": "x", "unit": "saved_work"}],
         "target": {"column": "y", "unit": "saved_work"},
@@ -81,7 +77,7 @@ def test_prediction_interval_width_uses_frozen_custom_definitions(tmp_path, monk
         "unit_coordinates": {"columns": {"y": {"source_unit": "saved_width", "problem_unit": "saved_work",
                                                   "scale": .5, "offset": 0., "dimension_status": "known"}}},
     }
-    _interval_file(tmp_path, schema, 2, "saved_width")
+    _interval_file(tmp_path, schema, 1, "saved_work")
     monkeypatch.delitem(ATOMS, "saved_work")
     monkeypatch.delitem(ATOMS, "saved_width")
     interval = load_prediction_interval(tmp_path)
@@ -92,7 +88,7 @@ def test_prediction_interval_width_uses_frozen_custom_definitions(tmp_path, monk
     np.testing.assert_array_equal(high, [6, 8])
 
 
-def test_prediction_interval_cannot_reinterpret_frozen_unknown_width(tmp_path, monkeypatch):
+def test_prediction_interval_requires_frozen_working_width_unit(tmp_path, monkeypatch):
     from ml_platform_symbolic.units import ATOMS, Unit
 
     schema = {
@@ -102,7 +98,7 @@ def test_prediction_interval_cannot_reinterpret_frozen_unknown_width(tmp_path, m
     _interval_file(tmp_path, schema, 1, "m")
     monkeypatch.setitem(ATOMS, "later_signal", Unit({"length": 1}))
     assert unit_spec("later_signal") == unit_spec("m")
-    with pytest.raises(ValueError, match="unknown units"):
+    with pytest.raises(ValueError, match="working difference unit"):
         load_prediction_interval(tmp_path)
 
 
@@ -110,12 +106,13 @@ def test_prediction_use_width_criterion_uses_the_frozen_point_units(tmp_path, mo
     from ml_platform_symbolic.units import ATOMS, Unit
 
     monkeypatch.setitem(ATOMS, "saved_work", Unit({"length": 1}))
-    monkeypatch.setitem(ATOMS, "saved_width", Unit({"length": 1}, scale=.5))
+    monkeypatch.setitem(ATOMS, "saved_width", Unit({"length": 1}, scale_exact=.5))
     settings = {"alpha": .1, "exchangeability": "independent_rows", "group_column": None,
                 "observation_model": "Independent calibration observations"}
     decision_path = write_json(tmp_path / "choice" / "decision.json", {
         "status": "frozen_prediction", "purpose": "local_prediction", "selected_id": "f",
         "study_sha256": "same-study", "missing_support": [],
+        "comparison_path": "../comparison/comparison.json",
         "calibration_plan": {**settings, "max_width": 5, "unit": "saved_width"},
     })
     schema = {
@@ -132,11 +129,7 @@ def test_prediction_use_width_criterion_uses_the_frozen_point_units(tmp_path, mo
     point = save_prediction(point, Prediction(frozen.record, {"decision": decision, "decision_sha256": digest(decision_path)}))
     assert load_prediction(point).schema["unit_coordinates"]["unit_definitions"]["saved_width"]["scale"] == .5
     bundle = save_prediction(tmp_path / "point.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": parse_expression("x0", schema["variables"], trainable=False)}, {**schema, "feature_ranges": [[0, 5]]}, {"decision": read_json(decision_path)}))
-    write_json(directory / "interval.json", {
-        "schema_version": 1, "kind": "split_conformal_observation_interval", "prediction_sha256": digest(point),
-        "quantile": 1, "unit": "saved_work", **settings,
-        "decision_sha256": digest(decision_path), "candidate_id": "f", "study_sha256": "same-study",
-    })
+    frozen_interval_fixture(point, decision_path, quantile=1, unit="saved_work", settings=settings)
     monkeypatch.delitem(ATOMS, "saved_work")
     monkeypatch.delitem(ATOMS, "saved_width")
     assert load_prediction(bundle).schema["unit_coordinates"]["unit_definitions"]["saved_width"]["scale"] == .5
@@ -145,11 +138,11 @@ def test_prediction_use_width_criterion_uses_the_frozen_point_units(tmp_path, mo
     assert result["status"] == "adopt" and result["calibrated_full_width"] == 4
 
 
-def test_prepared_noise_quantities_retain_their_independent_unit_labels(synthetic_config, tmp_path, monkeypatch):
+def test_prepared_noise_quantities_retain_their_independent_unit_labels(synthetic_problem, tmp_path, monkeypatch):
     from ml_platform_symbolic.units import ATOMS, Unit, convert_width
 
-    monkeypatch.setitem(ATOMS, "small_energy", Unit({"mass": 1, "length": 2, "time": -2}, scale=.001))
-    config = deepcopy(synthetic_config)
+    monkeypatch.setitem(ATOMS, "small_energy", Unit({"mass": 1, "length": 2, "time": -2}, scale_exact=.001))
+    config = deepcopy(synthetic_problem)
     config["data"]["units"] = {"x": "J", "y": "J"}
     sigma = {"value": 1, "unit": "small_energy"}
     config["observation_model"] = {
@@ -164,14 +157,14 @@ def test_prepared_noise_quantities_retain_their_independent_unit_labels(syntheti
         assert convert_width(1, "small_energy", "J") == .001
 
 
-def test_template_only_unit_is_frozen_before_worker_execution(synthetic_config, tmp_path, monkeypatch):
+def test_template_only_unit_is_frozen_before_worker_execution(synthetic_problem, tmp_path, monkeypatch):
     from ml_platform_symbolic.engines.runner import discovery_job
     from ml_platform_symbolic.units import ATOMS, Unit
 
     monkeypatch.setitem(ATOMS, "slot_length", Unit({"length": 1}))
-    config = deepcopy(synthetic_config)
+    config = deepcopy(synthetic_problem)
     config["search"]["engines"] = ["template_enumeration"]
-    config["constraints"]["equation_template"] = {
+    config["requirements"]["equation_template"] = {
         "coordinate_space": "working",
         "ast": {"op": "mul", "args": [{"param": "gain"}, {"slot": "h", "args": [{"var": "x0"}]}]},
         "parameters": {"gain": {"value": 1., "trainable": True, "unit": "1/m"}},

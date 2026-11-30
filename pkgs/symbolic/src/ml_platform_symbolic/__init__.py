@@ -1,7 +1,7 @@
 from .data import read_observations
 from .engines.runner import run_discovery, summarize_discoveries
 from .ensemble import load_ensemble
-from .equation_comparison import compare_discoveries, compare_equations
+from .equation_comparison import compare_equations, freeze_discovery_comparison, publish_discovery_comparison
 from .equation_evaluation import create_study, evaluate_equations
 from .estimation import fit_hypotheses
 from .formula import analyze_formula, bind_formula, read_formula_analysis, read_formula_request
@@ -13,9 +13,8 @@ from .portable_results import export_result, load_result
 from .prediction_intervals import audit_prediction_interval, calibrate_prediction, load_prediction_interval
 from .problem import load_problem
 from .profile_evidence import profile_evidence
-from .reporting import export_outputs, render_report
+from .reporting import export_outputs, read_report_evidence, render_report, verify_report
 from .selection import (
-    assess_audit_support,
     assess_prediction_use,
     audit_hypotheses,
     choose_hypothesis,
@@ -24,7 +23,7 @@ from .selection import (
     select_representatives,
 )
 from .stability import compare_stability, prepare_stability
-from .stage import prepare_problem, run_task
+from .stage import prepare_problem
 
 __all__ = [
     "analyze_formula", "bind_formula", "read_formula_analysis", "read_formula_request", "prepare_stability", "compare_stability",
@@ -34,10 +33,11 @@ __all__ = [
     "evaluate_prediction",
     "export_result",
     "export_outputs",
+    "read_report_evidence",
+    "verify_report",
     "load_result",
     "read_observations",
     "load_problem",
-    "assess_audit_support",
     "assess_prediction_use",
     "audit_hypotheses",
     "load_prediction",
@@ -57,9 +57,9 @@ __all__ = [
     "predict_csv",
     "load_relation",
     "render_report",
-    "run_task",
     "prepare_problem",
     "run_discovery",
     "summarize_discoveries",
-    "compare_discoveries",
+    "freeze_discovery_comparison",
+    "publish_discovery_comparison",
 ]

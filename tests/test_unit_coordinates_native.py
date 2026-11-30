@@ -23,27 +23,34 @@ pytestmark = pytest.mark.native
 @pytest.mark.skipif(not os.getenv("SYMBOLIC_LIKELIHOOD_PROJECT"), reason="equation-evidence image only")
 def test_real_pressure_interval_conversion_and_precision_choice(tmp_path):
     x = np.linspace(-1, 1, 40)
-    y = 1 + 0.2 * x + np.random.default_rng(321).normal(0, 0.01, len(x))
-    frame = pd.DataFrame({"sample_id": [f"p{i}" for i in range(len(x))], "x": x, "pressure": y})
-    frame.to_csv(tmp_path / "MPa.csv", index=False)
-    frame.assign(pressure=y * 1e6).to_csv(tmp_path / "Pa.csv", index=False)
-    frame[["sample_id"]].assign(partition=["train"] * 30 + ["selection"] * 10).to_csv(
-        tmp_path / "split.csv", index=False
-    )
+    rng = np.random.default_rng(321)
+    acquisitions = {}
+    for acquisition in ("narrow", "wide"):
+        y = 1 + 0.2 * x + rng.normal(0, 0.01, len(x))
+        acquisitions[acquisition] = y
+        frame = pd.DataFrame({"sample_id": [f"{acquisition}-{i}" for i in range(len(x))], "x": x, "pressure": y})
+        frame.to_csv(tmp_path / f"{acquisition}-MPa.csv", index=False)
+        frame.assign(pressure=y * 1e6).to_csv(tmp_path / f"{acquisition}-Pa.csv", index=False)
+        frame[["sample_id"]].assign(partition=["train"] * 30 + ["selection"] * 10).to_csv(
+            tmp_path / f"{acquisition}-split.csv", index=False)
     parameters = {
         k: {"value": v, "trainable": True, "bounds": bounds, "unit": "Pa", "origin": "user_declared"}
         for k, v, bounds in [("p", 1e6, [0.5e6, 1.5e6]), ("q", 0.2e6, [-1e6, 1e6])]
     }
-    common = {'split': {'file': str(tmp_path / 'split.csv')}, 'evaluation': {'mode': 'exploratory'}, 'search': {'engines': ['mean']}, 'requirements': {'require_units': True, 'allowed_operators': ['add', 'mul']}}
+    common = {'evaluation': {'mode': 'exploratory'}, 'search': {'engines': ['mean']},
+              'requirements': {'require_units': True, 'allowed_operators': ['add', 'mul']}}
     plans = []
-    for unit, width in [("Pa", 1), ("MPa", 1e-6), ("Pa", 20000), ("MPa", 0.02)]:
+    cases = [("narrow", "Pa", 1), ("narrow", "MPa", 1e-6), ("wide", "MPa", .02), ("wide", "Pa", 20000)]
+    for acquisition, unit, width in cases:
         problem = deepcopy(common)
+        problem["split"] = {"file": str(tmp_path / f"{acquisition}-split.csv")}
         problem["data"] = {
-            "local_path": str(tmp_path / f"{unit}.csv"),
+            "local_path": str(tmp_path / f"{acquisition}-{unit}.csv"),
             "feature_columns": ["x"],
             "target_column": "pressure",
             "units": {"x": "1", "pressure": unit},
             "domain": {"x": [-1, 1]},
+            "observation_identity": {"namespace": "synthetic-pressure-campaigns"},
         }
         analysis_1_quantities = {"p": gaussian_quantity({"expression": "p"}, unit="MPa"),
                                "at_zero": gaussian_quantity({"prediction_at": {"x": 0}, "input_units": {"x": "1"}}, unit=unit)}
@@ -52,7 +59,9 @@ def test_real_pressure_interval_conversion_and_precision_choice(tmp_path):
                                   observation_model={"family": "iid_gaussian_known_sigma", "sigma": .01, "unit": "MPa"})}
 
         plans.append(
-            {"problem": problem, "purpose": "parameter_interpretation", "engineering_tolerance": {"value": 1e5, "unit": canonical_unit(problem["data"]["units"][problem["data"]["target_column"]])}, "required_analyses": ["interval"], "quantity_tolerances": {
+            {"problem": problem, "purpose": "parameter_interpretation",
+             "coefficient_inference": {"basis": "prespecified", "reason": "Fixed formula and tolerance for this synthetic acquisition."},
+             "engineering_tolerance": {"value": 1e5, "unit": canonical_unit(unit)}, "quantity_tolerances": {
                     "at_zero": {
                         "unit": unit,
                         "max_width": width,
@@ -61,10 +70,10 @@ def test_real_pressure_interval_conversion_and_precision_choice(tmp_path):
                     }
                 }, "sources": [{"manual": {"id": "pressure", "expression": "p+q*x", "parameters": parameters}}]}
         )
-        plans[-1] = (plans[-1], deepcopy(analysis_1_quantities), deepcopy(analysis_1_inference))
+        plans[-1] = (plans[-1], deepcopy(analysis_1_quantities), deepcopy(analysis_1_inference), acquisitions[acquisition])
     outcomes = []
     intervals = []
-    for index, (plan, analysis_1_quantities, analysis_1_inference) in enumerate(plans):
+    for index, (plan, analysis_1_quantities, analysis_1_inference, y) in enumerate(plans):
         unit = next(iter(plan["quantity_tolerances"].values()))["unit"]
         factor = 1e6 if unit == "Pa" else 1
         study = create_study(plan, run_dir=tmp_path / f"study{index}")
@@ -94,7 +103,9 @@ def test_real_pressure_interval_conversion_and_precision_choice(tmp_path):
             candidate_id="pressure@manual",
             reason="Predetermined conditional pressure precision, not mechanism discovery",
         )
-        outcomes.append(read_json(decision / "decision.json")["status"])
+        saved_decision = read_json(decision / "decision.json")
+        outcomes.append(saved_decision["status"])
+        assert saved_decision["coefficient_inference"]["status"] == ("eligible" if index % 2 == 0 else "unverified")
         report = render_report(comparison, output=tmp_path / f"report{index}.html", decision_dir=decision)
         published = json.loads(report.read_text(encoding="utf-8").split(
             '<script id="report-data" type="application/json">', 1)[1].split("</script>", 1)[0])
@@ -102,8 +113,8 @@ def test_real_pressure_interval_conversion_and_precision_choice(tmp_path):
         coordinate = published["context"]["unit_coordinates"]["columns"]["pressure"]
         assert coordinate["source_unit"] == unit and coordinate["problem_unit"] == "Pa"
         assert load_study(study)[1] == before
-    assert outcomes == ["defer", "defer", "adopt", "adopt"]
-    np.testing.assert_allclose(intervals, np.repeat([intervals[0]], 4, axis=0), atol=2e-5)
+    assert outcomes == ["defer", "defer", "adopt", "defer"]
+    np.testing.assert_allclose(intervals[::2], intervals[1::2], atol=2e-5)
 
 
 @pytest.mark.skipif(not os.getenv("SYMBOLIC_LIKELIHOOD_PROJECT"), reason="equation-evidence image only")
@@ -184,7 +195,7 @@ def test_real_torchsisso_composite_target_after_cm_boundary(tmp_path):
     result = finalize_hypothesis(study, decision, run_dir=tmp_path / "run/final-audit")
     model = load_prediction(result.artifacts["model_bundle"])
     assert model.schema["target"]["unit"] == "m^(2)"
-    assert result.extra["selected_native_check"]["passed"]
+    assert model.record["native_check"]["passed"]
     probe = np.array([25.0, 55.0, 175.0])
     expected = (1.23456789 * (probe / 100) ** 2 + 0.37) * 1e4
     np.testing.assert_allclose(model.predict(pd.DataFrame({"length": probe})), expected, rtol=1e-10)
@@ -258,8 +269,9 @@ def test_real_physo_nested_alias_catalog_is_executable(tmp_path):
     np.testing.assert_array_equal(arrays["selection_ids"], frame.sample_id.iloc[24:])
     assert "final" not in context["prepared"] and not any(key.startswith("final_") for key in arrays)
     representatives = select_representatives(records, rows)
-    assert set(representatives) == {("physo", 7)}
-    selected, _ = representatives[("physo", 7)]
+    [key] = representatives
+    assert key[:2] == ("physo", 7)
+    selected, _ = representatives[key]
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
     assert read_json(comparison / "comparison.json")["display_ids"] == [selected["id"]]
     output = export_outputs(comparison, output_dir=tmp_path / "output", figures=False)
@@ -271,4 +283,3 @@ def test_real_physo_nested_alias_catalog_is_executable(tmp_path):
         values, valid = predictor.evaluate_working(arrays[partition + "_X"])
         np.testing.assert_array_equal(values, arrays[f"c{index}_{partition}_prediction"])
         np.testing.assert_array_equal(valid, arrays[f"c{index}_{partition}_valid"])
-    assert not list(tmp_path.rglob("final_access.json"))

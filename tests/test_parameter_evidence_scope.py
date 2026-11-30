@@ -72,7 +72,8 @@ def test_optional_diagnostic_preserves_metrics_masks_selection_and_saved_report(
     decisions = []
     comparisons = []
     for index, (study, source, evidence) in enumerate(((skipped, records, rows), (requested, replay_records, replay_rows))):
-        representative = select_representatives(source, evidence)[("manual", None)][0]["id"]
+        [(record, _)] = select_representatives(source, evidence).values()
+        representative = record["id"]
         assert representative == "fit@manual"
         comparison = compare_equations(study, run_dir=tmp_path / f"compare{index}", pair_ids=["fit@manual", "fixed@manual", "invalid@manual"])
         comparisons.append(comparison)

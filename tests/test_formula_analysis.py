@@ -24,6 +24,21 @@ def path(steps):
             "path_unit": "1", "derivative_step": 0.001}
 
 
+def test_formula_file_preserves_distinct_decimal_path_points_at_comparison_boundary(tmp_path):
+    right = write_json(tmp_path / "right.json", plan("1"))
+    source = plan("1", paths=[{**path([0, -2e-18]), "at": {"x": .3}}],
+                  compare=[{"source": str(right), "domain": {"x": [.3, 1]},
+                            "tolerance": {"absolute": 0, "relative": 0, "unit": "1"}}])
+    request = tmp_path / "plan.json"
+    request.write_text(json.dumps(source).replace("0.3", "0.300000000000000001"), encoding="utf-8")
+    analysis = analyze_formula(request, run_dir=tmp_path / "comparison")
+    _, result = read_formula_analysis(analysis)
+    [comparison] = result["equivalence"][0]["sampled_comparisons"]
+    assert result["paths"][0]["source_points"] == [[.3], [.3]]
+    assert comparison["comparison_domain_valid"] == [True, False]
+    assert comparison["numerical_agreement"]["within_tolerance"] == [True, None]
+
+
 def test_unvalued_declaration_and_strict_bind_are_separate(tmp_path):
     source = plan("a*x+b", {"a": {"role": "free", "unit": "1", "bounds": [0, 3]},
                              "b": {"role": "shared", "tied_to": "a", "unit": "1"}}, forms=["factor"])
@@ -83,15 +98,59 @@ def test_reparameterized_execution_keeps_original_feasible_coordinates(tmp_path)
     _, result = read_formula_analysis(run)
     transformed = result["transformations"][0]
     assert transformed["outcome"] == "ok"
+    assert transformed["domain_preservation"]["status"] == "proved"
     assert set(transformed["equation"]["parameters"]) == {"a", "b", "c"}
     assert all(p["bounds"] == [1, 2] for p in transformed["equation"]["parameters"].values())
     np.testing.assert_allclose(result["paths"][0]["prediction"], transformed["paths"][0]["prediction"])
+    # The original denominator hole remains even though the new expression
+    # introduced two other denominators with nonzero declared bounds.
+    original = load_prediction(run / result["prediction"])
+    derivative = load_prediction(run / transformed["prediction"])
+    points = np.array([[-.5], [.5]])
+    assert original.evaluate_working(points)[1].tolist() == derivative.evaluate_working(points)[1].tolist() == [False, True]
     from ml_platform_symbolic.reporting import load_report_view
 
     view = load_report_view(run)
     [answer] = next(table["rows"] for section in view["sections"] for table in section["tables"] if table["id"].endswith("_transformations"))
     assert answer["kind"] == "reparameterize" and answer["source_subject_id"] == "law"
     assert answer["subject_role"] == "保存された派生式" and "v0" not in answer["equation"] and "p0" not in answer["equation"]
+
+
+@pytest.mark.parametrize("point", [0., .5])
+def test_reparameterization_cannot_exclude_a_member_of_the_original_family(tmp_path, point):
+    source = plan("x+a", {"a": {"role": "free", "unit": "1", "bounds": [-1, 1], "value": point}},
+                  reparameterize={"definitions": {"r": "1/a"}, "expression": "((x+a)+r)-r"},
+                  paths=[path([-1, 0, 1])])
+    run = analyze_formula(source, run_dir=tmp_path / "mapped")
+    _, result = read_formula_analysis(run)
+    assert result["paths"][0]["valid"] == [True, True, True]
+    [answer] = result["transformations"]
+    assert answer["outcome"] == "unavailable" and "prediction" not in answer and "formula" not in answer
+    assert not (run / "derived").exists()
+    evidence = answer["domain_preservation"]
+    assert evidence["status"] == "refuted"
+    witness = evidence["counterexample"]
+    assert witness["violated_guard"]["expression"] == {"param": "a"}
+    [coefficient] = witness["bindings"]["coefficients"]["left"]
+    assert coefficient["value_exact"] == "0"
+    assert witness["bindings"]["feasibility"]["original_guards"] == {"left": "satisfied"}
+    from ml_platform_symbolic.reporting import export_outputs, load_report_view
+
+    output = export_outputs(run, output_dir=tmp_path / "output", figures=False, include_html=False)
+    view = load_report_view(output)
+    [row] = next(table["rows"] for section in view["sections"] for table in section["tables"] if table["id"].endswith("_transformations"))
+    assert row["domain_preservation"] == evidence
+    assert row["domain_preservation_display"] == "元の有効点を除く反例あり"
+
+
+def test_reparameterization_reuses_a_stronger_original_interval_guard(tmp_path):
+    source = plan("log(x)", reparameterize={"definitions": {"r": "sqrt(x)"}, "expression": "(log(x)+r)-r"},
+                  paths=[path([-1, 0, 1, 4])])
+    run = analyze_formula(source, run_dir=tmp_path / "mapped")
+    _, result = read_formula_analysis(run)
+    [answer] = result["transformations"]
+    assert answer["domain_preservation"]["status"] == "proved"
+    assert result["paths"][0]["valid"] == answer["paths"][0]["valid"] == [False, False, True, True]
 
 
 def test_boundaries_distinguish_limit_hole_and_closed_interval_evidence(tmp_path):
@@ -105,6 +164,149 @@ def test_boundaries_distinguish_limit_hole_and_closed_interval_evidence(tmp_path
     assert result["boundaries"][0]["expression"] == "2"
     assert [b["outcome"] for b in result["boundaries"]] == ["ok", "unavailable", "unavailable", "ok"]
     assert result["boundaries"][3]["expression"] == "7/2"
+
+
+def test_exact_temperature_properties_and_root_use_the_declared_zero(tmp_path):
+    source = plan("x", properties=[
+        {"kind": "sign", "relation": "nonpositive", "domain": {"x": [32, 32]}},
+        {"kind": "range", "at": {"x": 32}, "bounds": [{"value": 32, "unit": "degF"}, {"value": 0, "unit": "degC"}]},
+        {"kind": "sign", "relation": "positive", "at": {"x": 32}},
+    ], boundaries=[
+        {"kind": "roots", "variable": "x", "interval": [31, 33], "value": {"value": 32, "unit": "degF"}},
+    ])
+    source["schema"]["variables"][0].update(unit="K", coordinate_role="value")
+    source["schema"]["target"].update(unit="K", coordinate_role="value")
+    source["schema"]["public_units"] = {"x": "degF", "y": "degC"}
+    run = analyze_formula(source, run_dir=tmp_path / "freezing-point")
+    _, result = read_formula_analysis(run)
+    assert [row["status"] for row in result["properties"]] == ["proved", "proved", "refuted"]
+    assert result["properties"][2]["counterexample"]["value_exact"] == "0"
+    assert result["properties"][2]["counterexample"]["bindings"]["values"]["left"]["working_exact"] == "5463/20"
+    [roots] = result["boundaries"]
+    assert roots["expression"] == "{32}"
+    assert roots["threshold_public_exact"] == "0"
+    values, valid = load_prediction(run / "prediction.json").evaluate(pd.DataFrame({"x": [32.0]}))
+    np.testing.assert_array_equal(values, [0])
+    assert valid.tolist() == [True]
+
+
+def test_formula_only_unit_declaration_is_available_to_proofs_and_saved_prediction(tmp_path):
+    source = plan("x", properties=[{"kind": "range", "at": {"x": 2},
+        "bounds": [{"value": 2, "unit": "benchspan"}, {"value": 0.3, "unit": "m"}]}])
+    source["schema"]["variables"][0].update(unit="m", domain=[0, 0.3])
+    source["schema"]["target"]["unit"] = "m"
+    source["schema"]["public_units"] = {"x": "benchspan"}
+    source["schema"]["unit_definitions"] = [
+        {"id": "lab:bench_span", "symbols": ["benchspan"], "reference": "m", "multiplier": "3/20",
+         "source": "Fixed calibration dimension of the reference fixture"},
+    ]
+    run = analyze_formula(source, run_dir=tmp_path / "declared-unit")
+    declaration, result = read_formula_analysis(run)
+    assert result["properties"][0]["status"] == "proved"
+    frozen = declaration["schema"]["unit_coordinates"]["unit_definitions"]["benchspan"]
+    assert frozen["definition_id"] == "lab:bench_span"
+    assert frozen["source"] == "Fixed calibration dimension of the reference fixture"
+    values, valid = load_prediction(run / "prediction.json").evaluate(pd.DataFrame({"x": [2.0]}))
+    np.testing.assert_array_equal(values, [0.3])
+    assert valid.tolist() == [True]
+
+    replay = analyze_formula({"source": str(run), "options": source["options"]}, run_dir=tmp_path / "replayed-unit")
+    _, replayed = read_formula_analysis(replay)
+    assert replayed["properties"][0]["status"] == "proved"
+
+    source["schema"].pop("unit_definitions")
+    source["schema"]["unit_coordinates"] = deepcopy(declaration["schema"]["unit_coordinates"])
+    with pytest.raises(ValueError, match=r"schema\.unit_definitions"):
+        analyze_formula(source, run_dir=tmp_path / "attempted-direct-frozen-unit")
+
+
+def test_formula_request_files_keep_distinct_decimals_with_the_same_float(synthetic_problem, tmp_path):
+    import subprocess
+    import sys
+
+    from ml_platform_symbolic import create_study
+
+    properties = [{"kind": "sign", "relation": "positive", "at": {"x": 0.1}},
+                  {"kind": "sign", "relation": "positive", "at": {"x": "exact-point"}}]
+    literal = "0.100000000000000001"
+    source = plan("x-0.1", properties=properties)
+    source_path = tmp_path / "formula-input.json"
+    source_path.write_text(json.dumps(source).replace('"exact-point"', literal), encoding="utf-8")
+    destination = tmp_path / "formula-result"
+    subprocess.run([sys.executable, "-m", "ml_platform_symbolic", "formula", str(source_path),
+                    "--run-dir", str(destination)], check=True, capture_output=True)
+    _, formula = read_formula_analysis(destination)
+    assert [answer["status"] for answer in formula["properties"]] == ["refuted", "proved"]
+    assert formula["properties"][1]["request"]["at"] == {"x": literal}
+    prediction = load_prediction(destination / "prediction.json")
+    values, valid = prediction.evaluate(pd.DataFrame({"x": ["0.1", literal]}))
+    np.testing.assert_array_equal(values, [0, 0])
+    assert valid.tolist() == [True, True]
+
+    study = create_study({"problem": synthetic_problem,
+                          "sources": [{"manual": {"id": "law", "expression": source["expression"]}}]},
+                         run_dir=tmp_path / "study")
+    request = tmp_path / "study-request.json"
+    query = {"kind": "interpretation", "math": {"properties": properties}}
+    request.write_text(json.dumps(query).replace('"exact-point"', literal), encoding="utf-8")
+    analysis = tmp_path / "study-result"
+    subprocess.run([sys.executable, "-m", "ml_platform_symbolic", "evaluate", str(study), "--request", str(request),
+                    "--run-dir", str(analysis)], check=True, capture_output=True)
+    [result] = read_json(analysis / "result.json")["results"]
+    assert [answer["status"] for answer in result["math"]["properties"]] == ["refuted", "proved"]
+    assert result["math"]["properties"][1]["request"]["at"] == {"x": literal}
+
+
+def test_approximate_public_map_can_execute_without_a_real_property_certificate(tmp_path):
+    source = plan("x", properties=[{"kind": "sign", "relation": "positive", "at": {"x": 1}}])
+    source["schema"]["variables"][0]["unit"] = source["schema"]["target"]["unit"] = "Pa"
+    source["schema"]["public_units"] = {"x": "Torr"}
+    run = analyze_formula(source, run_dir=tmp_path / "approximate-map")
+    _, result = read_formula_analysis(run)
+    [property_] = result["properties"]
+    assert property_["status"] == "unknown" and "approximate reference" in property_["reason"]
+    values, valid = load_prediction(run / "prediction.json").evaluate(pd.DataFrame({"x": [1.0]}))
+    assert valid.tolist() == [True] and 133 < values[0] < 134
+
+
+def test_degree_derivative_retains_exact_symbolic_scale_in_a_usable_quantity(tmp_path):
+    derivative = {"derivative_at": {"column": "x", "point": {"x": 0}, "side": "both"}}
+    source = plan("sin(x)", quantities={
+        "slope": {"unit": "deg**-1", "definition": derivative},
+        "radian_slope": {"unit": "rad**-1", "definition": derivative},
+    })
+    source["schema"]["variables"][0]["unit"] = "rad"
+    source["schema"]["public_units"] = {"x": "deg"}
+    run = analyze_formula(source, run_dir=tmp_path / "angular-derivative")
+    _, result = read_formula_analysis(run)
+    slope, radian_slope = result["quantities"]
+    assert slope["valid"] and slope["value"] == pytest.approx(np.pi / 180)
+    assert slope["compiled_definition"]["response_quantity"]["expression"] == "pi/180"
+    assert radian_slope["valid"] and radian_slope["value"] == pytest.approx(1)
+
+
+def test_nominal_quantity_conversion_keeps_exact_source_constancy(tmp_path):
+    source = plan("b", {"b": {"role": "fixed", "unit": "Torr", "value": 1}},
+                  quantities={"pressure": {"unit": "Pa", "definition": {"expression": "b"}}})
+    source["schema"]["target"]["unit"] = "Torr"
+    run = analyze_formula(source, run_dir=tmp_path / "nominal-pressure")
+    [quantity] = read_formula_analysis(run)[1]["quantities"]
+    assert quantity["valid"] and 133 < quantity["value"] < 134
+    family = quantity["coefficient_family"]
+    assert family["status"] == "proved" and family["constant_source_expression"] == "1"
+    assert family["constant_expression"] is None and family["constant_value"] is None
+    assert quantity["compiled_definition"]["coordinate_conversion"]["basis"] == "nominal"
+
+
+def test_response_point_in_another_angular_unit_is_exact(tmp_path):
+    source = plan("sin(x)", quantities={"slope": {"unit": "rad**-1",
+        "definition": {"derivative_at": {"column": "x", "point": {"x": 180}, "side": "both"},
+                       "input_units": {"x": "deg"}}}})
+    source["schema"]["variables"][0]["unit"] = "rad"
+    run = analyze_formula(source, run_dir=tmp_path / "slope-at-pi")
+    [slope] = read_formula_analysis(run)[1]["quantities"]
+    assert slope["valid"] and slope["value"] == -1
+    assert slope["compiled_definition"]["response_quantity"]["expression"] == "-1"
 
 
 def test_coefficient_names_do_not_make_frozen_laws_equivalent(tmp_path):
@@ -148,7 +350,11 @@ def test_comparison_freezes_same_id_states_and_replays_without_original_sources(
     assert "value" not in rights[1]["equation"]["parameters"]["a"]
     assert rights[1]["equation"]["parameters"]["a"]["normalization_norm"] == 5.
     assert result["equivalence"][3]["domain_evidence"]["right_conditions"]
-    assert result["equivalence"][4]["outcome"] == "unavailable"
+    narrower = result["equivalence"][4]
+    assert narrower["equality_status"] == "unknown"
+    [sampled] = narrower["sampled_comparisons"]
+    assert sampled["right_valid"] == sampled["valid"] == [False, True, True]
+    assert sampled["difference"] == [None, 0.0, -1.0]
     assert result["equivalence"][0]["sampled_comparisons"][0]["difference"] == [1., 0., -1.]
     assert result["equivalence"][1]["sampled_comparisons"][0]["numerical_agreement"]["request"] == tolerance
     assert [entry["outcome"] for entry in result["comparison_predictions"]] == ["ok", "unavailable", "ok", "ok"]
@@ -288,7 +494,7 @@ def test_surface_four_point_contrast_keeps_masks_and_signed_output_map(tmp_path)
     source = plan("x*z")
     source["schema"]["variables"].append({"id": "x1", "column": "z", "unit": "1", "domain": [0, 3]})
     source["schema"]["unit_coordinates"] = {"columns": {
-        "y": {"source_unit": "1", "problem_unit": "1", "scale": -2., "offset": 7.},
+        "y": {"source_unit": "1", "problem_unit": "1", "scale": -2., "offset": 7., "origin": "calibration"},
     }}
     source["options"] = {"surfaces": [{"id": "xz", "axes": [
         {"column": "x", "values": [1, 2], "unit": "1"}, {"column": "z", "values": [1, 4], "unit": "1"}],
@@ -319,6 +525,110 @@ def test_surface_four_point_contrast_keeps_masks_and_signed_output_map(tmp_path)
     assert "contrast_valid" in saved and "-0.5" in saved
     assert load_report_view(output) == view
     assert read_formula_analysis(run)[1] == result
+
+
+def test_surface_input_domain_and_partial_use_authored_axis_units(tmp_path):
+    source = plan("temperature")
+    source["schema"] = {
+        "variables": [
+            {"id": "x0", "column": "temperature", "unit": "K", "coordinate_role": "value", "domain": [273.15, None]},
+            {"id": "x1", "column": "z", "unit": "1"},
+        ],
+        "target": {"column": "y", "unit": "K", "coordinate_role": "value"},
+    }
+    celsius = [-1e-15, 0, 1e-15]
+    source["options"]["surfaces"] = [{
+        "id": "boundary", "at": {"temperature": 273.15, "z": 0},
+        "axes": [{"column": "temperature", "values": celsius, "unit": "degC"},
+                 {"column": "z", "values": [0, 1], "unit": "1"}],
+        "reference": {"temperature": 273.15, "z": .5},
+        "derivatives": [["temperature"]],
+    }]
+    run = analyze_formula(source, run_dir=tmp_path / "boundary")
+    _, result = read_formula_analysis(run)
+    [surface] = result["surfaces"]
+    original = load_prediction(run / "prediction.json").evaluate_rows(
+        pd.DataFrame({"temperature": celsius * 2, "z": [0] * 3 + [1] * 3}),
+        units={"temperature": "degC", "z": "1"},
+    )
+    expected = [False, True, True, False, True, True]
+    assert surface["input_valid"] == original.input_valid.tolist() == expected
+    assert surface["valid"] == original.valid.tolist() == expected
+    assert surface["source_points"][0] == surface["source_points"][1]
+    assert surface["input_readings"] == [[t, z] for z in (0, 1) for t in celsius]
+    [partial] = surface["derivatives"]
+    assert partial["values"] == [None, None, 1., None, None, 1.]
+    a, b, c, d = surface["interaction"]["operands"]
+    assert a["input_valid"] == c["input_valid"] == expected
+    assert b["input_valid"] == d["input_valid"] == [True] * 6
+    assert a["input_reading_units"]["temperature"] == c["input_reading_units"]["temperature"] == "degC"
+    assert b["input_reading_units"]["temperature"] == d["input_reading_units"]["temperature"] == "K"
+
+    from ml_platform_symbolic.reporting import export_outputs, load_report_view
+
+    saved = load_report_view(export_outputs(run, output_dir=tmp_path / "output"))
+    [table] = [table for section in saved["sections"] for table in section["tables"]
+               if table["id"].endswith("_surface_points_0")]
+    assert [row["input_reading"]["temperature"] for row in table["rows"]] == celsius * 2
+    assert table["rows"][0]["condition"]["input_reading_units"]["temperature"] == "degC"
+    assert table["rows"][0]["input_invalid_reason"] == "outside_declared_input_domain"
+
+
+def test_json_surface_grid_retains_decimals_that_share_a_display_position(tmp_path):
+    source = plan("x*z")
+    source["schema"]["variables"].append({"id": "x1", "column": "z", "unit": "1"})
+    source["options"]["surfaces"] = [{
+        "id": "grid", "at": {"x": 0, "z": 0},
+        "axes": [{"column": "x", "values": [.3, .4], "unit": "1"},
+                 {"column": "z", "values": [0, 1], "unit": "1"}],
+    }]
+    path = tmp_path / "decimal-grid.json"
+    path.write_text(json.dumps(source).replace("[0.3, 0.4]", "[0.300000000000000001, 0.300000000000000002]"),
+                    encoding="utf-8")
+    _, result = read_formula_analysis(analyze_formula(path, run_dir=tmp_path / "grid"))
+    [surface] = result["surfaces"]
+    assert surface["valid"] == [True] * 4
+    assert surface["source_points"] == [[.3, 0.], [.3, 0.], [.3, 1.], [.3, 1.]]
+    assert surface["input_readings"][:2] == [["0.300000000000000001", 0], ["0.300000000000000002", 0]]
+
+
+def test_surface_contrast_uses_the_same_affine_projection_as_prediction(tmp_path):
+    from ml_platform_symbolic import create_study
+    from ml_platform_symbolic.equation_evaluation.api import load_study
+    from ml_platform_symbolic.hypotheses import Prediction
+
+    table, split = tmp_path / "grid-observations.csv", tmp_path / "grid-split.csv"
+    table.write_text("sample_id,temperature,z,y\na,273.15,.25,0\nb,273.25,.5,.05\nc,273.35,.75,.15\nd,273.45,1,.3\n",
+                     encoding="utf-8")
+    split.write_text("sample_id,partition\na,train\nb,train\nc,selection\nd,final\n", encoding="utf-8")
+    problem = {
+        "data": {"local_path": str(table), "feature_columns": ["temperature", "z"], "target_column": "y",
+                 "units": {"temperature": "K", "z": "m", "y": "K*m"}, "coordinate_roles": {"temperature": "value"},
+                 "domain": {"temperature": [273.15, None]}},
+        "split": {"file": str(split)}, "search": {"engines": ["linear"]},
+        "input_map": {"kind": "affine_chart", "source_units": {"temperature": "K", "z": "m"}, "target_columns": ["u", "v"],
+                      "target_units": {"u": "K", "v": "m"}, "target_roles": {"u": "difference"},
+                      "forward": {"matrix": [[1, 0], [0, 1]], "offset": [-273.15, 0]},
+                      "inverse": {"matrix": [[1, 0], [0, 1]], "offset": [273.15, 0]}},
+    }
+    study = create_study({"problem": problem, "sources": [{"manual": {"id": "bilinear", "expression": "u*v"}}]},
+                         run_dir=tmp_path / "study")
+    [record] = load_study(study)[1]
+    model = Prediction(record, {})
+    celsius = [-1e-15, 0., 1e-15]
+    surfaces = [{"id": "mixed-unit", "at": {"temperature": 273.15, "z": 0},
+                 "axes": [{"column": "temperature", "values": celsius, "unit": "degC"},
+                          {"column": "z", "values": [50., 100.], "unit": "cm"}],
+                 "reference": {"temperature": 273.15, "z": .25}}]
+    result = analyze_formula({"source": model, "options": {"surfaces": surfaces}}, run_dir=tmp_path / "grid")
+    [surface] = read_formula_analysis(result)[1]["surfaces"]
+    direct = model.evaluate_rows(pd.DataFrame({"temperature": celsius * 2, "z": [50.] * 3 + [100.] * 3}),
+                                 units={"temperature": "degC", "z": "cm"})
+    expected = [False, True, True, False, True, True]
+    assert surface["valid"] == direct.valid.tolist() == expected
+    np.testing.assert_allclose(np.asarray(surface["prediction"], dtype=float), [np.nan, 0., 5e-16, np.nan, 0., 1e-15], atol=0.)
+    np.testing.assert_allclose(np.asarray(surface["interaction"]["values"], dtype=float),
+                               [np.nan, 0., 2.5e-16, np.nan, 0., 7.5e-16], atol=0.)
 
 
 def test_roots_and_limits_respect_retained_real_guards(tmp_path):
@@ -411,10 +721,36 @@ def test_numeric_agreement_is_explicit_and_not_a_global_equivalence(tmp_path):
         assert [row[side + "_valid"] for row in points["rows"]] == sample[side + "_valid"]
     assert [row["difference"] for row in points["rows"]] == sample["difference"]
     assert [row["valid"] for row in points["rows"]] == sample["valid"]
+    assert [row["within_tolerance"] for row in points["rows"]] == [True, True]
+    assert [row["working_allowance"] for row in points["rows"]] == [.02, .02]
     assert all(row["comparison_domain_valid"] is None for row in points["rows"])
     output = export_outputs(run, output_dir=tmp_path / "tolerance-output", figures=False, include_html=False)
     assert load_report_view(output) == view
+    assert "全点が許容内" in (output / "README.txt").read_text(encoding="utf-8")
     assert entry["mathematical_equality"] is False and sample["numerical_agreement"]["all_requested_points_agree"]
+
+
+@pytest.mark.parametrize("reference_unit, expected", [("K", True), ("degC", False)])
+def test_relative_comparison_uses_the_tolerance_origin_across_temperature_display_units(tmp_path, reference_unit, expected):
+    saved = []
+    for output_unit in ("K", "degC"):
+        def temperature(value):
+            source = plan("t", {"t": {"role": "fixed", "value": value, "unit": "K", "coordinate_role": "value"}})
+            source["schema"]["target"].update(unit="K", coordinate_role="value")
+            source["schema"]["public_units"] = {"y": output_unit}
+            return source
+
+        left = temperature(273.15)
+        left["options"] = {"paths": [path([0., 1.])], "compare": [{"source": temperature(274.15),
+                          "tolerance": {"absolute": 0., "relative": .01, "unit": reference_unit}}]}
+        run = analyze_formula(left, run_dir=tmp_path / output_unit)
+        [comparison] = read_formula_analysis(run)[1]["equivalence"]
+        [sample] = comparison["sampled_comparisons"]
+        assert sample["difference"] == [-1., -1.]
+        assert sample["numerical_agreement"]["within_tolerance"] == [expected, expected]
+        saved.append(sample)
+    assert saved[0]["left"] != saved[1]["left"]
+    assert saved[0]["numerical_agreement"] == saved[1]["numerical_agreement"]
 
 
 def test_explicit_wall_budget_and_manifest_integrity(tmp_path):
@@ -476,7 +812,7 @@ def test_declared_reduction_uses_part_identity_and_retains_removed_log_guard(tmp
     assert not any(row["plotted"] for row in figure["rows"] if row["x"] == -1)
     output = tmp_path / "reduced_figure"
     [entry] = write_figures({"figures": [figure], "equation_symbols": plots["equation_symbols"]},
-                            output, table_rows={}, display_ids=[derived], images=True, subjects=subjects).values()
+                            output, display_ids=[derived], images=True, subjects=subjects).values()
     files = entry["files"]
     assert (output / files["png"]).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     svg = (output / files["svg"]).read_text(encoding="utf-8")
@@ -643,6 +979,25 @@ def test_family_identity_requires_symbolic_equality_not_frozen_coincidence(tmp_p
     assert result["equivalence"][1]["family_equivalence"] == "not established"
 
 
+def test_compare_distinguishes_explicit_family_from_different_saved_points(tmp_path):
+    def linear(value):
+        return plan("a*x", {"a": {"role": "free", "unit": "1", "bounds": [1, 2], "value": value}})
+
+    left, right = linear(1), linear(2)
+    left["options"]["compare"] = [right, {"source": right, "coefficients": "family"},
+                                  {"source": right, "coefficients": "fixed"}]
+    run = analyze_formula(left, run_dir=tmp_path / "comparison")
+    default, family, fixed = read_formula_analysis(run)[1]["equivalence"]
+    assert default["coefficient_scope"] == fixed["coefficient_scope"] == "fixed"
+    assert default["equality_status"] == fixed["equality_status"] == "refuted"
+    assert family["coefficient_scope"] == "family" and family["equality_status"] == "proved_equal"
+    assert family["same_parameter_declarations"] and not family["same_saved_state"]
+    assert "Identity coefficient map" in family["family_equivalence"]
+    assert default["family_equivalence"] == family["family_equivalence"]
+    options = read_formula_request(run)
+    assert [query.get("coefficients") for query in options["compare"]] == [None, "family", "fixed"]
+
+
 def test_real_identity_unknown_and_refutation_are_distinct(tmp_path, monkeypatch):
     source = plan("sin(x)**2+cos(x)**2", compare=[plan("1")])
     identity = read_formula_analysis(analyze_formula(source, run_dir=tmp_path / "identity"))[1]["equivalence"][0]
@@ -659,7 +1014,7 @@ def test_real_identity_unknown_and_refutation_are_distinct(tmp_path, monkeypatch
     calibrated = plan("sqrt(2)+x", compare=[plan("sqrt(2)+x+1")])
     for source in (calibrated, calibrated["options"]["compare"][0]):
         source["schema"]["unit_coordinates"] = {"columns": {
-            "y": {"source_unit": "1", "problem_unit": "1", "scale": -3., "offset": 7.}}}
+            "y": {"source_unit": "1", "problem_unit": "1", "scale": -3., "offset": 7., "origin": "calibration"}}}
     exact_run = analyze_formula(calibrated, run_dir=tmp_path / "exact-conversion")
 
     def forbidden(*args, **kwargs):

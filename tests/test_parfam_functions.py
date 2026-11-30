@@ -1,5 +1,7 @@
 """Real native custom-function roundtrip, including where upstream defaults differ."""
 
+from copy import deepcopy
+
 import numpy as np
 import pytest
 
@@ -12,6 +14,7 @@ def test_parfam_public_function_extension_uses_ordinary_semantics(tmp_path):
     from ml_platform_symbolic.data import write_json
     from ml_platform_symbolic.engines.base import DiscoveryContext, DiscoveryRequest
     from ml_platform_symbolic.engines.parfam import _export, discover
+    from ml_platform_symbolic.engines.parfam_budget import monomial_enumeration
     from ml_platform_symbolic.expressions import evaluate
 
     original_extension = wrapper.extend_function_dict
@@ -36,7 +39,7 @@ def test_parfam_public_function_extension_uses_ordinary_semantics(tmp_path):
                 "enforce_function": False,
                 "stabilize_denominator": False,
             }
-            model = native.setup_model(parameters, 1, "cpu", "ParFamTorch")
+            model = native.setup_model(deepcopy(parameters), 1, "cpu", "ParFamTorch")
             coefficients = torch.ones(model.get_number_parameters(), dtype=torch.float64)
             X = np.array([[-2.0], [0.2], [12.0]])
             prediction = (
@@ -50,6 +53,19 @@ def test_parfam_public_function_extension_uses_ordinary_semantics(tmp_path):
             np.testing.assert_allclose(prediction[finite], portable[finite], rtol=1e-12, atol=1e-12)
             if name == "exp":
                 assert prediction[-1] > np.exp(10)  # No upstream exp clipping.
+                rational = dict(parameters, degree_output_denominator=2)
+                native_rational = native.setup_model(deepcopy(rational), 1, "cpu", "ParFamTorch")
+                with monomial_enumeration(native.ParFamTorch):
+                    bounded_rational = native.setup_model(rational, 1, "cpu", "ParFamTorch")
+                assert native_rational.monomial_list_output_denominator == [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0)]
+                assert bounded_rational.monomial_list_output_denominator == native_rational.monomial_list_output_denominator
+                rational_coefficients = torch.ones(native_rational.get_number_parameters(), dtype=torch.float64)
+                points = torch.as_tensor(X, dtype=torch.float64)
+                torch.testing.assert_close(
+                    bounded_rational.predict(rational_coefficients, points),
+                    native_rational.predict(rational_coefficients, points),
+                    rtol=0, atol=0,
+                )
             else:
                 assert not finite[0]  # No upstream sqrt(abs)/log(abs) substitution.
             checks.append(

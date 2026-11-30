@@ -77,7 +77,9 @@ def main():
             "purpose": "Interpolation on the published pressure curve; both pressure endpoints remain in Train.",
         },
         "final_history": "known_exposed",
-        "derived": {name: digest(ROOT / name) for name in ["table.csv", "split.csv", "prepare.py"]},
+        "table_sha256": digest(ROOT / "table.csv"),
+        "split_sha256": digest(ROOT / "split.csv"),
+        "prepare_sha256": digest(__file__),
     }
     with (ROOT / "metadata.json").open("x", encoding="utf-8") as stream:
         stream.write(json.dumps(metadata, indent=2, ensure_ascii=False) + "\n")

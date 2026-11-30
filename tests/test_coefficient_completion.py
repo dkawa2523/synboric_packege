@@ -68,8 +68,8 @@ def test_source_composition_and_writer_share_equivalent_working_coordinate_rule(
     }, trainable=False)
     schema = {"variables": variables, "target": target, "feature_ranges": [[0, 3]], "unit_coordinates": {
         "columns": {
-            "distance": {"source_unit": "cm", "problem_unit": "m", "scale": .01, "offset": 0.},
-            "force": {"source_unit": "kN", "problem_unit": "N", "scale": 1000., "offset": 0.},
+            "distance": {"origin": "unit", "source_unit": "cm", "problem_unit": "m", "scale": .01, "offset": 0.},
+            "force": {"origin": "unit", "source_unit": "kN", "problem_unit": "N", "scale": 1000., "offset": 0.},
         },
     }}
     original = deepcopy(schema)

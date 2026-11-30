@@ -138,14 +138,13 @@ function profile_one(job)
             continue
         end
         point=Float64.(quantity[:X])
-        transform=quantity[:coordinate_conversion]
-        g=(theta,p)->visit(quantity[:ast],point,parameters_at(equation,names,theta.*scales),variables)*transform[:scale]+transform[:offset]
+        g=(theta,p)->visit(quantity[:ast],point,parameters_at(equation,names,theta.*scales),variables)
         function_opt=OptimizationFunction(g,AutoForwardDiff())
         target=FunctionTarget([function_opt],[Float64(quantity[:range][1])],[Float64(quantity[:range][2])],[Symbol(quantity[:id])])
         prob=ProfileLikelihoodProblem(optprob,theta,target;threshold=Float64(job[:threshold_increment]))
         solution=solve(prob,CICOProfiler(scan_tol=Float64(quantity[:scan_tolerance]));parallel_type=:none,reoptimize_init=false)
-        push!(result["quantities"],merge(Dict("name"=>String(quantity[:id]),"unit"=>quantity[:unit],
-            "kind"=>"native functional endpoints only; not a sampled smooth curve",
+        push!(result["quantities"],merge(Dict("name"=>String(quantity[:id]),
+            "kind"=>"native functional endpoints in source quantity coordinates",
             "endpoint_scan_tolerance"=>quantity[:scan_tolerance],
             "budget"=>"native CICO defaults plus external whole-worker wall deadline"),curve_data(solution[1],scales)))
     end

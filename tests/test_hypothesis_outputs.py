@@ -3,6 +3,7 @@ from copy import deepcopy
 import numpy as np
 import pandas as pd
 import pytest
+from ml_platform_symbolic.report_storage import read_report_document
 from ml_platform_symbolic import (
     assess_prediction_use,
     audit_prediction_interval,
@@ -41,6 +42,8 @@ def outputs(tmp_path):
             "complexity_coordinate": "source",
             "schema": schema,
             "members": members,
+            "operators": ["add", "mul"],
+            "constraints": {"max_nodes": 30, "require_units": True},
             "metadata": {},
         },
     )
@@ -116,8 +119,10 @@ def test_native_outputs_prediction_comparison_and_residual_are_separate(syntheti
     assert len(unavailable) == 1 and unavailable[0]["reason"] == response["reason"]
     assert unavailable[0]["point_origin"] == "current_study"
     result = read_json(comparison / "comparison.json")
-    assert len(result["pairs"]) == 1 and len(result["unavailable_prediction_comparisons"]) == 2
-    assert result["pairs"][0]["equivalence"] == "inconclusive"
+    [pair] = result["pairs"]
+    assert [pair["left"], pair["right"]] == [records[0]["id"], ensemble_id]
+    assert pair["frozen_state_equal"] is False and pair["mathematics"] == []
+    assert len(result["unavailable_prediction_comparisons"]) == 2
     decision = choose_hypothesis(
         comparison,
         run_dir=tmp_path / "decision",
@@ -132,11 +137,9 @@ def test_native_outputs_prediction_comparison_and_residual_are_separate(syntheti
     render_report(comparison, output=tmp_path / "report.html")
 
 
-def test_group_calibration_is_frozen_separate_and_reloadable(synthetic_problem, tmp_path):
+def test_group_calibration_is_frozen_separate_and_reloadable(synthetic_problem, tmp_path, monkeypatch):
     import csv
     import json
-    from contextlib import chdir
-
     _, _, eq = outputs(tmp_path)
     study = create_study(
         {
@@ -189,19 +192,34 @@ def test_group_calibration_is_frozen_separate_and_reloadable(synthetic_problem, 
     )
     audit, frame = data("audit")
     frame.loc[0, "y"] = np.nan
-    frame.to_csv(audit, index=False, na_rep="nan")
-    scored = audit_prediction_interval(interval, audit, output=tmp_path / "coverage.json",
-                                      conditions={"strata": ["group"], "regions": {"lower_x": {"x": [0.5, 1.5]}}})
+    frame.loc[[1, 2], ["x", "y"]] = [1, 3]
+    literal = frame.astype({"x": str})
+    literal.loc[2, "x"] = "1.000000000000000002"
+    literal.to_csv(audit, index=False, na_rep="nan")
+    options = tmp_path / "coverage-options.json"
+    options.write_text('{"conditions":{"strata":["group"],"regions":{"lower_x":{"x":[0.5,1.5]},'
+                       '"thin":{"x":[1.000000000000000001,1.000000000000000002]}}}}', encoding="utf-8")
+    from ml_platform_symbolic.__main__ import main
+
+    with monkeypatch.context() as command:
+        command.setattr("sys.argv", ["symbolic", "interval-audit", str(interval), "--data", str(audit),
+                                     "--run-dir", str(tmp_path / "coverage"), "--options", str(options)])
+        main()
+    scored = tmp_path / "coverage" / "coverage.json"
     assert read_json(scored)["n_independent_units"] == 40
     saved = read_json(scored)
-    assert saved["schema_version"] == 2
     np.testing.assert_array_equal(saved["rows"]["sample_id"], frame.sample_id)
     np.testing.assert_array_equal(saved["rows"]["inputs"]["x"], frame.x)
     low = next(subset for subset in saved["subsets"] if subset["kind"] == "region")
+    thin = next(subset for subset in saved["subsets"] if subset["name"] == "thin")
+    assert thin["sample_ids"] == ["audit2"]
     selected = (frame.x >= 0.5) & (frame.x <= 1.5)
     assert low["sample_ids"] == frame.loc[selected, "sample_id"].tolist()
     assert low["n_rows"] == int(selected.sum())
-    assert low["row_coverage"] == pytest.approx(np.mean(np.asarray(saved["rows"]["covered"])[selected]))
+    if selected.iloc[0]:
+        assert low["row_coverage"] is None and low["coverage_reason"]
+    else:
+        assert low["row_coverage"] == pytest.approx(np.mean(np.asarray(saved["rows"]["covered"])[selected]))
     assert "no conditional" in low["meaning"]
     model = load_prediction_interval(interval)
     point, low, high = model.predict(frame)
@@ -209,21 +227,36 @@ def test_group_calibration_is_frozen_separate_and_reloadable(synthetic_problem, 
     valid = np.isfinite(frame.y.to_numpy())
     covered = valid & (low <= frame.y.to_numpy()) & (frame.y.to_numpy() <= high)
     np.testing.assert_array_equal(saved["rows"]["valid"], valid)
-    np.testing.assert_array_equal(saved["rows"]["covered"], covered)
+    assert saved["rows"]["covered"] == [None, *covered[1:].tolist()]
     assert saved["n_rows"] == 120 and saved["n_valid"] == 119
-    assert saved["invalid_ids"] == ["audit0"] and "audit0" in saved["uncovered_ids"]
-    assert saved["row_coverage"] == pytest.approx(covered.mean())
-    assert saved["unit_coverage"] == pytest.approx(np.mean(covered.reshape(40, 3).all(axis=1)))
+    assert saved["invalid_ids"] == saved["invalid_observation_ids"] == ["audit0"]
+    assert "audit0" not in saved["uncovered_ids"]
+    assert saved["row_coverage"] is None and saved["unit_coverage"] is None and saved["coverage_reason"]
+    invalid_group = next(subset for subset in saved["subsets"] if subset["kind"] == "group")
+    assert invalid_group["row_coverage"] is None and invalid_group["invalid_observation_ids"] == ["audit0"]
+    good_groups = {subset["name"]: subset for subset in saved["subsets"]
+                   if subset["kind"] == "group" and not subset["invalid_observation_ids"]}
+    for name, subset in good_groups.items():
+        selected = frame.group == name
+        assert subset["row_coverage"] == pytest.approx(covered[selected].mean())
+        assert subset["unit_coverage"] == float(covered[selected].all())
+
+    damaged = deepcopy(saved)
+    damaged["row_coverage"] = damaged["unit_coverage"] = 1.0
+    bad_summary = write_json(tmp_path / "bad-coverage-summary.json", damaged)
+    with pytest.raises(ValueError, match="summary contradicts"):
+        render_report(comparison, output=tmp_path / "bad-report.html", prediction_interval=interval,
+                      coverage=bad_summary)
 
     use = assess_prediction_use(decision, interval, run_dir=tmp_path / "use")
     final = finalize_hypothesis(study, use, run_dir=tmp_path / "final")
     audit_before = scored.read_bytes()
     output = export_outputs(
-        comparison, output_dir=tmp_path / "interval-output", decision_dir=use,
+        comparison, output_dir=tmp_path / "interval-report", decision_dir=use,
         prediction_interval=interval, coverage=scored, audit_dir=tmp_path / "final", figures=False,
     )
     assert scored.read_bytes() == audit_before
-    report = resolve_report_view(read_json(output / "metadata/report.json"))
+    report = resolve_report_view(read_report_document(output))
     tables = {table["id"]: table for section in report["sections"] for table in section["tables"]}
     main_tables = {reference["table_id"] for section in report["sections"] for item in section["answer_items"]
                    for reference in item["answer_refs"]}
@@ -235,7 +268,8 @@ def test_group_calibration_is_frozen_separate_and_reloadable(synthetic_problem, 
         assert calibration_row[key] == calibration_saved[key]
     summary, = tables["interval_audit_summary"]["rows"]
     for key in ("n_rows", "n_valid", "n_independent_units", "row_coverage", "unit_coverage", "mean_width", "unit",
-                "coverage_scope", "limits", "conditions", "invalid_ids", "uncovered_ids", "evaluation_sha256"):
+                "coverage_scope", "limits", "conditions", "invalid_ids", "uncovered_ids", "evaluation_sha256",
+                "invalid_observation_ids", "coverage_reason"):
         assert summary[key] == saved[key]
     subset_rows = tables["interval_coverage"]["rows"]
     assert len(subset_rows) == len(saved["subsets"])
@@ -246,7 +280,8 @@ def test_group_calibration_is_frozen_separate_and_reloadable(synthetic_problem, 
     points = tables["interval_audit_points"]["rows"]
     assert len(points) == 120
     for index, row in enumerate(points):
-        for key in ("sample_id", "group", "observed", "prediction", "lower", "upper", "valid", "covered"):
+        for key in ("sample_id", "group", "observed", "prediction", "lower", "upper", "valid", "covered",
+                    "observation_valid", "observation_invalid_reason", "prediction_invalid_reason"):
             assert row[key] == saved["rows"][key][index]
         assert row["inputs"] == {"x": saved["rows"]["inputs"]["x"][index]}
         assert row["input_units"] == {"x": "1"}
@@ -283,28 +318,26 @@ def test_group_calibration_is_frozen_separate_and_reloadable(synthetic_problem, 
         point_rows = list(csv.DictReader(stream))
     assert [row["sample_id"] for row in point_rows] == saved["rows"]["sample_id"]
     assert [row["valid"] for row in point_rows] == [str(value) for value in saved["rows"]["valid"]]
-    assert [row["covered"] for row in point_rows] == [str(value) for value in saved["rows"]["covered"]]
+    assert [row["covered"] for row in point_rows] == ["" if value is None else str(value) for value in saved["rows"]["covered"]]
     assert point_rows[0]["observed"] == "" and json.loads(point_rows[0]["inputs"]) == {"x": frame.x.iloc[0]}
     with (output / "tables/interval_audit_summary.csv").open(encoding="utf-8-sig", newline="") as stream:
         summary_row, = csv.DictReader(stream)
     assert (int(summary_row["n_rows"]), int(summary_row["n_valid"]), int(summary_row["n_independent_units"])) == (120, 119, 40)
     assert json.loads(summary_row["conditions"]) == saved["conditions"]
-    assert float(summary_row["row_coverage"]) == saved["row_coverage"]
-    assert float(summary_row["unit_coverage"]) == saved["unit_coverage"]
+    assert summary_row["row_coverage"] == summary_row["unit_coverage"] == ""
+    assert summary_row["coverage_reason"] == saved["coverage_reason"]
     audit_text = (output / "metadata/interval_audit_summary.txt").read_text(encoding="utf-8")
     assert "n_rows: 120" in audit_text and "n_valid: 119" in audit_text and "n_independent_units: 40" in audit_text
     assert saved["coverage_scope"] in audit_text and saved["limits"] in audit_text
     assert (output / "report.html").is_file()
     readme = (output / "README.txt").read_text(encoding="utf-8")
     guide = readme.split("保存と次の利用:", 1)[1].split("全保存表:", 1)[0]
-    assert "この出力は読解資料です" in guide and "calculation/interval" in guide
-    assert "interval.jsonとprediction.json" in guide and "公開入力と実単位" in guide
-    assert "SAVED_COMPARISON" in guide and "ASSESSED_DECISION" in guide and "/work/" not in guide
+    assert "この出力は読解資料です" in guide and "SAVED_INTERVAL" in guide
+    assert "SAVED_COMPARISON" in guide and "ASSESSED_DECISION" in guide and str(interval) not in guide
     assert not (output / "result_manifest.json").exists()
-    instruction, = [line for line in guide.splitlines() if line.startswith("predict_csv(")]
-    (output / "new-input.csv").write_bytes(audit.read_bytes())
-    with chdir(output):
-        exec("from ml_platform_symbolic import predict_csv\n" + instruction, {})
+    from ml_platform_symbolic import predict_csv
+
+    predict_csv(interval, audit, interval=True, run_dir=output / "new-interval-predictions")
     reused = pd.read_csv(output / "new-interval-predictions/predictions.csv", dtype={"sample_id": str})
     assert reused.sample_id.tolist() == frame.sample_id.tolist() and reused.valid.all()
     np.testing.assert_allclose(reused[["prediction", "lower", "upper"]], np.column_stack([point, low, high]))
@@ -312,7 +345,7 @@ def test_group_calibration_is_frozen_separate_and_reloadable(synthetic_problem, 
         "README.txt", "inputs.csv", "predictions.csv", "prediction_info.json"}
     assert (decision / "decision.json").read_bytes() == before
     with pytest.raises(ValueError, match="independent"):
-        audit_prediction_interval(interval, calibration, output=tmp_path / "bad.json")
+        audit_prediction_interval(interval, calibration, run_dir=tmp_path / "bad-audit")
     with pytest.raises(ValueError, match="overlaps"):
         calibrate_prediction(
             study,
@@ -368,9 +401,117 @@ def test_confirmed_member_fidelity_failure_is_not_missing_evidence(synthetic_pro
     assert not rows[0]["eligible"] and "fidelity failed" in rows[0]["reason"]
 
 
+@pytest.mark.parametrize("gaussian_eiv", [False, True], ids=["observed", "eiv"])
+def test_replicate_sites_define_independent_interval_units(synthetic_problem, tmp_path, monkeypatch, gaussian_eiv):
+    from ml_platform_symbolic import prediction_intervals
+    from ml_platform_symbolic.config import resolve_config
+    from ml_platform_symbolic.data import load_prepared_run, observation_cohort, prepare
+
+    cfg = deepcopy(synthetic_problem)
+    source = pd.read_csv(cfg["data"]["local_path"])
+    source["site"] = "site-" + source["group"].astype(str)
+    source.to_csv(cfg["data"]["local_path"], index=False)
+    cfg["split"]["group_column"] = None
+    cfg["data"]["domain"] = {"x": [0.5, 3.0]}
+    cfg["observation_model"] = {"target_meaning": "observed_response", "replicate_site_column": "site"}
+    if gaussian_eiv:
+        cfg["observation_model"] = {
+            "target_meaning": "latent_relation_response",
+            "errors": {"kind": "gaussian_eiv", "columns": ["y"], "units": {"y": "1"},
+                       "covariance": {"kind": "known", "values": [[0.01]], "replicate_site_column": "site"}},
+        }
+    _, _, equation = outputs(tmp_path)
+    plan = {
+        "problem": cfg, "parameter_target": "conditional_model", "final_history": "declared_unseen",
+        "engineering_tolerance": {"value": 0.1, "unit": "1"},
+        "sources": [{"manual": {"id": "point", "equation": equation}}],
+    }
+    study = create_study(plan, run_dir=tmp_path / "study")
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison")
+    choice = choose_hypothesis(comparison, run_dir=tmp_path / "choice",
+                               candidate_id="point@manual", reason="Fixed point rule")
+
+    def observations(prefix, site_names):
+        frame = pd.DataFrame({
+            "sample_id": [f"{prefix}-{index}" for index in range(6 * len(site_names))],
+            "site": np.repeat(site_names, 6), "x": 1.0,
+            "y": np.repeat(3.0 + np.arange(1, len(site_names) + 1) / 16, 6),
+        })
+        path = tmp_path / f"{prefix}.csv"
+        frame.to_csv(path, index=False)
+        return path, frame
+
+    calibration, _ = observations("calibration", [f"cal-{site}" for site in range(6)])
+    policy = {"exchangeability": "exchangeable_groups", "group_column": "site",
+              "observation_model": "Independent new sites, with shared error across six measurements per site"}
+    with pytest.raises(ValueError, match="row exchangeability"):
+        calibrate_prediction(study, choice, calibration, run_dir=tmp_path / "row-calibration",
+                             observation_model="row assumption", exchangeability="independent_rows")
+    with pytest.raises(ValueError, match="target cannot act as"):
+        calibrate_prediction(study, choice, calibration, run_dir=tmp_path / "target-as-group",
+                             **{**policy, "group_column": "y"})
+    with pytest.raises(ValueError, match="Too few independent calibration units"):
+        calibrate_prediction(study, choice, calibration, run_dir=tmp_path / "finite-unavailable", **policy)
+    failure = read_json(tmp_path / "finite-unavailable/interval.json")
+    assert (failure["n_rows"], failure["n_calibration_units"], failure["rank"]) == (36, 6, 7)
+
+    reused, _ = observations("reused", ["site-0", "other-site"])
+    with pytest.raises(ValueError, match="overlap the prepared problem"):
+        calibrate_prediction(study, choice, reused, run_dir=tmp_path / "prepared-site", **policy)
+    table, rows = observations("nine", [f"nine-{site}" for site in range(9)])
+    interval = calibrate_prediction(study, choice, table, run_dir=tmp_path / "interval", alpha=0.7, **policy)
+    model = load_prediction_interval(interval)
+    assert (model.metadata["rank"], model.metadata["quantile"]) == (3, 3.0 / 16)
+
+    rows.loc[0, "x"] = 4.0
+    rows.to_csv(table, index=False)
+    with pytest.raises(ValueError, match="invalid point predictions"):
+        calibrate_prediction(study, choice, table, run_dir=tmp_path / "bad-prediction", alpha=0.7, **policy)
+    failure = read_json(tmp_path / "bad-prediction/interval.json")
+    failed, = failure["invalid_predictions"]
+    assert failed["sample_id"] == "nine-0" and failed["inputs"] == {"x": "4.0"}
+    assert failed["working_prediction"] is None and failed["reason"] == "outside_declared_input_domain"
+    assert failure["n_rows"] == 54 and failure["source_input_units"] == {"x": "1"}
+
+    audit, _ = observations("audit", ["future"])
+    with monkeypatch.context() as patch:
+        patch.setattr(prediction_intervals, "observation_access",
+                      lambda *args, **kwargs: pytest.fail("Invalid audit reserved labelled observations"))
+        for conditions, message in [
+            ({"strata": ["y"]}, "target cannot act"),
+            ({"strata": ["missing"]}, "Missing declared identity"),
+            ({"regions": {"bad": {"unavailable": [0, 1]}}}, "declared public input"),
+        ]:
+            with pytest.raises(ValueError, match=message):
+                audit_prediction_interval(interval, audit, run_dir=tmp_path / "bad-audit", conditions=conditions)
+    with pytest.raises(ValueError, match="not independent of calibration"):
+        repeated, _ = observations("audit-repeated", ["nine-0"])
+        audit_prediction_interval(interval, repeated, run_dir=tmp_path / "repeated-audit")
+
+    # Holding new rows from a previously measured site is a meaningful fixed evaluation.
+    source.loc[source.index[-1], "site"] = "site-0"
+    source.to_csv(cfg["data"]["local_path"], index=False)
+    with pytest.raises(ValueError, match="replicate site crosses partitions"):
+        prepare(resolve_config(cfg), tmp_path / "bad-split")
+    cfg["observation_model"]["site_scope"] = "existing_sites"
+    prepared = prepare(resolve_config(cfg), tmp_path / "known-sites")
+    _, provenance = load_prepared_run(prepared)
+    assert "site-0" in observation_cohort(provenance, "train")["groups"]
+    assert "site-0" in observation_cohort(provenance, "final")["groups"]
+    known_study = create_study({**plan, "problem": cfg}, run_dir=tmp_path / "known-site-study")
+    known_compared = compare_equations(known_study, run_dir=tmp_path / "known-site-comparison")
+    known_choice = choose_hypothesis(known_compared, run_dir=tmp_path / "known-site-choice",
+                                     candidate_id="point@manual", reason="Fixed rule for the already measured sites")
+    final = finalize_hypothesis(known_study, known_choice, run_dir=tmp_path / "known-site-final")
+    assert read_json(final.artifacts["result_summary"])["final_evidence_role"] == (
+        "post-selection audit; prior exposure not excluded"
+    )
+
+
 def test_calibration_public_coordinates_group_identity_and_display_binding(synthetic_problem, tmp_path):
     cfg = deepcopy(synthetic_problem)
     cfg["data"]["units"] = {"x": "cm", "y": "mm"}
+    cfg["data"].setdefault("domain", {})["y"] = [-1000, 2000]
     definition = {
         "id": "reference",
         "expression": "a*x*x+b",
@@ -412,13 +553,84 @@ def test_calibration_public_coordinates_group_identity_and_display_binding(synth
     explicit = calibrate_prediction(
         study, decision, calibration, run_dir=tmp_path / "explicit", units={"x": "cm", "y": "mm"}, **kwargs
     )
-    assert read_json(default / "interval.json")["quantile"] == read_json(explicit / "interval.json")["quantile"]
+    first = read_json(default / "interval.json")
+    repeated = read_json(explicit / "interval.json")
+    assert first["quantile"] == repeated["quantile"]
+    assert first["exposure"]["status"] == "read" and not first["exposure"]["prior_use"]
+    prior, = repeated["exposure"]["prior_use"]
+    assert prior["access_id"] == first["exposure"]["reservation"] and prior["partition"] == "calibration"
     audit, data = frame("audit")
-    left = read_json(audit_prediction_interval(default, audit, output=tmp_path / "left.json"))
+    left = read_json(audit_prediction_interval(default, audit, run_dir=tmp_path / "left"))
     right = read_json(
-        audit_prediction_interval(explicit, audit, output=tmp_path / "right.json", units={"x": "cm", "y": "mm"})
+        audit_prediction_interval(explicit, audit, run_dir=tmp_path / "right", units={"x": "cm", "y": "mm"})
     )
     assert left["mean_width"] == right["mean_width"] and left["unit_coverage"] == right["unit_coverage"]
+    prior, = right["exposure"]["prior_use"]
+    assert prior["access_id"] == left["exposure"]["reservation"] and prior["partition"] == "interval_audit"
+    invalid_calibration, invalid_rows = frame("invalid-cal")
+    invalid_rows.loc[0, "y"] = 9000
+    invalid_rows.to_csv(invalid_calibration, index=False)
+    with pytest.raises(ValueError, match=r"outside declared domain \[-1.0, 2.0\].*invalid-cal-0.*9000.*mm"):
+        calibrate_prediction(study, decision, invalid_calibration, run_dir=tmp_path / "invalid-calibration", **kwargs)
+    rejection = tmp_path / "invalid-calibration"
+    assert set(path.name for path in rejection.iterdir()) == {"interval.json"}
+    invalid_cal = read_json(rejection / "interval.json")
+    assert invalid_cal["status"] == "unavailable" and invalid_cal["exposure"]["status"] == "read"
+    assert invalid_cal["invalid_observations"][0]["working_value"] == 9
+    assert invalid_cal["observed_source_unit"] == "mm"
+    with pytest.raises(ValueError, match="Calibration is unavailable"):
+        load_prediction_interval(rejection)
+    few_groups, few_rows = frame("few-groups")
+    few_rows.iloc[:6].to_csv(few_groups, index=False)
+    with pytest.raises(ValueError, match="Too few independent calibration units"):
+        calibrate_prediction(study, decision, few_groups, run_dir=tmp_path / "few-calibration-units", **kwargs)
+    too_few = read_json(tmp_path / "few-calibration-units/interval.json")
+    assert too_few["status"] == "unavailable"
+    assert too_few["rank"] == 3 and too_few["n_calibration_units"] == 2
+    invalid_audit, invalid_rows = frame("invalid-audit")
+    invalid_rows["y"] = (invalid_rows["y"] / 1000).astype(str)
+    invalid_rows.loc[:3, "y"] = ["-1", "2", "9", "illegible"]
+    invalid_rows.to_csv(invalid_audit, index=False)
+    destination = tmp_path / "admission-audit"
+    audited_path = audit_prediction_interval(default, invalid_audit, run_dir=destination, units={"y": "m"})
+    assert audited_path == destination / "coverage.json"
+    audited = read_json(audited_path)
+    assert audited["rows"]["observation_valid"][:4] == [True, True, False, False]
+    assert audited["rows"]["observed"][:4] == [-1.0, 2.0, 9.0, None]
+    assert audited["rows"]["observed_source"][:4] == ["-1", "2", "9", "illegible"]
+    assert audited["rows"]["observed_source_unit"] == "m"
+    source = pd.read_csv(invalid_audit, dtype=str)
+    assert audited["rows"]["input_source"] == {"x": source.x.tolist()}
+    assert audited["rows"]["input_source_units"] == {"x": "cm"}
+    assert audited["invalid_observation_ids"] == ["invalid-audit-2", "invalid-audit-3"]
+    assert audited["row_coverage"] is None and audited["unit_coverage"] is None
+    assert audited["exposure"]["status"] == "read" and audited["n_rows"] == 120
+    frozen_audit = audited_path.read_bytes()
+    with pytest.raises(ValueError, match="run directory must be new"):
+        audit_prediction_interval(default, tmp_path / "absent.csv", run_dir=destination)
+    assert audited_path.read_bytes() == frozen_audit
+
+    eiv_cfg = deepcopy(cfg)
+    eiv_cfg["observation_model"] = {
+        "target_meaning": "latent_relation_response",
+        "errors": {"kind": "gaussian_eiv", "columns": ["y"], "units": {"y": "mm"},
+                   "covariance": {"kind": "known", "values": [[0.01]]}},
+    }
+    eiv_study = create_study({
+        "problem": eiv_cfg, "parameter_target": "conditional_model", "sources": [{"manual": definition}],
+        "engineering_tolerance": {"value": .01, "unit": "m"},
+    }, run_dir=tmp_path / "eiv-study")
+    eiv_comparison = compare_equations(eiv_study, run_dir=tmp_path / "eiv-comparison")
+    eiv_decision = choose_hypothesis(eiv_comparison, run_dir=tmp_path / "eiv-choice",
+                                    candidate_id="reference@manual", reason="Prediction at measured input")
+    eiv_interval = calibrate_prediction(eiv_study, eiv_decision, invalid_calibration,
+                                        run_dir=tmp_path / "eiv-interval", **kwargs)
+    assert load_prediction_interval(eiv_interval).metadata["observation_admission"]["gaussian_eiv"]
+    eiv_audit = read_json(audit_prediction_interval(
+        eiv_interval, invalid_audit, run_dir=tmp_path / "eiv-audit", units={"y": "m"},
+    ))
+    assert eiv_audit["rows"]["observation_valid"][:4] == [True, True, True, False]
+    assert eiv_audit["rows"]["observed"][2] == 9 and not eiv_audit["rows"]["covered"][2]
     model = load_prediction_interval(default)
     _, low, high = model.predict(data)
     np.testing.assert_allclose(high - low, 2000 * model.metadata["quantile"])
@@ -484,6 +696,6 @@ def test_csv_scope_projection_preserves_checks_and_candidate_evidence(synthetic_
         with (out / "tables/subjects.csv").open(encoding="utf-8-sig", newline="") as f:
             candidate = next(csv.DictReader(f))
         assert candidate["id"] == card["id"]
-        stored = next(subject for subject in read_json(out / "metadata/report.json")["subjects"] if subject["id"] == card["id"])
+        stored = next(subject for subject in read_report_document(out)["subjects"] if subject["id"] == card["id"])
         assert stored["native_check"] == card["native_check"]
         assert candidate["eligible"] == str(card["eligible"])

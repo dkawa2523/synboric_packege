@@ -4,16 +4,19 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from ml_platform_symbolic.report_storage import read_report_document
 from ml_platform_symbolic import (
-    assess_audit_support,
     audit_hypotheses,
     choose_hypothesis,
     compare_equations,
     create_study,
     export_outputs,
+    export_result,
+    load_result,
 )
 from ml_platform_symbolic.data import digest, read_json, write_json
 from ml_platform_symbolic.report_data import resolve_report_view
+from ml_platform_symbolic.selection import EXTERNAL_EXPOSED, EXTERNAL_HOLDOUT, load_audit
 
 
 def _rows(directory, name):
@@ -22,6 +25,8 @@ def _rows(directory, name):
 
 
 def test_fixed_final_and_external_pairs_keep_units_observations_and_audit_scope(synthetic_problem, tmp_path, monkeypatch):
+    from ml_platform_symbolic import hypotheses
+
     data = synthetic_problem["data"]
     data.update(units={"x": "cm", "y": "cm"}, domain={"x": [0, 300]})
     frame = pd.read_csv(data["local_path"])
@@ -45,10 +50,45 @@ def test_fixed_final_and_external_pairs_keep_units_observations_and_audit_scope(
     }).to_csv(external_csv, index=False)
     request = write_json(tmp_path / "external.json", {
         "table": external_csv.name, "source": "Separate instrument batch",
-        "units": {"x": "mm", "y": "mm"}, "history": "known_exposed",
+        "units": {"x": "mm", "y": "mm"}, "history": "declared_unseen",
     })
     external = audit_hypotheses(study, choice, run_dir=tmp_path / "external", external=request)
-    support = assess_audit_support(external, choice, run_dir=tmp_path / "support")
+    alias = tmp_path / "reissued.csv"
+    reordered = pd.read_csv(external_csv).iloc[::-1]
+    reordered.assign(x=reordered.x / 1000, y=reordered.y / 1000).to_csv(alias, index=False)
+    reissued = write_json(tmp_path / "reissued.json", {
+        "table": alias.name, "source": "Separate instrument batch, reissued in metres",
+        "units": {"x": "m", "y": "m"}, "history": "declared_unseen",
+    })
+    repeated = audit_hypotheses(study, choice, run_dir=tmp_path / "external-repeat", external=reissued)
+    first_audit, _ = load_audit(external)
+    repeat_audit, _ = load_audit(repeated)
+    first_cohort, = first_audit["observation_use"]
+    repeat_cohort, = repeat_audit["observation_use"]
+    assert first_cohort["data_sha256"] != repeat_cohort["data_sha256"]
+    assert first_cohort["collection_sha256"] == repeat_cohort["collection_sha256"] is not None
+    assert first_audit["final_evidence_role"] == EXTERNAL_HOLDOUT
+    assert repeat_audit["final_evidence_role"] == EXTERNAL_EXPOSED
+    assert repeat_audit["final_history"] == "declared_unseen"
+    assert repeat_audit["exposure"]["prior_use"][0]["overlapping_rows"] == 3
+    assert first_audit["results"] == repeat_audit["results"]
+    bundle = export_result(comparison, decision_dir=choice, audit_dir=external,
+                           subjects={"identity": ids[0]}, run_dir=tmp_path / "bundle", figures=False)
+    with monkeypatch.context() as separate:
+        separate.setenv("SYMBOLIC_OBSERVATION_HISTORY", str(tmp_path / "receiver-history.sqlite3"))
+        separate.delenv("SYMBOLIC_OBSERVATION_ROOTS", raising=False)
+        transfer = load_result(bundle)
+        received = create_study({"problem": synthetic_problem, "sources": transfer["sources"]},
+                                run_dir=tmp_path / "received-study")
+        comparison_received = compare_equations(received, run_dir=tmp_path / "received-comparison", pair_ids=[])
+        candidate = transfer["manifest"]["subjects"]["identity"]
+        received_choice = choose_hypothesis(comparison_received, run_dir=tmp_path / "received-choice",
+                                            audit_ids=[candidate["receiving_id"]], reason="Repeat source audit after handoff")
+        received_audit = audit_hypotheses(received, received_choice, run_dir=tmp_path / "received-audit", external=reissued)
+        inherited, _ = load_audit(received_audit)
+        assert inherited["final_evidence_role"] == EXTERNAL_EXPOSED
+        assert not inherited["exposure"]["prior_use"]
+        assert inherited["exposure"]["subject_observation_use"][0]["overlapping_rows"] == 3
     saved_sources = [comparison / "comparison.json", comparison / "pair_arrays.npz",
                      final / "audit.json", final / "predictions.npz", external / "audit.json", external / "predictions.npz"]
     original_hashes = {str(path): digest(path) for path in saved_sources}
@@ -59,12 +99,11 @@ def test_fixed_final_and_external_pairs_keep_units_observations_and_audit_scope(
     def forbidden(*args, **kwargs):
         pytest.fail("Presentation must only read the saved observations and contrasts")
 
-    monkeypatch.setattr("ml_platform_symbolic.hypotheses.evaluate_prediction", forbidden)
-    monkeypatch.setattr("ml_platform_symbolic.selection.load_external_observations", forbidden)
-    for label, audit in (("Final", final), ("External", external), ("Replayed", support)):
+    monkeypatch.setattr(hypotheses, "predict_working", forbidden)
+    for label, audit in (("Final", final), ("External", external)):
         output = export_outputs(comparison, output_dir=tmp_path / f"output-{label}", figures=False,
                                 decision_dir=choice, audit_dir=audit, show_ids=ids[1:])
-        view = resolve_report_view(read_json(output / "metadata/report.json"))
+        view = resolve_report_view(read_report_document(output))
         assert {subject["id"] for subject in view["subjects"]} == {*ids, "other@manual"}
         assert view["display_ids"] == ids[1:]
         assert "observation_audit" in view["reading_order"]
@@ -94,11 +133,20 @@ def test_fixed_final_and_external_pairs_keep_units_observations_and_audit_scope(
         audit_source = external if label != "Final" else final
         saved_audit = read_json(audit_source / "audit.json")
         assert audited_pair["partition"] == view["audit"]["partition"]
-        assert audited_pair["history"] == view["audit"]["history"] == ("unknown" if label == "Final" else "known_exposed")
+        assert audited_pair["history"] == view["audit"]["history"] == ("unknown" if label == "Final" else "declared_unseen")
         assert audited_pair["history_scope"] == saved_audit["history_scope"] and audited_pair["role"] == saved_audit["final_evidence_role"]
         assert audited_pair["risk"] == saved_audit["pairs"][0]["risk"]
         assert view["audit"]["comparison_risk"] == saved_audit["comparison_risk"]
         assert view["audit"]["selection_changed"] is False and view["audit"]["refit"] is False
+        original = next(table for section in view["sections"] for table in section["tables"]
+                        if table["id"] == f"original_observations_{label.lower()}")
+        assert len(_rows(output, f"original_observations_{label.lower()}.csv")) == len(original["rows"])
+        if label == "External":
+            assert [row["sample_id"] for row in original["rows"]] == ["new01", "new02", "new03"]
+            assert [row["original_input"] for row in original["rows"]] == [{"x": "1000"}, {"x": "2000"}, {"x": "4000"}]
+            assert [row["original_target"] for row in original["rows"]] == ["1000", "2000", "4000"]
+            assert all(row["original_input_units"] == {"x": "mm"} and row["original_target_unit"] == "mm"
+                       for row in original["rows"])
         observed = [figure for figure in view["plots"]["figures"] if figure.get("evaluation_quantity") == "absolute_target_level"
                     and figure.get("partition") == view["audit"]["partition"]]
         assert observed
@@ -128,7 +176,8 @@ def test_fixed_final_and_external_pairs_keep_units_observations_and_audit_scope(
         else:
             assert [row["sample_id"] for row in observations] == ["new01", "new02", "new03"]
             first, _, last = observations
-            assert first["partition"] == "External" and first["history"] == "known_exposed"
+            assert first["partition"] == "External" and first["history"] == "declared_unseen"
+            assert audited_pair["role"] == EXTERNAL_HOLDOUT
             assert json.loads(first["inputs"]) == {"x": 100.0} and json.loads(first["regions"]) == ["window"]
             assert first["group"] == "newA" and first["strata"] == "routine" and first["input_distance"]
             assert float(first["observed"]) == float(first["left_minus_right"]) == 100.0
@@ -139,10 +188,6 @@ def test_fixed_final_and_external_pairs_keep_units_observations_and_audit_scope(
                 assert float(metrics[subset]["paired_mse_difference"]) == pytest.approx(-25000.0)
             assert metrics["all", "all"]["paired_mse_difference"] == ""
             assert metrics["train_range", "invalid_inputs"]["n_rows"] == "1"
-        if label == "External":
-            external_rows, external_metrics = observations, metrics
-        elif label == "Replayed":
-            assert (observations, metrics) == (external_rows, external_metrics)
     assert {str(path): digest(path) for path in saved_sources} == original_hashes
 
 
@@ -159,7 +204,7 @@ def test_audit_pairs_survive_display_filter_and_missing_unit_stays_unknown(synth
     audit = audit_hypotheses(study, choice, run_dir=tmp_path / "audit")
     output = export_outputs(comparison, output_dir=tmp_path / "output", figures=False, audit_dir=audit,
                             decision_dir=choice, show_ids=ids[:1])
-    view = read_json(output / "metadata/report.json")
+    view = read_report_document(output)
     assert {subject["id"] for subject in view["subjects"]} == set(ids)
     assert view["display_ids"] == ids[:1]
     pair_rows = _rows(output, "audit_pair_points.csv")
@@ -171,10 +216,9 @@ def test_audit_pairs_survive_display_filter_and_missing_unit_stays_unknown(synth
     assert all(row["unit"] == row["squared_error_difference_unit"] == "" for row in pair_rows)
     assert all(row["target_unit"] == row["paired_mse_difference_unit"] == "" for row in metrics)
 
-    older = choose_hypothesis(comparison, run_dir=tmp_path / "older-choice", reason="Audit without a declared pair contrast")
-    old_audit = audit_hypotheses(study, older, run_dir=tmp_path / "older-audit")
-    support = assess_audit_support(old_audit, older, run_dir=tmp_path / "older-support")
-    old_output = export_outputs(comparison, output_dir=tmp_path / "older-output", figures=False,
-                                decision_dir=older, audit_dir=support)
-    assert not (old_output / "tables/audit_pair_points.csv").exists()
-    assert not (old_output / "tables/audit_pair_metrics.csv").exists()
+    full_choice = choose_hypothesis(comparison, run_dir=tmp_path / "full-choice", reason="Audit without a declared pair contrast")
+    full_audit = audit_hypotheses(study, full_choice, run_dir=tmp_path / "full-audit")
+    full_output = export_outputs(comparison, output_dir=tmp_path / "full-output", figures=False,
+                                 decision_dir=full_choice, audit_dir=full_audit)
+    assert not (full_output / "tables/audit_pair_points.csv").exists()
+    assert not (full_output / "tables/audit_pair_metrics.csv").exists()

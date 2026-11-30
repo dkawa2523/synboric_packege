@@ -1,9 +1,7 @@
 """Static figures and their exact source tables from the frozen report."""
 
 import colorsys
-import csv
 import hashlib
-import io
 import json
 import os
 import re
@@ -23,25 +21,18 @@ def method_color(method):
     return "#" + "".join(f"{round(value * 255):02x}" for value in colorsys.hls_to_rgb(hue, 0.38, 0.65))
 
 
-def build_plot_data(view):
-    """Resolve the frozen figure data without accessing any calculation sources."""
-    from .report_data import REPORT_SCHEMA, resolve_plot_data
-
-    if view.get("schema_version") != REPORT_SCHEMA or "plots" not in view:
-        raise ValueError("Figures require the current projected report view")
-    return resolve_plot_data(view)
+def _figure_columns(rows):
+    return list(dict.fromkeys(key for row in rows for key in row))
 
 
-def _csv_bytes(rows):
-    from .reporting import csv_cell
+def _figure_csv_digest(rows):
+    from types import SimpleNamespace
 
-    fields = list(dict.fromkeys(key for row in rows for key in row))
-    stream = io.StringIO(newline="")
-    writer = csv.DictWriter(stream, fieldnames=fields)
-    writer.writeheader()
-    for row in rows:
-        writer.writerow({key: csv_cell(value) for key, value in row.items()})
-    return stream.getvalue().encode("utf-8")
+    from .reporting import _encode_csv
+
+    checksum = hashlib.sha256()
+    _encode_csv(SimpleNamespace(write=lambda line: checksum.update(line.encode("utf-8"))), rows, _figure_columns(rows))
+    return checksum.hexdigest()
 
 
 def _figure_text(figure, csv_file, method_conditions, subjects, symbols):
@@ -100,7 +91,12 @@ def _figure_directory(figure):
     raise ValueError(f"Unknown saved figure collection: {collection}")
 
 
-def _write_panels(groups, directory, axes, keys, inventory):
+def _write_asset(directory, path, content, file_hashes):
+    (directory / path).write_bytes(content)
+    file_hashes[path.as_posix()] = hashlib.sha256(content).hexdigest()
+
+
+def _write_panels(groups, directory, axes, keys, inventory, font, file_hashes):
     from resvg_py import svg_to_bytes
 
     from .figure_equations import attach_equation_key
@@ -129,7 +125,7 @@ def _write_panels(groups, directory, axes, keys, inventory):
             shown = {**figure, "hide_color_key": len(panels) == 2 and first.get("share_color_key") and index == 0,
                      "panel_heading_lines": 2 if across else 1}
             svg = render_figure(shown, csv_path, files["csv_sha256"], width=width, axes=axes.get(figure["id"]),
-                                equation_ids=[card.identifier for card in selected])
+                                equation_ids=[card.identifier for card in selected], font=font)
             node = ET.fromstring(svg)
             node.attrib.update(x=str(x), y=str(y))
             combined.append(node)
@@ -143,28 +139,38 @@ def _write_panels(groups, directory, axes, keys, inventory):
         svg_path = entry / (_file_id(group) + "_panels.svg")
         png_path = svg_path.with_suffix(".png")
         (directory / svg_path).parent.mkdir(parents=True, exist_ok=True)
-        (directory / svg_path).write_text(svg, encoding="utf-8")
-        (directory / png_path).write_bytes(svg_to_bytes(svg_string=svg, zoom=1.5, font_family="DejaVu Sans"))
+        _write_asset(directory, svg_path, svg.encode("utf-8"), file_hashes)
+        _write_asset(directory, png_path, svg_to_bytes(svg_string=svg, zoom=1.5, font_family="DejaVu Sans"), file_hashes)
         for figure in panels:
             inventory[figure["id"]]["files"].update(panel_svg=svg_path.as_posix(), panel_png=png_path.as_posix())
 
 
-def write_figures(plot_data, directory, *, table_rows, display_ids, images, axes=None, subjects=None):
+def write_figures(plot_data, directory, *, display_ids, images, source_tables=None, file_hashes=None,
+                  axes=None, subjects=None, font=None):
     """Write complete source rows and optional images into the owned report stage."""
-    from .data import value_digest
+    from .reporting import _write_csv
 
+    source_tables = source_tables or {}
+    file_hashes = {} if file_hashes is None else file_hashes
     display_ids = set(display_ids)
     subjects = subjects or {}
     symbols = plot_data.get("equation_symbols", {})
+    selected = [figure for figure in plot_data["figures"] if images and (
+        figure["collection"] in {"comparison", "request"}
+        or (figure["collection"] == "method" and figure["kind"] == "selection_tradeoff")
+        or display_ids.intersection(figure.get("subject_ids", [])))]
+    image_ids = {figure["id"] for figure in selected}
+    if selected and font is None:
+        from .figure_render import glyph_atlas
+
+        font = glyph_atlas(selected)
     equation_keys = {}
-    if images and subjects:
+    if selected and subjects:
         from .figure_equations import prepare_equation_keys
 
-        shown = [figure for figure in plot_data["figures"]
-                 if figure["collection"] in {"comparison", "request"} or display_ids.intersection(figure.get("subject_ids", []))]
-        equation_keys = prepare_equation_keys(shown, subjects, symbols)
-    group_conditions = {group["id"]: {key: group[key] for key in ("method", "seed", "condition_sha256",
-                                                                    "evaluation", "conditions")}
+        equation_keys = prepare_equation_keys(selected, subjects, symbols)
+    group_conditions = {group["id"]: {key: group[key] for key in ("method", "seed", "attempt_id", "condition_sha256",
+                                                                    "evaluation", "conditions") if key in group}
                         for group in plot_data.get("method_groups", [])}
     inventory, panel_groups = {}, defaultdict(list)
     for figure in plot_data["figures"]:
@@ -173,29 +179,22 @@ def write_figures(plot_data, directory, *, table_rows, display_ids, images, axes
             raise ValueError("Figure IDs must be unique")
         image_dir = _figure_directory(figure)
         collection, kind = figure["collection"], figure["kind"]
-        method_candidates = collection == "method" and kind == "selection_tradeoff"
         rows = figure["rows"]
-        table_id = figure.get("source_table")
-        source_rows = table_rows.get(table_id)
-        source_file = Path("tables", _file_id(table_id) + ".csv") if source_rows is not None else None
-        if (source_file is not None and (directory / source_file).is_file() and
-                (source_rows is rows or value_digest(source_rows) == value_digest(rows))):
-            csv_file = source_file
-            csv_bytes = (directory / csv_file).read_bytes()
+        if source := source_tables.get(figure["id"]):
+            csv_file, sha = source
         else:
             csv_file = Path("tables", "figures", identifier + ".csv")
-            csv_bytes = _csv_bytes(rows)
             (directory / csv_file).parent.mkdir(parents=True, exist_ok=True)
-            (directory / csv_file).write_bytes(csv_bytes)
+            sha = _write_csv(directory / csv_file, rows, _figure_columns(rows))
+            file_hashes[csv_file.as_posix()] = sha
         text_file = Path("metadata", "figures", identifier + ".txt")
-        sha = hashlib.sha256(csv_bytes).hexdigest()
         files = {"csv": csv_file.as_posix(), "txt": text_file.as_posix()}
         (directory / text_file).parent.mkdir(parents=True, exist_ok=True)
         conditions = group_conditions.get(figure.get("method_group_id"))
-        (directory / text_file).write_text(_figure_text(figure, files["csv"], conditions, subjects, symbols), encoding="utf-8")
+        description = _figure_text(figure, files["csv"], conditions, subjects, symbols)
+        _write_asset(directory, text_file, description.encode("utf-8"), file_hashes)
         subject_ids = figure.get("subject_ids") or []
-        candidate_chart = collection == "individual" or collection == "method" and not method_candidates
-        image_requested = images and (not candidate_chart or bool(display_ids.intersection(subject_ids)))
+        image_requested = identifier in image_ids
         plotted_count = sum(row.get("plotted") is True for row in rows)
         image_available = plotted_count > 0
         if image_requested and image_available:
@@ -211,13 +210,13 @@ def write_figures(plot_data, directory, *, table_rows, display_ids, images, axes
             diagnostics = kind in {"observed_prediction", "residual", "selection_pair_difference"}
             header = comparison_header_height(key, width) if comparison and diagnostics else 0
             svg = render_figure(figure, csv_link, sha, width=width, axes=(axes or {}).get(identifier),
-                                equation_ids=[card.identifier for card in key], equation_header=header)
+                                equation_ids=[card.identifier for card in key], equation_header=header, font=font)
             svg = attach_equation_key(svg, key)
             (directory / image_dir).mkdir(parents=True, exist_ok=True)
             svg_path = image_dir / (identifier + ".svg")
             png_path = image_dir / (identifier + ".png")
-            (directory / svg_path).write_text(svg, encoding="utf-8")
-            (directory / png_path).write_bytes(svg_to_bytes(svg_string=svg, zoom=1.5, font_family="DejaVu Sans"))
+            _write_asset(directory, svg_path, svg.encode("utf-8"), file_hashes)
+            _write_asset(directory, png_path, svg_to_bytes(svg_string=svg, zoom=1.5, font_family="DejaVu Sans"), file_hashes)
             files.update(png=png_path.as_posix(), svg=svg_path.as_posix())
         if image_requested and figure.get("panel_group"):
             panel_groups[figure["panel_group"]].append(figure)
@@ -228,5 +227,5 @@ def write_figures(plot_data, directory, *, table_rows, display_ids, images, axes
             "files": files,
         }
     if panel_groups:
-        _write_panels(panel_groups, directory, axes or {}, equation_keys, inventory)
+        _write_panels(panel_groups, directory, axes or {}, equation_keys, inventory, font, file_hashes)
     return inventory

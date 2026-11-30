@@ -160,7 +160,7 @@ def test_derivative_bound_uses_same_scale_as_value_fit(scale):
             {
                 "indices": [0, 1, 2],
                 "order": 1,
-                "denominator": 0.5,
+                "step": 0.25, "denominator": 0.5,
                 "lower": None,
                 "upper": 0.0,
                 "scale": scale,

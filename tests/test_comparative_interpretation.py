@@ -72,7 +72,6 @@ def test_pdf_equations_keep_structure_and_same_grid_distances_separate(tmp_path)
         path = owner["paths"][0]
         assert path["prediction"][50] == pytest.approx(1)
         assert path["analytic_derivatives"][0]["values"][50] == pytest.approx(.5)
-    assert not list(tmp_path.rglob("final_access.json"))
 
 
 def test_study_fingerprint_disagreement_and_sobol_keep_same_frozen_subjects(tmp_path):

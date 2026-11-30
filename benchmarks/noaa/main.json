@@ -1,6 +1,7 @@
 {
   "data": {
     "local_path": "data/noaa/table.csv",
+    "source_metadata": "data/noaa/metadata.json",
     "feature_columns": [
       "air_temperature",
       "solar_mean"

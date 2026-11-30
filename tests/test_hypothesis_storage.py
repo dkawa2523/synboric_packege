@@ -3,7 +3,7 @@ from copy import deepcopy
 
 import numpy as np
 import pytest
-from ml_platform_symbolic.data import read_json, write_json
+from ml_platform_symbolic.data import digest, read_json, write_json
 from ml_platform_symbolic.equation_evaluation import create_study, load_study
 from ml_platform_symbolic.hypotheses import predict_working
 from ml_platform_symbolic.hypothesis_storage import (
@@ -85,7 +85,9 @@ def test_report_storage_keeps_all_rows_types_and_shared_owners():
     rows[0].pop("value")  # Missing field is not a recorded null.
     source = {"profile_evidence": {"ledger": ["retained" * 200] * 10}}
     records = [{"id": str(i), "equation": {"ast": {"const": float(i)}, "parameters": {}}} for i in range(2)]
-    cards = [{"id": str(i), "kind": "explicit", "record_index": i, "label": "S" + str(i), "source": deepcopy(source),
+    hypotheses = pack_hypotheses(records)
+    cards = [{"id": str(i), "kind": "explicit", "record_index": i, "record_sha256": hypotheses["records"][i]["sha256"],
+              "label": "S" + str(i), "source": deepcopy(source),
               "parameters": [{"name": "a", "value": float(i)}],
               "equation_output": {"equation": deepcopy(records[i]["equation"]),
                                   "parameters": [{"name": "a", "value": float(i)}]}}
@@ -93,7 +95,7 @@ def test_report_storage_keeps_all_rows_types_and_shared_owners():
     model = {"candidate_id": "0", "parameters": cards[0]["equation_output"]["parameters"]}
     condition = rows[0]["condition"]
     other_condition = dict(reversed(list(condition.items())))
-    view = {"schema_version": REPORT_SCHEMA, "subjects": cards, "requests": [], "hypotheses": pack_hypotheses(records),
+    view = {"schema_version": REPORT_SCHEMA, "subjects": cards, "requests": [], "hypotheses": hypotheses,
             "sections": [{"id": "saved", "tables": [{"id": "observations", "rows": rows},
                 {"id": "conditions", "rows": [{"condition": condition}]},
                 {"id": "condition_fields", "rows": [{"condition": other_condition}]}]}],
@@ -108,8 +110,8 @@ def test_report_storage_keeps_all_rows_types_and_shared_owners():
     assert "rows" not in packed["plots"]["figures"][0]
     assert len(packed["sections"][0]["tables"][0]["row_storage"]["chunks"]) == 3
     assert packed["shared_table_values"] == [condition]
-    assert packed["sections"][0]["tables"][1]["row_storage"]["shared_values"] == [[0, 0]]
-    assert "shared_values" not in packed["sections"][0]["tables"][2]["row_storage"]
+    assert packed["sections"][0]["tables"][1]["row_storage"]["chunks"][0]["shared_values"] == [[0, 0]]
+    assert "shared_values" not in packed["sections"][0]["tables"][2]["row_storage"]["chunks"][0]
     assert len(json.dumps(packed).encode()) < len(json.dumps(view).encode()) / 2
     restored = resolve_report_view(json.loads(json.dumps(packed)))
     assert restored == view
@@ -125,7 +127,7 @@ def test_report_storage_keeps_all_rows_types_and_shared_owners():
     with pytest.raises(ValueError, match="record reference"):
         resolve_report_view(wrong_state)
     invalid_shared = deepcopy(packed)
-    invalid_shared["sections"][0]["tables"][1]["row_storage"]["shared_values"][0][1] = 1
+    invalid_shared["sections"][0]["tables"][1]["row_storage"]["chunks"][0]["shared_values"][0][1] = 1
     with pytest.raises(ValueError, match="shared scientific table"):
         resolve_report_view(invalid_shared)
     invalid_value = deepcopy(packed)
@@ -223,16 +225,92 @@ def test_interrupted_write_preserves_previous_file_and_allows_retry(tmp_path, mo
     assert read_hypotheses(path) == new
 
 
-def test_checksum_binds_shared_hypothesis_context(tmp_path, synthetic_problem):
+def test_quantity_reads_its_frozen_subject_and_full_audit_detects_other_damage(tmp_path, synthetic_problem, monkeypatch):
+    from zipfile import ZIP_DEFLATED, ZipFile
+
+    from ml_platform_symbolic import evaluate_equations
+    from ml_platform_symbolic.equation_evaluation import study_storage
+    from ml_platform_symbolic.equation_evaluation.api import read_evaluation_result
+
     study = create_study(
-        {"problem": synthetic_problem, "sources": [{"manual": {"id": "one", "expression": "x"}}]},
+        {"problem": synthetic_problem, "sources": [
+            {"manual": {"id": "one", "expression": "x"}},
+            {"manual": {"id": "two", "expression": "2*x"}},
+        ]},
         run_dir=tmp_path / "study",
     )
-    payload = read_json(study / "hypotheses.json")
-    payload["contexts"][0]["origin"]["knowledge"] = "tampered"
-    write_json(study / "hypotheses.json", payload)
+    original = study / "evidence.zip"
+    changed = tmp_path / "changed.zip"
+    with ZipFile(original) as source, ZipFile(changed, "w", ZIP_DEFLATED) as target:
+        for name in source.namelist():
+            raw = source.read(name)
+            target.writestr(name, raw + b"\n" if name == "subject/0/record.json" else raw)
+    changed.replace(original)
+
+    read_members, read_arrays = [], []
+    member, array = study_storage._member, study_storage._Arrays.__getitem__
+
+    def track_member(archive, name, checksum):
+        read_members.append(name)
+        return member(archive, name, checksum)
+
+    def track_array(arrays, name):
+        read_arrays.append(name)
+        return array(arrays, name)
+
+    monkeypatch.setattr(study_storage, "_member", track_member)
+    monkeypatch.setattr(study_storage._Arrays, "__getitem__", track_array)
+    request = {"kind": "quantity", "ids": ["two@manual"],
+               "quantities": {"one": {"unit": "1", "definition": {"expression": "1"}}}}
+    result = read_evaluation_result(evaluate_equations(study, request, run_dir=tmp_path / "quantity"))
+    [row] = result["results"]
+    assert row["id"] == "two@manual" and row["quantities"][0]["value"] == 1
+    assert [name for name in read_members if name.startswith("subject/")] == ["subject/1/record.json"]
+    assert not any(name.endswith(("_X", "_y", "prediction")) for name in read_arrays)
+    with pytest.raises(ValueError, match="Study evidence changed"):
+        evaluate_equations(study, {**request, "ids": ["one@manual"]}, run_dir=tmp_path / "damaged")
     with pytest.raises(ValueError, match="Study evidence changed"):
         load_study(study)
+
+
+def test_scoped_quantity_rejects_inconsistent_observation_array_shape(tmp_path, synthetic_problem):
+    from hashlib import sha256
+    from io import BytesIO
+    from zipfile import ZIP_DEFLATED, ZipFile
+
+    from ml_platform_symbolic import evaluate_equations
+
+    study = create_study({"problem": synthetic_problem, "sources": [
+        {"manual": {"id": "line", "expression": "x"}},
+    ]}, run_dir=tmp_path / "study")
+    manifest = read_json(study / "study.json")
+    entry = manifest["arrays"]["train_ids"]
+    member = f"array/{entry['index']}.npy"
+    evidence, changed = study / "evidence.zip", tmp_path / "changed.zip"
+    with ZipFile(evidence) as original, ZipFile(changed, "w", ZIP_DEFLATED) as modified:
+        for name in original.namelist():
+            content = original.read(name)
+            if name == member:
+                ids = np.load(BytesIO(content), allow_pickle=False)
+                encoded = BytesIO()
+                np.lib.format.write_array_header_1_0(encoded, {
+                    "descr": np.lib.format.dtype_to_descr(ids.dtype), "fortran_order": False,
+                    "shape": (len(ids) + 1,),
+                })
+                encoded.write(ids.tobytes())
+                content = encoded.getvalue()
+                changed_sha256 = sha256(content).hexdigest()
+            modified.writestr(name, content)
+    changed.replace(evidence)
+    request = {"kind": "quantity", "ids": ["line@manual"], "quantities": {
+        "one": {"unit": "1", "definition": {"expression": "1"}},
+    }}
+    with pytest.raises(ValueError, match="Study numerical evidence changed: train_ids"):
+        evaluate_equations(study, request, run_dir=tmp_path / "bad_checksum")
+    entry["sha256"] = changed_sha256
+    write_json(study / "study.json", manifest)
+    with pytest.raises(ValueError, match="Invalid Study numerical array shape or dtype: train_ids"):
+        evaluate_equations(study, request, run_dir=tmp_path / "bad_shape")
 
 
 def test_saved_ast_origin_is_data_only_without_importing_discovery(tmp_path, monkeypatch):
@@ -256,12 +334,13 @@ def test_saved_ast_origin_is_data_only_without_importing_discovery(tmp_path, mon
         },
     }]
     X = np.array([[0.0], [1.0], [np.nan]])
-    expected, expected_valid = predict_working(records[0], X, variables)
+    admitted = np.isfinite(X).all(axis=1)
+    expected, expected_valid = predict_working(records[0], X, variables, input_admitted=admitted)
     path = write_hypotheses(tmp_path / "saved.json", records)
     before = path.read_bytes()
     restored = read_hypotheses(path)
     assert restored == records
-    actual, valid = predict_working(restored[0], X, variables)
+    actual, valid = predict_working(restored[0], X, variables, input_admitted=admitted)
     np.testing.assert_array_equal(actual, expected)
     np.testing.assert_array_equal(valid, expected_valid)
     assert valid.tolist() == [True, True, False]

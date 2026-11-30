@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 from ml_platform_symbolic import compare_equations, create_study, prepare_problem, run_discovery, score_representatives
 from ml_platform_symbolic.data import digest, read_json, write_json
-from ml_platform_symbolic.problem import problem_config
+from ml_platform_symbolic.problem import constraint_limits, load_problem
 
 
 def entry(relative, name):
@@ -22,50 +22,63 @@ def benchmark():
     return entry("benchmarks/constraints/prepare_inputs.py", "response_input_benchmark")
 
 
+def settings():
+    return read_json(Path(__file__).parents[1] / "benchmarks/constraints/settings-main.json")
+
+
 def test_paired_inputs_use_common_preparation_and_keep_separate_response_points(tmp_path):
     root = tmp_path / "inputs"
-    configs = benchmark().prepare_inputs(root, ["pysr", "parfam"], [17], 60)
+    protocol = {**settings(), "arms": ["none", "filter", "search"], "response_enforcement": "soft"}
+    configs = benchmark().prepare_inputs(root, protocol, engines=["pysr", "parfam"])
     refs = {arm: prepare_problem(path, run_dir=tmp_path / arm) for arm, path in configs.items()}
     prepared = {arm: read_json(paths["run"]) for arm, paths in refs.items()}
     for partition in ("train", "selection", "final"):
         assert len({p["partition_hashes"][partition] for p in prepared.values()}) == 1
-    cfg = {arm: problem_config(p) for arm, p in prepared.items()}
-    assert not cfg["none"]["constraints"]["probes"]
-    assert {k: v for k, v in cfg["filter"]["constraints"].items() if k != "response_enforcement"} == {
-        k: v for k, v in cfg["search"]["constraints"].items() if k != "response_enforcement"}
-    assert cfg["filter"]["constraints"]["response_enforcement"] is None
-    assert cfg["search"]["constraints"]["response_enforcement"] == "soft"
-    search_points = {p["x"] for p in cfg["search"]["constraints"]["probes"]}
-    check_points = {p["x"] for p in read_json(root / "response-checks.json")["probes"]}
+    cfg = {arm: constraint_limits(p["requirements"]) for arm, p in prepared.items()}
+    assert not cfg["none"]["probes"]
+    assert {k: v for k, v in cfg["filter"].items() if k != "response_enforcement"} == {
+        k: v for k, v in cfg["search"].items() if k != "response_enforcement"}
+    assert cfg["filter"]["response_enforcement"] is None
+    assert cfg["search"]["response_enforcement"] == "soft"
+    search_points = {p["x"] for p in cfg["search"]["probes"]}
+    checks = read_json(root / "response-checks.json")
+    check_points = {p["x"] for p in checks["conditions"]["probes"]}
     assert len(check_points) == 103 and search_points.isdisjoint(check_points)
     with np.load(refs["search"]["train"]) as data:
         assert data["X"].max() < .65 and len(data["X"]) == 16
     assert len(pd.read_csv(root / "data.csv")) == 182
     assert pd.read_csv(root / "split.csv").partition.value_counts().to_dict() == {
         "final": 142, "selection": 24, "train": 16}
-    assert prepared["search"]["source_metadata"]["response_checks_sha256"] == digest(root / "response-checks.json")
+    assert checks["source_table_sha256"] == prepared["search"]["data_sha256"]
+    assert checks["source_split_sha256"] == prepared["search"]["split_sha256"]
 
 
 def test_input_generation_does_not_overwrite_existing_inputs(tmp_path):
     module = benchmark()
     root = tmp_path / "inputs"
-    module.prepare_inputs(root, ["pysr"], [17], 60)
+    protocol = settings()
+    with pytest.raises(ValueError, match="configured in the response settings"):
+        module.prepare_inputs(root, protocol, engines=["not_configured"])
+    assert not root.exists()
+    module.prepare_inputs(root, protocol, engines=["pysr"])
     original = (root / "data.csv").read_bytes()
     with pytest.raises(FileExistsError):
-        module.prepare_inputs(root, ["pysr"], [17], 60)
+        module.prepare_inputs(root, protocol, engines=["pysr"])
     assert (root / "data.csv").read_bytes() == original
 
 
 def test_known_outer_relation_is_identical_across_response_arms(tmp_path):
     root = tmp_path / "inputs"
-    paths = benchmark().prepare_inputs(root, ["pysr", "template_enumeration"], [17], 60,
-                                       test_seed=34091, known_relation=True)
-    configs = [problem_config(read_json(prepare_problem(path, run_dir=tmp_path / arm)["run"]))
+    protocol = settings()
+    protocol.update(arms=["none", "filter", "search"], test_seed=34091)
+    protocol["methods"] = {"pysr": protocol["methods"]["pysr"], "template_enumeration": {"max_structures": 32}}
+    paths = benchmark().prepare_inputs(root, protocol, known_relation=True)
+    configs = [load_problem(prepare_problem(path, run_dir=tmp_path / arm)["run"])
                for arm, path in paths.items()]
-    templates = [cfg["constraints"]["equation_template"] for cfg in configs]
+    templates = [cfg["requirements"]["equation_template"] for cfg in configs]
     assert templates[0] == templates[1] == templates[2]
-    assert all(cfg["search"]["engines"] == ["pysr", "template_enumeration"] for cfg in configs)
-    assert "response_checks_sha256" not in str(configs)
+    assert all(cfg["config"]["search"]["engines"] == ["pysr", "template_enumeration"] for cfg in configs)
+    assert "response-checks.json" not in str(configs)
     assert read_json(root / "study-plan.json")["final_history"] == "known_exposed"
 
 
@@ -76,7 +89,7 @@ def test_partial_inputs_keep_predeclared_domain_and_original_observations(case, 
     root = tmp_path / "inputs"
     path = module.prepare_inputs(root, [case], ["template_enumeration"], 30, 32)[case]
     refs = prepare_problem(path, run_dir=tmp_path / "prepared")
-    cfg = problem_config(read_json(refs["run"]))
+    cfg = load_problem(refs["run"])["config"]
     assert "final" in refs and cfg["evaluation"]["mode"] == "holdout"
     assert read_json(path.with_name("study-plan.json"))["final_history"] == "known_exposed"
     frame = pd.read_csv(root / case / "data.csv")
@@ -92,32 +105,34 @@ def test_partial_inputs_keep_predeclared_domain_and_original_observations(case, 
 
 
 def test_main_five_preserve_options_split_and_explicit_hard_intent(tmp_path):
-    settings = read_json(Path(__file__).parents[1] / "benchmarks/constraints/settings-main.json")
+    protocol = settings()
     root = tmp_path / "inputs"
-    configs = benchmark().prepare_inputs(root, list(settings["methods"]), [17], 600, settings=settings)
+    configs = benchmark().prepare_inputs(root, protocol)
     refs = {arm: prepare_problem(path, run_dir=tmp_path / arm) for arm, path in configs.items()}
     none, search = [read_json(refs[arm]["run"]) for arm in ("none", "search")]
     assert set(configs) == {"none", "search"}
     assert none["partition_hashes"] == search["partition_hashes"]
-    cfg = problem_config(search)
-    assert cfg["constraints"]["response_enforcement"] == "hard"
-    assert cfg["constraints"]["max_nodes"] == 64
-    assert cfg["search"]["engine_options"] == settings["methods"]
+    cfg = search["config"]
+    assert search["requirements"]["required_responses"]["enforcement"] == "hard"
+    assert search["requirements"]["max_nodes"] == 64
+    assert cfg["search"]["engine_options"] == protocol["methods"]
+    assert cfg["search"]["seeds"] == [protocol["seed"]]
+    assert cfg["search"]["max_wall_seconds"] == protocol["max_wall_seconds"]
     assert set(cfg["search"]["engines"]) == {"pysr", "parfam", "torchsisso", "e2e", "physo"}
 
 
 def test_separate_response_grid_reuses_frozen_common_audit(tmp_path, monkeypatch):
     root = tmp_path / "inputs"
-    configs = benchmark().prepare_inputs(root, ["mean", "linear"], [17], 30)
-    refs = prepare_problem(configs["none"], run_dir=tmp_path / "prepare")
+    configs = benchmark().prepare_inputs(root, {**settings(), "methods": {"mean": {}, "linear": {}}})
+    plan = read_json(root / "study-plan.json")
+    refs = prepare_problem(configs["none"], run_dir=tmp_path / "prepare", study_plan=plan)
     sources = [{"discovery": run_discovery(refs, engine, 17, tmp_path / "discovery" / engine)["summary"]}
                for engine in ("mean", "linear")]
-    study = create_study({"prepared_run": refs["run"], "sources": sources,
-                          **read_json(root / "study-plan.json")}, run_dir=tmp_path / "study")
+    study = create_study({"prepared_run": refs["run"], "sources": sources, **plan}, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
     audit = score_representatives(study, comparison_dir=comparison, run_dir=tmp_path / "audit")
     module = entry("benchmarks/constraints/check_response.py", "separate_response_check")
-    access = (tmp_path / "final_access.json").read_bytes()
+    audit_hash = digest(audit / "audit.json")
 
     def forbidden(*args, **kwargs):
         raise AssertionError("A response-grid check must not rescore observations")
@@ -127,7 +142,8 @@ def test_separate_response_grid_reuses_frozen_common_audit(tmp_path, monkeypatch
     assert len(result["results"]) == 2
     passed = {row["id"].split("/")[0]: row["passed"] for row in result["results"]}
     assert passed == {"mean": True, "linear": False}
-    assert (tmp_path / "final_access.json").read_bytes() == access
+    assert result["audit_sha256"] == audit_hash
+    assert digest(audit / "audit.json") == audit_hash
     write_json(root / "response-checks.json", {})
     with pytest.raises(ValueError, match="differs"):
         module.check_response(comparison, audit, root / "response-checks.json", tmp_path / "changed")

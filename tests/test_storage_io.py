@@ -186,12 +186,13 @@ def test_snapshot_io_failure_keeps_old_checksum_artifact_and_unique_pending(tmp_
 
 
 def worker_fixture(tmp_path, monkeypatch, discover, *, persist=None):
-    job = {"engine": "probe", "seed": 17, "operators": ["add"], "limits": {"max_wall_seconds": 60}}
+    job = {"engine": "probe", "seed": 17, "operators": ["add"], "limits": {"max_wall_seconds": 60},
+           "runtime_extensions": []}
     request = DiscoveryRequest(np.ones((2, 1)), np.ones(2), np.arange(2), VARIABLES,
                                {"unit": "1"}, ["add"], job["limits"], 17, {})
     module = SimpleNamespace(discover=discover,
                              capabilities=lambda: {"operators": ["add"], "requires_assets": False})
-    monkeypatch.setattr(runner, "discovery_request", lambda _: request)
+    monkeypatch.setattr(runner, "discovery_request", lambda _, **options: request)
     monkeypatch.setattr(runner, "get_engine", lambda _: module)
     if persist is not None:
         monkeypatch.setattr(runner, "_persist_result", persist)

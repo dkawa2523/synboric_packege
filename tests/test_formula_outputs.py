@@ -12,8 +12,8 @@ from ml_platform_symbolic.reporting import export_outputs, load_report_view
 
 
 def declaration():
-    return {"id": "spring", "variables": [{"id": "x", "column": "length", "unit": "m"}],
-            "target": {"column": "force", "unit": "N"}, "expression": "a*length+b",
+    return {"id": "spring", "schema": {"variables": [{"id": "x", "column": "length", "unit": "m"}],
+            "target": {"column": "force", "unit": "N"}}, "expression": "a*length+b",
             "parameters": {"a": {"role": "free", "unit": "N/m"},
                            "b": {"role": "fixed", "value": 1., "unit": "N"}}}
 
@@ -23,6 +23,8 @@ def test_unvalued_formula_outputs_preserve_symbolic_parts_without_fake_data(tmp_
     original = deepcopy(source)
     analysis = analyze_formula(source, run_dir=tmp_path / "analysis")
     view = load_report_view(analysis)
+    result = analysis / "result.json"
+    assert load_report_view(result) == view
     assert source == original
     assert view["schema_version"] == REPORT_SCHEMA and view["artifact_kind"] == "formula_analysis"
     assert view["observations"] == {"available": False, "sets": [], "default_axes": []}
@@ -70,11 +72,14 @@ def test_unvalued_formula_outputs_preserve_symbolic_parts_without_fake_data(tmp_
         candidate, = csv.DictReader(stream)
     assert "partition" not in candidate and "rmse" not in candidate
     assert candidate["id"] == card["id"]
-    assert (output / "metadata/analysis_evidence.json").is_file()
-    assert not (output / "tables/analysis_readouts.csv").exists()
+    assert replay["attachments"]
     assert not (output / "tables/methods.csv").exists()
     with pytest.raises(ValueError, match="frozen"):
         load_report_view(analysis, decision_dir="unrelated")
+    copied = analysis / "copied-answer.json"
+    copied.write_bytes(result.read_bytes())
+    with pytest.raises(ValueError, match="Unsupported statistical result file"):
+        load_report_view(copied)
 
 
 def test_component_id_and_quantity_survive_public_affine_output_origin():
@@ -100,8 +105,8 @@ def test_cse_answers_keep_definitions_public_coordinates_and_alias_roles(tmp_pat
     run = analyze_formula({"id": "shared", "schema": {
         "variables": [{"id": "x0", "column": "x0", "unit": "1"}], "target": {"column": "y", "unit": "1"},
         "unit_coordinates": {"columns": {
-            "x0": {"source_unit": "1", "problem_unit": "1", "scale": -2., "offset": 2.},
-            "y": {"source_unit": "1", "problem_unit": "1", "scale": 4., "offset": 3.}}}},
+            "x0": {"origin": "calibration", "source_unit": "1", "problem_unit": "1", "scale": -2., "offset": 2.},
+            "y": {"origin": "calibration", "source_unit": "1", "problem_unit": "1", "scale": 4., "offset": 3.}}}},
         "expression": "(a*x0+t1)**2+sin(a*x0+t1)",
         "parameters": {name: {"role": "free", "unit": "1"} for name in ("a", "t1")},
         "options": {"forms": ["cse"]}}, run_dir=tmp_path / "analysis")
@@ -167,9 +172,10 @@ def test_surface_comparison_subtracts_working_values_before_signed_public_conver
     from ml_platform_symbolic.report_data import project_report_view
 
     schema = {"target": {"column": "y", "unit": "1"},
-              "unit_coordinates": {"columns": {"y": {"source_unit": "1", "problem_unit": "1", "scale": -2., "offset": 1e16}}}}
+              "unit_coordinates": {"columns": {"y": {"origin": "calibration", "source_unit": "1", "problem_unit": "1", "scale": -2., "offset": 1e16}}}}
     output_hash = value_digest({key: schema.get(key) for key in ("target", "unit_coordinates", "public_units")})
     surface = {"id": "grid", "surface_identity": "same-grid", "axes": [{"column": "x", "unit": "1"}, {"column": "z", "unit": "1"}],
+               "input_reading_units": {"x": "1", "z": "1"}, "input_readings": [[0, 0], [1, 0]],
                "at": {"x": 0, "z": 0}, "source_columns": ["x", "z"], "source_points": [[0, 0], [1, 0]], "grid_shape": [1, 2],
                "working_unit": "1", "working_coordinate_role": None, "unit": "1", "output_schema_sha256": output_hash,
                "prediction": [5e15, None], "valid": [True, False], "working_prediction": [1., None], "working_valid": [True, False]}
@@ -180,7 +186,7 @@ def test_surface_comparison_subtracts_working_values_before_signed_public_conver
         {"id": "left", "math": {"surfaces": [surface]}}, {"id": "right", "math": {"surfaces": [second]}}
     ]}}]
     original = deepcopy(analyses)
-    difference, = _surface_comparisons(analyses, {"left", "right"}, schema)
+    difference, = _surface_comparisons(analyses, [("left", "right")], schema)
     assert difference["difference"] == [-.5, None]
     assert difference["valid"] == [True, False]
     assert difference["left_source"]["analysis_sha256"] == "hash"
@@ -205,7 +211,7 @@ def test_surface_comparison_subtracts_working_values_before_signed_public_conver
     assert [(row["x"], row["y"], row["z"], row["plotted"]) for row in figure["rows"]] == [
         (0, 0, -.5, True), (1, 0, None, False)]
     second["surface_identity"] = "other-grid"
-    assert _surface_comparisons(analyses, {"left", "right"}, schema) == []
+    assert _surface_comparisons(analyses, [("left", "right")], schema) == []
 
 
 def test_saved_transform_is_a_separate_readout_with_original_hole_and_reusable_subject(tmp_path):
@@ -273,10 +279,10 @@ def test_finite_interaction_plot_projects_saved_operands_and_guard_holes(tmp_pat
 def test_unvalued_numerical_requests_finish_in_all_outputs_without_invented_curves(tmp_path, stability):
     from ml_platform_symbolic import export_result, load_result
 
-    source = {"id": "unbound-plane", "variables": [
+    source = {"id": "unbound-plane", "schema": {"variables": [
         {"id": "x", "column": "x", "unit": "1", "domain": [0, 2]},
         {"id": "z", "column": "z", "unit": "1", "domain": [0, 2]}],
-        "target": {"column": "y", "unit": "1"}, "expression": "a*x+z",
+        "target": {"column": "y", "unit": "1"}}, "expression": "a*x+z",
         "parameters": {"a": {"role": "free", "unit": "1", "bounds": [0, 5]}},
         "options": {"quantities": {"slope": {"definition": {"expression": "a"}, "unit": "1"}},
             "paths": [{"id": "x-path", "at": {"x": 0, "z": 0}, "direction": {"x": 1, "z": 0},

@@ -5,10 +5,13 @@ from importlib.metadata import version
 import numpy as np
 
 from ...domains import within_bounds
+from ...execution_views import bind_view
 from ...expressions import evaluate
 from ...fitting import constrained_minimum
 from ...parameters import free_parameter_names, with_parameters
+from ...question_results import coefficient_quantity_equation, quantity_coordinate_map, quantity_function
 from ...response_search import response_bounds, response_feasible, response_values
+from ...units import apply_quantity_map
 
 
 def _norm(values):
@@ -57,7 +60,7 @@ def _exact_scale(values, exponents):
     return mapped
 
 
-def _affine_model(equation, names, X, variables, *, ast=None):
+def _affine_model(equation, names, X, variables, *, ast=None, coordinates=(1, 0)):
     """Exact coefficient algebra and an error envelope for the ORIGINAL Float AST.
 
     Error forms are sums of absolute affine forms, in absolute parameter
@@ -132,6 +135,16 @@ def _affine_model(equation, names, X, variables, *, ast=None):
     node = equation["ast"] if ast is None else ast
     c, a, errors, _ = visit(node)
     center = evaluate({**equation, "ast": node}, X, variables)
+    scale, offset = coordinates
+    if (scale, offset) != (1, 0):
+        center = apply_quantity_map(center, scale, offset)
+        # The round-trip decimal of the source Float and the final rounding
+        # each differ from their real values by at most epsilon*abs(value)+tiny.
+        magnitude = abs(scale) * (1 + rounding)
+        errors = scaled(errors, exact(1) * magnitude * (1 + rounding))
+        errors.append((c * (magnitude * rounding), a * (magnitude * rounding)))
+        c, a = c * scale + offset, a * scale
+        errors.extend([(rounding * c, rounding * a), (exact(1) * (magnitude + 1) * tiny, zeros())])
     matrix = np.asarray(a, dtype=float)
     if not np.isfinite(center).all() or not np.isfinite(matrix).all():
         raise ValueError("Nonfinite affine representation")
@@ -142,7 +155,8 @@ def _affine_model(equation, names, X, variables, *, ast=None):
     nominal = np.asarray([[F(float(v)) for v in row] for row in matrix], dtype=object)
     theta = np.asarray([F(float(parameters[n]["value"])) for n in names], dtype=object)
     errors.append((c-exact(center)+nominal@theta, a-nominal))
-    return {"center": center, "matrix": matrix, "errors": errors}
+    return {"center": center, "matrix": matrix, "errors": errors,
+            "exact_center": c + a @ theta, "exact_matrix": a}
 
 
 def _row_basis(matrix):
@@ -150,7 +164,7 @@ def _row_basis(matrix):
 
     basis, selected = {}, []
     for index, values in enumerate(matrix):
-        row = [F(float(v)) for v in values]
+        row = [F(v) for v in values]
         for pivot, old in sorted(basis.items()):
             value = row[pivot]
             row = [a-value*b for a, b in zip(row, old, strict=True)]
@@ -162,6 +176,63 @@ def _row_basis(matrix):
             if len(basis) == matrix.shape[1]:
                 break
     return selected
+
+
+def affine_observation_compatibility(model, level, *, weights=None):
+    """Check a fixed Gaussian affine mean and its named feasible coefficient point."""
+    from fractions import Fraction as F
+
+    from scipy.stats import chi2
+    from sympy import Matrix
+
+    matrix, residual = model["exact_matrix"], model["exact_center"]
+    rows = len(residual)
+    if weights is None:
+        weights = np.ones(rows, dtype=object)
+    independent = _row_basis(matrix.T)
+    rank = len(independent)
+    degrees = rows - rank
+    if degrees <= 0:
+        return {"status": "unavailable", "level": level,
+                "reason": "The fixed design has no residual degrees of freedom to check the observation model"}
+    fit_norm = residual @ (weights * residual)
+    if rank:
+        basis = matrix[:, independent]
+        normal = Matrix(basis.T @ (weights[:, None] * basis))
+        inner = Matrix(basis.T @ (weights * residual))
+        reduction = (inner.T * normal.inv() * inner)[0]
+        orthogonal = F(fit_norm) - F(int(reduction.p), int(reduction.q))
+    else:
+        orthogonal = F(fit_norm)
+    cutoff, fit_cutoff = (float(chi2.ppf(level, df)) for df in (degrees, rows))
+    if not np.isfinite([cutoff, fit_cutoff]).all() or min(cutoff, fit_cutoff) <= 0:
+        raise ValueError("The observation compatibility level has no positive finite Gaussian reference cutoff")
+    if orthogonal > F(cutoff):
+        status, reason = "refuted", "Even the containing affine mean space has residuals incompatible with the declared errors"
+    elif F(fit_norm) <= F(fit_cutoff):
+        status, reason = "compatible", None
+    else:
+        status, reason = "unavailable", "The affine residual test does not reject the family, but the named feasible fit fails the absolute residual check"
+    return {"status": status, "level": level, "reason": reason, "method": "known_gaussian_affine_residual",
+            "statistic": float(orthogonal), "degrees_of_freedom": degrees, "cutoff": cutoff,
+            "fit_statistic": float(fit_norm), "fit_degrees_of_freedom": rows, "fit_cutoff": fit_cutoff,
+            "scope": ("Fixed design with independent known Gaussian variances. The residual outside the containing affine mean space "
+                      "has chi-square(n−rank) reference. A named feasible fit inside the absolute chi-square(n) set supplies a witness "
+                      "for constrained families. The check does not establish the noise law or coverage after screening.")}
+
+
+def absolute_observation_compatibility(squared_norm, dimensions, level, *, scope):
+    """A named mean inside a Gaussian acceptance set supplies a feasible witness."""
+    from scipy.stats import chi2
+
+    statistic, cutoff = float(squared_norm), float(chi2.ppf(level, dimensions))
+    if not np.isfinite([statistic, cutoff]).all() or cutoff <= 0:
+        raise ValueError("Absolute observation compatibility has no positive finite reference cutoff")
+    accepted = statistic <= cutoff
+    return {"status": "compatible" if accepted else "unavailable", "level": level,
+            "reason": None if accepted else "The named feasible fit fails the absolute residual check; the full family was not tested",
+            "method": "known_gaussian_absolute_residual", "statistic": statistic, "cutoff": cutoff,
+            "degrees_of_freedom": dimensions, "scope": scope}
 
 
 def _rounding_limits(models, design, center, y, sigma, theta, bounds, radius):
@@ -277,6 +348,7 @@ def affine_intervals(job, native):
     from fractions import Fraction as F
 
     from scipy.optimize import nnls
+    from scipy.stats import chi2
 
     def outward(value, positive=True):
         result = float(value)
@@ -286,6 +358,7 @@ def affine_intervals(job, native):
 
     if native.get("outcome") != "ok" or job["likelihood"]["family"] != "iid_gaussian_known_sigma":
         return
+    level = job.get("compatibility_level", .95)
     names = job["free_names"]
     variables = [{"id": n, "column": n} for n in job["variable_ids"]]
     theta = np.asarray(native["optimum"], dtype=float)
@@ -294,8 +367,6 @@ def affine_intervals(job, native):
     sigma, increment = float(job["sigma"]), float(job["threshold_increment"])
     definitions = [(job["parameter_profiles"][p["name"]], p) for p in native.get("profiles", [])]
     definitions += list(zip(job["quantities"], native.get("quantities", []), strict=True))
-    definitions = [(definition, profile) for definition, profile in definitions
-                   if definition.get("request", {}).get("scope", {}).get("extent") != "local_numerical"]
     if not definitions:
         return
     try:
@@ -306,6 +377,11 @@ def affine_intervals(job, native):
             {"op": "sub", "args": [equation["ast"], {"var": observed_id}]}, {"const": sigma},
         ]}
         train = _affine_model(equation, names, np.c_[X, y], [*variables, {"id": observed_id}], ast=residual_ast)
+        native["observational_compatibility"] = affine_observation_compatibility(train, level)
+        design_basis = train["exact_matrix"][_row_basis(train["exact_matrix"])]
+        rank = len(design_basis)
+        if not rank:
+            raise ValueError("The fixed design has no identifiable affine coefficient direction")
         models, conditions = [train], []
         support = job.get("target_support")
         if support is None and job.get("target_domain") is not None:
@@ -320,22 +396,33 @@ def affine_intervals(job, native):
                 models.append(_response_model(equation, names, np.asarray(compiled["points"]), variables, term))
                 conditions.append((len(models)-1, term["lower"], term["upper"]))
         quantity_models = []
-        for definition, _ in definitions:
+        for definition, profile in definitions:
             points = np.asarray([definition["X"]]) if definition["X"] else np.empty((1, 0))
             try:
-                conversion = definition["coordinate_conversion"]
-                node = definition["ast"]
-                if conversion["scale"] != 1:
-                    node = {"op": "mul", "args": [node, {"const": conversion["scale"]}]}
-                if conversion["offset"] != 0:
-                    node = {"op": "add", "args": [node, {"const": conversion["offset"]}]}
-                model = _affine_model(equation, names, points, variables if definition["X"] else [], ast=node)
+                ast_node = coefficient_quantity_equation(equation, definition)["ast"]
+                quantity_map = quantity_coordinate_map(definition, require_exact=True)
+                if not all(isinstance(value, F) for value in quantity_map):
+                    raise ValueError("An exact affine enclosure requires rational quantity coordinates")
+                model = _affine_model(equation, names, points, variables if definition["X"] else [],
+                                      ast=ast_node, coordinates=quantity_map)
+                if len(_row_basis(np.vstack((design_basis, model["exact_matrix"])))) > rank:
+                    raise ValueError("The requested affine quantity is not identified by the observed design")
                 quantity_models.append(len(models))
                 models.append(model)
-            except ValueError:
+            except ValueError as error:
+                profile["affine_interval_unavailable"] = str(error)
                 quantity_models.append(None)
         bounds = list(zip(job["lower"], job["upper"], strict=True))
-        radius = _upper_norm(train["center"], 2*F(increment))
+        numerical_radius = _upper_norm(train["center"], 2*F(increment))
+        # For known-variance Gaussian errors at fixed X, projecting the
+        # observations onto the affine mean space gives chi-square rank
+        # degrees of freedom. The exact residual at the named fit is an
+        # upper bound on the unconstrained minimum, even with active bounds.
+        cutoff = float(chi2.ppf(job["confidence_level"], rank))
+        if not np.isfinite(cutoff) or cutoff <= 0:
+            raise ValueError("The requested confidence level has no finite affine Gaussian cutoff")
+        squared_radius = sum(value**2 for value in train["exact_center"]) + F(cutoff)
+        radius = _upper_norm([], squared_radius)
         errors, nominal_radius = _rounding_limits(models, train["matrix"], train["center"], np.zeros(len(y)), 1., theta, bounds, radius)
         largest = np.max(abs(train["matrix"]), axis=0)
         coordinates = [_power_coordinate(1/F(float(size)) if size else F(float(fallback)))
@@ -426,19 +513,21 @@ def affine_intervals(job, native):
             except ValueError:
                 return False
             predictions = evaluate(current, X, variables)
-            if not np.isfinite(predictions).all() or _norm((predictions-y)/sigma) > radius:
+            if not np.isfinite(predictions).all() or _norm((predictions-y)/sigma) > numerical_radius:
                 return False
             if not within_bounds(predictions, job.get("target_domain")).all():
                 return False
             if support is not None and not within_bounds(evaluate(current, np.asarray(support["points"]), variables), support["bounds"]).all():
                 return False
-            return compiled is None or response_feasible(evaluate(current, np.asarray(compiled["points"]), variables), compiled)
+            return compiled is None or response_feasible(evaluate(current, np.asarray(compiled["points"]), variables), compiled,
+                                                         equation=current, variables=variables)
 
         for (definition, profile), index in zip(definitions, quantity_models, strict=True):
             if index is None:
                 continue
             try:
-                model, conversion = models[index], definition["coordinate_conversion"]
+                model, coordinates = models[index], quantity_coordinate_map(definition)
+                quantity_value = quantity_function(definition)
                 if errors[index] is None:
                     raise ValueError("Quantity rounding is unbounded outside the observed affine rowspace")
                 q0 = float(model["center"][0])
@@ -452,6 +541,8 @@ def affine_intervals(job, native):
                         "status": "bounded_original_float", "train_error": [outward(F(float(v))*F(sigma)) for v in errors[0]],
                         "train_residual_error": errors[0].tolist(), "quantity_error": qerror,
                         "likelihood_residual_radius": radius, "nominal_residual_radius": nominal_radius,
+                        "numerical_residual_radius": numerical_radius, "confidence_cutoff": cutoff,
+                        "confidence_degrees_of_freedom": rank,
                         "parameter_steps": steps.tolist(), "nominal_likelihood_threshold": threshold,
                         "condition_error": [errors[i].tolist() for i, _, _ in conditions],
                         "basis": "Exact coefficient dependence and forward Float error forms on the declared box or observed affine rowspace",
@@ -481,14 +572,14 @@ def affine_intervals(job, native):
                         u, outer = np.zeros(len(names)), outward(F(q0)-F(sign)*F(qerror), sign < 0)
                         proof = {"gap_upper_bound": 0., "bound": "Constant nominal quantity plus bounded original Float error"}
                     outer = float(np.nextafter(outer, -np.inf if side == "left" else np.inf))
-                    if set(definition["ast"]) == {"param"}:
+                    if not definition.get("output_calibration") and set(definition["ast"]) == {"param"}:
                         targets = free_parameter_names({**equation, "ast": definition["ast"]})
                         if targets:
                             parameter_index = names.index(targets[0])
-                            upper_side = (side == "right") == (conversion["scale"] > 0)
+                            upper_side = (side == "right") == (coordinates[0] > 0)
                             bound = (job["upper"] if upper_side else job["lower"])[parameter_index]
                             if bound is not None:
-                                limit = float(bound*conversion["scale"]+conversion["offset"])
+                                limit = apply_quantity_map(bound, *coordinates)
                                 outer = max(outer, limit) if side == "left" else min(outer, limit)
                                 proof["declared_quantity_bound"] = {"parameter": targets[0], "value": limit}
                     outer_theta = theta+steps*u
@@ -499,8 +590,9 @@ def affine_intervals(job, native):
                             witness = trial
                             break
                     current = with_parameters(equation, names, witness)
-                    points = np.asarray([definition["X"]]) if definition["X"] else np.empty((1, 0))
-                    q = float(evaluate({**current, "ast": definition["ast"]}, points, variables if definition["X"] else [])[0]*conversion["scale"]+conversion["offset"])
+                    prediction = job["prediction"]
+                    trial = bind_view({**prediction, "equation": current}, prediction.get("execution_view"))
+                    q = quantity_value(trial)
                     if not np.isfinite(outer) or not definition["range"][0] <= outer <= definition["range"][1]:
                         raise ValueError("Certified enclosure exceeds the declared scan range")
                     objective = float(np.sum(((evaluate(current, X, variables)-y)/sigma)**2/2+np.log(sigma)+np.log(2*np.pi)/2))
@@ -516,20 +608,16 @@ def affine_intervals(job, native):
                     proof["quantity_error_bound"] = abs(candidate["certified_endpoints"][side]-q)
                     candidate["certificates"][side] = proof
                 profile["affine_interval"] = candidate
-                profile["numerical_scope"] = {"extent": "full_parameter_domain", "basis": "Original Float error enclosure and independent outer dual bounds",
-                    "parameter_domain": list(zip(names, job["lower"], job["upper"], strict=True)),
-                    "scope": "Entire declared coefficient set, fixed input/condition points; not input-domain or finite-sample coverage proof"}
             except (ValueError, np.linalg.LinAlgError) as error:
                 profile["affine_interval_unavailable"] = str(error)
     except (ValueError, np.linalg.LinAlgError, FloatingPointError, OverflowError) as error:
         native["affine_interval_unavailable"] = str(error)
+        native.setdefault("observational_compatibility", {"status": "unavailable", "level": level, "reason": str(error)})
 
 
 def profile_likelihood(job):
     """One fixed route for hard finite-point conditions or the named latent affine likelihood."""
-    from ...execution_views import bind_view
     from ...parameters import normalization_residuals, validate_coefficient_values
-    from ...question_results import quantity_function
     from .evidence import _nll
 
     equation, names = job["equation"], job["free_names"]
@@ -541,6 +629,8 @@ def profile_likelihood(job):
     upper = np.asarray([np.inf if bound is None else bound for bound in job["upper"]]) / scales
     initial = np.asarray([equation["parameters"][name]["value"] for name in names]) / scales
     compiled = job.get("compiled_constraints")
+    pinned = compiled.get("pinned_parameters", {}) if compiled else {}
+    optimizable = np.asarray([name not in pinned for name in names])
     points = np.asarray(compiled["points"], dtype=float).reshape(-1, len(variables)) if compiled else None
     target_domain = job.get("target_domain")
     support = job.get("target_support")
@@ -549,8 +639,11 @@ def profile_likelihood(job):
     support_points = np.asarray(support["points"], dtype=float).reshape(-1, len(variables)) if support else None
     data_scale = float(job["data_scale"])
 
+    def coefficients(z):
+        return np.asarray([pinned.get(name, value) for name, value in zip(names, z * scales, strict=True)])
+
     def current(z):
-        return with_parameters(equation, names, z * scales)
+        return with_parameters(equation, names, coefficients(z))
 
     def nll(z):
         return _nll(current(z), context, arrays, job["likelihood"])
@@ -562,6 +655,8 @@ def profile_likelihood(job):
         return values
 
     base_lower, base_upper = response_bounds(compiled) if compiled else (np.empty(0), np.empty(0))
+    response_rows = np.delete(np.arange(len(base_lower)), compiled.get("pinned_terms", [])) if compiled else []
+    base_lower, base_upper = base_lower[response_rows], base_upper[response_rows]
     if support is not None:
         lo, hi = support["bounds"]
         count = len(support_points)
@@ -574,11 +669,13 @@ def profile_likelihood(job):
         base_upper = np.r_[base_upper, np.zeros(len(normalization))]
 
     def condition_values(z):
-        values = response_values(evaluate(current(z), points, variables), compiled) if compiled else np.empty(0)
+        candidate = current(z)
+        values = (response_values(evaluate(candidate, points, variables), compiled, equation=candidate,
+                                  variables=variables)[response_rows] if len(response_rows) else np.empty(0))
         if support is not None:
-            values = np.r_[values, evaluate(current(z), support_points, variables) / data_scale]
+            values = np.r_[values, evaluate(candidate, support_points, variables) / data_scale]
         if normalization:
-            values = np.r_[values, normalization_residuals(current(z), groups=normalization) * 1e6]
+            values = np.r_[values, normalization_residuals(candidate, groups=normalization) * 1e6]
         return values
 
     def feasible(z):
@@ -591,21 +688,32 @@ def profile_likelihood(job):
             return False
         if support is not None and not within_bounds(evaluate(current(z), support_points, variables), support["bounds"]).all():
             return False
-        return compiled is None or response_feasible(evaluate(current(z), points, variables), compiled)
+        if compiled is None:
+            return True
+        candidate = current(z)
+        return response_feasible(evaluate(candidate, points, variables), compiled, equation=candidate, variables=variables)
 
     def solve(objective, start, callback=condition_values, lo=base_lower, hi=base_upper, *, coordinate_scale=None):
         diagnostic = {}
         coordinate_scale = np.ones_like(start) if coordinate_scale is None else coordinate_scale
 
         def restore(u):
-            return start + u * coordinate_scale
+            state = start.copy()
+            state[optimizable] += u * coordinate_scale[optimizable]
+            return state
 
         try:
+            if not np.any(optimizable):
+                values = callback(start)
+                if not np.isfinite(values).all() or not ((values >= lo) & (values <= hi)).all() or not feasible(start):
+                    raise ValueError("Fixed response coefficients violate the profile request")
+                return start, {"status": 0, "success": True, "objective_tolerance": 1e-8,
+                               "termination": "all coefficients fixed by response equalities"}, None
             equality_tolerance = np.zeros(len(lo))
             equality_tolerance[norm_start:norm_start + len(normalization)] = 1e-4
             u = constrained_minimum(
-                lambda u: objective(restore(u)), np.zeros_like(start),
-                ((lower-start)/coordinate_scale, (upper-start)/coordinate_scale),
+                lambda u: objective(restore(u)), np.zeros_like(start[optimizable]),
+                (((lower-start)/coordinate_scale)[optimizable], ((upper-start)/coordinate_scale)[optimizable]),
                 lambda u: callback(restore(u)), lo, hi,
                 max_evaluations=job["maxiters"], diagnostics=diagnostic, require_convergence=True,
                 derivative_step=float(np.cbrt(np.finfo(float).eps)),
@@ -622,7 +730,7 @@ def profile_likelihood(job):
     result = {
         "version": "foundation-profile/v1", "solver": "scipy/SLSQP", "solver_version": version("scipy"),
         "method": "foundation constrained profile extension; common SciPy SLSQP, not official CICO",
-        "inference_binding": job["inference_binding"], "source_predictions": prediction(initial).tolist(),
+        "inference_binding": job["inference_binding"], "source_predictions": evaluate(equation, arrays["train_X"], variables).tolist(),
         "threshold_increment": job["threshold_increment"], "profiles": [], "quantities": [],
         "optimizer_coordinates": {"scales": scales.tolist(), "meaning": "internal coefficient scaling; original NLL and exported coordinates"},
     }
@@ -644,6 +752,9 @@ def profile_likelihood(job):
             width = likelihood["sigma"]
         values = []
         for index in range(len(state)):
+            if not optimizable[index]:
+                values.append(1.)
+                continue
             plus, minus, delta = probes(index, state)
             derivative = (prediction(plus)-prediction(minus)) / delta / width
             magnitude = float(np.max(abs(derivative)))
@@ -660,7 +771,7 @@ def profile_likelihood(job):
         result.update(outcome="failed", reason=failure, optimum=None, objective_min=None)
         return result
     baseline = nll(theta)
-    result.update(optimum=(theta * scales).tolist(), objective_min=baseline)
+    result.update(optimum=coefficients(theta).tolist(), objective_min=baseline)
     increment = float(job["threshold_increment"])
     coefficient_scales = sensitivity_scales(theta)
     result["optimizer_coordinates"]["profile_step_scales"] = coefficient_scales.tolist()
@@ -676,11 +787,14 @@ def profile_likelihood(job):
             raise ValueError("Profile scan interval excludes its fitted quantity")
         curve = {"name": name, "kind": "constrained likelihood endpoints; common SLSQP extension",
                  "optimum_value": center,
-                 "x": [center], "objective": [baseline], "parameters": [(theta * scales).tolist()],
+                 "x": [center], "objective": [baseline], "parameters": [coefficients(theta).tolist()],
                  "native_endpoints": {}, "retcodes": {}, "endpoint_kinds": {}, "endpoint_solvers": {},
                  "endpoint_scan_tolerance": span * 1e-10}
         derivative = []
         for index in range(len(theta)):
+            if not optimizable[index]:
+                derivative.append(0.)
+                continue
             plus, minus, delta = probes(index, theta)
             derivative.append((quantity(plus)-quantity(minus))/delta)
         derivative = np.asarray(derivative)
@@ -720,7 +834,7 @@ def profile_likelihood(job):
             )
             curve["x"].append(q)
             curve["objective"].append(objective)
-            curve["parameters"].append((z * scales).tolist())
+            curve["parameters"].append(coefficients(z).tolist())
             curve["native_endpoints"][side] = q if kind not in {"scan_limit", "stationary_unverified"} else None
             curve["retcodes"][side] = "NonIdentifiable" if kind == "scan_limit" else (
                 "UnverifiedStationary" if kind == "stationary_unverified" else "Identifiable"
@@ -732,7 +846,7 @@ def profile_likelihood(job):
         index = names.index(name)
 
         def quantity(z, index=index):
-            return float(z[index] * scales[index])
+            return float(coefficients(z)[index])
 
         curve = endpoints(name, quantity, limits, parameter_index=index)
         curve["kind"] = "parameter profile; common constrained SLSQP extension"
@@ -751,7 +865,7 @@ def profile_likelihood(job):
             if z is not None:
                 curve["x"].append(q)
                 curve["objective"].append(nll(z))
-                curve["parameters"].append((z * scales).tolist())
+                curve["parameters"].append(coefficients(z).tolist())
             else:
                 curve["scan_failures"].append({"x": q, "reason": failure, "solver": solver})
             next_q = q + step

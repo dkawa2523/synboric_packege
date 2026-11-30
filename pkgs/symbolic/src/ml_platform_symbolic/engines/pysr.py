@@ -10,7 +10,9 @@ import numpy as np
 from ..coordinates import source_complexity_costs, source_equation
 from ..data import write_json
 from ..expressions import inspect_equation, parse_expression
-from .base import ExportError, _evidence_data, _number_evidence, native_input_context, native_output, rejected_export, DiscoveryResult, _require_parity, checked_candidate, validate_options
+from ..response_search import requested_response_constraints
+from .base import ExportError, _evidence_data, _number_evidence, native_input_context, native_output, rejected_export, DiscoveryResult, _require_parity, checked_candidate, validate_options, validated_request
+from .base import native_input_indices as native_feature_indices
 
 OPERATORS = {
     "add": "+",
@@ -202,22 +204,6 @@ SUPPORTED_OPTIONS = {
 }
 
 
-def native_feature_indices(request):
-    """Restrict native inputs, preserving the full common schema for validation/export."""
-    allowed = request.limits.get("allowed_variables")
-    indices = [i for i, variable in enumerate(request.variables)
-               if allowed is None or variable["id"] in allowed]
-    if not indices:
-        raise NotImplementedError("PySR variable-constrained search needs at least one allowed input")
-    if len(indices) != len(request.variables):
-        if request.equation_template is not None:
-            raise NotImplementedError(
-                "PySR allowed_variables with equation templates is not yet supported; "
-                "no unconstrained or post-filter-only fallback"
-            )
-    return indices
-
-
 def execution_options(options):
     """Keep serial reproducibility by default; parallel search is explicit."""
     parallelism = options.get("parallelism", "serial")
@@ -308,6 +294,7 @@ def unit_profile(request):
 
 def capabilities():
     return {
+        "fit_risks": ["rows", "equal_groups"],
         "role": '式木の進化探索と係数最適化。演算構成と精度・式サイズの異なる候補を探す。',
         "input_projection": True,
         "unit_search": {'defaults': {'unit_mode': 'hard'}, 'choices': {'unit_mode': ['soft', 'hard']}, 'templates': True},
@@ -315,6 +302,7 @@ def capabilities():
         "supported_options": sorted(SUPPORTED_OPTIONS),
         "operators": list(OPERATORS),
         "equation_template": True,
+        "template_guards": "Hard native objective and constant optimization at every call on full Train and included finite response points",
         "fixed_constants": "template_only",
         "constraints": {
             "operators": "enforced during search",
@@ -325,9 +313,10 @@ def capabilities():
             "allowed_variables": "disallowed input columns excluded before native search; response points projected after full-schema validation; subset with templates unsupported; full-schema export rechecked",
             "probes": "native finite-point objective in search mode; explicit filter mode is post-check only",
             "response_checks": "native finite-step objective in search mode; no global guarantee",
+            "search_target_domain": "hard native fitness at independently generated Train-domain points",
             "equation_template": "native fixed structure/shared slots; full source AST, local slot size and per-slot operators hard-gated in search fitness before prediction; outer parameter bounds enforced during initialization, mutation and joint constant optimization; units and exported expression rechecked after search",
         },
-        "search_constraints": ["response_bounds", "response_checks", "probes"],
+        "search_constraints": ["response_bounds", "response_checks", "probes", "search_target_domain"],
         "requires_assets": False,
     }
 
@@ -340,7 +329,7 @@ def validate_request(request, context):
     )
     execution_options(request.options)
     unit_profile(request)
-    feature_indices = native_feature_indices(request)
+    feature_indices = native_feature_indices(request, context)
     unsupported = set(request.operators) - set(OPERATORS)
     if unsupported:
         raise ValueError(f"PySR adapter does not support: {unsupported}")
@@ -382,6 +371,8 @@ def validate_request(request, context):
         request, variable_costs=source_weights, output_cost=output_cost
     )
     expression_options.update(response_options)
+    if getattr(request, "weights", None) is not None or response_evidence.get("template_guards"):
+        expression_options["batching"] = False
     for key in ('niterations', 'populations', 'population_size', 'ncycles_per_iteration', 'max_evals'):
         if key == 'max_evals' and request.options.get(key) is None:
             continue
@@ -402,7 +393,7 @@ def source_search_budget(request, context):
     limit = request.limits["max_nodes"]
     if type(limit) is not int or limit - output_cost < 7:
         raise ValueError("PySR requires at least 7 source nodes after the fixed output-coordinate overhead")
-    weights = [variable_costs[request.variables[i]["id"]] for i in native_feature_indices(request)]
+    weights = [variable_costs[request.variables[i]["id"]] for i in native_feature_indices(request, context)]
     return schema, limit - output_cost, weights, output_cost
 
 
@@ -423,7 +414,7 @@ def discover(request, context):
 def _discover(request, context, *, recovering):
     started = time.monotonic()
     (binary, unary, arguments, nested, depth, seconds, template, template_mapping, expression_options,
-     spec, budget, response_evidence, feature_indices) = validate_request(request, context)
+     spec, budget, response_evidence, feature_indices) = validated_request(request, context, validate_request)
     if recovering and template is not None:
         raise NotImplementedError("PySR template recovery needs Julia state; CSV-only recovery is unsupported")
     if template is not None and version("pysr") != "2.7.2":
@@ -491,10 +482,33 @@ def _discover(request, context, *, recovering):
             feature_names_in=[request.variables[i]["id"] for i in feature_indices], precision=64,
         )
     else:
+        if getattr(request, "weights", None) is not None:
+            unit_fit["weights"] = request.weights
         model.fit(request.X[:, feature_indices], request.y, **unit_fit,
                   variable_names=[request.variables[i]["id"] for i in feature_indices],
                   complexity_of_variables=variable_costs if template is None else [1] * len(feature_indices))
     fit_finished = time.monotonic()
+    activity = {}
+    if guard_scope := response_evidence.get("template_guards"):
+        finite_losses = int(np.isfinite(model.equations_["loss"]).sum())
+        activity["template_guards"] = {**guard_scope, "evaluated": True if finite_losses else None,
+                                       "count": finite_losses, "unit": "returned finite guarded native objectives"}
+    if response_evidence["search_response_constraints"]:
+        # The pinned native front stores evaluated custom objectives. In this
+        # objective no finite value can bypass the additional probe evaluation.
+        # An empty or nonfinite front does not establish that probes were absent.
+        finite_losses = None if recovering else int(np.isfinite(model.equations_["loss"]).sum())
+        response_evidence["execution"] = {
+            "evaluated": True if finite_losses else None,
+            "count": finite_losses,
+            "unit": "returned finite native objectives requiring probe evaluation",
+        }
+        if requested_response_constraints(request.limits) and request.limits.get("response_mode", "search") == "search":
+            activity["required_responses"] = response_evidence["execution"]
+        if request.limits.get("search_target_domain") and any(
+            term["name"] == "target_domain_validity" for term in response_evidence["terms"]
+        ):
+            activity["search_target_domain"] = response_evidence["execution"]
     native_states, original_trees = {}, {}
     capture_hof, capture_reason = None, None
     if template is None and not recovering:
@@ -674,6 +688,13 @@ def _discover(request, context, *, recovering):
             "coefficient_unit_inference": coefficient_unit_evidence,
             "native_input_variables": [request.variables[i]["id"] for i in feature_indices],
             "native_input_columns": [request.variables[i]["column"] for i in feature_indices],
+            "input_rows": None if recovering else len(request.X),
+            "native_work": {
+                "search_fit_seconds": None if recovering else fit_finished - fit_started,
+                "returned_hall_of_fame_rows": len(model.equations_),
+                "mutation_or_objective_calls": None,
+                "scope": "Native fit call and returned Hall of Fame; no mutation or objective-call counter",
+            },
             "native_work_observation": ("Recovered CSV hypotheses after stopped worker; no search performed during recovery and original progress/stop counts unknown." if recovering else "Configured ceilings and measured fit time only; actual mutation/evaluation counts and stop criterion are not reported by this adapter. A returned fit is not proof of convergence."),
             "fit_elapsed_seconds": None if recovering else time.monotonic() - started,
             "recovery_elapsed_seconds": time.monotonic() - started if recovering else None,
@@ -691,6 +712,7 @@ def _discover(request, context, *, recovering):
                 "shared_slots": "one native slot identity across all calls",
                 "slot_operators": "native full-expression loss gate; the joint search may propose disallowed intermediate trees",
                 "slot_max_nodes": "native full-expression loss gate counts each portable slot AST including power exponent literals; export rechecks",
+                **({"guards": activity["template_guards"]} if "template_guards" in activity else {}),
                 "outer_parameter_initialization": (
                     "declared values through Julia's template parameter initializer" if "initial_values" in spec
                     else "native sampling explicitly requested" if spec["parameters"]
@@ -707,6 +729,7 @@ def _discover(request, context, *, recovering):
             else None,
             "constraint_support": capabilities()["constraints"],
             "response_search": response_evidence,
+            "constraint_activity": activity,
             "native_check_source": (
                 "PySRRegressor.predict(index=...) versus composed full-precision native slot Nodes and parameters"
                 if template is not None

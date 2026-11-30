@@ -20,6 +20,7 @@ SUPPORTED_OPTIONS = {
 
 def capabilities():
     return {
+        "fit_risks": ["rows", "equal_groups"],
         "supported_options": sorted(SUPPORTED_OPTIONS),
         "operators": ["add", "sub", "mul", "div", "pow_int", "log", "exp", "sqrt", "abs", "neg"],
         "constraints": {
@@ -124,15 +125,18 @@ def discover(request, context):
             terms.append(term)
             columns.append(values)
     design = np.column_stack(columns)
+    observation_weights = request.weights
+    weight_roots = None if observation_weights is None else np.sqrt(observation_weights / np.mean(observation_weights))
     # Preserve the usual L2-normalized baseline without a unit-dependent
     # floor or dimensional squaring. Fall back to max scaling only when the
     # L2 magnitude itself is unrepresentable.
     with np.errstate(over="ignore"):
-        scale = np.asarray([weighted_rms(column) * np.sqrt(len(column)) for column in columns])
+        scale = np.asarray([weighted_rms(column, weights=observation_weights) * np.sqrt(len(column)) for column in columns])
     maximum = np.max(abs(design), axis=0)
     scale = np.where(np.isfinite(scale), scale, maximum)
     scale = np.where(scale == 0, 1.0, scale)
     normalized = design / scale
+    lhs, rhs = (normalized, request.y) if weight_roots is None else (normalized * weight_roots[:, None], request.y * weight_roots)
     selected, candidates, rejected, native_outputs = [], [], [], []
     for step in range(min(count, len(terms))):
         best = None
@@ -140,11 +144,11 @@ def discover(request, context):
             if index in selected:
                 continue
             indices = [*selected, index]
-            matrix = normalized[:, indices]
+            matrix = lhs[:, indices]
             coefficients = (
                 np.linalg.lstsq(
                     np.vstack([matrix, np.sqrt(ridge) * np.eye(len(indices))]),
-                    np.r_[request.y, np.zeros(len(indices))],
+                    np.r_[rhs, np.zeros(len(indices))],
                     rcond=None,
                 )[0]
                 / scale[indices]
@@ -153,7 +157,7 @@ def discover(request, context):
             # RMSE has the same ordering as MSE without squaring dimensional
             # values that may underflow/overflow. This is our baseline's own
             # Train selection, not a replacement for any native solver.
-            loss = prediction_metrics(request.y, prediction)["rmse"]
+            loss = prediction_metrics(request.y, prediction, weights=observation_weights)["rmse"]
             if loss is None:
                 continue
             if best is None or loss < best[0]:

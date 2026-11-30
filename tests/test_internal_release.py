@@ -6,7 +6,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-from ml_platform_symbolic import audit_prediction_interval, load_prediction_interval, run_task
+from current_flow import frozen_interval_fixture
+from ml_platform_symbolic import audit_prediction_interval, load_prediction_interval, predict_csv
 from ml_platform_symbolic.data import digest, model_output, public_unit, read_json, write_json
 from ml_platform_symbolic.hypotheses import Prediction, save_prediction
 from ml_platform_symbolic.implicit import ImplicitRelation
@@ -26,16 +27,17 @@ def test_interval_observation_and_summary_share_saved_coordinates(tmp_path, case
             role, source_x, source_y = "difference", "delta_degC", "delta_degC"
             offset_x = offset_y = 0.0
     elif case == "affine_numeric":
-        # A saved affine coordinate, independent of a physical-domain name.
+        # An explicitly authored calibration in the same physical unit.
         working = source_x = source_y = "1"
         x, y, scale_x, scale_y, offset_x, offset_y, width = 3.0, -1.0, 2.0, 4.0, 10.0, 20.0, 8.0
+    origin = "calibration" if case == "affine_numeric" else "unit"
     variables = [{"id": "x0", "column": "x", "unit": working, "coordinate_role": role, "domain": [0, 1000]}]
     target = {"column": "y", "unit": working, "coordinate_role": role, "domain": [0, 1000]}
     schema = {"variables": variables, "target": target, "feature_ranges": [[0, 1000]]}
     schema["unit_coordinates"] = {
         "columns": {
-            "x": {"source_unit": source_x, "problem_unit": working, "scale": scale_x, "offset": offset_x},
-            "y": {"source_unit": source_y, "problem_unit": working, "scale": scale_y, "offset": offset_y},
+            "x": {"source_unit": source_x, "problem_unit": working, "scale": scale_x, "offset": offset_x, "origin": origin},
+            "y": {"source_unit": source_y, "problem_unit": working, "scale": scale_y, "offset": offset_y, "origin": origin},
         }
     }
     equation = {"schema_version": 3, "ast": {"var": "x0"}, "parameters": {}, "definitions": {}}
@@ -51,30 +53,9 @@ def test_interval_observation_and_summary_share_saved_coordinates(tmp_path, case
     point = save_prediction(directory / "prediction.json", Prediction(bound.record, {
         "decision": read_json(decision), "decision_sha256": digest(decision),
     }))
-    saved_point = deepcopy(read_json(point))
     assert schema == original_schema
-    quantity, quantity_unit = (width * 100, "cm") if case == "scale_map" else (width, working)
-    write_json(
-        directory / "interval.json",
-        {
-            "schema_version": 1,
-            "kind": "split_conformal_observation_interval",
-            "prediction_sha256": digest(point),
-            "decision_sha256": digest(decision),
-            "candidate_id": record["id"],
-            "study_sha256": "coordinate-boundary-fixture",
-            "quantile": quantity,
-            "unit": quantity_unit,
-            "alpha": 0.1,
-            "group_column": None,
-            "calibration_ids": ["old"],
-            "prepared_problem_ids": [],
-            "prepared_problem_groups": [],
-            "coverage_scope": "boundary fixture",
-            "limits": "not a statistical coverage experiment",
-            "observation_model": "fixed boundary fixture",
-        },
-    )
+    frozen_interval_fixture(point, decision, quantile=width, unit=working)
+    saved_point = deepcopy(read_json(point))
     model = load_prediction_interval(directory)
     frame = pd.DataFrame({"sample_id": ["new"], "y": [y], "unused": [99], "x": [x]})
     values = model.predict(frame)
@@ -84,17 +65,14 @@ def test_interval_observation_and_summary_share_saved_coordinates(tmp_path, case
     np.testing.assert_allclose(values, explicit, atol=1e-10)
     csv = tmp_path / "observed.csv"
     frame.to_csv(csv, index=False)
-    audit = read_json(audit_prediction_interval(directory, csv, output=tmp_path / "audit.json"))
+    audit = read_json(audit_prediction_interval(directory, csv, run_dir=tmp_path / "audit"))
     assert audit["rmse"] == pytest.approx(0, abs=1e-10) and audit["unit_coverage"] == 1
     bundle = save_prediction(tmp_path / "model.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, schema, {}))
-    result = run_task(
-        {"task": "symbolic_infer", "model": {"local_model_path": str(bundle)}, "data": {"local_path": str(csv)}},
-        run_dir=tmp_path / "infer",
-    )
-    info = read_json(result.artifacts["prediction_info"])
+    result = predict_csv(bundle, csv, run_dir=tmp_path / "infer")
+    info = read_json(result / "prediction_info.json")
     assert info["output_unit"] == source_y
     assert info["consumed_inputs"]["input_units"] == {"x": source_x}
-    np.testing.assert_allclose(pd.read_csv(result.tables["predictions"]).prediction, [y], atol=1e-10)
+    np.testing.assert_allclose(pd.read_csv(result / "predictions.csv").prediction, [y], atol=1e-10)
     residual = {**equation, "ast": {"op": "sub", "args": [{"var": "target"}, {"var": "x0"}]}}
     relation = ImplicitRelation.bind({"id": "identity", "kind": "implicit", "residual": residual, "predictor": equation}, model.model.schema)
     np.testing.assert_allclose(relation.residual(frame), [0], atol=1e-10)
@@ -114,12 +92,12 @@ def test_public_unit_compatibility_is_one_boundary():
         public_unit(schema, definition)
 
 
-def test_discovery_summary_preserves_partial_and_timeout_without_final(synthetic_config, tmp_path):
-    from ml_platform_symbolic.config import _resolve_config as resolve_config
+def test_discovery_summary_preserves_partial_and_timeout_without_final(synthetic_problem, tmp_path):
+    from ml_platform_symbolic.config import resolve_config
     from ml_platform_symbolic.data import prepare
     from ml_platform_symbolic.engines.runner import summarize_discoveries
 
-    cfg = resolve_config(synthetic_config)
+    cfg = resolve_config(synthetic_problem)
     cfg["search"].update(engines=["mean", "physo", "pysr"], seeds=[0])
     refs = prepare(cfg, tmp_path / "prepare")
     prepared = refs["run"]

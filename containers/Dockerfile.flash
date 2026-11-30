@@ -16,7 +16,6 @@ COPY pkgs/symbolic /opt/symbolic
 RUN uv pip install --python /opt/venv/bin/python -e /opt/symbolic
 RUN uv pip install --python /opt/venv/bin/python pytest==8.3.5
 ENV PATH="/opt/venv/bin:${PATH}" \
-    PYTHONPATH="/work/pkgs/symbolic/src" \
     PYTHONDONTWRITEBYTECODE=1 \
     WANDB_MODE=disabled
 WORKDIR /work

@@ -34,7 +34,7 @@ def test_fit_enforces_support_without_changing_response_intent(tmp_path, scale, 
     study = create_study({"problem": config, "sources": [{"manual": {
         "id": "line", "expression": "a*x+b", "parameters": parameters,
     }}]}, run_dir=tmp_path / "study")
-    original = (study / "hypotheses.json").read_bytes()
+    original = (study / "evidence.zip").read_bytes()
     fit = fit_hypotheses(study, ids=["line@manual"], run_dir=tmp_path / "fit")
     artifact = read_json(fit / "fit_0.json")
     expected = 5 if response == "hard" else 80 / 17 if response == "soft" else 4
@@ -51,7 +51,7 @@ def test_fit_enforces_support_without_changing_response_intent(tmp_path, scale, 
     actual_prediction = evaluate(records[0]["equation"], arrays["train_X"], context["variables"])
     assert expected_prediction.tobytes() == actual_prediction.tobytes()
     assert np.all(actual_prediction >= 0)
-    assert (study / "hypotheses.json").read_bytes() == original
+    assert (study / "evidence.zip").read_bytes() == original
     if response == "filter":
         assert artifact["response_fit"]["stage"] == "after_fit"
         assert not artifact["response_fit"]["finite_point_feasible"]

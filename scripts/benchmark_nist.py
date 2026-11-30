@@ -7,13 +7,13 @@ import re
 from pathlib import Path
 
 import numpy as np
+from ml_platform_symbolic.data import write_json
 from ml_platform_symbolic.expressions import evaluate, parse_expression
 from ml_platform_symbolic.fitting import fit_coefficients
 
-DATA = Path(__file__).resolve().parents[1] / "data/nist"
-CASES = {
-    "Chwirut2": ("exp(-b1*x0)/(b2+b3*x0)", "c37e5522a34f9a57e18d7d10f8736202eabc0c33b8e7ad0010e618db04b57411"),
-}
+DATA = Path(__file__).resolve().parents[1] / "data/nist/Chwirut2.dat"
+FORMULA = "exp(-b1*x0)/(b2+b3*x0)"
+SOURCE_SHA256 = "c37e5522a34f9a57e18d7d10f8736202eabc0c33b8e7ad0010e618db04b57411"
 VARIABLES = [{"id": "x0", "column": "x", "unit": "1"}]
 TOLERANCES = {"prediction_relative_l2": 1e-6, "rss_relative_error": 1e-6}
 
@@ -48,9 +48,9 @@ def parse_nist(raw):
     )
 
 
-def equation(formula, parameters, column):
+def equation(parameters, column):
     return parse_expression(
-        formula,
+        FORMULA,
         VARIABLES,
         parameters={
             name: {"value": values[column], "trainable": True, "bounds": [None, None], "unit": "1"}
@@ -69,49 +69,33 @@ def agreement(prediction, reference, y, certified_rss):
     return {"prediction_relative_l2": error, "rss_relative_error": abs(rss / certified_rss - 1), "rss": rss}
 
 
-def run(max_nfev=1000, cases=None):
-    selected = ("Chwirut2",) if cases is None else tuple(cases)
-    if not selected or any(name not in CASES for name in selected) or len(set(selected)) != len(selected):
-        raise ValueError("Select one or more unique known NIST cases")
+def run(max_nfev=1000):
+    raw = DATA.read_bytes()
+    source_sha256 = hashlib.sha256(raw).hexdigest()
+    if source_sha256 != SOURCE_SHA256:
+        raise ValueError("Chwirut2: source hash mismatch")
+    parameters, X, y, rss, lines = parse_nist(raw)
+    certified = {name: values[2] for name, values in parameters.items()}
+    x = X[:, 0]
+    reference = np.exp(-certified["b1"] * x) / (certified["b2"] + certified["b3"] * x)
     attempts = []
-    for name in selected:
-        formula, expected_hash = CASES[name]
-        raw = (DATA / f"{name}.dat").read_bytes()
-        digest = hashlib.sha256(raw).hexdigest()
-        if digest != expected_hash:
-            raise ValueError(f"{name}: source hash mismatch")
-        parameters, X, y, rss, lines = parse_nist(raw)
-        reference = evaluate(equation(formula, parameters, 2), X, VARIABLES)
-        for start in (0, 1):
-            record = {
-                "dataset": name,
-                "start": start + 1,
-                "formula": formula,
-                "initial": {k: v[start] for k, v in parameters.items()},
-                "certified": {k: v[2] for k, v in parameters.items()},
-                "certified_rss": rss,
-                "rows": len(y),
-                "sha256": digest,
-                "source_lines": lines,
-                "source": f"https://raw.githubusercontent.com/ceres-solver/ceres-solver/master/data/nist/{name}.dat",
+    for start in (0, 1):
+        record = {"start": start + 1, "initial": {k: v[start] for k, v in parameters.items()}}
+        try:
+            fitted = fit_coefficients(equation(parameters, start), X, y, VARIABLES, max_nfev=max_nfev)
+            prediction = evaluate(fitted, X, VARIABLES)
+            metrics = agreement(prediction, reference, y, rss)
+            record["prediction_rows"] = {
+                "partition": "NIST all observations used for coefficient fit; not held-out",
+                "observed": y.tolist(), "predicted": prediction.tolist(),
+                "residual": (y - prediction).tolist(), "valid": np.isfinite(prediction).tolist(),
             }
-            try:
-                fitted = fit_coefficients(equation(formula, parameters, start), X, y, VARIABLES, max_nfev=max_nfev)
-                prediction = evaluate(fitted, X, VARIABLES)
-                metrics = agreement(prediction, reference, y, rss)
-                record["prediction_rows"] = {
-                    "partition": "NIST all observations used for coefficient fit; not held-out",
-                    "observed": y.tolist(), "predicted": prediction.tolist(),
-                    "residual": (y - prediction).tolist(), "valid": np.isfinite(prediction).tolist(),
-                }
-                record.update(metrics)
-                record["parameters"] = {k: v["value"] for k, v in fitted["parameters"].items()}
-                record["status"] = (
-                    "agreement" if all(metrics[k] <= v for k, v in TOLERANCES.items()) else "disagreement"
-                )
-            except (ValueError, FloatingPointError, OverflowError) as exc:
-                record.update(status="failed", reason=str(exc))
-            attempts.append(record)
+            record.update(metrics)
+            record["parameters"] = {k: v["value"] for k, v in fitted["parameters"].items()}
+            record["status"] = "agreement" if all(metrics[k] <= v for k, v in TOLERANCES.items()) else "disagreement"
+        except (ValueError, FloatingPointError, OverflowError) as exc:
+            record.update(status="failed", reason=str(exc))
+        attempts.append(record)
     import scipy
 
     return {
@@ -121,31 +105,32 @@ def run(max_nfev=1000, cases=None):
         "scipy": scipy.__version__,
         "tolerances": TOLERANCES,
         "attempts": attempts,
-        "case_context": {name: {
+        "case_context": {
+            "dataset": "Chwirut2", "rows": len(y), "certified": certified, "certified_rss": rss,
+            "sha256": source_sha256, "source_lines": lines,
+            "raw_source": "https://raw.githubusercontent.com/ceres-solver/ceres-solver/master/data/nist/Chwirut2.dat",
             "question": "Published NIST least-squares coefficient estimation from two starts",
             "truth_status": "Published certified fitted reference; not a true physical law or blind structure recovery",
-            "reference_formula": CASES[name][0], "target_unit": "source numeric coordinates; physical unit unspecified",
+            "reference_formula": FORMULA, "target_unit": "source numeric coordinates; physical unit unspecified",
             "variables": "x0 = published x; y = published observations",
             "scope": "All rows used for fitting. No independent prediction test. Supplied form and certified coefficients are explicitly known.",
-            "source": f"https://www.itl.nist.gov/div898/strd/nls/data/{name}.shtml",
-        } for name in selected},
+            "source": "https://www.itl.nist.gov/div898/strd/nls/data/Chwirut2.shtml",
+        },
     }
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True, help="New directory for results.json and report.html")
     parser.add_argument("--max-nfev", type=int, default=1000)
-    parser.add_argument("--cases", nargs="+", choices=CASES, default=["Chwirut2"])
     args = parser.parse_args()
-    report_directory = args.output.with_suffix(".report")
-    if args.output.exists() or report_directory.exists():
-        raise ValueError("Use new output/report paths; preserve previous evidence")
-    result = run(args.max_nfev, args.cases)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    from benchmark_readout import write_report
+    if args.output.exists():
+        raise FileExistsError(f"Use a new NIST output directory: {args.output}")
+    result = run(args.max_nfev)
+    args.output.mkdir(parents=True, exist_ok=False)
+    write_json(args.output / "results.json", result)
+    from nist_readout import write_report
 
-    print(json.dumps([(r["dataset"], r["start"], r["status"]) for r in result["attempts"]]))
-    print("Open report:", write_report(args.output, report_directory))
+    print(json.dumps([(r["start"], r["status"]) for r in result["attempts"]]))
+    print("Open report:", write_report(args.output))
 

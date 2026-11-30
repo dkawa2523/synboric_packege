@@ -10,7 +10,7 @@ import numpy as np
 
 from ..data import write_json
 from ..domains import probe_points, validation_constraints
-from ..ensemble import load_ensemble
+from ..ensemble import read_ensemble_evidence
 from ..expressions import canonical_integer_powers, inspect_equation
 from ..model import _frozen_units
 from .base import DiscoveryResult, checked_candidate, validate_options
@@ -414,7 +414,7 @@ def _discover(request, context, resolved):
         )
         artifacts["ensemble"] = path
         try:
-            load_ensemble(path)  # Common constraints, never condition/renormalize native mass.
+            read_ensemble_evidence(path)
             ensemble_status, ensemble_reason = "available", None
         except ValueError as exc:
             ensemble_reason = str(exc)

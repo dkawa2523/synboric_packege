@@ -12,38 +12,29 @@ OUTER_BINARY = {"add": "+", "sub": "-", "mul": "*", "div": "/", "pow": "^", "pow
 OUTER_UNARY = {"sqrt", "log", "exp", "abs", "sin", "cos", "tanh", "sinh", "cosh"}
 
 
-def template_specification(template, variables, operators, *, parameter_initialization=None):
-    """Lower validated data to a native spec; fail before search on unsupported intent."""
-    slots = template["slots"]
-    if not slots:
-        raise NotImplementedError("PySR templates require unknown slots; use known_form for complete formulas")
-    slot_names = {name: f"slot{i}" for i, name in enumerate(slots)}
-    variable_names = {v["id"]: f"input{i}" for i, v in enumerate(variables)}
-    parameters = template.get("parameters", {})
-    free = {
+def _template_names(template, variables):
+    free_parameters = {
         name: f"parameter{i}"
-        for i, (name, p) in enumerate(parameters.items())
+        for i, (name, p) in enumerate(template.get("parameters", {}).items())
         if p.get("trainable", False) and "derived_from" not in p and not p.get("tied_to")
     }
-    bounds = {
-        native: tuple(parameters[name].get("bounds", (None, None)))
-        for name, native in free.items()
-        if any(bound is not None for bound in parameters[name].get("bounds", (None, None)))
-    }
-    if bounds and parameter_initialization == "native":
-        raise NotImplementedError("PySR bounded outer parameters require declared initial values; omit native sampling")
-    if any(low is not None and low == high for low, high in bounds.values()):
-        raise NotImplementedError("PySR equal outer bounds specify a fixed coefficient; declare trainable: false")
-    for name, slot in slots.items():
-        if set(slot.get("allowed_operators", operators)) - set(operators):
-            raise NotImplementedError(f"PySR slot {name}'s allowed_operators must be a subset of native search operators")
+    return ({name: f"slot{i}" for i, name in enumerate(template["slots"])},
+            {v["id"]: f"input{i}" for i, v in enumerate(variables)}, free_parameters)
+
+
+def _template_renderer(template, slot_names, variable_names, free, *, guard=False):
+    parameters = template.get("parameters", {})
+
+    def scalar(value):
+        # Preserve strict-real validity even for coefficient-only operands.
+        return f"guard_argument({value}, input0)" if guard else value
 
     def render(node, active=frozenset()):
         if "const" in node:
             value = float(node["const"])
             if not math.isfinite(value):
                 raise ValueError("Nonfinite template literal")
-            return repr(value)
+            return scalar(repr(value))
         if "var" in node:
             return variable_names[node["var"]]
         if "ref" in node:
@@ -63,11 +54,13 @@ def template_specification(template, variables, operators, *, parameter_initiali
                 source = render({"param": parameter["tied_to"]}, active | {key})
                 scale, offset = parameter.get("scale", 1.0), parameter.get("offset", 0.0)
                 return f"(({float(scale)!r} * {source}) + {float(offset)!r})"
-            return f"{free[name]}[1]" if name in free else repr(float(parameter["value"]))
+            return scalar(f"{free[name]}[1]" if name in free else repr(float(parameter["value"])))
         args = [render(arg, active) for arg in node["args"]]
         if "slot" in node:
             return f"{slot_names[node['slot']]}({', '.join(args)})"
         op = node["op"]
+        if guard and op == "pow_int":
+            args[1] = repr(float(node["args"][1]["const"]))
         if op in OUTER_BINARY:
             return f"({args[0]} {OUTER_BINARY[op]} {args[1]})"
         if op == "neg":
@@ -76,6 +69,30 @@ def template_specification(template, variables, operators, *, parameter_initiali
             return f"{op}({args[0]})"
         raise NotImplementedError(f"PySR template outer operator is unsupported: {op}")
 
+    return render
+
+
+def template_specification(template, variables, operators, *, parameter_initialization=None):
+    """Lower validated data to a native spec; fail before search on unsupported intent."""
+    slots = template["slots"]
+    if not slots:
+        raise NotImplementedError("PySR templates require unknown slots; use known_form for complete formulas")
+    slot_names, variable_names, free = _template_names(template, variables)
+    parameters = template.get("parameters", {})
+    bounds = {
+        native: tuple(parameters[name].get("bounds", (None, None)))
+        for name, native in free.items()
+        if any(bound is not None for bound in parameters[name].get("bounds", (None, None)))
+    }
+    if bounds and parameter_initialization == "native":
+        raise NotImplementedError("PySR bounded outer parameters require declared initial values; omit native sampling")
+    if any(low is not None and low == high for low, high in bounds.values()):
+        raise NotImplementedError("PySR equal outer bounds specify a fixed coefficient; declare trainable: false")
+    for name, slot in slots.items():
+        if set(slot.get("allowed_operators", operators)) - set(operators):
+            raise NotImplementedError(f"PySR slot {name}'s allowed_operators must be a subset of native search operators")
+
+    render = _template_renderer(template, slot_names, variable_names, free)
     spec = {
         "combine": render(template["ast"]),
         "expressions": list(slot_names.values()),
@@ -95,6 +112,38 @@ def template_specification(template, variables, operators, *, parameter_initiali
     if bounds:
         spec["parameter_bounds"] = bounds
     return spec, {"slots": slot_names, "parameters": free}
+
+
+def native_guard_gate(template, variables):
+    """Generated Julia checks for the same per-call operands stored in the portable formula."""
+    from ..equation_templates import template_guards
+
+    guards = [guard for guard in template_guards(template) if guard["relation"] != "quantity"]
+    if not guards:
+        return []
+    slots, inputs, parameters = _template_names(template, variables)
+    render = _template_renderer(template, slots, inputs, parameters, guard=True)
+    source = [
+        "    function guard_argument(value::Real, reference)",
+        "        data = fill(value, length(reference.x))",
+        "        return SymbolicRegression.ValidVector(data, isfinite(value))",
+        "    end",
+        "    guard_matches(value::SymbolicRegression.ValidVector, matches) = value.valid && all(x -> isfinite(x) && matches(x), value.x)",
+        "    function template_guards_hold(tree, X)",
+        f"        (; {', '.join(slots.values())},) = SymbolicRegression.get_contents(tree)",
+        f"        ({', '.join(inputs.values())},) = map(x -> SymbolicRegression.ValidVector(copy(x), true), eachrow(X))",
+    ]
+    source.extend(f"        {name} = SymbolicRegression.get_metadata(tree).parameters.{name}" for name in parameters.values())
+    for guard in guards:
+        relation = guard["relation"]
+        predicates = {"nonzero": ["x != 0"], "finite": []}.get(relation)
+        if predicates is None:
+            lower_op, upper_op = (">", "<") if relation == "open" else (">=", "<=")
+            predicates = [f"x {op} {float(guard[key])!r}" for key, op in (("lower", lower_op), ("upper", upper_op))
+                          if guard.get(key) is not None]
+        source.append(f"        guard_matches({render(guard['expression'])}, x -> {' && '.join(predicates) or 'true'}) || return false")
+    source.extend(["        return true", "    end"])
+    return source
 
 
 def export_slot_tree(tree, arguments, operator_names, *, output_unit=None):

@@ -1,4 +1,4 @@
-"""Pinned native flag plumbing only; invoked during isolated Docker image setup."""
+"""Pinned ParFam runtime adjustments installed in the classic profile."""
 
 import argparse
 import hashlib
@@ -52,7 +52,7 @@ def patch(package_dir):
     torch_path = Path(package_dir) / "parfam_torch.py"
     train, tensor = train_path.read_text(encoding="utf-8"), torch_path.read_text(encoding="utf-8")
     if OBJECTIVE_MARKER in train and OBJECTIVE_MARKER in tensor:
-        return _patch_fit_failure(package_dir)
+        return _patch_pointwise(package_dir)
     if (hashlib.sha256(train_path.read_bytes()).hexdigest() != PATCHED_TRAIN_SHA256
             or hashlib.sha256(torch_path.read_bytes()).hexdigest() != TORCH_SHA256):
         raise ValueError("Unexpected pinned ParFam objective source; no changes made")
@@ -156,7 +156,7 @@ def _model_loss(callback, prediction, target, model, coefficients):
     compile(tensor, str(torch_path), "exec")
     train_path.write_bytes(train.encode("utf-8"))
     torch_path.write_bytes(tensor.encode("utf-8"))
-    return _patch_fit_failure(package_dir)
+    return _patch_pointwise(package_dir)
 
 
 
@@ -311,6 +311,91 @@ def _finite_minimizer(evaluator, method):
     compile(tensor, str(tensor_path), 'exec')
     train_path.write_bytes(train.encode('utf-8'))
     tensor_path.write_bytes(tensor.encode('utf-8'))
+    return hashlib.sha256(train_path.read_bytes()).hexdigest()
+
+
+POINTWISE_MARKER = "symbolic_handoff_pointwise_version = 1"
+POINTWISE_TRAIN_SHA256 = "e79b7c944ca78914cf88adf76e5061d43981e9cd63fcda27cf9d4e554f0362c3"
+POINTWISE_TORCH_SHA256 = "57a0bf2bc9bf6a9efd885ba3992ff684e5d80a97499526581d266a8e60f0cfcf"
+
+
+def _patch_pointwise(package_dir):
+    """Use row-local validity in native evaluation and report the actual stop branch."""
+    train_path, tensor_path = (Path(package_dir) / name for name in ("train.py", "parfam_torch.py"))
+    train, tensor = (path.read_text(encoding="utf-8") for path in (train_path, tensor_path))
+    if POINTWISE_MARKER in train or POINTWISE_MARKER in tensor:
+        observed = tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in (train_path, tensor_path))
+        if observed != (POINTWISE_TRAIN_SHA256, POINTWISE_TORCH_SHA256):
+            raise ValueError("Unexpected pinned ParFam marked pointwise source")
+        return observed[0]
+    _patch_fit_failure(package_dir)
+    train, tensor = (path.read_text(encoding="utf-8") for path in (train_path, tensor_path))
+
+    # Retain the pinned monomial block operations, coefficient order and caches.
+    # Change the domain policy only, in the same predict used by fit, rank and reduction.
+    head, middle = tensor.split("    def predict(self, coefficients, x, symbolic=False):", 1)
+    predict, tail = middle.split("    def _compute_output_monomial_features_dict", 1)
+    predict = _replace_once(predict,
+        "                if self.normalize_denom and torch.linalg.norm(current_coefficients) > 0:",
+        "                if self.normalize_denom:")
+    predict = _replace_once(predict,
+        """            try:
+                if torch.linalg.norm(denominator) > 0:
+                    hidden_layer[:, feature_number + i] = function(numerator / denominator)
+            except Exception as e:
+                pass
+""", """            ratio, defined = strict_divide(numerator, denominator)
+            feature, valid = strict_unary(function, ratio, defined)
+            hidden_layer[:, feature_number + i] = torch.where(valid, feature, float("nan"))
+""")
+    predict = _replace_once(predict, "        return numerator / denominator",
+        '        value, valid = strict_divide(numerator, denominator)\n'
+        '        return torch.where(valid, value, float("nan"))')
+    tensor = (head + "    def predict(self, coefficients, x, symbolic=False):" + predict
+              + "    def _compute_output_monomial_features_dict" + tail)
+    tensor = _replace_once(tensor, "import torch\n", "import torch\n"
+        "from ml_platform_symbolic.engines.parfam_template import strict_divide, strict_unary\n")
+
+    start = "def run_jobs_sequentially(x, y, target_expr, model_parameter_list, seed, training_parameters, accuracy, custom_loss=None):"
+    native_head, middle = train.split(start, 1)
+    loop, native_tail = middle.split("\ndef setup_model(", 1)
+    loop = _replace_once(loop, "    for model_parameters in model_parameter_list:\n",
+        """    if evidence is None:
+        evidence = {}
+    evidence.update(scheduled_family_fits=len(model_parameter_list), started_family_fits=0,
+                    returned_family_fits=0, winner_considered_family_fits=0, termination_reason=None)
+    for model_parameters in model_parameter_list:
+        evidence["started_family_fits"] += 1
+""")
+    loop = _replace_once(loop, "        t_1 = time()\n",
+        '        t_1 = time()\n        evidence["returned_family_fits"] += 1\n')
+    loop = _replace_once(loop, "        if cumulative_training_time + t_1 - t_0 > time_limit:\n",
+        '        if cumulative_training_time + t_1 - t_0 > time_limit:\n'
+        '            evidence["termination_reason"] = "native_time_limit"\n')
+    loop = _replace_once(loop, "        if cumulative_n_evaluations + n_evaluations > evaluations_limit:\n",
+        '        if cumulative_n_evaluations + n_evaluations > evaluations_limit:\n'
+        '            evidence["termination_reason"] = "native_evaluation_limit"\n')
+    loop = _replace_once(loop, "        if relative_l2_distance_val < best_relative_l2_distance_val:\n",
+        '        evidence["winner_considered_family_fits"] += 1\n'
+        '        if (relative_l2_distance_val < best_relative_l2_distance_val\n'
+        '                and np.isfinite(relative_l2_distance_train) and np.isfinite(relative_l2_distance_val)\n'
+        '                and coefficients is not None and torch.isfinite(coefficients).all()):\n')
+    loop = _replace_once(loop, "            if reached_accuracy and simple_formula:\n",
+        '            if reached_accuracy and simple_formula:\n'
+        '                evidence["termination_reason"] = "native_accuracy_and_sparsity"\n')
+    loop = _replace_once(loop, "    if best_model_parameters is None and getattr(custom_loss, 'reject_nonfinite_gradients', False):\n",
+        '    else:\n        evidence["termination_reason"] = "scheduled_families_completed"\n'
+        '    if best_model_parameters is None:\n')
+    loop = _replace_once(loop,
+        "    if best_model_parameters is None and getattr(custom_loss, 'enforce', False):\n"
+        "        raise ValueError('ParFam found no feasible family under declared response constraints')\n", "")
+    train = native_head + start.replace("custom_loss=None):", "custom_loss=None, *, evidence=None):") + loop + "\ndef setup_model(" + native_tail
+
+    for source, path in ((train, train_path), (tensor, tensor_path)):
+        updated = source + "\n" + POINTWISE_MARKER + "\n"
+        compile(updated, str(path), "exec")
+    train_path.write_bytes((train + "\n" + POINTWISE_MARKER + "\n").encode("utf-8"))
+    tensor_path.write_bytes((tensor + "\n" + POINTWISE_MARKER + "\n").encode("utf-8"))
     return hashlib.sha256(train_path.read_bytes()).hexdigest()
 
 

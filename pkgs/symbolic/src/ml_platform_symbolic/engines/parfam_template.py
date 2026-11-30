@@ -60,6 +60,28 @@ def validate_template_scope(template, context=None):
     return next(iter(template["slots"]))
 
 
+def strict_divide(numerator, denominator):
+    """Divide pointwise, preserving undefined operands and overflow in the mask."""
+    import torch
+
+    denominator = torch.as_tensor(denominator, dtype=numerator.dtype, device=numerator.device)
+    valid = torch.isfinite(numerator) & torch.isfinite(denominator) & (denominator != 0)
+    result = torch.where(valid, numerator, 0.) / torch.where(valid, denominator, 1.)
+    return result, valid & torch.isfinite(result)
+
+
+def strict_unary(function, argument, valid):
+    """Evaluate the native scalar function on safe operands and preserve its domain."""
+    import torch
+
+    if function.__name__ == "log":
+        valid = valid & (argument > 0)
+    elif function.__name__ == "sqrt":
+        valid = valid & (argument >= 0)
+    result = function(torch.where(valid, argument, 1.))
+    return result, valid & torch.isfinite(result)
+
+
 def strict_torch(ast, parameters, X, variables):
     """Return values and propagated validity; never repair/drop invalid rows.
 
@@ -93,22 +115,17 @@ def strict_torch(ast, parameters, X, variables):
         elif op == "mul":
             result = a * args[1]
         elif op == "div":
-            ok = args[1] != 0
-            valid = valid & ok
-            result = a / torch.where(ok, args[1], torch.ones_like(a))
+            result, defined = strict_divide(a, args[1])
+            valid = valid & defined
         elif op == "pow_int":
             b = args[1]
             ok = (b == torch.round(b)) & ~((a == 0) & (b < 0))
             valid = valid & ok
             result = torch.pow(torch.where(ok, a, torch.ones_like(a)), torch.where(ok, b, torch.ones_like(b)))
-        elif op in {"log", "sqrt"}:
-            ok = a > 0 if op == "log" else a >= 0
-            valid = valid & ok
-            result = getattr(torch, op)(torch.where(ok, a, torch.ones_like(a)))
         elif op == "neg":
             result = -a
         elif op in SUPPORTED_OPERATORS:
-            result = getattr(torch, op)(a)
+            return strict_unary(getattr(torch, op), a, valid)
         else:
             raise ValueError("Unsupported composite operator: " + op)
         return result, valid & torch.isfinite(result)
@@ -141,7 +158,6 @@ class CompositeFamily:
 
     def slot_equation(self, coefficients, reduced=False):
         slot = self.export_slot(self.native, coefficients, reduced=reduced)
-        slot["arithmetic"] = "strict_real"
         declaration = self.template["slots"][self.slot_name]
         dimensionless = declaration["unit"] == "1" and all(
             argument["unit"] == "1" for argument in declaration["arguments"]

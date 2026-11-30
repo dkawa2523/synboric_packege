@@ -30,7 +30,8 @@ def job(expression="a*x0", parameters=None, *, x=None, y=None, compiled=None):
             "likelihood": {"family": "iid_gaussian_known_sigma", "sigma": 0.2, "estimand": "conditional_model"},
             "target_domain": None, "compiled_constraints": compiled,
             "parameter_ranges": {}, "parameter_steps": {}, "quantities": [],
-            "threshold_increment": 1.920729410347062, "maxiters": 1000, "inference_binding": "test-frozen-binding"}
+            "confidence_level": .95, "threshold_increment": 1.920729410347062,
+            "maxiters": 1000, "inference_binding": "test-frozen-binding"}
 
 
 def quantity(request, name="a", expression=None, limits=(-3, 3)):
@@ -47,7 +48,7 @@ def quantity(request, name="a", expression=None, limits=(-3, 3)):
 def test_required_increasing_response_is_kept_during_fit_and_endpoint():
     x = np.linspace(0.5, 2.0, 24)
     compiled = {"points": [[0.9], [1.0], [1.1]], "terms": [{"indices": [0, 1, 2], "order": 1,
-                "denominator": 0.2, "lower": 0.0, "upper": None, "scale": 1.0}], "data_scale": 1.0}
+                "step": 0.1, "denominator": 0.2, "lower": 0.0, "upper": None, "scale": 1.0}], "data_scale": 1.0}
     request = job(x=x, y=-x, compiled=compiled)
     request["quantities"] = [quantity(request)]
     original = deepcopy(request)

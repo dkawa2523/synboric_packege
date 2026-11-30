@@ -53,23 +53,25 @@ def test_current_public_metadata_must_agree_with_its_frozen_conversion(tmp_path)
 
 
 @pytest.mark.parametrize("unit", ["1", "m"])
-def test_explicit_bare_affine_numeric_calibration_is_preserved_for_any_identity_coordinate(tmp_path, unit):
+def test_explicit_affine_numeric_calibration_is_preserved_for_any_identity_coordinate(tmp_path, unit):
     schema = {"variables": [{"id": "x0", "column": "x", "unit": unit, "coordinate_role": "value"}],
               "target": {"column": "y", "unit": unit, "coordinate_role": "value"},
               "feature_ranges": [[0., 100.]], "unit_coordinates": {"columns": {
-                  "x": {"source_unit": unit, "problem_unit": unit, "scale": 2., "offset": 10.},
-                  "y": {"source_unit": unit, "problem_unit": unit, "scale": 4., "offset": 20.}}}}
+                  "x": {"origin": "calibration", "source_unit": unit, "problem_unit": unit, "scale": 2., "offset": 10.},
+                  "y": {"origin": "calibration", "source_unit": unit, "problem_unit": unit, "scale": 4., "offset": 20.}}}}
     equation = parse_expression("x0", schema["variables"], trainable=False)
     current = load_prediction(save_prediction(tmp_path / "calibration.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, schema, {})))
     assert current.predict(pd.DataFrame({"x": [3.]})).tolist() == [-1.]
+    if unit == "m":
+        assert current.predict(pd.DataFrame({"x": [300.]}), units={"x": "cm"}, output_unit="cm").tolist() == [-100.]
     assert current.schema["equation_check_policy"] == EQUATION_CHECK_POLICY
 
 
 def test_frozen_custom_unit_origins_validate_without_live_definitions(tmp_path, monkeypatch):
     from ml_platform_symbolic.units import ATOMS, Unit
 
-    monkeypatch.setitem(ATOMS, "sensor_x", Unit({"length": 1}, scale=2., offset=10.))
-    monkeypatch.setitem(ATOMS, "sensor_y", Unit({"length": 1}, scale=4., offset=20.))
+    monkeypatch.setitem(ATOMS, "sensor_x", Unit({"length": 1}, scale_exact=2., offset_exact=10.))
+    monkeypatch.setitem(ATOMS, "sensor_y", Unit({"length": 1}, scale_exact=4., offset_exact=20.))
     schema = {"variables": [{"id": "x0", "column": "x", "unit": "m", "coordinate_role": "value"}],
               "target": {"column": "y", "unit": "m", "coordinate_role": "value"},
               "feature_ranges": [[0., 100.]], "unit_coordinates": {"columns": {
@@ -125,5 +127,38 @@ def test_numpy_float64_map_coordinates_keep_existing_json_scalar_support(tmp_pat
     schema["unit_coordinates"]["columns"]["y"]["offset"] = np.float64(0.)
     current = load_prediction(save_prediction(tmp_path / "numpy-scalars.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, schema, {})))
     assert current.predict(pd.DataFrame({"x": [100.]})).tolist() == [100.]
+
+
+@pytest.mark.parametrize("alias_in_axis", [True, False])
+def test_prediction_rebind_cannot_reinterpret_same_frozen_unit_label(alias_in_axis):
+    from ml_platform_symbolic.units import resolve_unit_definitions
+
+    def bound(reference):
+        unit = "benchunit" if alias_in_axis else "m"
+        schema = {"variables": [{"id": "x0", "column": "x", "unit": unit}],
+                  "target": {"column": "y", "unit": unit},
+                  "unit_coordinates": {"unit_definitions": resolve_unit_definitions([{
+                      "id": f"lab:reading_{reference}", "symbols": ["benchunit"],
+                      "reference": reference, "source": f"Declared as coherent with {reference}",
+                  }])}}
+        parameters = {} if alias_in_axis else {"a": {"value": 1., "trainable": False, "unit": "benchunit"}}
+        equation = parse_expression("x0", schema["variables"], trainable=False, parameters=parameters)
+        return Prediction.bind({"id": "bound", "kind": "explicit", "equation": equation}, schema, {})
+
+    source, receiver = bound("m"), bound("s")
+    with pytest.raises(ValueError, match="Saved and receiving unit definitions disagree"):
+        Prediction.bind({"id": "received", "kind": "explicit", "equation": source.equation,
+                         "source_schema": source.schema}, receiver.schema, {})
+
+
+def test_prediction_rebind_allows_public_unit_relabel_with_coherent_working_coordinates():
+    source = physical_schema()
+    equation = parse_expression("x0", source["variables"], trainable=False)
+    prediction = Prediction.bind({"id": "old", "kind": "explicit", "equation": equation}, source, {})
+    receiver = {key: value for key, value in source.items() if key not in {"unit_coordinates", "public_units"}}
+    received = Prediction.bind({"id": "received", "kind": "explicit", "equation": equation,
+                               "source_schema": prediction.schema}, receiver, {})
+    np.testing.assert_array_equal(received.predict(pd.DataFrame({"x": [1.]})),
+                                  prediction.predict(pd.DataFrame({"x": [100.]}), output_unit="m"))
 
 

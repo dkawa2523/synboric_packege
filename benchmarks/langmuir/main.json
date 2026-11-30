@@ -1,6 +1,7 @@
 {
   "data": {
     "local_path": "data/langmuir/table.csv",
+    "source_metadata": "data/langmuir/metadata.json",
     "feature_columns": [
       "pressure"
     ],

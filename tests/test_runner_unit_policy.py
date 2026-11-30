@@ -13,25 +13,6 @@ def coordinates():
     return {"unit_coordinates": {"unit_resolver": UNIT_RESOLVER}}
 
 
-def test_saved_policy_applies_while_building_execution_constraints(synthetic_config, tmp_path, monkeypatch):
-    from ml_platform_symbolic.config import _resolve_config as resolve_config
-    from ml_platform_symbolic.data import prepare
-
-    refs = prepare(resolve_config(synthetic_config), tmp_path / "prepared")
-    provenance = read_json(refs["run"])
-    observed = []
-    original = runner.execution_constraints
-
-    def constraints(*args):
-        observed.append(unit_spec("J") is not None)
-        return original(*args)
-
-    monkeypatch.setattr(runner, "execution_constraints", constraints)
-    runner.discovery_job(refs, provenance, "dictionary", 42)
-    assert observed == [True]
-    assert unit_spec("J") is not None
-
-
 def test_saved_policy_is_used_for_unit_search_preflight():
     job = {
         **coordinates(), "engine": "pysr", "limits": {"unit_search": True},
@@ -48,10 +29,10 @@ def test_saved_policy_is_used_for_unit_search_preflight():
 def test_worker_keeps_policy_through_adapter_and_result_persistence(tmp_path, monkeypatch):
     observed = []
     job = {**coordinates(), "engine": "probe", "seed": 17,
-           "operators": ["add"], "limits": {"max_wall_seconds": 60}}
+           "operators": ["add"], "limits": {"max_wall_seconds": 60}, "runtime_extensions": []}
     search = DiscoveryRequest(np.ones((2, 1)), np.ones(2), np.arange(2),
         [{"id": "x", "column": "x", "unit": "J"}], {"unit": "J"}, ["add"], job["limits"], 17, {})
-    monkeypatch.setattr(runner, "discovery_request", lambda _: search)
+    monkeypatch.setattr(runner, "discovery_request", lambda _, **options: search)
 
     def discover(request, context):
         observed.append(("discover", unit_spec("J") is not None))

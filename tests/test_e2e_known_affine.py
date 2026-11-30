@@ -269,6 +269,28 @@ def test_decoder_applies_the_source_and_working_limits_independently():
         assert torch.isfinite(masked[0, tokens["1"]])
 
 
+def test_decoder_can_finish_with_two_different_normalization_costs():
+    from types import SimpleNamespace
+
+    from ml_platform_symbolic.engines.e2e_prefix import PrefixMask
+
+    torch = pytest.importorskip("torch")
+    tokens = {name: i for i, name in enumerate(("<EOS>", "mul", "x_0", "x_1"))}
+    env = SimpleNamespace(
+        equation_word2id=tokens,
+        equation_encoder=SimpleNamespace(all_operators={"mul": 2}),
+        float_encoder=SimpleNamespace(mantissa_len=1),
+    )
+    mask = PrefixMask(env, 13, local_max_nodes=7, variable_costs={"x_0": 7, "x_1": 5},
+                      local_variable_costs={"x_0": 1, "x_1": 5})
+    logits = torch.zeros((1, len(tokens)))
+    first = mask(torch.tensor([[tokens["<EOS>"]]]), logits, remaining=5)
+    assert torch.isfinite(first[0, tokens["mul"]])
+    prefix = torch.tensor([[tokens["<EOS>"], tokens["mul"], tokens["x_0"]]])
+    second = mask(prefix, logits, remaining=3)
+    assert torch.isfinite(second[0, tokens["x_1"]]) and not torch.isfinite(second[0, tokens["x_0"]])
+
+
 @pytest.mark.native
 def test_native_known_affine_source_and_working_limits(tmp_path):
     from pathlib import Path

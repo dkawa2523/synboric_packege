@@ -5,10 +5,10 @@
 実行前に、認証予測への相対L2誤差と認証RSSへの相対誤差を両方1e-6以内と定めます。前者は認証予測ベクトル、後者は通常の重みなしRSSを参照します。公式の両開始点をそのまま使い、全行を保持し、restart・初期値補正・別の式族への置換をしません。既定は各開始点1000関数評価です。有限結果、solver失敗、許容値との不一致を分けます。
 
 ```powershell
-py -3.13 scripts/run_linux.py --profile core -- python scripts/benchmark_nist.py --cases Chwirut2 --output results/nist-current/calculation/results.json
+py -3.13 scripts/run_linux.py --profile core -- python scripts/benchmark_nist.py --output results/nist-current/calculation
 ```
 
-`results.json` は原典のハッシュ、開始値、認証値、fit値、観測数、原文行番号、予算、ライブラリ版、各指標と失敗理由を保存します。 `results.report/report.html` で **Full-data fit** の観測図と試行ごとの判定を読みます。各開始点の `agreement`、`disagreement`、`failed` は保存した指標と理由で確認します。入力が欠損または認証ハッシュと不一致の場合は実行を拒否します。
+出力ディレクトリの `results.json` は原典のハッシュ、開始値、認証値、fit値、観測数、原文行番号、予算、ライブラリ版、各指標と失敗理由を保存します。同じディレクトリの `report.html` で、供給式、各開始点の係数と判定、共通描画による全観測の予測対実測・残差を読みます。各開始点の `agreement`、`disagreement`、`failed` は保存した指標と理由で確認します。入力が欠損または認証ハッシュと不一致の場合は実行を拒否します。
 
 原典はNIST ITL StRD、ローカルの[data/nist/Chwirut2.dat](../data/nist/Chwirut2.dat)はCeres mirrorの原文です。SHA256はc37e5522a34f9a57e18d7d10f8736202eabc0c33b8e7ad0010e618db04b57411へ固定します。[NIST-PD notice](../data/nist/LICENSE-NIST-PD.txt)を保持します。このnoticeを他のコレクションへ拡張しません。
 

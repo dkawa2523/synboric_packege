@@ -3,10 +3,13 @@
 This is the same finite-step meaning as constraints.response_check, not a
 proof of a derivative sign between points. Only Train supplies objective scales.
 """
+from fractions import Fraction
+
 import numpy as np
 
 from .domains import region_mask, validate_input_domain
 from .numerical_fidelity import signal_scale
+from .response_arithmetic import declared_response_number
 
 
 class InvalidResponse(ValueError):
@@ -45,6 +48,22 @@ def response_stencil(variables, check, *, domain=None):
     return stencil, direction
 
 
+def scientific_stencil(variables, check):
+    """The authored points and width in working coordinates before rounding."""
+    from .units import _decimal_fraction, _read_coefficient
+
+    if "exact_working_stencil" in check:
+        return (tuple([[_read_coefficient(value) for value in row] for row in part]
+                      for part in check["exact_working_stencil"]), _read_coefficient(check["exact_step"]))
+    columns = [v["column"] for v in variables]
+    direction = [int(column == check["feature"]) if "feature" in check else _decimal_fraction(check["direction"][column])
+                 for column in columns]
+    step = _decimal_fraction(check["step"])
+    points = [[_decimal_fraction(point[column]) for column in columns] for point in check["points"]]
+    return (tuple([[value + side * step * delta for value, delta in zip(row, direction, strict=True)] for row in points]
+                  for side in (-1, 0, 1)), step)
+
+
 def response_denominator(step, order):
     if order not in (1, 2) or not np.isfinite(step) or step <= 0:
         raise ValueError("Response stencil requires order 1 or 2 and a positive finite step")
@@ -53,6 +72,13 @@ def response_denominator(step, order):
     if not np.isfinite(denominator) or denominator == 0:
         raise ValueError("Response stencil denominator is not representable at the declared step")
     return float(denominator)
+
+
+def exact_response_denominator(step, order):
+    from .units import _read_coefficient
+
+    width = _read_coefficient(str(step)) if isinstance(step, (int, float, str)) else step
+    return 2 * width if order == 1 else width**2
 
 
 def stencil_difference(low, center, high, order, denominator):
@@ -102,30 +128,33 @@ def response_enforcement(limits, capabilities):
             "scope": "declared finite points only; different defaults are not equivalent enforcement"}
 
 
-def _response_train_span(request, check, direction):
-    """Use pre-chart problem coordinates and Train only."""
-    X = np.asarray(request.X)
-    policy = check.get("response_scale_policy")
-    if policy not in {None, "source-problem/v1"}:
-        raise ValueError("Unknown frozen response-scale policy: " + str(policy))
-    if "working_stencil" in check:
-        if policy != "source-problem/v1":
-            raise ValueError("Mapped responses require the frozen source response-scale policy")
-        domain = getattr(request, "domain", None)
-        if not domain or domain.get("kind") != "pullback":
-            raise ValueError("Source response scale requires the frozen inverse input chart")
-        columns = domain["source_domain"]["columns"]
-        source_direction = check.get("source_direction", {})
-        if set(source_direction) != set(columns):
-            raise ValueError("Source response scale differs from the frozen source columns")
-        inverse = domain["inverse"]
-        X = X @ np.asarray(inverse["matrix"]).T + np.asarray(inverse["offset"])
-        direction = np.asarray([source_direction[column] for column in columns], dtype=float)
+def response_intent(constraints, mode=None):
+    """The resolved public intent used by common evaluation and explicit fitting."""
+    if mode is None:
+        mode = constraints.get("response_mode", "search")
+    return "filter" if mode == "filter" else constraints.get("response_enforcement") or "hard"
+
+
+def response_span(X, direction, step):
+    """Train extent along the finite-response direction, in its path coordinate."""
     largest = max(abs(direction))
     unit_direction = direction / largest
     with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
         projection = (X @ unit_direction) / float(unit_direction @ unit_direction)
-        return max(np.ptp(projection) / largest, check["step"])
+        span = float(max(np.ptp(projection) / largest, step))
+    if not np.isfinite(span) or span <= 0:
+        raise ValueError("Train response scale is not representable in the declared path coordinate")
+    return span
+
+
+def response_input_domain(request):
+    """Independent working bounds for observations and prepared authored probes."""
+    from .coordinates import additional_execution_region
+
+    return additional_execution_region({
+        "variables": request.variables, "execution_domain": getattr(request, "domain", None),
+        "input_geometry": getattr(request, "input_geometry", None),
+    })
 
 
 def compile_response_constraints(request):
@@ -134,77 +163,205 @@ def compile_response_constraints(request):
     if not np.isfinite(scale) or scale <= 0:
         scale = max(float(np.max(np.abs(request.y))), 1.0)
     columns = [v["column"] for v in request.variables]
-    points, terms, lookup = [], [], {}
+    points, exact_points, terms, lookup = [], [], [], {}
     target_bounds = request.target.get("domain") or [None, None]
+    exact_target = request.limits.get("exact_target_domain", target_bounds)
+    target_points = {}
+    generated_domain = getattr(request, "domain", None)
+    authored_domain = response_input_domain(request)
 
-    def point(values):
+    def point(values, domain, exact=None):
         values = tuple(float(x) for x in values)
-        validate_input_domain(np.asarray([values]), request.variables)
-        if values not in lookup:
-            lookup[values] = len(points)
+        exact = tuple(str(Fraction(value)) for value in values) if exact is None else tuple(map(str, exact))
+        key = (values, exact)
+        matrix = np.asarray([values])
+        validate_input_domain(matrix, request.variables)
+        if not region_mask(matrix, domain).all():
+            raise ValueError("Response point outside the declared input domain")
+        if key not in lookup:
+            lookup[key] = len(points)
             points.append(list(values))
-        return lookup[values]
+            exact_points.append(list(exact))
+        return lookup[key]
 
-    def term(indices, bounds, name, term_scale=scale, **stencil):
+    def term(indices, bounds, name, term_scale=scale, *, role="response", exact_bounds=None, **stencil):
         if not np.isfinite(term_scale) or term_scale <= 0:
             raise ValueError("Response objective scale is not representable; revise coordinates or finite step")
         terms.append(dict(indices=indices, lower=bounds[0], upper=bounds[1], scale=float(term_scale),
-                          name=name, **(stencil or {"coefficients": [1.0]})))
+                          exact_bounds=[None if bound is None else str(bound)
+                                        for bound in (bounds if exact_bounds is None else exact_bounds)],
+                          name=name, role=role, **(stencil or {"coefficients": [1.0]})))
 
-    # Internal validity points accompany an explicit response-search request.
-    # They do not turn domain-only jobs into constrained-search requests, nor do
-    # they inherit the response bounds supplied only for explicit probes.
-    if requested_response_constraints(request.limits):
-        for row in request.limits.get("domain_probes", []):
-            i = point([row[c] for c in columns])
-            if target_bounds != [None, None]:
-                term([i], target_bounds, "target_domain_validity")
-    for row in request.limits.get("probes", []):
-        i = point([row[c] for c in columns])
+    # Standalone support and response observations have distinct origins.
+    for row in request.limits.get("domain_probes", []):
+        i = point([row[c] for c in columns], authored_domain)
+        target_points[i] = "target_domain_validity"
+    probes = request.limits.get("probes", [])
+    for row, exact in zip(probes, request.limits.get("exact_probes", [None] * len(probes)), strict=True):
+        i = point([row[c] for c in columns], authored_domain, exact)
         bounds = request.limits.get("response_bounds", [None, None])
-        lower = [v for v in (bounds[0], target_bounds[0]) if v is not None]
-        upper = [v for v in (bounds[1], target_bounds[1]) if v is not None]
-        term([i], [max(lower) if lower else None, min(upper) if upper else None], "probe_response")
+        role = "prediction_validity" if bounds == [None, None] else "response"
+        term([i], bounds, "probe_response", role=role, exact_bounds=request.limits.get("exact_response_bounds"))
+        target_points.setdefault(i, "target_domain")
     for check in request.limits.get("response_checks", []):
-        stencil, direction = response_stencil(request.variables, check, domain=getattr(request, "domain", None))
+        domain = authored_domain if "working_stencil" in check else generated_domain
+        stencil, direction = response_stencil(request.variables, check, domain=domain)
+        exact_stencil, exact_step = scientific_stencil(request.variables, check)
         h, order = check["step"], check["order"]
         denominator = response_denominator(h, order)
-        span = _response_train_span(request, check, direction)
+        span = check.get("train_span")
+        if span is None:
+            if "source_direction" in check:
+                raise ValueError("Mapped response requires the frozen original-coordinate Train span")
+            span = response_span(np.asarray(request.X), direction, h)
         with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
             response_scale = scale / span if order == 1 else (scale / span) / span
         bound = -float(check["tolerance"])
+        exact_bound = -declared_response_number(check.get("exact_tolerance", check["tolerance"]))
         bounds = [bound, None] if check["sign"] == 1 else [None, -bound]
-        for row in zip(*stencil, strict=True):
-            indices = [point(values) for values in row]
+        exact_bounds = [exact_bound, None] if check["sign"] == 1 else [None, -exact_bound]
+        for row, precise in zip(zip(*stencil, strict=True), zip(*exact_stencil, strict=True), strict=True):
+            indices = [point(values, domain, exact) for values, exact in zip(row, precise, strict=True)]
             term(indices, bounds, check.get("name", "response"), response_scale,
-                 order=order, denominator=denominator)
-            if target_bounds != [None, None]:
-                for i in indices:
-                    term([i], target_bounds, "target_domain")
-    return dict(points=points, terms=terms, data_scale=scale)
+                 order=order, step=str(exact_step), denominator=denominator, exact_bounds=exact_bounds)
+            for i in indices:
+                target_points.setdefault(i, "target_domain")
+    if target_bounds != [None, None]:
+        for i, name in target_points.items():
+            term([i], target_bounds, name, role="target_support", exact_bounds=exact_target)
+    return dict(points=points, exact_points=exact_points, terms=terms, data_scale=scale, target_domain=exact_target)
 
 
-def response_values(predictions, compiled, *, normalized=True):
-    """Signed term values for explicit constraints; retain every declared point."""
+def point_excess(value, bounds):
+    """Distance outside the executable bounds of an individual point value."""
+    low, high = bounds
+    with np.errstate(over="ignore", invalid="ignore"):
+        return np.maximum(0., np.maximum(low - value if low is not None else 0.,
+                                         value - high if high is not None else 0.))
+
+
+def _response_values(predictions, compiled, equation, variables, *, hard=True, check_portable=False):
     values = np.asarray(predictions, dtype=float)
     if values.shape != (len(compiled["points"]),) or not np.isfinite(values).all():
         raise InvalidResponse("Invalid response constraint points; no rows may be discarded")
+    result = np.asarray([response_term(values, term) for term in compiled["terms"]])
+    evidence = {}
+    if equation is not None:
+        from .response_arithmetic import stencil_response
+
+        columns = [variable["id"] for variable in variables]
+        points = scientific_points(compiled)
+        portable = {}
+        if check_portable:
+            from .expressions import evaluate
+
+            indices = sorted({
+                term["indices"][0] for term in compiled["terms"]
+                if "order" not in term and term.get("coefficients") == [1.]
+                and (term["lower"] is not None or term["upper"] is not None)
+            })
+            if indices:
+                replay = evaluate(equation, np.asarray(compiled["points"])[indices], variables)
+                if not np.isfinite(replay).all():
+                    raise InvalidResponse("Invalid executable response constraint points")
+                portable = dict(zip(indices, replay, strict=True))
+        for index, term in enumerate(compiled["terms"]):
+            if "order" not in term and term.get("coefficients") != [1.0]:
+                continue
+            low, high = term["lower"], term["upper"]
+            order = term.get("order", 0)
+            denominator = exact_response_denominator(term["step"], order) if order else 1.
+            response, status, amount = stencil_response(
+                [equation], columns, [points[i] for i in term["indices"]],
+                order, denominator, term.get("exact_bounds", (low, high)),
+                domain=compiled.get("target_domain"),
+            )
+            if status not in {"pass", "fail"}:
+                raise InvalidResponse("Numerically unresolved response or guard at a declared point")
+            if order == 0 and (hard or term["role"] != "response") and (low is not None or high is not None):
+                actual = max((result[index], portable.get(term["indices"][0], result[index])),
+                             key=lambda value: point_excess(value, (low, high)))
+                excess = point_excess(actual, (low, high))
+                if excess > 0:
+                    response, status, amount = actual, "fail", max(excess, amount)
+            evidence[index] = (status, amount)
+            if status == "fail":
+                if low is not None and response == low:
+                    response = np.nextafter(low, -np.inf)
+                if high is not None and response == high:
+                    response = np.nextafter(high, np.inf)
+            result[index] = response
+    return result, evidence
+
+
+def response_values(predictions, compiled, *, normalized=True, equation=None, variables=None, check_portable=False):
+    """Signed term values for fitting; optionally enclose the current equation."""
+    raw, certified = _response_values(predictions, compiled, equation, variables, check_portable=check_portable)
+    result = raw
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        result = np.asarray([
-            response_term(values, term) / (term["scale"] if normalized else 1.0)
-            for term in compiled["terms"]
-        ])
+        if normalized:
+            scales = np.asarray([term["scale"] for term in compiled["terms"]])
+            result = raw / scales
+            for index, (state, _) in certified.items():
+                if state != "fail":
+                    continue
+                low, high = (compiled["terms"][index][name] for name in ("lower", "upper"))
+                if low is not None and raw[index] < low and result[index] >= low / scales[index]:
+                    result[index] = np.nextafter(low / scales[index], -np.inf)
+                if high is not None and raw[index] > high and result[index] <= high / scales[index]:
+                    result[index] = np.nextafter(high / scales[index], np.inf)
     if not np.isfinite(result).all():
         raise InvalidResponse("Nonfinite response combination")
     return result
 
 
+def equation_response_steps(equations, variables, compiled, *, weights=None):
+    """Rounded stencil entries of a linear design, before coefficient fitting."""
+    from .response_arithmetic import stencil_response
+
+    columns = [variable["id"] for variable in variables]
+    points = scientific_points(compiled)
+    result = {}
+    for index, term in enumerate(compiled["terms"]):
+        if "order" in term:
+            value, _, _ = stencil_response(
+                equations, columns, [points[i] for i in term["indices"]],
+                term["order"], exact_response_denominator(term["step"], term["order"]),
+                (None, None), weights=weights,
+            )
+            result[index] = np.nan if value is None else value
+    return result
+
+
+def scientific_points(compiled):
+    from .units import _read_coefficient
+
+    return ([[_read_coefficient(part) for part in point] for point in compiled["exact_points"]]
+            if "exact_points" in compiled else compiled["points"])
+
+
+def _raw_bounds(terms):
+    lower = np.asarray([t["lower"] if t["lower"] is not None else -np.inf for t in terms])
+    upper = np.asarray([t["upper"] if t["upper"] is not None else np.inf for t in terms])
+    return lower, upper
+
+
 def response_bounds(compiled, *, normalized=True):
     """Bounds in the same coordinate as response_values; no extra tolerance."""
-    lower = np.asarray([t["lower"] if t["lower"] is not None else -np.inf for t in compiled["terms"]])
-    upper = np.asarray([t["upper"] if t["upper"] is not None else np.inf for t in compiled["terms"]])
+    lower, upper = _raw_bounds(compiled["terms"])
     if np.any(lower > upper):
         raise ValueError("Contradictory response constraint bounds")
+    # Independently declared hard bounds on the same output still have to
+    # intersect. Keep their terms separate so the evidence retains each role.
+    single_point = {}
+    for term, low, high in zip(compiled["terms"], lower, upper, strict=True):
+        if term.get("coefficients") == [1.0] and len(term["indices"]) == 1:
+            [index] = term["indices"]
+            previous_low, previous_high = single_point.get(index, (-np.inf, np.inf))
+            intersection = max(low, previous_low), min(high, previous_high)
+            if intersection[0] > intersection[1]:
+                raise ValueError("Contradictory response constraint bounds")
+            single_point[index] = intersection
     if normalized:
         scale = np.asarray([t["scale"] for t in compiled["terms"]])
         resolved = []
@@ -218,23 +375,35 @@ def response_bounds(compiled, *, normalized=True):
     return lower, upper
 
 
-def response_feasible(predictions, compiled):
+def response_feasible(predictions, compiled, *, equation=None, variables=None, hard=True, check_portable=False):
     """Finite declared conditions only, in original units without relaxation."""
     try:
-        values = response_values(predictions, compiled, normalized=False)
-        lower, upper = response_bounds(compiled, normalized=False)
-    except ValueError:
+        values, certified = _response_values(predictions, compiled, equation, variables,
+                                             hard=hard, check_portable=check_portable)
+    except InvalidResponse:
         return False
-    return bool(np.all(values >= lower) and np.all(values <= upper))
+    lower, upper = _raw_bounds(compiled["terms"])
+    feasible = np.isfinite(values) & (values >= lower) & (values <= upper)
+    for index, (state, _) in certified.items():
+        feasible[index] = state == "pass"
+    return bool(feasible.all())
 
 
-def response_residuals(predictions, compiled):
-    """Normalized residual vector; squared norm equals the shared mean penalty."""
-    values = response_values(predictions, compiled, normalized=False)
+def response_residuals(predictions, compiled, *, equation=None, variables=None):
+    """Normalized response residuals; hard target support never enters their mean."""
+    values, certificates = _response_values(predictions, compiled, equation, variables, hard=False)
+    if not np.isfinite(values).all():
+        raise InvalidResponse("Nonfinite response combination")
     residuals = []
-    for value, item in zip(values, compiled["terms"], strict=True):
+    for index, (value, item) in enumerate(zip(values, compiled["terms"], strict=True)):
         low, high = item["lower"], item["upper"]
-        violation = max(0.0, low-value if low is not None else 0.0, value-high if high is not None else 0.0)
+        violation = certificates[index][1] if index in certificates else max(
+            0.0, low-value if low is not None else 0.0, value-high if high is not None else 0.0,
+        )
+        if item["role"] != "response":
+            if (certificates[index][0] == "fail" if index in certificates else violation > 0):
+                raise InvalidResponse("Prediction violates hard target support at response points")
+            continue
         residuals.append(violation/item["scale"])
     return np.asarray(residuals) / np.sqrt(len(residuals)) if residuals else np.empty(0)
 

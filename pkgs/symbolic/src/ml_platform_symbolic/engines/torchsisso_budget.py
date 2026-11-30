@@ -2,6 +2,7 @@
 
 import hashlib
 import itertools
+import re
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -112,8 +113,31 @@ HASHES = {
     "Regressor_dimension.py": "cc0ea1b83c11f250a74f9910e49f94e8ac86f586ab04a994500cacc5b73df07d",
 }
 
+FEATURE_HASHES = {
+    "FeatureSpaceConstruction.py": "26b33ff4eb469f8e3823ce8062db4ec0906680119fa83bfd3de02f89b238d7c9",
+    "DimensionalFeatureSpaceConstruction.py": "a10ddc1c8bb49d4f754a1060dc4f6e57cbddd93f0b638c8d93616a7bd44efa1d",
+}
+FEATURE_PATCHED_HASHES = {
+    "FeatureSpaceConstruction.py": "4b9ae3eaeb2bb0cc3a069ca59f72e7af57d92d71bcb1e11b298b6af33831344e",
+    "DimensionalFeatureSpaceConstruction.py": "a7b1721b86d392845a9371121ddb5f0bcd15963e2f23fa80c224e27f885e5de5",
+}
+
 
 def patch_source(data, filename):
+    if filename in FEATURE_HASHES:
+        if hashlib.sha256(data).hexdigest() != FEATURE_HASHES[filename]:
+            raise ValueError("Unreviewed TorchSISSO feature expansion source")
+        # For an arange without replacement, triu_indices gives the same
+        # lexicographic pairs without torch.combinations' square meshgrid.
+        pattern = r"torch\.combinations\(torch\.arange\(([a-zA-Z0-9_.]+\.shape\[1\])\),\s*2\)"
+        updated, count = re.subn(pattern, r"torch.triu_indices(\1, \1, offset=1).T", data.decode())
+        if count != (1 if filename == "FeatureSpaceConstruction.py" else 10):
+            raise ValueError("Pinned TorchSISSO feature pair contexts differ")
+        compile(updated, filename, "exec")
+        output = updated.encode()
+        if hashlib.sha256(output).hexdigest() != FEATURE_PATCHED_HASHES[filename]:
+            raise ValueError("TorchSISSO feature patch differs from the reviewed result")
+        return output
     if hashlib.sha256(data).hexdigest() != HASHES[filename]:
         raise ValueError("Unreviewed TorchSISSO native source")
     s = data.decode()
@@ -169,11 +193,11 @@ def patch_package(directory):
     from ml_platform_symbolic.engines.torchsisso_precision import instrument
 
     plans = []
-    for name in HASHES:
+    for name, original_hash in (HASHES | FEATURE_HASHES).items():
         path = Path(directory) / name
         current = path.read_bytes()
         original = current
-        if hashlib.sha256(current).hexdigest() != HASHES[name]:
+        if hashlib.sha256(current).hexdigest() != original_hash:
             saved = path.with_suffix(".py.original")
             if not saved.exists():
                 raise ValueError("Unrecognized native source; original source unavailable")

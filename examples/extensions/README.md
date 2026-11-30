@@ -4,10 +4,8 @@
 
 | ファイル | 役割 |
 | --- | --- |
-| [installed_extension/](installed_extension) | 本体とは別にインストールする教材package。既知次数のNumPy polynomial adapter、非連結domain、領域確認evaluator |
-| [runtime.py](runtime.py) | 別workerでの発見・解析と保存後推論を確認。`--output` は新しいdirectory |
-| [feasible_response_evaluator.py](feasible_response_evaluator.py) | 実行可能方向の解析を加えるevaluator。単体のCLIではない |
-| [residual_quantiles_evaluator.py](residual_quantiles_evaluator.py) | 保存残差の経験分位を加えるevaluator。信頼区間ではない |
+| [installed_extension/](installed_extension) | 本体とは別にインストールする教材package。既知次数のNumPy polynomial adapter、非連結domain、指定点の凍結式を評価するevaluator |
+| [runtime.py](runtime.py) | 別workerでの発見・解析、通常成果物の発行、保存後推論を確認。`--output` に新しいディレクトリを指定 |
 
 本体2.2.0と教材extension 1.0.0を、通常のcoreで導入します。次のPowerShellはリポジトリ直下で実行します。 `--run-dir` はランチャーの実行記録、`runtime.py --output` は例の計算結果です。両方に新しい保存先を指定します。
 
@@ -42,6 +40,6 @@ py -3.13 scripts/run_linux.py --profile core --build --run-dir results/extension
 
 `/work`は読取専用なので、buildする教材sourceだけをcontainerの`/tmp`へコピーします。coreに固定されたsetuptoolsを使い、依存resolverを有効にしたまま、導入済みの本体2.2.0との整合を確認します。extensionの導入は`--no-index`で行い、導入後は同じcontainerのPythonで実行します。container終了後も`results/extension-example`とlauncherの実行記録はhostに残ります。再実行時は上の二つの保存先を新しい名前へ変更してください。
 
-終了時は `results/extension-example/verification.json` で探索と領域評価の状態、保存モデルのハッシュ、再読込後の予測の最大絶対誤差を確認します。合成データのFinalは既露出と宣言しており、ここでの誤差は既知familyの接続と保存後の再現を評価するための値です。
+終了時は `results/extension-example/verification.json` で探索と領域評価の状態、保存モデルのハッシュ、再読込後の予測の最大絶対誤差を確認します。`output/report.html` と対応するCSV/TXTでは、領域内の2点の値と、二つの区間の間にある点の無効状態を確認できます。合成データのFinalは既露出と宣言しており、ここでの誤差は既知familyの接続と保存後の再現を評価するための値です。
 
 別環境で実行する場合も、凍結した実装指紋に一致する拡張を明示的に導入します。保存モデルの読込と拡張の導入は別の操作です。[拡張手順](../../docs/developer_spec.md#adapterを追加変更する) [利用例一覧](../README.md)

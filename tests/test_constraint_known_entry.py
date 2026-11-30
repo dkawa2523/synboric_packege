@@ -8,7 +8,7 @@ import pytest
 from ml_platform_symbolic import prepare_problem
 from ml_platform_symbolic.data import digest, read_json, write_json
 from ml_platform_symbolic.engines.registry import get_engine
-from ml_platform_symbolic.problem import problem_config
+from ml_platform_symbolic.problem import load_problem
 
 
 @pytest.fixture
@@ -34,6 +34,7 @@ def settings(tmp_path, monkeypatch):
                                       "sha256": digest(weights)}],
     })
     return {
+        "seed": 17, "test_seed": 17001, "max_wall_seconds": 60,
         "methods": {
             "pysr": {"niterations": 2, "seconds": 20},
             "parfam": {"family": "rational", "functions": [], "degree": 1, "maxiter": 2},
@@ -69,24 +70,23 @@ def test_each_primary_adapter_receives_identity_known_relation_without_native_se
     monkeypatch.setattr(adapter, "discover", forbidden)
     before = deepcopy(settings)
     root = tmp_path / "campaign"
-    configs = entry.prepare_inputs(root, [engine], [17], 60, test_seed=17001, known_relation=True, settings=settings)
+    configs = entry.prepare_inputs(root, settings, engines=[engine], known_relation=True)
     prepared = {arm: prepare_problem(path, run_dir=tmp_path / (arm + "-prepared")) for arm, path in configs.items()}
     assert seen and all(template == seen[0] for template in seen)
     assert settings == before
     for refs in prepared.values():
-        cfg = problem_config(read_json(refs["run"]))
-        assert cfg["constraints"]["equation_template"] == seen[0]
-        assert cfg["search"]["engines"] == [engine]
+        prepared = load_problem(refs["run"])
+        assert prepared["requirements"]["equation_template"] == seen[0]
+        assert prepared["config"]["search"]["engines"] == [engine]
         assert refs.get("final")
-    assert not list(tmp_path.rglob("final_access.json"))
 
 
 def test_unsupported_template_is_preserved_as_blocked_without_unconstrained_fallback(entry, settings, tmp_path):
     settings["methods"]["proged"] = {}
-    configs = entry.prepare_inputs(tmp_path / "blocked", ["proged"], [17], 60, known_relation=True, settings=settings)
+    configs = entry.prepare_inputs(tmp_path / "blocked", settings, engines=["proged"], known_relation=True)
     prepared = {arm: prepare_problem(path, run_dir=tmp_path / (arm + "-prepared")) for arm, path in configs.items()}
     for refs in prepared.values():
-        assert problem_config(read_json(refs["run"]))["constraints"]["equation_template"] is not None
+        assert load_problem(refs["run"])["requirements"]["equation_template"] is not None
         review = read_json(refs["review"])
         assert review["status"] == "blocked"
         issues = review["engines"]["proged"]
@@ -97,12 +97,12 @@ def test_unsupported_template_is_preserved_as_blocked_without_unconstrained_fall
 
 def test_incompatible_template_profile_is_preserved_as_blocked(entry, settings, tmp_path):
     settings["methods"]["torchsisso"]["dimensional"] = False
-    configs = entry.prepare_inputs(tmp_path / "blocked", ["torchsisso"], [17], 60, known_relation=True, settings=settings)
+    configs = entry.prepare_inputs(tmp_path / "blocked", settings, engines=["torchsisso"], known_relation=True)
     prepared = {arm: prepare_problem(path, run_dir=tmp_path / (arm + "-prepared")) for arm, path in configs.items()}
     for refs in prepared.values():
-        cfg = problem_config(read_json(refs["run"]))
-        assert cfg["constraints"]["equation_template"] is not None
-        assert cfg["search"]["engine_options"]["torchsisso"]["dimensional"] is False
+        prepared = load_problem(refs["run"])
+        assert prepared["requirements"]["equation_template"] is not None
+        assert prepared["config"]["search"]["engine_options"]["torchsisso"]["dimensional"] is False
         review = read_json(refs["review"])
         assert review["status"] == "blocked"
         issues = review["engines"]["torchsisso"]

@@ -5,11 +5,36 @@ from __future__ import annotations
 class ResponseObjective:
     """The pinned runtime supplies the current native model and full parameters."""
 
-    def __init__(self, compiled):
+    def __init__(self, compiled, *, candidate_equation=None, variables=None):
         self.compiled = compiled
+        self.candidate_equation = (
+            candidate_equation if candidate_equation is not None and any(
+                "order" in term or term["lower"] is not None or term["upper"] is not None
+                for term in compiled["terms"]
+            ) else None
+        )
+        self.variables = variables
+        self._stencil_candidate = None
         self.calls = 0
+        self.response_evaluations = 0
         self.solver_outcomes = {}
         self.no_free_parameter_solves = 0
+
+    def stencil_arguments(self, model, coefficients):
+        if self.candidate_equation is None:
+            return {}
+        from ..response_search import InvalidResponse
+
+        values = coefficients.detach().cpu().numpy()
+        fingerprint = values.tobytes()
+        cached = self._stencil_candidate
+        if cached is None or cached[0] is not model or cached[1] != fingerprint:
+            try:
+                equation = self.candidate_equation(model, values)
+            except (ValueError, TypeError, FloatingPointError) as exc:
+                raise InvalidResponse("Current ParFam coefficients cannot define a pointwise response") from exc
+            self._stencil_candidate = model, fingerprint, equation
+        return {"equation": self._stencil_candidate[2], "variables": self.variables, "check_portable": True}
 
     def _record_solver(self, kind, result):
         """Count returned optimizer results, never infer a candidate's convergence."""
@@ -74,11 +99,23 @@ class ResponseObjective:
                 return float("inf")
             return float(np.mean(((values - target) / self.compiled["data_scale"]) ** 2))
 
+        def probe(active):
+            self.response_evaluations += 1
+            return predict(active, self.compiled["points"])
+
         def values(active):
-            prediction = predict(active, self.compiled["points"])
+            prediction = probe(active)
             if prediction.shape != (len(self.compiled["points"]),):
                 raise ValueError("Unexpected native response prediction shape")
-            return response_values(prediction, self.compiled)
+            return response_values(prediction, self.compiled, **self.stencil_arguments(evaluator.model, complete(active)))
+
+        def feasible(active):
+            prediction = probe(active)
+            try:
+                evidence = self.stencil_arguments(evaluator.model, complete(active))
+            except InvalidResponse:
+                return False
+            return response_feasible(prediction, self.compiled, **evidence)
 
         lower, upper = response_bounds(self.compiled)
         active = np.isfinite(lower) | np.isfinite(upper)
@@ -90,7 +127,7 @@ class ResponseObjective:
         best = []
 
         def record(active, *_):
-            if response_feasible(predict(active, self.compiled["points"]), self.compiled):
+            if feasible(active):
                 score = loss(active)
                 if np.isfinite(score):
                     best.append((score, np.array(active, copy=True)))
@@ -115,8 +152,7 @@ class ResponseObjective:
                 self._record_solver("minimize", result)
                 record(result.x)
             remaining = int(iterations) * (int(hops) + 1) - steps[0]
-            if int(n_params) and remaining > 0 and not response_feasible(
-                    predict(result.x, self.compiled["points"]), self.compiled):
+            if int(n_params) and remaining > 0 and not feasible(result.x):
                 low, high = inward_response_bounds(lower, upper)
                 if not (np.array_equal(low, lower) and np.array_equal(high, upper)):
                     options["constraints"] = NonlinearConstraint(lambda c: values(c)[active], low[active], high[active])
@@ -140,17 +176,22 @@ class ResponseObjective:
             return self.model_loss(prediction, target, model, coefficients)
         import torch
 
-        from ..response_search import response_feasible
+        from ..response_search import InvalidResponse, response_feasible
         names = ("input_monomials_numerator", "input_monomials_denominator",
                  "output_monomials_dict", "output_monomials_denominator_dict")
         saved = {name: getattr(model, name) for name in names}
         try:
             model.testing_mode()
+            self.response_evaluations += 1
             values = model.predict(coefficients, torch.as_tensor(self.compiled["points"],
                 dtype=coefficients.dtype, device=coefficients.device)).detach().cpu().numpy()
         finally:
             for name, value in saved.items():
                 setattr(model, name, value)
-        if not response_feasible(values, self.compiled):
+        try:
+            evidence = self.stencil_arguments(model, coefficients)
+        except InvalidResponse:
+            evidence = None
+        if evidence is None or not response_feasible(values, self.compiled, **evidence):
             return coefficients.sum() * 0.0 + float("inf")
         return self.model_loss(prediction, target, model, coefficients)

@@ -3,6 +3,42 @@
 import numpy as np
 
 
+def local_coefficient_scale(value, bounds):
+    lo, hi = bounds
+    return abs(value) or (min(1., hi - lo) if lo is not None and hi is not None else 1.)
+
+
+def local_difference(function, value, scale, bounds):
+    """Compare two bounded secants in a physical coefficient coordinate."""
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError("Local sensitivity needs a positive finite coordinate scale")
+    lo, hi = bounds
+    step = float(np.cbrt(np.finfo(float).eps)) * scale
+    forward = min(step, hi - value) if hi is not None else step
+    backward = min(step, value - lo) if lo is not None else step
+    if forward > 0 and backward > 0:
+        forward = backward = min(forward, backward)
+    low, high = value - backward, value + forward
+    half_low, half_high = value - backward / 2, value + forward / 2
+    if (not np.isfinite([low, high, half_low, half_high]).all() or not low <= half_low < half_high <= high
+            or (low, high) == (half_low, half_high)):
+        raise ValueError("No representable local sensitivity and half-step probes")
+
+    def secant(a, b):
+        first, last = np.asarray(function(a)), np.asarray(function(b))
+        distance = (b - a) / scale
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            slope = (last - first) / distance
+            roundoff = (8 * np.finfo(float).eps * np.maximum(abs(first), abs(last))) / distance
+        if not np.isfinite(slope).all() or not np.isfinite(roundoff).all():
+            raise ValueError("Local sensitivity is unrepresentable")
+        return slope, roundoff
+
+    coarse, coarse_error = secant(low, high)
+    fine, fine_error = secant(half_low, half_high)
+    return fine, abs(coarse - fine) + np.maximum(coarse_error, fine_error)
+
+
 def signal_scale(values):
     """Stable population std without squaring a dimensional tiny/huge magnitude."""
     values = np.asarray(values, dtype=float)

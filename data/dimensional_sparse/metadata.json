@@ -5,7 +5,6 @@
   "generator_sha256": "041df0cff41955957f4593919e3a7c4b7c6cdd992ec1dca95626a9d0b4ae7c2a",
   "table_sha256": "236f65e666d8a2288776276d21d65dadb77c83ea1b42ebbd0604bea44a44b083",
   "split_sha256": "8923822c309fc9c789bdfc3a3269d306fcfb19407e04c07b20481bc7c27ee25f",
-  "law": ".37[m]+1.43*speed[m/s]*duration[s]-.81*offset[m]",
   "noise_sigma": 0.02,
   "counts": {
     "train": 120,
@@ -13,6 +12,6 @@
     "final_id": 80,
     "final_ood": 60
   },
-  "scope": "all6columns provided; law/relevant-feature identity/clean labels are scorer-only",
+  "scope": "Noisy observations, all six input columns, and fixed partitions",
   "final_history": "known_exposed"
 }

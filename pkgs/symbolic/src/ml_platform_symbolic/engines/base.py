@@ -25,6 +25,8 @@ class DiscoveryRequest:
     fixed_constants: dict = field(default_factory=dict)
     domain: dict | None = None
     equation_template: dict | None = None
+    weights: np.ndarray | None = None
+    input_geometry: dict | None = None
 
 
 @dataclass
@@ -35,6 +37,17 @@ class DiscoveryContext:
     provenance: dict = field(default_factory=dict)
     checkpoint: Callable | None = None
     deadline: float | None = None
+    constraint_plan: dict = field(default_factory=dict)
+    _validation: tuple | None = field(default=None, init=False, repr=False)
+
+
+def validated_request(request, context, validate):
+    """Consume the lowering already checked for this subprocess request."""
+    saved = getattr(context, "_validation", None)
+    if saved is not None and saved[0] is request and saved[1] is validate:
+        context._validation = None
+        return saved[2]
+    return validate(request, context)
 
 
 @dataclass
@@ -178,6 +191,36 @@ def _probe_table(request, X, points):
     return identity
 
 
+def _parity_inputs(request, *, need_scale):
+    domain = getattr(request, "domain", None)
+    probes = request.limits.get("probes", [])
+    arrays = (request.X, request.y, getattr(request, "row_ids", None))
+    scope = (request.seed, request.variables, domain, probes)
+    # Probe providers on extension domains can evaluate caller code. Share only
+    # built-in cohorts over owned, read-only arrays from the frozen request.
+    builtin = domain is None or domain["kind"] in {"box", "affine", "observed"} or (
+        domain["kind"] == "pullback" and domain["source_domain"]["kind"] in {"box", "affine", "observed"}
+    )
+    frozen = getattr(request, "_frozen_inputs", None)
+    reusable = builtin and frozen is not None and all(
+        a is b and not a.flags.writeable for a, b in zip(arrays, frozen, strict=True)
+    )
+    cached = getattr(request, "_parity_inputs", None)
+    if (reusable and cached is not None and all(a is b for a, b in zip(cached[0], arrays, strict=True))
+            and cached[1] == scope):
+        evidence = cached[2]
+    else:
+        points = np.random.default_rng(request.seed).permutation(len(request.X))[:64]
+        extra = region_points(request.X, request.variables, request.seed, domain, probes, observed_train=True)
+        X = np.vstack([request.X[points], extra])
+        evidence = [X, len(points), _probe_table(request, X, points), None]
+        if reusable:
+            request._parity_inputs = (arrays, deepcopy(scope), evidence)
+    if need_scale and evidence[3] is None:
+        evidence[3] = signal_scale(request.y)
+    return evidence
+
+
 def _check_ieee_compositions(equation, variables, *, nested_ieee_powers=None):
     """Identify the narrow nested-denominator case eligible for raw parity."""
 
@@ -260,13 +303,14 @@ def _checked_candidate(
     engine, index, equation, request, native_predict, *, native_ieee=True, parity_scale=None,
     nested_ieee_predict=None, nested_ieee_powers=(),
 ):
+    domain = getattr(request, "domain", None)
     use_raw = False
     if native_ieee and equation.get("arithmetic", "strict_real") == "strict_real":
         from ..domains import domain_variables
 
         try:
             use_raw = _check_ieee_compositions(
-                equation, domain_variables(request.variables, getattr(request, "domain", None)),
+                equation, domain_variables(request.variables, domain),
                 nested_ieee_powers=nested_ieee_powers if nested_ieee_predict is not None else None,
             )
         except ValueError as error:
@@ -274,13 +318,9 @@ def _checked_candidate(
                               details={"scope": "Conservative structural numerical admission check; not a real-algebraic refutation"}) from error
     if use_raw:
         equation = {**equation, "schema_version": 3, "arithmetic": "numpy_ieee"}
-    points = np.random.default_rng(request.seed).permutation(len(request.X))[:64]
-    X = request.X[points]
-    domain = getattr(request, "domain", None)
-    extra = region_points(request.X, request.variables, request.seed, domain, request.limits.get("probes", []))
-    X = np.vstack([X, extra])
-    probe_table_id = _probe_table(request, X, points)
-    scale = signal_scale(request.y) if parity_scale is None else float(parity_scale)
+    cohort, n_train_points, probe_table_id, default_scale = _parity_inputs(request, need_scale=parity_scale is None)
+    X = cohort.copy()
+    scale = default_scale if parity_scale is None else float(parity_scale)
     if not np.isfinite(scale) or scale < 0:
         raise ValueError("Native/export numerical comparison scale must be nonnegative and finite")
     strict = evaluate(equation, X, request.variables)
@@ -322,8 +362,8 @@ def _checked_candidate(
     check.update(
         {
             "probe_table_id": probe_table_id,
-            "train_points": len(points),
-            "boundary_and_configured_points": len(extra),
+            "train_points": n_train_points,
+            "boundary_and_configured_points": len(cohort) - n_train_points,
             "scope": "train plus independent declared-domain/interior/boundary/configured probes; no global equivalence proof",
             "division_policy": (
                 "explicit NumPy IEEE raw parity; common prediction separately masks invalid real intermediates"
@@ -383,8 +423,13 @@ def native_input_indices(request, context=None):
     allowed = request.limits.get("allowed_variables")
     if allowed is not None and (not isinstance(allowed, list) or any(v not in ids for v in allowed)):
         raise ValueError("allowed_variables must contain existing variable IDs")
-    if allowed is not None and context is not None and (context.provenance.get("input_geometry") or {}).get("map"):
-        raise NotImplementedError("Source variable restrictions with mapped inputs require an explicit mapped-expression audit")
+    geometry = context.provenance.get("input_geometry") if context is not None else None
+    if allowed is not None and geometry and geometry.get("map"):
+        from ..coordinates import mapped_allowed_variables
+
+        source_allowed = request.limits.get("source_allowed_variables")
+        if source_allowed is None or mapped_allowed_variables(source_allowed, geometry, request.variables) != allowed:
+            raise NotImplementedError("Source variable restrictions with mapped inputs require a resolved working-axis projection")
     indices = [i for i, name in enumerate(ids) if allowed is None or name in allowed]
     if not indices:
         raise NotImplementedError("This native search needs at least one allowed input; constant-only search is unsupported")

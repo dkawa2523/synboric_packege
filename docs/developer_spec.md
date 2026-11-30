@@ -18,9 +18,13 @@
 
 1. **validate・prepare** で入力、単位、座標、固定分割、要求と各手法の実効設定を解決します。reviewとworkerは同じTrain値・行ID・演算部分集合・凍結座標で能力を検査します。通常launcherは対応する固定profileの実装指紋も確認します。
 2. **discover・共通候補への変換** ではTrainだけをnative探索へ渡します。adapterは返却原式、全精度係数、実入力と照合根拠を保存し、受理できる式を共通候補へ変換します。未開始、失敗、回収不能も同じjob・summaryの発行境界で記録します。部分継続の選択は記録後の実行制御です。
-3. **Study・compare** では探索結果または明示式を、固定された式と実行条件へ結びます。要件に沿って評価し、標準比較では適格な有限Selection RMSEが最小の候補を手法・seedの代表に固定します。同点はID順です。明示fitは別の式状態を作ります。追加解析は同じStudyと独立した要求を使います。
+3. **Study・compare** では探索結果または明示式を、固定された式と実行条件へ結びます。要件に沿って評価し、標準比較では適格な有限Selection RMSEが最小の候補を探索実行・適用条件ごとの代表に固定します。同点はID順です。明示fitは別の式状態を作ります。追加解析は同じStudyと独立した要求を使います。
 4. **用途判断・監査** では必要に応じて `choose` で許容条件と対象IDを確定します。固定済みの対象に対してのみ `finalize` または明示監査を実行し、観測の使用履歴と指標を保存します。標準holdoutでStudy作成後にFinal露出が増えた場合、同じ比較からの新しい予測採用には独立校正が必要です。
 5. **出力・再利用** は保存済みの式、要求、答え、観測根拠を読みます。数値実行物は受理済みの凍結状態を明示して同梱します。式のみの解析は観測を介さず、数値実行が必要なときにだけ有限な係数値と可行条件を確認してbindします。
+
+通常launcherはSelectionの比較と発行を別工程として記録します。 `--interpretation` を指定したときに代表の追加解釈を計算します。 `comparison_summary.json` は発行前に比較の指紋を保存し、発行後に出力先を記録します。比較は検証したStudyを開き、必要な配列を最初の使用時に一度ずつ展開します。発行は同じ比較の保存値から再実行できます。
+
+探索実行の受渡しは `engine_summary.json` を使います。SDKの `run_discovery` は `summary` と、確定した場合の `candidates` を返します。候補集合の保存範囲と原根拠は `engine_summary.json` で確認します。予定の探索を一括して比較するSDKでは `freeze_discovery_comparison` が比較を確定し、`publish_discovery_comparison` がその結果を発行します。候補を選んで別の比較を作る場合は、探索要約を `create_study` の `sources` に指定し、`compare_equations` を使います。
 
 以下のmodule名は、別記のない限り `pkgs/symbolic/src/ml_platform_symbolic/` 内を指します。
 
@@ -51,11 +55,23 @@
 
 公開入力と出力の単位、式を計算するworking座標、手法内の座標を明示します。共通の変換は宣言された単位・幾何・校正に基づきます。手法がTrainで内部正規化したときは元座標の式へ反映します。`max_nodes` の共通尺度は、換算・固定外枠・共有呼出しを反映した元入力座標の値ASTです。native token数、working式サイズ、slot局所上限、guardと実行演算量は別に扱います。
 
-`require_units` は共通評価の適格性、`unit_search` は探索での利用要求です。単位名は固定Astropy 7.2.3で解決し、次元の有理指数、scale/offset、角度とcycle、数量roleを `unit_coordinates.unit_resolver` と `unit_definitions` に凍結します。未知はnullです。SI外の独立基底は `astropy:` 名前空間に保持します。nativeにSI7を渡す入口では共通単位を射影できる範囲を検査します。PySRは `m,kg,s,K,mol,A,cd`、TorchSISSOは独立SymPy次元、PhySOは固定版の7要素ベクトルを用います。
+`require_units` は共通評価の適格性、`unit_search` は探索での利用要求です。`units.py` が標準定義と固定Astropy 7.2.3の登録単位、`data.unit_definitions` の明示定義を解決します。次元の有理指数、尺度・原点、角度とcycle、値と差のrole、定義の出典を `unit_coordinates.unit_definitions` に凍結します。未解決の単位ラベルはnullです。SI外の独立基底には辞書または手順の名前空間を使います。`quantity_kind` は列や式の数量宣言に属し、同じ次元の別の量を区別できます。PySRとPhySOは公式のSI7への射影、TorchSISSOは記述子の次元代数を使います。nativeが使う次元の検査と、固定式での量・役割・条件の比較はそれぞれの段階に属します。
 
 同じ量の座標変換は、例えば eV から J、mmol/g から mol/kg へのaffine換算です。エネルギーから温度や標準流量からモル流量への関係は基準条件や定数を既知式に明示します。対数単位などの非affine換算はこの境界の対象外です。`value` と `difference` に別の換算を使い、差にoffsetを加えません。生の式宣言をbindする場合も共通 `quantity_conversion` で凍結し、既存の明示校正mapを保持します。 [Astropyの単位定義](https://docs.astropy.org/en/stable/units/combining_and_defining.html) · [文脈を伴う単位間の関係](https://docs.astropy.org/en/stable/units/equivalencies.html)
 
-式の単位と `value` / `difference` は、共通演算規則で同じASTを後順走査して判定します。未知関数の仮引数・出力も `coordinate_role` を宣言し、各adapterへ同じslot schemaを渡します。例えばcoherentな無次元scalarとの積や、differenceをこのscalarで割った量はdifferenceを保持します。必要なroleを確定できない式はunknownとして必須条件には適格にしません。
+凍結した単位の尺度と原点から `quantity_coefficients` が換算を解決します。有理係数と π を含む関係を合成し、分角と秒角の60進比のように定義から求まる関係を保存します。単位の内部表現は厳密係数と参照因子を正本とし、Float64の尺度・原点を数値実行用に導きます。式中の数量に役割を付けるときも同じ正本を引き継ぎます。外部辞書の近似尺度は名前付きの因子として凍結し、同じ因子が消去できる換算だけを厳密な命題に使えます。数学解析では元の宣言境界・guardと厳密な写像で命題を組み立てます。`unit_coordinates.columns` の `origin` は物理換算の `unit` と明示校正の `calibration` を区別します。校正と入力チャートの演算条件は個別に保存します。点・差・幅・微分は用途に対応する写像を選び、既知のEIV共分散は符号付き尺度を各軸に対応させて変換します。固定点の数量は凍結予測と同じ出力校正を経ます。 [SIの単位定義](https://www.bipm.org/en/si-brochure-9) · [厳密な温度換算定義](https://www.nist.gov/pml/owm/si-units-temperature)
+
+公開点と有限差分点は、元値・宣言単位・差の方向と幅を座標写像に渡します。式のみの解析やStudyの経路・断面で、設定ファイルに記した十進値をこの写像まで保持します。変位を単位換算、校正、入力幾何に合成して作業座標に丸めます。元の適用域・比較域、左右それぞれの作業域と実行可能性を個別に判定します。探索と明示fitは解決済みの点列と幅を受け取り、丸めた作業座標から元の適用域を逆算しません。指定幅を最終座標で分解できないときは理由付きの未確定または事前拒否です。
+
+明示した有限応答には、同じ座標写像で解決した指定点と幅を使い、差分の演算から成否を確かめます。自動刻みの感度は診断の用途を持ち、有限応答の確定結果とは別に保存します。 [応答制約](#33-応答制約)
+
+近似参照を含む座標の数値所属は、凍結した名目尺度で判定します。参照因子を消去できず、丸めの範囲で境界の符号を確定できない場合は所属未確定とします。浮動小数点の丸め幅は、取込元の単位定義や測定校正の不確かさを表す値とは独立です。
+
+追加定義は `id`、`symbols`、`source` を持ちます。参照単位を持つ場合は `reference`、必要な `multiplier` と `offset`、接頭語を許す場合は `prefixes` を指定します。名前の衝突、循環参照、非有限またはゼロの倍率、差の座標への原点指定は入力時に扱います。準備・保存では使用ラベルとその参照の定義を集め、既存の `unit_definitions` に保持します。新入力の `predict_csv` と外部監査では、凍結済み定義を基準に新しい定義を追加でき、使用した定義は計算結果に紐付けます。
+
+Problemの `requirements` は元の宣言と実行用の条件を同じ識別子に束縛します。`domain`・`input_map`・`data.domain`・共通要求でファイル入力から読んだ十進値を元宣言に保持します。実行側は必要な数値を準備時に導き、式の厳密解析は元の境界、明示した写像、式のリテラルの意味を使います。用意済みのProblem・Studyから旧形式の設定を再構成する処理はありません。Studyで追加した条件は、元の探索要求とは別の評価条件として保存します。
+
+式の単位と `value` / `difference` は、共通演算規則で同じASTを後順走査して判定します。未知関数の仮引数・出力も `coordinate_role` と任意の `quantity_kind` を宣言し、各adapterへ同じslot schemaを渡します。呼出し引数の明示された量の種別は探索前に照合します。式中では宣言済み変数・係数、同じ種別の加減算、明示した無次元scalarによる積・商など、種別を引き継げる範囲で判定します。直接確定できない種別はunknownとし、宣言済みの必須条件には適格にしません。
 
 未知係数の単位は、元AST・宣言単位・共有係数をSymPy 1.14.0の有理連立制約へ変換し、一意なものだけ補完します。例えば $y=a+bcx$ で $x$ が無次元、$y$ が m のとき、$a$ と $bc$ は m と分かりますが、$b$ と $c$ 個別は未確定です。数量に使う式の単位も元の推論解全体から帰結する場合に限って認めます。補完を元宣言・係数の数値識別と区別し、合成後の各状態と導出根拠を保存します。
 
@@ -75,21 +91,35 @@ affine membershipは宣言された物理atolとFloatの演算誤差を別に扱
 
 応答要求の既定 `response_mode` は `search`、enforcement省略またはnullはhardです。hardは各手法が宣言した対応段階で可行性を要求し、softは対応する探索・fitの罰則へ伝えます。明示 `filter` は事後対照です。各adapterの対応段階と未対応併用は[手法ごとの接続](#4-5手法の原理と接続)を参照してください。
 
+目的変数の宣言域とstencilでの有限実行は、soft応答を指定しても必須です。共通コンパイラは目的変数の支持条件と応答条件を別に持ち、soft罰則の分母にはsoft項を使います。共通のSelectionで有限なsoft違反を評価し、その違反だけで不適格にはしません。Studyで追加する応答条件は公開単位から別に解決して保存し、明示した追加適格性の検査に使います。元探索・元Train fitで作用した条件は、追加Study条件と区別して記録します。
+
 探索用の明示点と独立監査点を分けます。自動domain点は宣言域、入力幾何、Train等から生成し、有限性とtarget.domainの検査に使います。応答boundsは元の宣言点と追加Studyの点にそれぞれ適用し、微分stencilの全点で元領域を検査します。soft応答の尺度は `input_map` 前の問題座標とTrainから定め、working stencil、刻みと許容差、凍結inverseを保持します。
 
+`response_arithmetic` は凍結AST、係数、作業点の演算と各guardを使い、指定点の値や差分と閾値の関係を確かめます。有理演算は厳密に計算し、超越演算などは外向きの区間を段階的に絞ります。PySRでは実際の探索木をFloat64区間から評価し、必要な点でMPFRと厳密有理演算を使います。二次応答は凍結した刻みの平方を包絡し、閉境界の判定を保ちます。確定できない応答はhard条件を満たした証拠になりません。TorchSISSOは差分行を記述子から計算して線形fitへ渡し、ParFam、E2E、PhySOは各手法の対応する係数評価や報酬へ共通の演算を接続します。
+
+絶対値のhard境界は、元の閾値の包絡と実際のFloat64予測を照合します。実数値が境界内でも、凍結式の実行値が外れる場合は、同じ条件の実行対象として受理しません。差分の符号は元の点・幅と丸め前の演算から判定します。
+
 `requirements.required_responses.sampling` または個別checkの `sampling` では、全featureの公開単位box、明示seed、1〜4096の2冪のSobol点数と0〜256のcorner予算を指定できます。cornersを含める指定では必要な頂点数を満たし、差分中心領域は空でないことを要求します。明示点は維持し、生成点同士の重複を抑え、宣言と点数を保存します。これは有限点での証拠です。
+
+共通の `data.domain` のtarget境界は観測と凍結式の実行条件です。`requirements.search_target_domain: true` は別の検索作用を要求し、PySRが明示応答点とは独立に解決した有限点でhard境界を適用します。応答stencilでのtarget確認や、Studyの共通domain確認はそれぞれの実際の点と段階に帰属します。元のTrain測定が潜在chartから外れる場合、通常探索は投影値を学習に供給せず、非開始の理由を保存します。EIVでは元の測定行をモデルの測定誤差と潜在制約で扱います。
 
 #### 固定式の閉区間を検査する
 
 `interpretation` の `rational_interval` は、固定した式の一つの公開入力を閉区間で動かし、他入力を公開単位で固定する要求です。有理ASTと凍結係数・座標を厳密有理数で扱い、全中間分母の零点と、指定時は弱単調性を検査します。相殺前の穴、証明・反例・予算による未確定・対象外を保持します。結果の範囲は指定断面の実数演算です。
 
-事前のstudy planに `required_rational_interval` がある場合は、同じ候補・実行subject・式hash・公開断面に結び付いた保存結果が必要です。`choose` は定義域の `safe` と、要求された弱単調性の `proven` を照合し、`finalize` はFinalを開く前に再照合します。有限精度での実行や観測の支持には別の証拠を使います。
+事前のStudy planの `required_answers` には、用途で必要な問いを `{"kind":"rational_interval","request":{...}}` または `{"kind":"path_execution","request":{...}}` として指定できます。 `subject` は元係数点 `source`、採用する係数 `fit`、宣言係数族 `family` を区別します。係数の用途では `fit`、他の用途では `source` が既定です。族の回答は対応する閉区間の実数証明を使います。 `choose` と `finalize` は同じ要求・式状態・根拠範囲を検証し、fitを使う場合は係数区間と同じfitの保存回答を要求します。
 
 ### 3.4 fit・評価・識別性
 
-`known_form` は未知slotのない `requirements.equation_template` に固定外枠と係数を宣言し、自由係数をTrainで推定する入口です。完全指定式のroot `guards` は本体と同じworking変数・係数・既知成分のscopeで展開します。未知slotを含むrootの明示guardとslotに別記した非空のguardは、現在のnative接続で伝播できないため拒否します。演算が持つ自然な定義域は保持します。
+`Problem.fit_risk` は `rows` または `equal_groups` です。群等重みでは `split.group_column` のTrain群の総質量を等しくし、通常最小二乗の行を削らず平方根重みを残差と設計行へ適用します。定数・線形・dictionaryの候補選択と候補pool配分にも同じ重みを使います。名前付きfitは観測索引の指紋とfitの目的を束縛します。共通のSelection・監査は引き続きStudyの `comparison_risk` に従います。群等重みのfitは明示least-squaresと対応を宣言した探索経路が対象です。 共同fitと対再標本化の保存依頼には、実際に使うStudyの `fit_risk` を固定します。依頼の指定値とStudyの目的が異なる場合は、実行を作る前に差を示します。
 
-明示fitはprepared段階のhard/soft/filterを継承します。`fitting.fit_constraints` はhardなtarget.domainと応答をsolverに伝え、終了点を元条件で再確認します。soft応答は正規化した全Train MSEの罰則、filterとStudyで初めて追加した条件は事後確認です。solverの停止理由、有限な値、可行な解、大域最適性をそれぞれの根拠に対応させます。 `linear_deming` は2自由係数のaffine式と既知の独立・加法・等分散なx/y誤差に対応し、未対応の係数normやsoft応答、必須hardに反する解は拒否します。
+`group_fit` は単一の固定明示式とTrain群を使う解析です。全群共有の係数は一つの最適化座標、群別係数は各群に一つの座標を持ちます。元の係数bounds、guard、解決した応答条件を、同じ係数の対応で全群へ適用します。target支持域は各群の観測点とユーザー指定の共通点で検査します。可行接空間で観測残差の感度を評価し、soft応答罰則で得られる感度は観測rankに加えません。独立な係数座標で局所識別を確認した場合、または独立な係数組合せへの厳密な縮約とその観測rankを確認した場合に、既知群別の凍結Predictionを作ります。群ラベルは実行条件です。対応範囲は観測座標の最小二乗で、群別係数のnorm等式は未対応です。Class SRの構造探索を検討する場合は、既知式に対する共同fitと独立に検証します。 [Class SR原著](https://arxiv.org/abs/2312.01816)
+
+通常fit、群fit、数量差は、独立な無境界自由係数の重ならない積・和・差を使うアフィン平均について、観測座標上の同じ最小二乗に縮約できます。同じ組合せの可換順・括り・符号を候補式の各出現箇所で照合し、一つの座標から元式の実行を再現します。係数組合せを自由に実現でき、元式での実行・guard・条件が保たれる場合に限ります。係数等式・boundsや係数に関わるguard、hard/soft応答、target支持域を伴う場合は元の制約付き経路を使います。群別の予測を復元した場合は、推定できる組合せと個別係数の代表値を同時に保存します。数量差では、元の数量の値と演算条件が係数組合せへの縮約・代表点への復元で保たれることを確認し、基準fitと各再標本を元数量で評価します。左右で元観測の共通抽出を使い、各数量の点値と差の標本を保存します。
+
+`known_form` は未知slotのない `requirements.equation_template` に固定外枠と係数を宣言し、自由係数をTrainで推定する入口です。rootの `guards` は本体と同じworking変数・係数・既知成分のscopeで展開します。slotの `guards` は仮引数とその呼出しの出力を参照し、共有slotを含めて各実引数へ展開します。未知slotを含む明示guardはPySRの全体fitness・共同fitへ接続し、他の手法で必要な段階に伝播できない組合せは事前拒否します。演算が持つ自然な定義域と全体式の明示guardは保存候補でも保持します。
+
+明示fitは、式族の元のhard応答条件と受取側のprepared段階のhard・soft・filterを解決します。元条件の点・単位・範囲は登録時に固定し、受取側の運用適用域と区別します。`fitting.fit_constraints` は解決済みのhard応答とtarget supportをsolverに伝え、終了点を全条件で再確認します。有限点等式による係数固定は凍結式の演算で同値性を確認できる場合に限ります。soft応答は正規化した全Train MSEの罰則、filterとStudyの `additional_constraints` は事後確認です。solverの停止理由、有限値、条件への適合を保存し、大域最適性には別の根拠が必要です。`linear_deming` は2自由係数のaffine式と既知の独立・加法・等分散なx/y誤差に対応します。閉形式の対象外に当たる明示応答条件は保留します。
 
 `parameters` は固定・共有・bounds・normで指定する係数の可行集合を所有します。元nativeのnormと保存座標の `normalization_target` は別の記録です。結合制約に参加する係数は値ASTから参照されなくても保持します。solverのtrial評価と完成状態の受理を分け、保存する解は係数可行性を検査します。`estimation` は派生fitを元prepared・Train・列順・座標・要求・親状態に結び、intermediateや別条件を同じfitとして読みません。
 
@@ -97,17 +127,25 @@ affine membershipは宣言された物理atolとFloatの演算誤差を別に扱
 
 ### 3.5 条件付き尤度と端点の根拠
 
-数量 $Q$ は `quantities` に元の機能的定義、単位、roleを宣言します。構造が異なる式の対応は `definitions` にsubjectごとに明示し、元の定義と共通定義hashを保持します。観測を用いない点値・族の回答にも同じ数量定義を使います。区間要求 $I$ は `questions` で $Q$ のID、観測仮定、信頼水準、scopeを指定します。`quantity_tolerances` はその区間幅への用途条件です。scan範囲とsolver予算は解析optionsに指定します。既定は端点、独立自由係数の曲線が必要なら $Q$ の単位でstepを指定します。
+数量 $Q$ は `quantities` に元の機能的定義、単位、roleを宣言します。構造が異なる式の対応は `definitions` にsubjectごとに明示し、元の定義と共通定義hashを保持します。観測を用いない点値・族の回答にも同じ数量定義を使います。区間要求 $I$ は `questions` で $Q$ のID、観測仮定、信頼水準、scopeを指定します。`quantity_tolerances` はその区間幅への用途条件です。scan範囲とsolver予算は解析optionsに指定します。既定は端点です。既知共分散EIVでは数量等式で評価する派生量にも、既存の `step` を $Q$ の単位で指定できます。native曲線で対応するのは独立自由係数です。
+
+係数精度で用途判断するStudyは一つの固定明示式と `coefficient_inference` の根拠を持ちます。`prespecified` は事前固定した持込み式、`independent` は元のTrain・Selectionを来歴に持つ凍結Predictionと新しい推定観測の組を要求します。独立経路は観測の同じ名前空間と行・群・地点の意味を照合します。既存の観測履歴が重複や別の設計での参照を示すときは結果の用途を探索に限定します。解析結果と決定は推定用Trainの指紋、設計根拠、適格状態を共有します。採用と最終確定は数量定義、問い、基準fit、統計的支持を同じ照合処理で検証します。反復EIV bootstrapの数値分位点は `numerical_endpoints` に保持し、支持を確定できない回答の `endpoints` は空にします。 [利用者の操作](user_manual.md#数量の点値と条件付き区間)
+
+採用では同じfitの `observational_compatibility` を係数精度と併せて読みます。既知分散・固定設計のGaussianアフィン族では、標準化残差の直交成分に対する自由度 `n−rank` と、保存fitの絶対残差を確認します。一定条件の既知共分散EIVでは、保存した潜在状態を含む可行な絶対残差を使います。水準は `coefficient_inference.compatibility_level` で事前指定し、既定は0.95です。適合が支持される範囲、区間の条件付き被覆、選択後の保証はそれぞれ実際に確かめられた範囲で読みます。飽和設計、一般非線形、推定した誤差共分散などで根拠が不足する場合は用途判断を保留します。
+
+CICOには元数量の演算、元座標での走査範囲・幅を渡します。rawの数値と利用者の単位の端点は両方保持し、発行側の受理済み端点は共通換算と元の数量の再実行で照合します。逆換算後に走査範囲の両端を区別できない問いは、同じ実行のほかの問いと独立に理由付きの未回答になります。
 
 `likelihood_profiler` は宣言した既知Gaussian誤差の下で、Train上の固定式に対し推定します。誤差の標準偏差は幅の単位変換を通し、変換前後で正・有限を要求します。性能条件と推定法は問いによって決まります。
 
 | 観測モデルと条件 | 実装 | 推定対象 |
 | --- | --- | --- |
 | 一般のtarget/response hard条件がない `conditional_model` | Julia 1.11.7、LikelihoodProfiler 1.6.1、CICOBase 0.6.1の公式経路 | Xを固定したGaussian尤度、宣言係数box |
-| target supportまたはprepared hard応答付き `conditional_model` | SciPy 1.14.1のSLSQPによる基盤拡張 | 最適点・profile・端点に同じ有限点条件を適用 |
+| target supportまたは元の式族・受取先のhard応答付き `conditional_model` | SciPy 1.14.1のSLSQPによる基盤拡張 | 最適点・profile・端点に同じ有限点条件を適用 |
 | 保存された既知誤差affine familyの `latent_relation` | 同じ基盤拡張 | 宣言したx/y誤差とaffine族の潜在入力も再最適化 |
 
 尤度を定義しないsoft応答を併用するprofileは拒否し、filterは事後条件として保持します。latent経路は元誤差・列・係数・fit bindingを照合します。異なる観測仮定は別jobです。曲線と端点は同じ解決済み数量を使い、内部係数尺度とユーザーの可行boundsを分けます。
+
+既知共分散EIVは、数値プロファイルの検証済み交差と統計的支持を個別に保存します。数値側の `ΔNLL` 閾値は局所曲線を読む目安です。各行の潜在入力を推定する一般EIVの信頼水準を、この閾値からは決めません。独立な一入力直線の固定潜在点で共分散が既知かつ行に共通なら、仮定した傾きに対する直交残差の平方和を使います。切片固定ではn、切片を直線への射影で取り除く場合はn−1自由度のχ²分布を反転します。傾きと一対一のアフィン数量には同じ集合を単位付きで移します。集合が有界な連結区間になる場合は `quantity_tolerances` の幅へ使えます。条件外、非連結・無界で幅を確定できない場合は元の数値プロファイルと未確定理由が残ります。
 
 端点の出典は尤度閾値交差、係数境界、可行領域境界を区別します。scan限界、局所停留、閾値未達、基準fitより良い端点が見つかった場合は、成立した端点として扱いません。観測・仮定・数量・保存係数と基準fitを照合し、全Trainの値・mask・誤差宣言・NLLを `fit_diagnostics` に記録します。SLSQPの `maxiters` は各solveの目的関数評価予算です。公式CICOの回数と別の費用尺度を持ちます。
 
@@ -133,13 +171,19 @@ affine membershipは宣言された物理atolとFloatの演算誤差を別に扱
 
 基盤の元座標予算gateとhard応答は違反時にfitnessをInfにし、soft応答は有限罰則を加えます。単位softは公式penalty、hardはfitnessでの厳格化です。templateはslotの実木・演算と仮引数や出力の次元を全体式fitnessの計算前に検査します。共有slot、独立slot、固定/自由な外側係数を同じ元yへの全体目的で扱います。 `unit_search:true` は既定でhardへ解決します。templateと真の変数subsetの併用は拒否します。 [Julia固定版の次元検査](https://github.com/astroautomata/SymbolicRegression.jl/blob/v2.7.2/src/DimensionalAnalysis.jl#L219-L245)
 
+明示guard付きtemplateは固定版の `loss_function_expression` に全体式と各呼出しを渡し、Train全行と探索に入る有限応答点でguardを評価します。外側自由係数の共同fitにも同じ条件を使います。この経路ではbatchingを無効にします。`response_mode: filter` の応答検査は引き続き後段で行います。固定入力で既に矛盾するguardは事前に検出します。任意の連続域におけるguardの成立には別の数学的根拠が必要です。 [PySR固定版の全体目的関数](https://github.com/astroautomata/PySR/blob/v2.7.2/pysr/sr.py#L360-L365)
+
 外側自由係数の片側・両側boundsは、固定SymbolicRegression 2.7.2とOptim 2.2.2に接続し、全Trainの共同fit、変異、再始動、差分評価で維持します。境界ありのnative乱数初期化・multiprocessingは未対応です。`optimizer_f_calls_limit` は各開始点の評価数を制限します。基盤既定はserial/deterministicで100 iterations、8 populations、population 40です。中断回収の対象はrun identityと同世代のCSVを照合できる通常式です。対応演算の入れ子逆数を含むraw算術の照合には公式Julia式木からの独立検査も使い、CSV-only回復は別の証拠区分です。
 
 ### 4.2 ParFam
 
 採用版は `e10379a0e19238b50178492c48da0d0444d4898f` の連続関数族探索です。`fixed` と `up_to` で探索する族が異なり、後者は低次数族を含みます。元座標の複雑度はfit前に判定し、hard応答は係数fit、pruning後のfit、族評価に適用します。soft応答と探索時の単位誘導は未対応です。基盤既定はmaxiter 50、repetitions 1です。Trainの受領、winner調整の5,000行上限、native内の80/20と共通Selectionを別に記録します。 [固定依存](../containers/requirements/classic.txt) · [ParFamの実装](https://github.com/Philipp238/parfam)
 
-既知外枠で対応するのは単一shared-slotと固定外側係数です。同名の呼出しは全体式で同じ関数を使い、元yに対するfit・削減を維持します。複数slot、自由外側係数、nested、input map、templateとsubsetの併用は事前拒否します。非有限autogradはそのlocal fitの失敗です。pruningが失敗したときは直前の完了係数を保持します。保存時は同じ観測を混合/単独バッチで照合し、点ごとの値や無効性が他行依存する候補を拒否します。回収は完了済み族またはnative選定済みwinnerの保存範囲です。
+`max_family_fits` は元座標予算などの事前条件を通過したnative順のfit予定を先頭から制限し、開始点の反復も予定一件に数えます。基盤の固定版パッチが予定、fit開始、fit返却、winner比較に届いた件数と実際の停止原因を取得します。部分返却があれば候補と停止理由を保存し、予定完遂と時間・評価上限を区別します。 [当初の固定版の実行順と停止](https://github.com/Philipp238/parfam/blob/e10379a0e19238b50178492c48da0d0444d4898f/src/parfam/train.py#L1261-L1319)
+
+`sparse_polynomial` を指定した `up_to` では、基盤の拡張として、指定次数以下の非線形単項式を `max_nonlinear_terms` 件まで含む多項式族を列挙します。`max_affine_terms` で一次項数の上限を指定し、`include_intercept` で切片の有無を選べます。省略時は全一次項と切片を含みます。既存の族と重なるものは共用し、追加族数が `max_families` を超える指定は実行前に拒否します。元座標AST上限を通った族を指定の時間・探索予算内で訪れ、固定ParFamの係数fit・枝刈り・winner調整を使います。単項式の列挙は残次数を使って範囲を絞り、nativeの順序・係数対応を保持します。列挙した族と実際にfitした族は実行記録で区別します。対象は `add` と `mul` を許す外枠なしの多項式族です。 [実行設定](../benchmarks/README.md#疎な多項式族の比較)
+
+既知外枠で対応するのは単一shared-slotと固定外側係数です。同名の呼出しは全体式で同じ関数を使い、元yに対するfit・削減を維持します。複数slot、自由外側係数、nested、input map、templateとsubsetの併用は事前拒否します。非有限autogradはそのlocal fitの失敗です。pruningが失敗したときは直前の完了係数を保持します。通常族と既知外枠で厳密実数の除算と演算の無効性を行単位に適用し、同じ係数fit・族評価・簡約・保存ASTへつなぎます。これは固定nativeへの基盤拡張です。回収は完了済み族またはnative選定済みwinnerの保存範囲です。
 
 ### 4.3 TorchSISSO
 
@@ -147,7 +191,7 @@ affine membershipは宣言された物理atolとFloatの演算誤差を別に扱
 
 `dimensional=true` はtarget次元の記述子を選び、係数は無次元、切片はtarget単位です。事前の有理線形包検査は、実際の入力次元からtargetへ到達不能と分かる場合の拒否に使います。線形包に入る候補が実際に出るかは演算と展開深さで決まります。
 
-既知外枠は `dimensional=true` の固定affine外枠で、単一呼出し、同一引数での反復、同じ固定非零倍率で一入力slotを二つの異なる変数に適用する場合に対応します。二変数の場合は各呼出しの同じ記述子を観測ごとに平均し、既知項を除いた観測を合計倍率で割って元の一観測を一行として扱います。再構成した全体式で制約と値・無効性を照合します。異なる倍率、自由外側係数、独立複数slot、nested、未対応の引数構成、map/subset、softはこのtemplate経路の対象外です。
+既知外枠は `dimensional=true` の固定affine外枠で、単一shared slotを扱います。単一呼出し、同一引数での反復、別の変数を渡す複数の一入力呼出しに対応します。既知の有限倍率は呼出しごとに指定でき、符号も保持します。元観測一行ごとに各記述子の倍率付き和を作り、固定加算項を除いた元yへ当てます。倍率和がゼロならslotの切片は全体式から消え、切片を代表値0に固定して、原点を保持するSISと疎線形solveを使います。再構成した全体式で元AST予算・値・単位・hard応答・無効性を照合します。自由外側係数、独立複数slot、nested、未対応の複合引数、map/subset、softはこのtemplate経路の対象外です。
 
 ### 4.4 E2E
 
@@ -167,7 +211,7 @@ hard応答は数値照合を通った提案の係数を元yでSLSQPによりfit�
 
 ### 4.6 共通の変数制限と任意経路
 
-`allowed_variables` は実際にnativeに渡す列を元schema順に射影します。元列IDと全schema上の共通定義域・stencil・保存推論を保持し、単位誘導はnativeへ渡る列とtargetで検査します。template併用の境界は各手法の節に従います。
+`allowed_variables` は宣言された元の入力列名を解決し、実際にnativeに渡す列を元schema順に射影します。元列IDと全schema上の共通定義域・stencil・保存推論を保持し、単位誘導はnativeへ渡る列とtargetで検査します。template併用の境界は各手法の節に従います。
 
 mean/linearは比較基準です。 `known_form` は完全指定式の係数推定、`template_enumeration` はcoreの有限AST文法を担当します。任意profileと外部拡張は明示して選択します。 [実行profileと固定依存](../containers/profiles.json) · [実装の入口](../pkgs/symbolic/src/ml_platform_symbolic/engines/)
 
@@ -175,23 +219,49 @@ mean/linearは比較基準です。 `known_form` は完全指定式の係数推�
 
 ### 観測比較と固定監査
 
+観測の識別列、target、目的に応じた独立単位は準備時に解決します。共通CSV readerは、列を絞る前に見出し・レコード幅・NULを検査します。 `split.group_column` があればその群、なければ宣言した反復サイトを独立単位に使います。群とサイトの両方がある場合は、各サイトを一つの群へ所属させます。固定分割の `existing_sites` は既知サイトの記述評価で、区間校正の独立新サイトには使いません。観測の独立単位と比較指標の重み付けは、それぞれの指定を読んで決めます。
+
+準備は同じCSV読込から使用列の原表値、行ID、実単位、測定照合fingerprintを得ます。TrainとSelectionのStudyは使用列を原表の文字列で保持し、問題単位の観測Float64と入力幾何を適用した実行座標を別に保存します。アフィン換算は可能な範囲で単位・校正・chartを合成し、境界の判定を中間丸めから切り離します。監査は固定対象の決定後にラベルを開き、実単位の原表値と数値座標、予測、行を保存します。外部の原表単位と比較図の単位は区別します。Gaussian EIVでは使った測定値を保持し、通常Predictionの有効性と潜在点の可行性を区別します。観測の図表や区間の基準fitは、同一行の原表値を実行座標の逆算から再構成しません。
+
 `comparison_risk` は二乗誤差に対する行等重みまたは群等重みの集約を代表選択前に固定します。対象行・群を先に確定し、候補のmask、有効行数、群数、分母を保存します。比較のweightsはfit、測定共分散、尤度には使いません。RMSE・MAE・R²、残差bias・絶対誤差分位・宣言閾値超過率、全行中の有効率、適格性、native目的、元AST複雑度にはそれぞれの意味があります。
 
-通常の比較は固定代表と、同一手法・seed・条件で元ASTの小さい適格なPareto対案を保存します。明示式の比較は指定した対象集合を使います。手法別の候補群は比較集合とは別に、同一Studyの手法・seed・適用schema・比較条件ごとの全保存行を保持します。各群で元ASTノード数と保存Selection RMSEの非優越候補を計算し、適格で有限な点をPareto判定に使います。有限の非Pareto点と描画不能な候補の状態も保存対象です。代表の固定点、個別の描画可否、Paretoは別の情報です。
+通常の比較は固定代表と、同一実行・適用条件で元ASTの小さい適格なPareto対案を保存します。明示式の比較は指定した対象集合を使います。手法別の候補群は同一Studyの探索実行・適用schema・比較条件ごとの全保存行を保持し、代表、簡約対案、費用も同じ群を参照します。実行IDは公開済み探索要約のSHA256、Study候補IDは返却時のIDと実行指紋を組み合わせます。各群で元ASTノード数と保存Selection RMSEの非優越候補を計算し、適格で有限な点をPareto判定に使います。有限の非Pareto点と描画不能な候補の状態も保存対象です。構造の出現頻度は反復計画で調べる `stability` が担当します。
 
 順序付き二式を比較するときは、同じ観測の予測差と二乗誤差差を保存します。差の向きは左式−右式、残差は観測−予測です。予測の共同有効性、差と二乗誤差差の表現可否を分けます。群・指定層・領域・Trainの各軸範囲の区分も比較処理で保存します。公開単位へ換算するときは符号付き差にscale、幅に絶対scale、二乗差にscale²を適用します。ensembleはworking集約後に一度公開換算し、member分布とnative working分位の違いを保ちます。
 
-Final・外部観測は観測を開く前に、元比較・対象ID・同じ順序付きペアを凍結します。用途閾値を指定した監査では、指定領域や層での全行の有限予測、絶対RMSE、対照に対する最小改善幅を個別に扱います。空領域や無効予測のある比較は理由付きの保留です。 `selection._score_frozen_pool` が露出記録と観測・予測・mask・指標・監査保存を共用します。監査readerは `audit.json` と `predictions.npz` の相互binding、役割、行、指標、履歴を照合します。既露出や履歴不明のFinalは独立評価とは扱いません。
+Final・外部観測は観測を開く前に、元比較・対象ID・同じ順序付きペアを凍結します。全候補、明示対象、方式別の固定代表、採用した一式の範囲を、凍結poolと比較hashで照合します。用途閾値を指定した監査では、指定領域や層での全行の有限予測、絶対RMSE、対照に対する最小改善幅を個別に扱います。空領域や無効予測のある比較は理由付きの保留です。 `selection._score_frozen_pool` が露出記録と観測・予測・mask・指標・監査保存を共用します。監査readerは `audit.json` と `predictions.npz` の相互binding、役割、行、指標、履歴を照合します。通常発行と持出しはその監査を直接参照します。用途の採否は同じ観測監査と結び付けられますが、監査で変更されません。
+
+採用確定では、観測を開く前の束縛を `frozen_pool.json` に、受取側で実行する固定式を `prediction.json` に保存します。発行時は `result_summary.json` の `prediction_sha256`、固定式の状態、確定結果を元の採用判断と照合します。探索要約の全内容はStudyの出典に置き、実行式には元の式と出典への指紋を保持します。
+
+相対基準には領域の公開境界、対照式、元指定単位と解決値、同じ領域と重みの両RMSE、共同有効数、対照−対象の改善幅、判定を保存します。代表監査と明示監査は同じ固定対照と開封前の判定を使います。監査は、相対では凍結対照と比較対象が比較域の全行を予測できるか、絶対では有効な予測行があるか、明示的に選んだ陰関係の残差では凍結入力条件を満たす行があるかを、目的値に触れる前に確認します。閾値付き監査の候補poolに含まれる残差は目的値開封を単独では許可できません。実行できる目的の証拠、他の用途の未評価理由、残差の尺度と元行を保存します。採用した式はFinalが未採点でも、その理由とともに凍結状態で出力できます。採用時は検証済みStudyの評価値を参照し、Studyのmanifestは元要求も照合します。比較の候補要約・解析参照は `comparison.json` と `pair_arrays.npz` の相互照合に含まれます。
 
 外部観測には同じ凍結比較、実単位、表hash、行ID・群IDの重複検査、元target domainの確認が必要です。元観測とは別の出典・履歴を保存します。IDの非重複から統計的独立性や学習時の未露出は分かりません。Trainの各実行座標の最小・最大は外挿を記述する目安で、共同分布の支持には別の根拠が必要です。 [共通の実行と監査](../benchmarks/README.md)
 
+観測利用の履歴は別の準備先でも照合します。通常launcherはプロジェクトの `results/.observation-history/observations.sqlite3` を共用し、直接SDK実行では元CSVの親を既定の範囲とします。共通の台帳ファイルは `SYMBOLIC_OBSERVATION_HISTORY` で明示できます。表SHAは実ファイルを検証します。凍結元表の指紋は行順をそろえ、Finalの数値化前の出典照合に使います。実測値の指紋には対象行ID、列、量の種類・役割と、元CSVの十進値を共通の物理写像で揃えた値を使います。同じFloat64に丸まる二つの異なる十進値を区別し、幾何や校正より前の観測を照合します。異なる近似基準や旧方式の指紋で対応を確定できない履歴は範囲を保持します。入力指紋は準備時に凍結し、Train・Selectionでは既知の目的値と組み合わせます。Finalの目的値の指紋は開封後に結び、外部監査・校正・被覆では両方を読込時に記録します。利用予約と、読込後に確定した指紋での履歴更新をそれぞれ一つの取引で行います。観測の名前空間内で、安定した行、独立群、物理地点、各目的変数の利用を個別に照合します。準備のFinalは `present` の原文字列または `deferred` の明示後受領を使い、固定後の監査で初めて数値化します。式の持出しは探索・比較・再fitの使用観測、宣言済みの元Final、同梱監査の使用観測を継承します。台帳外や学習済みモデルの露出は申告または不明の範囲として扱います。
+
+準備は原表とsplitの指紋・値を同じ取得版に束縛し、入力レビューとStudy計画を確かめ、`run.json` を最後に公開します。`data.source_metadata` の明示ファイルは表hashと必要なsplit hashを照合し、由来・資料hashを保存します。`data.id_columns` と事前のStudy planが使う層・重み群等は凍結索引で行に対応します。後段で必要になった新属性は入力を追加した準備を作ります。
+
+ベンチマークの監査入口は保存済みの固定比較を受け取り、共通の `score_representatives` で採点します。保存監査とStudy・比較・決定・対象式の照合は `selection` が担当し、採点結果の読込、集計、有限応答の別検査、通常発行で共有します。採点専用の参照を指定した場合は、固定比較の表・split指紋に照合し、保存された予測値・mask・行IDをノイズなしの参照値に対応させます。参照式の命題は既存の数式解析で扱い、参照域の指定は数値採点にも同じ物理範囲として適用します。集計は比較からStudyと準備の検証済み参照を辿り、workerの状態、保存監査と採点を読みます。独立参照の数値は、監査済み予測と同じ行順で保存した参照値・適用域・有効maskから照合します。NISTの係数推定は公式の開始点・参照値と共通fitの保存値を照合します。
+
+校正と区間の被覆監査は、準備・後受領Final・外部観測と同じtarget数値化、単位変換、観測域判定を使います。元の観測域と式の実行域を別に保存します。EIVの観測受理は潜在target域と区別し、凍結Predictionの有限実行は別に判定します。校正は元観測の無効行を保存して保留します。監査では元観測を無言で除かず、全対象の被覆の可否、行・群・指定層の分母と判定不能理由を保存します。区間の半幅は校正単位IDと非負のscore、指定水準から決まる順位を共通readerで再確認し、必要な順位がscore件数を超える場合は有限な区間を作りません。
+
+CSVのファイルSHA、取得と列定義の照合、確定した測定値、観測の使用イベントは別の証拠です。出典の照合には凍結した単位定義を用い、同じ単位名でも意味が異なる場合を区別します。読込前の暫定照合は、同じスナップショットから確定した値を得た時点で再判定します。使用履歴が不明な場合と、実測の一致を確認できた場合を区別し、校正と監査で同じ照合を用います。
+
 ### 追加解析と保存回答
 
-`evaluate_equations(study_dir, request, *, run_dir)` は、凍結した観測、式状態、座標、比較条件を使います。 `quantity`、`interval`、`measurement`、`interpretation`、`effects`、`structure` または明示拡張を指定します。事前の用途要件はStudyで決まり、後から必要な解析は独立した要求として保存します。 `required_analyses` が照合するのは解析の完了です。科学的な支持や精度の要件は別に宣言します。
+`evaluate_equations(study_dir, request, *, run_dir)` は、凍結した観測、式状態、座標、比較条件を使います。 `quantity`、`interval`、`measurement`、`interpretation`、`effects`、`structure` または明示拡張を指定します。事前の用途要件はStudyで決まり、後から必要な解析は独立した要求として保存します。`required_answers` は指定した個別回答と証拠の成立を照合します。数量の精度は `quantity_tolerances` で宣言します。解釈の区間安全性と経路実行は、計算側で付けた回答IDと対象状態を通常の表、採用判断、受渡しで共有します。
 
 `read_evaluation_result` は保存manifest、request hash、元対象とfit後状態のbinding、同じ数量・推論条件・観測行の整合を保存データで照合します。 `observation_context` は観測種別、出典、データ・分割・prepared hash、利用可能な区画と行・群、作成時の露出を保持します。実際に使った区画は各回答から分かります。単独の解析結果を読むときも、この文脈と実使用を区別します。
 
-`interpretation` は式構造、guard、working部分式値、指定した応答・断面を保存します。二式の数学比較は `math.compare` の右subjectを同じStudyから固定します。独立した `analyze_formula` では右式宣言を閉じた参照として保存し、受取時に元のpathを再読込する必要がありません。持出しで要求を再束縛する場合は左右のsubjectを対応させます。AST/schema照合、有限点の近さ、共通実定義域の数学的同値、明示領域での代替可否、係数族は別々の根拠に結びます。
+数量点、推定区間と式のみの解析は、計算側で要求項目・式状態・回答ID・未回答理由・根拠位置を確定します。順序付き比較は分析側で左右の回答IDと解析の指紋、実データの位置を固定します。通常発行と持出しはこの参照から条件、基準fit、区間端点と詳細を表示します。Studyの候補一覧・用途判断・校正は出典の指紋を照合し、必要な値だけを選択読込します。
+
+`interpretation` は式構造、guard、working部分式値、指定した応答・断面を保存します。サーフェスは軸と固定条件の原値・実単位を凍結Predictionに渡し、四点差の各項を個別に判定します。表示用軸はその後で作ります。二式の数学比較は `math.compare` の右subjectを同じStudyから固定します。独立した `analyze_formula` では右式宣言を閉じた参照として保存します。持出しで要求を再束縛する場合は左右のsubjectを対応させます。AST/schema照合、有限点の近さ、共通実定義域の数学的同値、明示領域での代替可否、係数族は別々の根拠に結びます。
+
+Studyは索引 `study.json`、証拠 `evidence.zip`、元要求 `request.json`、解決済み条件の `resolved.json` を一組で公開します。式状態、共有文脈、数値行、観測配列は個別に照合できます。組込み評価の親とworkerは指定した式と明示された参照式を開き、使用した配列だけを読みます。数量の点値には数値行や観測値を展開しません。全件照合は同じ索引とアーカイブの指紋を使います。
+
+比較する量の名前・roleが共通し、座標対応を凍結できる式は比較座標を使います。既存の厳密処理が扱えるアフィン共同領域、元条件上の厳密可逆が確認できるchart、有限hard等式の可行性を比較に適用します。正の許容幅は帯域として扱います。観測比較の `execution_probe_difference` は保存maskの差と作業点を指し、実数の命題は明示数学要求の回答に属します。再入力に使える公開点は凍結した座標の往復で確認します。
+
+手書き式を初めてStudyへ登録するとき、元のProblemで探索作用とhardを指定した応答条件は、解決した元座標・適用範囲・要求参照を式の宣言前提に保存します。この前提は受渡し後の再fitにも適用します。元のnative探索で作用した条件や別のStudyで観測とともに作用した条件は、適用段階の記録として保存します。係数族の厳密判定は、宣言前提を証明側で表せる範囲です。
 
 経路・断面は公開列と単位、固定値、範囲、方向、換算と点を明示し、共通のPredictionで有効性を判定します。両式の応答・差・微分・部分式の比較は対応する同じ経路を参照します。観測分布に基づくALE/RHALEには効果とともに支持・分散を保存します。 `effector` 0.6.0の `zero_integral` は有効feature範囲の等間隔区間での中点平均を基準とします。
 
@@ -201,7 +271,7 @@ Final・外部観測は観測を開く前に、元比較・対象ID・同じ順�
 
 一つの公開入力だけを動かす `paths` では `analytic_orders` で一階・二階の解析偏微分を指定できます。数値差分の `derivative_step` は別の指定です。 `local_exponent` は正の入力差 $x-x_0$ と出力差 $f-f_0$ が成立する点で、保存された一階微分を用いて $(x-x_0)(\partial f/\partial x)/(f-f_0)$ を求めます。 `horizontal_scale: "log"` は動かす入力が一つで、保存する公開入力値がすべて正の場合の表示指定です。 [経路の入力と計算](../pkgs/symbolic/src/ml_platform_symbolic/equation_evaluation/backends/interpretation.py) · [数値処理](../pkgs/symbolic/src/ml_platform_symbolic/equation_evaluation/numerical.py)
 
-`formula` と `interpretation` の `surfaces` は異なる二つの公開列、各軸の昇順の有限値2〜101個と単位、全入力の基準 `at` から格子を作ります。任意の `derivatives` は軸名を一つまたは二つ並べた重複なしの配列です。公開軸で古典的な接近が扱える明示スカラー式に対し、元予測が有効で元guard・領域・滑らかな枝を検査できた点の偏微分を保存します。coupled条件やchartで接近を確立できない場合などは無効理由を保持します。単位は出力の差単位を指定入力の差単位の積で割ったものです。 `reference` を使う四点有限差は、基準を含む四つの値の差で、元の出力差単位を持ちます。 [格子の入力と保存](../pkgs/symbolic/src/ml_platform_symbolic/formula.py) · [偏微分の計算](../pkgs/symbolic/src/ml_platform_symbolic/equation_evaluation/numerical.py)
+`formula` と `interpretation` の `surfaces` は異なる二つの公開列、各軸の昇順の有限値2〜101個と単位、全入力の基準 `at` から格子を作ります。任意の `derivatives` は軸名を一つまたは二つ並べた重複なしの配列です。公開軸で古典的な接近が扱える明示スカラー式に対し、元予測が有効で元guard・領域・滑らかな枝を検査できた点の偏微分を保存します。coupled条件やchartで接近を確立できない場合などは無効理由を保持します。単位は出力の差単位を指定入力の差単位の積で割ったものです。`Δ(単位式)` は共通の単位解決で尺度と参照因子を引き継ぎ、原点を除きます。名前空間付きIDは `Δ('lab:temperature')` のように引用します。 `reference` を使う四点有限差は、基準を含む四つの値の差で、元の出力差単位を持ちます。 [格子の入力と保存](../pkgs/symbolic/src/ml_platform_symbolic/formula.py) · [偏微分の計算](../pkgs/symbolic/src/ml_platform_symbolic/equation_evaluation/numerical.py)
 
 `interpretation.structure_patterns` は名前付きのASTパターンを、公開入力座標の値式のrootまたはsubtreeで照合します。順序付き演算、宣言変数、有限literal、係数と部分木の束縛を使い、同名束縛は同じ部分木を要求します。式成分と元AST上の位置を保存し、該当・非該当・照合不能を区別します。元guardの構造、数学的性質、物理機構を評価する問いには別の根拠が必要です。 [構文照合](../pkgs/symbolic/src/ml_platform_symbolic/expression_graph.py)
 
@@ -247,31 +317,41 @@ HTMLは図に隣接する数式欄またはペアに共通の数式欄から、�
 
 入出力尺度は `{ "value": ..., "unit": ... }` で宣言した公開座標の増分です。構造距離、点列上の距離、定義域付きの数学的同値は独立の根拠です。順序付き編集距離は同一構造を先に照合し、動的計画の作業量が200万セルを超えるペアは元構造の識別子と理由を保存します。制約の確認行列は要求・適用段階・条件を維持して、有限点での確認、証明、失敗・未評価を区別します。尤度図は `2 × ΔNLL` を図の座標とし、元の保存値および閾値・端点の根拠を保持します。
 
-手法群とその候補詳細の静的画像は `figures/methods/`、固定比較は `figures/comparison/` に発行します。比較の観測診断は区画・式ごと、差は保存ペアごとです。 `metadata/output_index.json` は図ID、対応行CSV・条件TXT、発行ファイルとSHAを結びます。 `--show` は初期表示と出力対象の指定です。 `--no-figures` は独立PNG/SVGを省き、HTMLと完全表を発行します。 `--no-html --no-figures` を使うTXT/CSV分岐には組版用Nodeが不要です。 [操作と図表の読み方](user_manual.md)
+手法群とその候補詳細の静的画像は `figures/methods/`、固定比較は `figures/comparison/` に発行します。比較の観測診断は区画・式ごと、差は保存ペアごとです。 `report_data` で図専用に作った点列表は、完全値CSVを図と共有します。図の条件TXTは、点列CSV・式IDと図記号を参照します。主回答・式・条件のTXT/CSVは全値を保持します。`metadata/tables.json` と `metadata/output_index.json` は表・図の実ファイルを示し、図のCSVはSHAで対応を照合できます。HTMLと静的図で必要な字形は発行内で共用します。 `--show` は発行したHTMLの初期表示を指定します。 `--no-figures` は独立PNG/SVGを省き、HTMLと完全表を発行します。 `--no-html --no-figures` を使うTXT/CSV分岐には組版用Nodeが不要です。 [操作と図表の読み方](user_manual.md)
 
 ### 保存形式と実行物
 
-共通出典・探索台帳・凍結schemaは、 `hypothesis_pool` に不変contextとして一度保存し、内容digestを検証します。候補ごとの式・係数・状態は独立です。reportは式状態、完全要求、根拠、表の元行・型・欠測を共有参照で結びます。現行writerに対応するreaderで形式、hash、inventory、矛盾参照を検査します。形式更新後は現行入力から新規に実行します。過去にFinalを使用した事実は元データの由来に保持します。
+共通出典・探索台帳・凍結schemaは、 `hypothesis_pool` に不変contextとして一度保存し、内容digestを検証します。候補ごとの式・係数・状態は独立です。reportは式状態、完全要求、根拠、表の元行・型・欠測を共有参照で結びます。自己完結HTMLとPNG/SVGは同じ図の参照、行列、数式対応から発行します。現行writerに対応するreaderで形式、hash、inventory、矛盾参照を検査します。形式更新後は現行入力から新規に実行します。過去にFinalを使用した事実は元データの由来に保持します。
+
+Studyは準備と原候補への参照を、比較はStudyと解析への参照を、判断は比較への参照を、それぞれの保存先からの相対パスで記録します。readerは記録の指紋で照合し、実行時に位置を解決します。別ドライブの参照は絶対パスです。通常準備の索引と配列は準備が所有し、反復の派生準備は抽出済みTrainと親Selectionを指紋付きで共有します。元観測や出典に記録した所在は観測の同一性に使いません。固定式fit、代表監査、反復集計は必要な配列を選んで展開します。比較の再開は同じ準備、計画、候補の完成済みStudyを使います。読解出力は新規ディレクトリを一括公開します。
 
 | 保存対象 | 現行形式 |
 | --- | --- |
-| Problem宣言・式AST | Problem 2、equation 3 |
-| 凍結候補pool・Study | hypothesis_pool 2、Study manifest 8 |
-| 実行Prediction・観測予測区間 | evaluated prediction 3、prediction interval 1 |
-| 追加解析・明示Train fit | evaluation job/result 3、fit schema 2、quantity.values/v1、profile question schema 4 |
-| 式のみの解析・反復・測定計画 | formula.analysis/v2、stability experiment/result 2、finite measurement plan 2 |
-| 比較・表示 | comparison 3、report view 11、output layout 13 |
-| 持出しpackage | frozen_equation_result 12 |
+| Problem宣言・準備・式AST | Problem 6、prepared run 4、equation 3 |
+| 凍結候補pool・Study | hypothesis_pool 2、Study manifest 13 |
+| 実行Prediction・観測予測区間 | evaluated prediction 3、prediction interval 7、interval coverage 7 |
+| 追加解析・明示Train fit | evaluation job/result 7、fit schema 6、quantity.values/v1（quantity schema 3）、quantity.difference/v1、group.fit/v1、profile question schema 7、measurement.design/v2 |
+| 式のみの解析・反復・測定計画 | formula.analysis/v2、stability experiment/result 3、finite measurement plan 3 |
+| 比較・監査・表示 | comparison 7、audit result 6、report view 13、output layout 18 |
+| 持出しpackage | frozen_equation_result 19 |
 
-新規式は `Prediction.bind(record, schema, metadata)` で実行条件を固定します。Studyで固定済みのrecordからは `Prediction(record, metadata)` を使い、 `save_prediction(path, prediction)` と `load_prediction(path)` の入出力は固定済みPredictionです。単位とroleの判定方針 `unit-relations-and-roles/v4` を保存し、値・式・単位・幾何・領域を共通検査します。陰関係は `ImplicitRelation.bind`、 `.save`、 `load_relation` で元残差・元guardと任意の明示予測枝を保持します。明示枝がないときに計算できるのは観測targetを使う元残差です。
+`report_storage` は回答、式、表、図、分析添付の位置を保存索引に持ちます。指定読解は元の回答参照と行番号を使い、式状態・条件・図の元行と該当する実行物を解決します。表は最大512行ごとの独立ブロックと値辞書を持ち、単一回答に必要な行のブロックだけを開きます。自己完結HTMLも同じ単位を使い、必要時に根拠を展開します。明示された比較相手・分析出典が欠ける回答は拒否します。共通出典と式・係数の状態は、それぞれ所有者の指紋を照合して読みます。図と式の復元は全件読込と共用です。`verify_report` は索引にある全ファイルの指紋を逐次照合します。`load_result` は全内容を復元し、保存回答と実行物の対応を検証する入口です。
 
-共通executorはworking座標の値と式・入力・target・領域の段階maskを計算します。 `Prediction.evaluate` は公開座標の変換を含めて値とmaskを、 `evaluate_rows` は全行の `valid`、無効理由、 `training_range_status` も返します。 `predict` は無効行を拒否する入口です。 `valid` は凍結式の有限実行を記述します。
+新規式は `Prediction.bind(record, schema, metadata)` で実行条件を固定します。Studyで固定済みのrecordからは `Prediction(record, metadata)` を使い、 `save_prediction(path, prediction)` と `load_prediction(path)` の入出力は固定済みPredictionです。単位とroleの判定方針 `unit-relations-and-roles/v6` を保存し、値・式・単位・幾何・領域を共通検査します。陰関係は `ImplicitRelation.bind`、 `.save`、 `load_relation` で元残差・元guardと任意の明示予測枝を保持します。明示枝がないときに計算できるのは観測targetを使う元残差です。
+
+共通executorはworking座標の値と式・入力・target・領域の段階maskを計算します。 `Prediction.evaluate` は公開座標の変換を含めて値とmaskを、 `evaluate_rows` は全行の `valid`、無効理由、 `training_range_status` も返します。陰関係の `residual_rows` は観測targetを使い、元の残差尺度と入力・観測target・残差の段階別の無効理由を保ちます。 `predict` と `residual` は無効行を拒否するSDK入口です。 `valid` は凍結式の有限実行を記述します。
 
 `export_result(source, subjects={alias: selector}, run_dir=...)` は名前付きで選んだ式状態と確定した利用物を、通常の読解資料とまとめます。未採用式、未値宣言、陰関係、native-only、区間のみの持出しはそれぞれ実行能力に応じた入口を持ちます。選定された実行物と完全な保存回答の集合は別です。対象固有の必要列・単位・拡張・校正・操作を記述し、 `load_result` が返す予測器・宣言・関係・recordは個別ファイルのloaderと同じ実行状態を使います。式のない返却は原根拠と状態を読めます。元データへのアクセスやnative環境が必要な再推論は、凍結予測の実行とは別の操作です。
 
-packageは `metadata/report.json` と出力索引、 `result_manifest` が同梱する内容を照合してから公開します。個別ファイル上限は100,000,000 bytesです。上限を超える場合は発行を中止し、 `subjects` や `--show`、独立画像の抑制を保存回答の削減には使えません。この制限と確認範囲は変更記録を参照してください。 [変更と未達の記録](analysis_design.md)
+名前付き式と区間の実行は、manifestの実行情報と選択されたファイルを照合し、式・残差・校正済み区間の共通readerを使います。全保存回答を見るときは `load_result` が全体の出力・答え・実行指示との対応を検証します。校正済み区間には `interval.json`、`prediction.json`、校正の指紋に結ぶ `coverage_observations.json` が必要です。受取側の再監査は、明示された空の履歴または実使用した行・群の履歴を新入力と照合します。再配布では保存した校正指紋を保ちます。監査は新しい出力ディレクトリを排他的に取得し、`coverage.json` を原子的に公開します。
 
-`predict_csv` はCLI・生成Python・対応する外部連携が共用する新入力の入口です。共通 `read_observations` でヘッダー、行幅、文字列ID、数値round-tripを検査し、対象のPrediction・校正済み区間・関係残差へ渡します。 `inputs.csv` は実使用入力、実単位、行順、 `sample_id` と明示IDを保存し、残差にだけ観測targetを加えます。 `predictions.csv`、 `prediction_info.json`、 `README.txt` と一単位で公開し、演算量、対象状態、由来hash、実入力と出力の単位、校正参照、行・無効理由を対応させます。指定pairは同じworking実行値の第二−第一を差単位へ変換します。
+予測区間の校正順位は宣言した十進の `alpha` に対して `ceil((m + 1) * (1 - alpha))` を計算します。 `m` は行または群で数え、群のスコアは群内の最大絶対残差です。有効な順位を得られない場合や無効行がある場合は `interval.json` に不成立の理由と該当する根拠を保存します。監査を読むときは同じ関数で行・群の集計を再構成し、保存マスク・条件・校正値との矛盾を拒否します。
+
+packageは `metadata/report.json` の索引と証拠ブロック、出力索引、`result_manifest` が同梱内容を照合してから公開します。再実行要求は受取先の式IDを引き当て、共同fitの単一対象、数量差の順序付きペア、各測定の対象列、数量の式別定義を公開入力と同じ形で返します。大きい根拠はハッシュ付きの最大4,000,000 byteのブロックを用い、HTMLと全値表を逐次保存します。同じ式状態・区画で同じ元行を使う観測図では、図用表の基表を共有し、各図が変えるセルを保存します。CSVでは全列と全行を発行します。 `read_report_document(output, path=[...])` は指定論理パスを読みます。`read_report_evidence(output, subjects=[...], tables=[...])` は選んだIDから、各式の状態・出典・表示行と、各表の値・参照基表へ必要な分だけ辿ります。参照先のブロックを照合する部分読込と、全ブロックを照合する全件読込は同じ保存形式を使います。HTMLは表示や根拠の参照が必要になった時点で圧縮ブロックを展開します。単体の実行ファイルと小索引は各readerのサイズ境界に従います。 [保存側の実装](../pkgs/symbolic/src/ml_platform_symbolic/report_storage.py)
+
+`predict_csv` はCLI・生成Python・対応する外部連携が共用する新入力の入口です。共通 `read_observations` でヘッダー、行幅、文字列IDを検査し、使用する数値列の原文字列を対象のPrediction・校正済み区間・関係残差へ渡します。物理換算を要する値は十進値のまま写像を適用し、結果をFloat64へ一度丸めます。 `inputs.csv` は実使用入力の原文字列、行順、 `sample_id` と明示IDを保存し、残差にだけ観測targetを加えます。 `predictions.csv`、 `prediction_info.json`、 `README.txt` と一単位で公開し、演算量、対象状態、由来hash、実入力と出力の単位、校正参照、行・無効理由を対応させます。指定pairは同じworking実行値の第二−第一を差単位へ変換します。
+
+配布形式19では、`result_manifest.json` が `metadata/output_index.json` のSHAと実行するメンバーのSHAを保持します。図表を含む全ファイルの指紋一覧は出力索引が発行します。`load_result` は索引と全ファイルを照合し、選択した式や区間の実行はmanifestと必要なメンバーを検証します。数量の再計算手順は、分析指紋、保存回答ID、分析内の根拠位置を通して、その定義・単位・役割・種別・式状態へ結びます。計算できる状態を特定できない場合も回答と理由を表示できます。
 
 ## 6. 検証・拡張・運用
 
@@ -289,7 +369,19 @@ packageは `metadata/report.json` と出力索引、 `result_manifest` が同梱
 
 観測入力の誤差を固定予測へ伝播する問いと、誤差モデルを使って係数を推定する問いを区別します。 `eiv` は明示した陽関数を対象に、行内共分散を持つGaussian測定と行間独立を仮定し、係数と潜在入力を同時に推定する名前付きfitです。測定値が取り得る範囲と潜在量の物理条件を分けます。線形座標変換を $A$ とすると共分散は $A\Sigma A^\mathsf{T}$ で換算します。既知の行別共分散と、反復site内のscatterから推定する共分散は別の観測仮定です。
 
-既知共分散のprofileは潜在入力も再最適化します。受理できた尤度閾値端点と、側ごとの未確定、scan範囲・許容差・根拠を保存します。推定共分散のparametric bootstrapは元の反復観測構造を使ってdrawを生成し、共分散推定と係数fitを再実行します。点値は対応する検証済み基準fitから計算し、区間の成否と別に記録します。実行前のdraw数、失敗、未開始も保存し、局所百分位区間の仮定とMonte Carlo分解能を添えます。
+既知共分散のEIVは同じ基準からの白色化残差の増分を使い、潜在サイトごとの微分は作用する行で求めます。profileは潜在入力も再最適化します。実際の試行点を `step` による追加点と合わせ、基準から外向きに最初に見つけた閾値を挟む点で端点を求めます。途中の解けなかった点や閾値超過をまたぐ方向は保留します。同じ目的と可行集合でより良い可行点が見つかれば、該当する基準fitの全端点を未受理にし、試行を保存します。受理した各端と基準fitの間の最大未評価幅を、試行した実数量と同じ単位で報告します。未評価の点の連結性には別の根拠が必要です。推定共分散のparametric bootstrapは元の反復観測構造からdrawを作り、共分散推定と係数fitを再実行します。点値、区間、失敗、未開始を対応させ、局所区間の仮定とMonte Carlo分解能を添えます。 [プロファイルの端点と数値的な不連続の研究](https://link.springer.com/article/10.1007/s11222-021-10012-y)
+
+独立な一入力アフィン観測かつ行共通の既知共分散では、固定傾きの残差分布から有限標本の信頼集合を作ります。fitが凍結した係数箱と有限点hard応答を傾きと切片の有理制約へ変換し、切片を消去した可行域との共通部分を取ります。アフィン切片を持つ式、固定入力、または測定入力のtarget支持域を有限な一軸latent箱へ射影できる場合に対応します。残りの条件は射影を保留し、統計的集合の空、非有界、複数成分、推論の未確定を区別します。数量の演算条件は射影した可行域で確認し、傾きと一対一のアフィン関係を確立した場合に写像します。基準fitと有限端点で、元の数量と式のFloat実行を照合し、端点の可行な係数状態を確認します。観測に作用しない宣言自由係数を必要とする数量は、保存点の値と区別して推論を保留します。
+
+基準の測定点が元条件を満たし、白色化残差がすべて厳密にゼロの場合、残差二乗和の既知下限を達成した点を基準fitに残します。対応する統計的支持集合は数値走査に先立って同じfitとともに保存します。走査が途中で止まった場合は、支持集合を読めても採用へ渡す区間は未確定です。
+
+CICOでは同一の信頼水準と観測仮定の質問を一つの実行にまとめます。対象式でコンパイルできない数量や物理係数域を越える走査は、該当質問の未回答として保存します。残りの質問は同じ実行で評価します。
+
+点fit・局所的な数値交差・統計的な信頼集合をそれぞれ保存します。直線Demingで独立な既知x/y誤差を使う傾きは、固定潜在点のアフィンEIVと共通の残差分布による支持を使います。固定X・既知Gaussianの係数アフィン式では、識別される設計行空間の階数で同時集合を作り、その数量への保守的な射影を使えます。数量の方向が識別できない場合や根拠範囲が合わない場合は信頼水準での幅判断を保留します。局所曲線の数値端点は数値証拠として残します。
+
+独立かつ等分散の既知誤差を使うDemingの対照では、真の傾き $a$ における各行の $y_i-a x_i$ は同じ平均と分散 $\sigma_y^2+a^2\sigma_x^2$ を持ちます。平均を除いた標準化二乗和を $\chi^2_{n-1}$ と照合し、受理される傾きの集合と宣言した係数条件を数量へ写します。両誤差の絶対尺度が既知であることが必要です。傾き集合は空・非連結・無界にもなり、用途の幅判定は一つの有界な支持区間を参照します。固定デザインの射影も、適用できる係数関係と観測仮定を保存します。 [NISTのDeming点fit](https://www.itl.nist.gov/div898/software/dataplot/refman1/auxillar/demfit.htm) · [公開入口と独立計算の対照](validation.md#観測推定受渡しの固定検証)
+
+複数の数量条件は、各数量に宣言した観測モデルと区間要求に対して判断します。各区間で基準fitと端点の対応を検証し、係数解析を確定するときも凍結済みの全数量条件を照合します。複数の条件付き区間に、異なる観測仮定をまとめた同時被覆率や探索後の選択を含む被覆率は付与しません。
 
 `stability` は探索seedの変更とTrainの観測再標本化を明示した実験表にし、通常launcherの探索・fit・比較を共用します。子Trainの反復行と元IDを残し、元Selectionと座標を保持します。探索の計画に `structure_patterns` を指定した場合は、手法ごとの固定代表での一致を全予定runに対して数え、照合した元ASTの箇所、失敗・未実行・未判定を保存します。全件を判定できた場合に頻度を確定します。Finalはこの経路へ渡しません。
 
@@ -311,7 +403,9 @@ packageは `metadata/report.json` と出力索引、 `result_manifest` が同梱
 
 固定nativeの接続点から、同じ要求がどの探索段階へ伝わるかを確認します。adapterは既存の `capabilities`、 `discover`、 `validate_request` とrunner、共通候補の受理・保存を使います。外部adapterに静的validatorがない場合は未確認として記録します。値・mask・適用段階は実native、元ASTと独立参照値、再読込で照合します。追加解析は既存evaluatorで元要求、対象状態、条件、数量、保存回答と未回答理由を担当し、reportへ必要な表・図の参照を渡します。
 
-通常launcherの `--runtime-extensions` は、明示した拡張をprepare前と後続stageへ渡し、module・version・source・helperの指紋を確認します。SDKでは `register_runtime_extension` で明示登録します。拡張domainに依存する凍結式は同じ指紋を保持し、受取側で宣言した実装と照合します。保存物を開く際に拡張コードを自動実行しません。外部SPDML連携はoptional境界です。 [拡張例](../examples/extensions/README.md)
+探索要約は設定と実施根拠を区別します。固定PySRは有限点項を通過したnative目的値、ParFamは族・係数fitの有限点計算、TorchSISSOは制約を渡した部分集合solve、E2Eは提案後の係数制約の呼出し、PhySOはreward前の係数制約の呼出しから実施を読みます。計測単位と回収範囲を併記し、数値候補の有無や候補個別の有限点適合はそれぞれ保存します。追加解析を含む通常launcherは、追加workerが技術的に失敗しても基礎比較を発行し、実行記録に失敗理由を保存して非ゼロで終了します。
+
+通常launcherの `--runtime-extensions` は、明示した拡張をprepare前と後続stageへ渡し、module・version・source・helperの指紋を確認します。SDKでは `register_runtime_extension` で明示登録します。追加解析workerは初期化後の登録から解析名とaxisを照合して実装を決めます。拡張domainに依存する凍結式は同じ指紋を保持し、受取側で宣言した実装と照合します。保存物を開く際に拡張コードを自動実行しません。外部SPDML連携はoptional境界です。 [拡張例](../examples/extensions/README.md)
 
 ### ストレージと保存失敗
 

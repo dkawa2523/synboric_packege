@@ -8,15 +8,18 @@ from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 
 from .data import (
     digest,
     frozen_labels,
+    independent_group_column,
     load_prepared,
     load_prepared_run,
+    new_directory,
     observation_index,
     read_json,
+    relative_reference,
+    replicate_site_column,
     value_digest,
     write_json,
 )
@@ -92,32 +95,28 @@ def prepare_stability(prepared, plan, *, run_dir):
     from .equation_evaluation.api import (
         _observation_context,
         final_exposure,
-        load_study,
-        new_directory,
+        open_study_evidence,
         resolve_study_inputs,
     )
     from .input_review import review_prepared
-    from .problem import problem_config, problem_document
-
     request = _plan(plan)
     refs, provenance = load_prepared_run(prepared)
     parent_context, parent_arrays = resolve_study_inputs(request.get("study_plan", {}), refs, provenance)
-    parent_context["final_exposure"] = final_exposure(refs, provenance, [], history=parent_context["final_history"])
+    parent_context["final_exposure"] = final_exposure(provenance, [], history=parent_context["final_history"])
     observation_context = _observation_context(parent_context, parent_arrays)
     fit_source = None
     if request["operation"] == "fit":
         source = Path(request["fit"]["study"]).resolve()
         source_sha256 = digest(source / "study.json")
-        _, records, _, _ = load_study(source)
+        with open_study_evidence(source, verify_sources=True) as (_, records, _, _):
+            by_id = {record["id"]: record for record in records}
         if digest(source / "study.json") != source_sha256:
             raise ValueError("Stability fixed-fit source Study changed during preparation")
-        by_id = {record["id"]: record for record in records}
         if set(request["fit"]["ids"]) - set(by_id):
             raise ValueError("Stability fit IDs must exist in the source study")
-        request["fit"]["study"] = str(source)
         fit_source = {"study_sha256": source_sha256,
                       "subjects": {identifier: value_digest(by_id[identifier]) for identifier in request["fit"]["ids"]}}
-    cfg = problem_config(provenance)
+    cfg = provenance["config"]
     engines = request.get("engines", cfg["search"]["engines"])
     if (not isinstance(engines, list) or any(not isinstance(e, str) for e in engines)
             or (not engines and request["operation"] == "discover") or len(set(engines)) != len(engines)
@@ -130,21 +129,28 @@ def prepare_stability(prepared, plan, *, run_dir):
         validate_structure_patterns(request["structure_patterns"], {v["column"] for v in input_variables(parent_context)})
         request["engines"] = engines
     identity = observation_index(provenance)
-    group_lookup = dict(zip(identity["sample_id"], identity["group"], strict=True))
-    train = load_prepared(refs, provenance, "train", include_source=True)
-    selection = load_prepared(refs, provenance, "selection", include_source=True)
+    group_column = cfg["split"].get("group_column")
+    independent_column = independent_group_column(cfg)
+    site_column = replicate_site_column(cfg)
+    independence = identity.get("independence_group", identity["group"])
+    group_lookup = dict(zip(identity["sample_id"], independence, strict=True))
+    source_lookup = dict(zip(identity["sample_id"], identity.get("source_sample_id", identity["sample_id"]), strict=True))
+    source_groups = dict(zip(identity["sample_id"], identity.get("source_group", independence), strict=True))
+    errors = (cfg.get("observation_model") or {}).get("errors", {})
+    train_validity = errors.get("kind") == "gaussian_eiv"
+    repeated = request["mode"] != "search"
+    train = load_prepared(refs, provenance, "train", include_source=True, include_observation_valid=train_validity,
+                          include_text=repeated)
+    selection = load_prepared(refs, provenance, "selection")
     ids = train[2]
     groups = np.asarray([group_lookup[i] for i in ids], dtype=str)
-    if request["unit"] == "group" and not cfg["split"].get("group_column"):
+    if request["unit"] == "group" and not independent_column:
         raise ValueError("Group bootstrap needs the prepared independent group column")
-    if request["unit"] == "row" and len(set(groups)) < len(groups):
+    if request["mode"] != "search" and request["unit"] == "row" and len(set(groups)) < len(groups):
         raise ValueError("The prepared independent groups must be resampled together")
-    errors = (cfg.get("observation_model") or {}).get("errors", {})
-    group_column = cfg["split"].get("group_column")
-    metadata_columns = list(dict.fromkeys([*cfg["data"].get("id_columns", []),
-        *[errors[k] for k in ("replicate_site_column", "error_group_column") if k in errors],
-        *[errors.get("covariance", {})[k] for k in ("replicate_site_column", "error_group_column")
-          if k in errors.get("covariance", {})],
+    metadata_columns = list(dict.fromkeys([*provenance["observation_index"]["labels"], *cfg["data"].get("id_columns", []),
+        *([site_column] if site_column else []),
+        *([errors["covariance"]["error_group_column"]] if "error_group_column" in errors.get("covariance", {}) else []),
         *([parent_context.get("strata_column")] if parent_context.get("strata_column") else []),
         *([parent_context["comparison_risk"].get("group_column")] if parent_context["comparison_risk"].get("group_column") else [])]))
     frozen = {}
@@ -153,68 +159,77 @@ def prepare_stability(prepared, plan, *, run_dir):
         # ordinary id/condition columns. Copying parent labels would collapse draws.
         if column in {"sample_id", group_column}:
             continue
-        data = frozen_labels(provenance, column)
+        data = frozen_labels(provenance, column, index=identity)
         frozen[column] = dict(zip(data["sample_id"], data["label"], strict=True))
-    covariance = errors.get("covariance", {})
-    site_column = covariance.get("replicate_site_column", errors.get("replicate_site_column"))
-    if site_column is not None and request["mode"] != "search":
-        if request["unit"] != "group" or cfg["split"].get("group_column") != site_column:
-            raise ValueError("Repeated-measurement stability resamples complete declared replicate sites")
+    stored_labels = {name: f"label_{i}" for i, name in enumerate(frozen) if name != site_column}
     directory = new_directory(run_dir)
-    scheduled = []
+    if fit_source is not None:
+        request["fit"]["study"] = relative_reference(directory, source)
+    parent_hash = digest(refs["run"])
+    selection_hash = provenance["partition_hashes"]["selection"]
+    selection_ids = selection[2]
+    sel_groups = np.asarray([group_lookup[i] for i in selection_ids], dtype=str)
+    prefix = "draw"
+    if repeated:
+        visible = identity["partition"] != "final"
+        reserved = {
+            label.partition(":")[0].rstrip("0123456789")
+            for key in ("sample_id", "group", "independence_group", "site") if key in identity
+            for label in identity[key][visible]
+        }
+        while prefix in reserved:
+            prefix += "_"
+    scheduled, draws = [], {}
     for draw_index, resample_seed in enumerate(request["resample_seeds"]):
-        indices, occurrences = _draw(ids, groups, resample_seed, request["unit"], request["mode"] == "search")
+        indices, occurrences = _draw(ids, groups, resample_seed, request["unit"], not repeated)
+        draw = directory / "draws" / f"draw{draw_index:04d}"
+        draw.mkdir(parents=True)
+        child_ids = np.asarray([f"{prefix}{int(o)}:{ids[i]}" if repeated else ids[i]
+                                for i, o in zip(indices, occurrences, strict=True)], dtype=str)
+        child_groups = np.asarray([f"{prefix}{int(o)}:{groups[i]}" if repeated else groups[i]
+                                   for i, o in zip(indices, occurrences, strict=True)], dtype=str)
+        if repeated:
+            train_path = draw / "train.npz"
+            payload = {"X": train[0][indices], "y": train[1][indices], "row_ids": child_ids, "source_X": train[3][indices],
+                       **{field: values[indices] for field, values in train[-1].items()}}
+            if train_validity:
+                payload["input_observation_valid"] = train[4][indices]
+            np.savez_compressed(train_path, **payload)
+            train_hash = digest(train_path)
+        else:
+            train_path, train_hash = Path(refs["train"]), provenance["partition_hashes"]["train"]
+        partition_hashes = {"train": train_hash, "selection": selection_hash}
+        row_ids = np.concatenate([child_ids, selection_ids])
+        labels = np.asarray(["train"] * len(indices) + ["selection"] * len(selection_ids))
+        source_ids = [*ids[indices], *selection_ids]
+        group_values = np.concatenate([child_groups, sel_groups])
+        index_groups = {"group": group_values}
+        if independent_column and independent_column != group_column:
+            index_groups = {"group": row_ids, "independence_group": group_values}
+        if site_column and site_column != independent_column:
+            sites_by_id = dict(zip(identity["sample_id"], identity["site"], strict=True))
+            source_sites = dict(zip(identity["sample_id"], identity.get("source_site", identity["site"]), strict=True))
+            sites = [f"{prefix}{int(o)}:{sites_by_id[ids[i]]}" if repeated else sites_by_id[ids[i]]
+                     for i, o in zip(indices, occurrences, strict=True)]
+            index_groups.update(site=np.asarray([*sites, *(sites_by_id[i] for i in selection_ids)], dtype=str),
+                                source_site=np.asarray([source_sites[i] for i in source_ids], dtype=str))
+        index_path = draw / "observation_index.npz"
+        np.savez_compressed(index_path, sample_id=row_ids, partition=labels,
+            source_sample_id=np.asarray([source_lookup[i] for i in source_ids], dtype=str),
+            source_group=np.asarray([source_groups[i] for i in source_ids], dtype=str), **index_groups,
+            **{key: np.asarray([frozen[name][i] for i in source_ids], dtype=str) for name, key in stored_labels.items()})
+        index_hash = digest(index_path)
+        draw_scope = {"source_sample_ids": ids[indices].tolist(), "occurrences": occurrences.tolist(),
+                      "sample_ids": child_ids.tolist(), "groups": child_groups.tolist()}
+        draws[str(resample_seed)] = draw_scope
+        draw_hash = value_digest(draw_scope)
         for search_seed in request["search_seeds"]:
             run_id = f"draw{draw_index:04d}_seed{search_seed}"
             child = directory / "children" / run_id / "prepare"
             child.mkdir(parents=True)
-            repeated = request["mode"] != "search"
-            child_ids = np.asarray([f"draw{int(o)}:{ids[i]}" if repeated else ids[i]
-                                    for i, o in zip(indices, occurrences, strict=True)], dtype=str)
-            # Row draws have a distinct occurrence per row, including duplicate source rows.
-            child_groups = np.asarray([f"draw{int(o)}:{groups[i]}" if repeated else groups[i]
-                                       for i, o in zip(indices, occurrences, strict=True)], dtype=str)
-            partition_hashes = {}
-            for role, arrays, take in (("train", train, indices), ("selection", selection, np.arange(len(selection[2])))):
-                path = child / f"{role}.npz"
-                payload = dict(X=arrays[0][take], y=arrays[1][take],
-                    row_ids=child_ids if role == "train" else arrays[2], source_X=arrays[3][take])
-                with np.load(refs[role], allow_pickle=False) as parent_arrays:
-                    if "input_observation_valid" in parent_arrays:
-                        payload["input_observation_valid"] = parent_arrays["input_observation_valid"][take]
-                np.savez_compressed(path, **payload)
-                partition_hashes[role] = digest(path)
-            row_ids = np.concatenate([child_ids, selection[2]])
-            sel_groups = np.asarray([group_lookup[i] for i in selection[2]], dtype=str)
-            labels = np.asarray(["train"] * len(indices) + ["selection"] * len(selection[2]))
-            np.savez_compressed(child / "observation_index.npz", sample_id=row_ids,
-                group=np.concatenate([child_groups, sel_groups]), partition=labels)
-            # A metadata/source table for frozen_labels. Numeric evaluation uses the
-            # exact saved arrays above, avoiding CSV/unit round-trip changes.
-            source_X = np.vstack([train[3][indices], selection[3]])
-            y = np.concatenate([train[1][indices], selection[1]])
-            columns = [v["column"] for v in (provenance.get("input_geometry") or {}).get("source_variables", provenance["variables"])]
-            table = pd.DataFrame({"sample_id": row_ids})
-            coordinates = provenance["unit_coordinates"]["columns"]
-            for j, column in enumerate(columns):
-                coordinate = coordinates[column]
-                table[column] = (source_X[:, j] - coordinate["offset"]) / coordinate["scale"]
-            target = provenance["target"]["column"]
-            coordinate = coordinates[target]
-            table[target] = (y - coordinate["offset"]) / coordinate["scale"]
-            if group_column:
-                table[group_column] = np.concatenate([child_groups, sel_groups])
-            source_ids = list(ids[indices]) + list(selection[2])
-            for column, lookup in frozen.items():
-                table[column] = [lookup[i] for i in source_ids]
-                if column == site_column and repeated:
-                    table.loc[:len(indices)-1, column] = [f"draw{int(o)}:{lookup[ids[i]]}"
-                        for i, o in zip(indices, occurrences, strict=True)]
-            table.to_csv(child / "observations.csv", index=False, float_format="%.17g")
-            table[["sample_id"]].assign(partition=labels).to_csv(child / "split.csv", index=False)
             child_cfg = deepcopy(cfg)
-            child_cfg["data"]["local_path"] = str((child / "observations.csv").resolve())
-            child_cfg["split"].update(method="fixed", file=str((child / "split.csv").resolve()))
+            child_cfg["data"]["source_metadata"] = None
+            child_cfg["split"].update(method="fixed", file=None, final_labels="present")
             child_cfg["evaluation"]["mode"] = "exploratory"
             child_cfg["search"]["engines"] = engines
             child_cfg["search"]["seeds"] = [search_seed]
@@ -222,30 +237,40 @@ def prepare_stability(prepared, plan, *, run_dir):
             child_covariance = child_errors.get("covariance", {})
             if child_covariance.get("kind") == "known" and "by_sample" in child_covariance:
                 original_covariance = child_covariance["by_sample"]
+                if any(str(original_id) not in original_covariance for original_id in ids):
+                    raise ValueError("Known row covariance must cover the parent Train observations")
                 child_covariance["by_sample"] = {
                     str(new_id): deepcopy(original_covariance[str(original_id)])
-                    for new_id, original_id in zip(row_ids, source_ids, strict=True)}
+                    for new_id, original_id in zip(row_ids, source_ids, strict=True)
+                    if str(original_id) in original_covariance}
             for key in ("engine_options", "runtimes"):
                 child_cfg["search"][key] = {k: v for k, v in child_cfg["search"][key].items() if k in engines}
             child_provenance = deepcopy(provenance)
-            child_provenance.update(problem_document(child_cfg))
+            child_provenance["config"] = child_cfg
+            child_provenance.pop("source_metadata", None)
+            child_provenance.pop("source_metadata_file", None)
+            measurement_partitions = child_provenance.get("observation_partitions", {})
+            measurement_partitions.pop("final", None)
+            if repeated:
+                measurement_partitions.pop("train", None)
             child_provenance.update(partition_hashes=partition_hashes,
-                partitions={"train": {"n_rows": len(indices), "n_groups": len(set(child_groups))},
-                            "selection": {"n_rows": len(selection[2]), "n_groups": len(set(sel_groups))}},
-                data_sha256=digest(child / "observations.csv"), split_sha256=digest(child / "split.csv"),
-                observation_index={"file": str((child / "observation_index.npz").resolve()),
-                                   "sha256": digest(child / "observation_index.npz")},
+                partition_files={"train": relative_reference(child, train_path),
+                                 "selection": relative_reference(child, refs["selection"])},
+                partitions={"train": {"n_rows": len(indices),
+                                      "n_groups": len(set(child_groups)) if group_column else len(indices)},
+                            "selection": {"n_rows": len(selection_ids),
+                                          "n_groups": len(set(sel_groups)) if group_column else len(selection_ids)}},
+                data_sha256=value_digest({"source": provenance["data_sha256"], "partitions": partition_hashes}),
+                split_sha256=index_hash,
+                observation_index={"file": relative_reference(child, index_path), "sha256": index_hash, "labels": stored_labels},
                 feature_ranges=np.column_stack((train[0][indices].min(0), train[0][indices].max(0))).tolist(),
                 runtime_identity=runtime_identity(),
-                stability_parent={"prepared_sha256": digest(refs["run"]), "resample_seed": resample_seed,
-                                  "search_seed": search_seed, "source_ids": ids[indices].tolist(),
-                                  "occurrences": occurrences.tolist(), "selection_sha256": provenance["partition_hashes"]["selection"],
+                stability_parent={"prepared_sha256": parent_hash, "resample_seed": resample_seed,
+                                  "search_seed": search_seed, "draw_sha256": draw_hash, "selection_sha256": selection_hash,
                                   "final_copied": False})
             child_provenance.pop("preparation", None)
             write_json(child / "run.json", child_provenance)
-            child_refs = {"run": str((child / "run.json").resolve()),
-                          **{r: str((child / f"{r}.npz").resolve()) for r in partition_hashes}}
-            review = review_prepared(child_refs)
+            review = review_prepared(child / "run.json")
             write_json(child / "input_review.json", review)
             child_provenance["preparation"] = {"review_sha256": digest(child / "input_review.json")}
             child_plan = {"final_history": "unknown", **request.get("study_plan", {})}
@@ -255,14 +280,12 @@ def prepare_stability(prepared, plan, *, run_dir):
             scheduled.append({"run_id": run_id, "resample_seed": resample_seed, "search_seed": search_seed,
                               "prepared": str((child / "run.json").relative_to(directory)),
                               "prepared_sha256": digest(child / "run.json"),
-                              "task": str(Path("runs") / run_id), "operation": request["operation"],
-                              "train_draw": {"source_sample_ids": ids[indices].tolist(), "occurrences": occurrences.tolist(),
-                                             "sample_ids": child_ids.tolist(), "groups": child_groups.tolist()}})
-    manifest = {"schema_version": 2, "result_kind": "stability_experiment", "plan": request,
+                              "task": str(Path("runs") / run_id), "operation": request["operation"]})
+    manifest = {"schema_version": 3, "result_kind": "stability_experiment", "plan": request,
                 "observation_context": observation_context,
-                "parent": {"run": refs["run"], "prepared_sha256": digest(refs["run"]),
-                           "selection_sha256": provenance["partition_hashes"]["selection"]},
-                "runs": scheduled, "final_accessed": False,
+                "parent": {"run": relative_reference(directory, refs["run"]), "prepared_sha256": parent_hash,
+                           "selection_sha256": selection_hash},
+                "draws": draws, "runs": scheduled, "final_accessed": False,
                 "meaning": "Train draws and search seeds; not posterior probabilities or prediction intervals"}
     if fit_source is not None:
         manifest["fit_source"] = fit_source
@@ -270,10 +293,27 @@ def prepare_stability(prepared, plan, *, run_dir):
     return directory
 
 
+def _fixed_fit_source(directory, manifest):
+    from .equation_evaluation.api import open_study_evidence
+
+    options = manifest["plan"]["fit"]
+    frozen = manifest["fit_source"]
+    source_study = directory / options["study"]
+    if digest(source_study / "study.json") != frozen["study_sha256"]:
+        raise ValueError("Stability fixed-fit source Study changed after preparation")
+    with open_study_evidence(source_study, verify_sources=True) as (context, records, _, _):
+        wanted = options["ids"]
+        chosen = [r for r in records if r["id"] in wanted]
+    if ({record["id"]: value_digest(record) for record in chosen} != frozen["subjects"] or
+            digest(source_study / "study.json") != frozen["study_sha256"]):
+        raise ValueError("Stability fixed-fit source subject state changed after preparation")
+    return context, chosen
+
+
 def run_stability_fit(experiment, run_id, *, run_dir=None):
     """Execute a scheduled fixed-structure refit using existing fit and comparison."""
     from .equation_comparison import compare_equations
-    from .equation_evaluation.api import create_study, load_study
+    from .equation_evaluation.api import create_study, open_study_evidence
     from .estimation import fit_hypotheses
     from .hypotheses import Prediction, save_prediction
 
@@ -282,15 +322,7 @@ def run_stability_fit(experiment, run_id, *, run_dir=None):
     if run is None or run["operation"] != "fit":
         raise ValueError("Unknown scheduled fit run")
     options = manifest["plan"]["fit"]
-    frozen = manifest["fit_source"]
-    if digest(Path(options["study"]) / "study.json") != frozen["study_sha256"]:
-        raise ValueError("Stability fixed-fit source Study changed after preparation")
-    context, records, _, _ = load_study(options["study"])
-    wanted = options["ids"]
-    chosen = [r for r in records if r["id"] in wanted]
-    if ({record["id"]: value_digest(record) for record in chosen} != frozen["subjects"] or
-            digest(Path(options["study"]) / "study.json") != frozen["study_sha256"]):
-        raise ValueError("Stability fixed-fit source subject state changed after preparation")
+    context, chosen = _fixed_fit_source(directory, manifest)
     task = directory / run["task"]
     if run_dir is not None and Path(run_dir).resolve() != task.resolve():
         raise ValueError("Fit output must match the scheduled experiment task directory")
@@ -305,19 +337,70 @@ def run_stability_fit(experiment, run_id, *, run_dir=None):
         raise ValueError("Stability child prepared changed")
     child_plan = read_json(prepared.parent / "study_plan.json")
     study = create_study({**child_plan, "prepared_run": str(prepared), "sources": sources}, run_dir=task / "initial-study")
-    _, imported, _, _ = load_study(study)
-    fit = fit_hypotheses(study, run_dir=task / "fits", ids=[r["id"] for r in imported],
+    with open_study_evidence(study, verify_sources=True) as (_, imported, _, _):
+        imported_ids = [r["id"] for r in imported]
+    fit = fit_hypotheses(study, run_dir=task / "fits", ids=imported_ids,
                          estimator=options.get("estimator", "least_squares"), options=options.get("options"))
     fitted = read_json(fit / "fits.json")["artifacts"]
     study = create_study({**child_plan, "prepared_run": str(prepared), "sources": [{"derived": p} for p in fitted]}, run_dir=task / "study")
     return compare_equations(study, run_dir=task / "comparison", by_method=True)
 
 
+def _check_child_fits(task, context, records, sources, options):
+    from .equation_evaluation.api import open_study_evidence
+    from .estimation import fit_binding, fit_family_preserved, read_fit
+    from .hypotheses import read_prediction_evidence
+    from .hypothesis_storage import bundle_subject_id, execution_record
+
+    initial = task / "initial-study"
+    fit_dir = task / "fits"
+    manifest = fit_dir / "fits.json"
+    if not (initial / "study.json").is_file() or not manifest.is_file():
+        raise ValueError("Stability fit child is missing its initial Study or fit evidence")
+    with open_study_evidence(initial, verify_sources=True) as (parent_context, parents, _, _):
+        pass
+    source_paths = [task / f"source_{i}.json" for i in range(len(sources))]
+    if (parent_context["prepared_sha256"] != context["prepared_sha256"] or len(parents) != len(sources)
+            or set(parent_context["source_bindings"]) != {str(path.resolve()) for path in source_paths}):
+        raise ValueError("Stability fit child initial Study differs from its scheduled sources or Train")
+    for source, saved_source, parent in zip(sources, source_paths, parents, strict=True):
+        portable, _, _ = read_prediction_evidence(saved_source)
+        if (portable != execution_record(source) or parent["id"] != bundle_subject_id(saved_source)
+                or parent["equation"] != portable["equation"] or parent["execution_view"] != portable["execution_view"]):
+            raise ValueError("Stability fit child changed a scheduled parent equation or execution view")
+
+    saved = read_json(manifest)
+    estimator = options.get("estimator", "least_squares")
+    artifacts = saved.get("artifacts") if isinstance(saved, dict) else None
+    if (not isinstance(artifacts, list) or saved.get("estimator") != estimator
+            or any(not isinstance(path, str) or not path.strip() for path in artifacts)):
+        raise ValueError("Stability fit child lacks its named estimator and fitted subjects")
+    # Names come from the fit manifest. The Study owns the actual paths and hashes.
+    names = [Path(path.replace("\\", "/")).name for path in artifacts]
+    paths = [(fit_dir / name).resolve() for name in names]
+    bindings = context["source_bindings"]
+    if (len(paths) != len(parents) or len(records) != len(parents)
+            or len(set(paths)) != len(paths) or set(bindings) != {str(path) for path in paths}
+            or any(not path.is_relative_to(fit_dir.resolve()) for path in paths)):
+        raise ValueError("Stability fit child Study differs from its saved fitted subjects")
+    initial_hash = digest(initial / "study.json")
+    binding = fit_binding(parent_context)
+    for record, parent, path in zip(records, parents, paths, strict=True):
+        fit = read_fit(path, binding=binding, data_sha256=context["data_sha256"], split_sha256=context["split_sha256"],
+                       sha256=bindings[str(path)], parent={"id": parent["id"], "subject": parent["subject"],
+                           "study_sha256": initial_hash, "equation_sha256": value_digest(parent["equation"])})
+        if (fit["prepared_sha256"] != context["prepared_sha256"] or fit["method"] != estimator
+                or fit["options"] != options.get("options", {}) or record["origin"].get("fit") != fit
+                or record["id"] != parent["id"] + "/" + fit["variant"] or record["equation"] != fit["equation"]
+                or not fit_family_preserved(parent["equation"], fit["equation"])):
+            raise ValueError("Stability fit child equation differs from the named Train fit")
+
+
 def _experiment(source):
     directory = Path(source).resolve()
     path = directory / "experiment.json" if directory.is_dir() else directory
     manifest = read_json(path)
-    if manifest.get("schema_version") != 2 or manifest.get("result_kind") != "stability_experiment":
+    if manifest.get("schema_version") != 3 or manifest.get("result_kind") != "stability_experiment":
         raise ValueError("Expected a current stability experiment")
     from .equation_evaluation.api import _validate_observation_context
 
@@ -325,7 +408,7 @@ def _experiment(source):
     if manifest["observation_context"]["prepared_sha256"] != manifest["parent"]["prepared_sha256"]:
         raise ValueError("Stability parent observation context differs from its preparation")
     _validate_fit_source(manifest, manifest["plan"])
-    if digest(manifest["parent"]["run"]) != manifest["parent"]["prepared_sha256"]:
+    if digest(path.parent / manifest["parent"]["run"]) != manifest["parent"]["prepared_sha256"]:
         raise ValueError("Stability parent preparation changed")
     return path.parent, manifest
 
@@ -395,11 +478,13 @@ def _pattern_frequencies(plan, runs):
 def compare_stability(experiment, *, run_dir):
     """Aggregate frozen child Selection evidence; preserve failures and parent fits."""
     from .equation_comparison import canonical
-    from .equation_evaluation.api import load_study, new_directory
+    from .equation_evaluation.api import open_study_evidence
+    from .equation_evaluation.numerical import source_public
     from .equation_output import original_equation
     from .hypotheses import Prediction, prediction_equations, save_prediction
     from .selection import select_representatives
-    from .units import apply_coordinate, output_difference, output_width
+    from .data import model_output
+    from .units import output_difference, output_width
 
     directory, manifest = _experiment(experiment)
     plan = manifest["plan"]
@@ -407,7 +492,7 @@ def compare_stability(experiment, *, run_dir):
     methods = plan["engines"] if patterns else []
     if methods:
         from .equation_evaluation.backends.interpretation import _public_structure
-    refs, provenance = load_prepared_run(manifest["parent"]["run"])
+    refs, provenance = load_prepared_run(directory / manifest["parent"]["run"])
     _, y, ids, source_X = load_prepared(refs, provenance, "selection", include_source=True)
     output = new_directory(run_dir)
     results, families = [], {}
@@ -415,45 +500,58 @@ def compare_stability(experiment, *, run_dir):
     maps = provenance["unit_coordinates"]["columns"]
     target = provenance["target"]["column"]
     ymap = maps[target]
-    observed = apply_coordinate(y, ymap["scale"], ymap["offset"], inverse=True)
-    points = np.column_stack([apply_coordinate(source_X[:, k], maps[c]["scale"], maps[c]["offset"], inverse=True)
-                              for k, c in enumerate(columns)])
+    observed = model_output(y, provenance)
+    points = source_public(source_X, provenance, source=source_X)
+    fit_sources = None
     for run in manifest["runs"]:
         item = {**run, "status": "not_run", "reason": None, "subjects": [], "attempts": []}
+        draw = manifest["draws"][str(run["resample_seed"])]
+        draw_hash = value_digest(draw)
         assessed = {}
         task = directory / run["task"]
         try:
             prepared = directory / run["prepared"]
             if not prepared.is_file() or digest(prepared) != run["prepared_sha256"]:
                 raise ValueError("Child preparation is missing or changed")
+            _, child_provenance = load_prepared_run(prepared)
+            if child_provenance["stability_parent"]["draw_sha256"] != draw_hash:
+                raise ValueError("Child preparation does not belong to the scheduled draw")
             if run["operation"] == "discover":
-                _, child_provenance = load_prepared_run(prepared)
-                from .problem import problem_config
-                search = problem_config(child_provenance)["search"]
+                search = child_provenance["config"]["search"]
                 for engine in search["engines"]:
                     summary = task / "discover" / engine / str(run["search_seed"]) / "engine_summary.json"
                     item["attempts"].append({"engine": engine, "search_seed": run["search_seed"],
                         **(read_json(summary) if summary.is_file() else {"status": "not_run", "reason": "No saved discovery summary"})})
-            context, records, rows, arrays = load_study(task / "study")
+            with open_study_evidence(task / "study", verify_sources=True) as (context, records, rows, stored):
+                names = ["selection_ids", "selection_y", "selection_source_X", "train_ids"]
+                selected = select_representatives(records, rows)
+                indices = {record["id"]: index for index, record in enumerate(records)}
+                for record, _ in selected.values():
+                    prefix = f"c{indices[record['id']]}_selection_"
+                    names.extend(prefix + suffix for suffix in ("prediction", "valid", "residual"))
+                arrays = {name: stored[name] for name in names if name in stored}
             if context["prepared_sha256"] != run["prepared_sha256"]:
                 raise ValueError("Child Study does not belong to the scheduled preparation")
             if not np.array_equal(arrays["selection_ids"], ids) or not np.array_equal(arrays["selection_y"], y):
                 raise ValueError("Child Selection differs from the fixed parent Selection")
-            if not np.array_equal(arrays.get("selection_source_X", arrays["selection_X"]), source_X):
+            if not np.array_equal(arrays["selection_source_X"], source_X):
                 raise ValueError("Child Selection input coordinates changed")
-            if arrays["train_ids"].tolist() != run["train_draw"]["sample_ids"]:
+            if arrays["train_ids"].tolist() != draw["sample_ids"]:
                 raise ValueError("Child Train does not match the scheduled frozen draw")
+            if run["operation"] == "fit":
+                if fit_sources is None:
+                    _, fit_sources = _fixed_fit_source(directory, manifest)
+                _check_child_fits(task, context, records, fit_sources, plan["fit"])
             item["data_use"] = {"prepared_sha256": context["prepared_sha256"], "data_sha256": context["data_sha256"],
-                "split_sha256": context["split_sha256"], "train_sample_ids": arrays["train_ids"].tolist(),
-                "selection_sample_ids": arrays["selection_ids"].tolist(), "data_roles": deepcopy(context["data_roles"]),
+                "split_sha256": context["split_sha256"], "train_draw_sha256": draw_hash,
+                "selection_sha256": manifest["parent"]["selection_sha256"], "data_roles": deepcopy(context["data_roles"]),
                 "data_kind": context["data_kind"], "final_history": context["final_history"], "comparison_risk": deepcopy(context["comparison_risk"]),
                 "scope": "This child uses its scheduled Train draw and the fixed parent Selection; not independent validation"}
-            selected = select_representatives(records, rows)
-            for (method, seed), (record, row) in selected.items():
-                index = records.index(record)
+            for (method, seed, _, _), (record, row) in selected.items():
+                index = indices[record["id"]]
                 prediction = np.asarray(arrays[f"c{index}_selection_prediction"])
                 valid = np.asarray(arrays[f"c{index}_selection_valid"], dtype=bool)
-                public = apply_coordinate(prediction, ymap["scale"], ymap["offset"], inverse=True)
+                public = model_output(prediction, provenance)
                 public_valid = valid & np.isfinite(public)
                 residual = output_difference(np.asarray(arrays[f"c{index}_selection_residual"]), context)
                 working_metrics = row.get("metrics", {}).get("selection", {})
@@ -483,7 +581,7 @@ def compare_stability(experiment, *, run_dir):
                     "selection_residual": [float(v) if ok and np.isfinite(v) else None
                                            for v, ok in zip(residual, public_valid, strict=True)],
                     "selection_valid": public_valid.tolist(), "working_prediction_valid": valid.tolist(), "source_run": str(task),
-                    "fit_training_binding_preserved": True})
+                    **({"fit_training_binding_preserved": True} if run["operation"] == "fit" else {})})
                 if method in methods and seed == run["search_seed"]:
                     evidence = _public_structure(record, prediction_equations(record), patterns)
                     assessed[method] = {"subject_id": subject_id, "evidence": evidence,
@@ -500,7 +598,7 @@ def compare_stability(experiment, *, run_dir):
     for family in families.values():
         family.update(n=len(set(family["run_ids"])), denominator=len(results),
                       meaning="Scaffold recurrence among scheduled runs; not mathematical equivalence or true-model probability")
-    result = {"schema_version": 2, "result_kind": "stability",
+    result = {"schema_version": 3, "result_kind": "stability",
         "observation_context": deepcopy(manifest["observation_context"]),
         "source": {"prepared_sha256": manifest["parent"]["prepared_sha256"],
                    "data_sha256": manifest["observation_context"]["data_sha256"],
@@ -512,7 +610,7 @@ def compare_stability(experiment, *, run_dir):
         "columns": [{"column": c, "public_unit": maps[c]["source_unit"]} for c in columns],
         "selection": {"sample_ids": ids.tolist(), "observed": observed.tolist(),
                       "source_points": points.tolist(), "unit": ymap["source_unit"]},
-        "runs": results, "families": list(families.values()),
+        "draws": manifest["draws"], "runs": results, "families": list(families.values()),
         "counts": {"scheduled": len(results), "completed": sum(r["status"] in {"completed", "partial"} for r in results),
                    "valid": sum(bool(r["subjects"]) for r in results),
                    "failed": sum(r["status"] not in {"completed", "partial"} for r in results)},
@@ -547,7 +645,7 @@ def _validate_stability_result(result):
     """Check planned draws and actual child use against the single frozen parent."""
     from .equation_evaluation.api import _validate_observation_context
 
-    if result.get("schema_version") != 2 or result.get("result_kind") != "stability":
+    if result.get("schema_version") != 3 or result.get("result_kind") != "stability":
         raise ValueError("Expected a current stability result")
     snapshot = result.get("observation_context")
     _validate_observation_context(snapshot)
@@ -567,23 +665,29 @@ def _validate_stability_result(result):
     if (len({run["run_id"] for run in runs}) != len(runs) or len(runs) != len(scheduled) or
             {(run["resample_seed"], run["search_seed"]) for run in runs} != scheduled):
         raise ValueError("Stability runs differ from the complete scheduled seeds")
+    draws = result["draws"]
+    if set(draws) != {str(seed) for seed in plan["resample_seeds"]}:
+        raise ValueError("Stability draws differ from the scheduled resampling seeds")
     train_ids = set(parent["train"]["sample_ids"])
-    for run in runs:
-        draw = run["train_draw"]
+    existing_ids = train_ids | set(parent["selection"]["sample_ids"])
+    for draw in draws.values():
         ids, originals, occurrences, groups = (draw[key] for key in ("sample_ids", "source_sample_ids", "occurrences", "groups"))
         if (not ids or not len(ids) == len(originals) == len(occurrences) == len(groups) or len(set(ids)) != len(ids)
                 or any(source not in train_ids for source in originals)
                 or any(type(value) is not int or value < 0 for value in occurrences)):
             raise ValueError("Stability draw does not identify frozen parent Train observations")
-        expected = originals if plan["mode"] == "search" else [f"draw{occurrence}:{source}" for source, occurrence in zip(originals, occurrences, strict=True)]
-        if (ids != expected or run["operation"] != plan["operation"] or
-                plan["mode"] == "search" and originals != parent["train"]["sample_ids"]):
+        if (plan["mode"] == "search" and (ids != originals or originals != parent["train"]["sample_ids"])
+                or plan["mode"] != "search" and existing_ids.intersection(ids)):
             raise ValueError("Stability draw identity differs from its scheduled resampling operation")
+    for run in runs:
+        if run["operation"] != plan["operation"]:
+            raise ValueError("Stability run differs from its scheduled operation")
         usage = run.get("data_use")
         if usage is not None:
             roles = usage.get("data_roles") or {}
-            if (usage.get("prepared_sha256") != run["prepared_sha256"] or usage.get("train_sample_ids") != ids
-                    or usage.get("selection_sample_ids") != selection["sample_ids"]
+            if (usage.get("prepared_sha256") != run["prepared_sha256"]
+                    or usage.get("train_draw_sha256") != value_digest(draws[str(run["resample_seed"])])
+                    or usage.get("selection_sha256") != result["source"]["selection_sha256"]
                     or roles.get("evidence_fit") != "train" or roles.get("comparison") != "selection"
                     or not isinstance(usage.get("data_kind"), str)):
                 raise ValueError("Stability actual child use differs from its frozen scheduled draw")

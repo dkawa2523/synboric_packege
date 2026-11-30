@@ -23,7 +23,7 @@ from .units import (
     unit_policy,
 )
 
-EQUATION_CHECK_POLICY = "unit-relations-and-roles/v4"
+EQUATION_CHECK_POLICY = "unit-relations-and-roles/v6"
 
 
 def _frozen_units(schema, equation, *, reading=False):
@@ -80,6 +80,9 @@ def _frozen_units(schema, equation, *, reading=False):
                 # Explicit difference-unit declarations already fix this role.
                 # Keep it with the frozen definition for every later consumer.
                 definition["coordinate_role"] = role
+            record = coordinates.get("columns", {}).get(column)
+            if record is not None and not reading:
+                record.setdefault("origin", "unit")
             if (column is not None and public != definition.get("unit")
                     and column not in coordinates.get("columns", {})):
                 if reading:
@@ -87,7 +90,7 @@ def _frozen_units(schema, equation, *, reading=False):
                 scale, offset = quantity_conversion(public, definition.get("unit"), role)
                 coordinates.setdefault("columns", {})[column] = {
                     "source_unit": public, "problem_unit": definition.get("unit"), "scale": scale, "offset": offset,
-                    "coordinate_role": role,
+                    "coordinate_role": role, "origin": "unit",
                 }
     return result
 
@@ -260,7 +263,8 @@ def _prediction_readme(info, rows):
         calibration = info["interval"]
         lines.extend(["観測区間の条件: " + str(info["interval_meaning"]),
                       "保存校正: " + json.dumps({key: calibration.get(key) for key in (
-                          "calibration_sha256", "alpha", "exchangeability", "observation_model", "coverage_scope", "limits")}, ensure_ascii=False),
+                          "calibration_sha256", "alpha", "exchangeability", "observation_model", "coverage_scope",
+                          "calibration_support", "limits")}, ensure_ascii=False),
                       "interval_validは保存校正に基づく端点の有限実行です。新入力の交換可能性や被覆を確認した値ではありません。"])
     lines.extend(["", "結果の先頭10行（全値はCSV）:"])
     preview = [key for key in (*consumed["identifier_columns"], "pair_index", "left_sample_id", "right_sample_id", "left_row_index", "right_row_index",
@@ -270,8 +274,16 @@ def _prediction_readme(info, rows):
     for index, reason in enumerate(rows.invalid_reason if "invalid_reason" in rows else []):
         if isinstance(reason, str) and reason:
             reasons.setdefault(reason, []).append(index)
-    labels = {"input_outside_frozen_domain_or_coordinate_mapping_unavailable": "入力が非有限/凍結域外、または座標変換不能",
+    labels = {"outside_declared_input_domain": "元の宣言入力域外",
+              "outside_declared_execution_input_domain": "保存された実行入力域外",
+              "input_domain_membership_unresolved": "元の宣言入力域への所属を確定できない",
+              "input_coordinate_unrepresentable": "入力または座標変換の数値表現不能",
+              "input_chart_cannot_preserve_source": "計算座標で元の入力を保持できない",
+              "outside_frozen_experiment_group": "凍結実験ラベルと一致しない行",
               "frozen_prediction_view_undefined_or_unrepresentable": "凍結した式/viewが未定義または数値表現不能",
+              "observed_target_coordinate_unavailable": "観測targetが非有限、または座標変換不能",
+              "target_domain_membership_unresolved": "元の宣言目的値域への所属を確定できない",
+              "frozen_residual_undefined_or_unrepresentable": "凍結した残差が未定義または数値表現不能",
               "outside_declared_target_domain": "保存target域外", "public_output_coordinate_unrepresentable": "公開出力座標へ変換不能",
               "invalid_pair_operand_or_unrepresentable_difference": "左右公開点が無効、または差の数値表現不能",
               "interval_endpoints_unrepresentable": "区間端点の数値表現不能"}
@@ -289,7 +301,7 @@ def _prediction_readme(info, rows):
 
 
 def predict_csv(source, data, *, run_dir, subject=None, interval=False, units=None, output_unit=None, pairs=None,
-                residual=False, target_unit=None, id_columns=()):
+                residual=False, target_unit=None, id_columns=(), unit_definitions=None):
     """Execute one frozen input and atomically save rows with their provenance.
 
     Explicit sample-ID pairs request second-minus-first point predictions only;
@@ -301,9 +313,11 @@ def predict_csv(source, data, *, run_dir, subject=None, interval=False, units=No
 
     from ._version import runtime_identity
     from .data import digest, input_variables, public_unit, read_observations, write_json
+    from .execution_views import execution_group
     from .hypotheses import load_prediction
     from .implicit import load_relation
-    from .prediction_intervals import load_prediction_interval
+    from .prediction_intervals import COVERAGE_OBSERVATIONS, load_prediction_interval
+    from .units import resolve_unit_definitions
 
     execution_runtime = runtime_identity()
     source, data, directory = Path(source).resolve(), Path(data).resolve(), Path(run_dir).resolve()
@@ -326,53 +340,52 @@ def predict_csv(source, data, *, run_dir, subject=None, interval=False, units=No
     files = {reference: digest(reference)}
     producer, integrity_scope = None, None
     if source.is_dir() and reference.name == "result_manifest.json":
-        from .portable_results import _load_result
+        from .portable_results import _load_result_execution
 
-        received = _load_result(source, load_predictors=False, selected_subject=subject,
-                                selected_interval=interval)
-        integrity_scope = received["integrity_scope"]
-        producer = received["view"].get("reuse", {}).get("runtime")
-        files[source / "metadata/report.json"] = received["manifest"]["files"]["metadata/report.json"]
-        if interval:
-            if received["manifest"]["interval"] is None:
-                raise ValueError("Result has no packaged calibrated interval")
-            model = load_prediction_interval(source / "interval", decision=received["view"].get("decision"),
-                decision_sha256=received["view"].get("decision_sha256"))
-            files.update({source / "interval" / name: received["manifest"]["files"]["interval/" + name]
-                          for name in ("interval.json", "prediction.json")})
-        elif subject in received["manifest"]["subjects"]:
-            entry = received["manifest"]["subjects"][subject]
-            capability = "relation_residual" if residual else "prediction"
-            if not entry["capabilities"][capability]:
-                raise ValueError(f"Selected result subject cannot execute {capability}")
-            path = source / entry["file"]
-            model = load_relation(path) if residual else load_prediction(path)
-            files[path] = received["manifest"]["files"][entry["file"]]
-        else:
+        if subject is None and not interval:
             raise ValueError("Choose an executable named subject with subject=NAME or the packaged interval")
+        model, producer, members = _load_result_execution(source, subject=subject, interval=interval, residual=residual)
+        files.update({source / name: checksum for name, checksum in members.items()})
+        integrity_scope = {"kind": "selected_execution_closure", "files": [reference.name, *members],
+            "meaning": "Byte integrity and frozen bindings of the requested operation. Complete package verification uses load_result."}
     elif source.is_dir():
         if subject is not None or residual:
             raise ValueError("subject selects from a named result package")
+        members = [source / name for name in ("prediction.json", COVERAGE_OBSERVATIONS)]
+        files.update({member: digest(member) for member in members if member.is_file()})
         model, interval = load_prediction_interval(source), True
         if pairs is not None:
             raise ValueError("Response pairs require a point prediction, not an observation interval")
-        files[source / "prediction.json"] = digest(source / "prediction.json")
+        integrity_scope = {"kind": "selected_execution_closure", "files": [path.name for path in files],
+            "meaning": "Frozen interval, point rule and packaged observation-use history"}
     else:
         if subject is not None or interval:
             raise ValueError("subject/interval select from a named result package")
         model = load_relation(source) if residual else load_prediction(source)
-    input_sha = digest(data)
-    frame = read_observations(data, identifiers=id_columns, optional_identifiers=("sample_id",))
-    identifiers = [column for column in dict.fromkeys(("sample_id", *id_columns)) if column in frame]
     point = model.model if interval else model
-    if residual:
-        import pandas as pd
-
-        if model.schema["target"]["column"] not in frame:
-            raise ValueError("Relation residuals require the observed target column")
-        rows = pd.DataFrame({"residual": model.residual(frame, units=units, target_unit=target_unit), "valid": True})
-    else:
-        rows = model.evaluate_rows(frame, units=units, output_unit=None if pairs is not None else output_unit)
+    point_schema = point.schema
+    definitions = None
+    if unit_definitions is not None:
+        definitions = resolve_unit_definitions(unit_definitions, existing=point_schema["unit_coordinates"]["unit_definitions"])
+    group = execution_group(getattr(point, "record", {}) or {})
+    group_columns = (group["column"],) if group is not None else ()
+    features = input_variables(point_schema)
+    feature_columns = [variable["column"] for variable in features]
+    observed_target = point_schema["target"]["column"] if residual else None
+    required_columns = (*group_columns, *feature_columns)
+    target_columns = (observed_target,) if residual else ()
+    frame, input_sha = read_observations(
+        data, identifiers=id_columns, optional_identifiers=("sample_id",),
+        columns=(*id_columns, *required_columns), optional_columns=target_columns,
+        literal_columns=(*required_columns, *target_columns), checksum=True,
+    )
+    identifiers = [column for column in dict.fromkeys(("sample_id", *id_columns)) if column in frame]
+    with unit_policy(point_schema, definitions=definitions):
+        if residual:
+            rows = model.residual_rows(frame, units=units, target_unit=target_unit)
+        else:
+            rows = model.evaluate_rows(frame, units=units, output_unit=None if pairs is not None else output_unit)
+        execution_unit_definitions = freeze_unit_definitions([*(units or {}).values(), target_unit, output_unit])
     operation = "relation_residual" if residual else "observation_interval" if interval else "point_prediction"
     if pairs is not None:
         if (not isinstance(pairs, list) or not pairs or any(not isinstance(pair, (list, tuple)) or len(pair) != 2
@@ -383,7 +396,8 @@ def predict_csv(source, data, *, run_dir, subject=None, interval=False, units=No
         positions = {value: i for i, value in enumerate(frame.sample_id)}
         if any(value not in positions for pair in pairs for value in pair):
             raise ValueError("Response pair sample IDs must occur in the input CSV")
-        output_difference(np.empty(0), point.schema, output_unit)
+        with unit_policy(point_schema, definitions=definitions):
+            output_difference(np.empty(0), point_schema, output_unit)
         operand_unit = public_unit(point.schema, point.schema["target"])
         difference_unit = output_unit if output_unit is not None else operand_unit
         working_unit = point.schema["target"].get("unit")
@@ -395,7 +409,8 @@ def predict_csv(source, data, *, run_dir, subject=None, interval=False, units=No
             difference = np.nan
             if rows.valid.iloc[a] and rows.valid.iloc[b] and np.isfinite(working_difference):
                 try:
-                    difference = float(output_difference(working_difference, point.schema, output_unit))
+                    with unit_policy(point_schema, definitions=definitions):
+                        difference = float(output_difference(working_difference, point_schema, output_unit))
                 except ValueError:
                     pass
             valid = bool(rows.valid.iloc[a] and rows.valid.iloc[b] and np.isfinite(difference))
@@ -416,10 +431,7 @@ def predict_csv(source, data, *, run_dir, subject=None, interval=False, units=No
             if column in rows:
                 raise ValueError(f"Identifier column conflicts with a computed output: {column}")
             rows.insert(0, column, frame[column].to_numpy())
-    features = input_variables(point.schema)
-    feature_columns = [variable["column"] for variable in features]
-    observed_target = point.schema["target"]["column"] if residual else None
-    consumed_columns = list(dict.fromkeys([*identifiers, *feature_columns, *([observed_target] if residual else [])]))
+    consumed_columns = list(dict.fromkeys([*identifiers, *group_columns, *feature_columns, *([observed_target] if residual else [])]))
     consumed = frame.loc[:, consumed_columns].copy()
     position_column = None
     if not consumed_columns:
@@ -431,12 +443,14 @@ def predict_csv(source, data, *, run_dir, subject=None, interval=False, units=No
     consumed_info = {"file": "inputs.csv", "columns": list(consumed.columns), "feature_columns": feature_columns,
         "input_units": {variable["column"]: (units or {}).get(variable["column"], public_unit(point.schema, variable))
                         for variable in features},
+        "unit_definitions": execution_unit_definitions,
         "target_column": observed_target,
         "target_unit": (target_unit if target_unit is not None else public_unit(point.schema, point.schema["target"])) if residual else None,
         "identifier_columns": identifiers, "row_position_column": position_column,
+        **({"execution_group": group} if group is not None else {}),
         "n_rows": len(frame), "coordinates": "Original parsed input values and supplied units, before working-coordinate or geometry conversion",
         "row_mapping": "Zero-based parsed data-row order is preserved. Point/interval/residual row i uses input row i; pair left_row_index/right_row_index select these input positions. A row_position_column is positional metadata, not an observed sample ID or a feature"}
-    if digest(data) != input_sha or any(digest(path) != checksum for path, checksum in files.items()):
+    if any(digest(path) != checksum for path, checksum in files.items()):
         raise ValueError("Prediction input artifacts changed during execution")
     if runtime_identity() != execution_runtime:
         raise ValueError("Prediction runtime payload changed during execution")
@@ -455,6 +469,7 @@ def predict_csv(source, data, *, run_dir, subject=None, interval=False, units=No
         "output_unit": residual_quantity["unit"] if residual else output_unit if output_unit is not None else public_unit(point.schema, point.schema["target"]),
         "working_prediction_unit": None if residual else point.schema["target"].get("unit"),
         "output_quantity_role": residual_quantity["coordinate_role"] if residual else "difference" if pairs is not None else quantity_role(point.schema["target"]),
+        "output_quantity_kind": None if residual else point_schema["target"].get("quantity_kind"),
         "residual_quantity": residual_quantity,
         "input_artifact": {"path": str(reference), "sha256": files[reference], "selected_subject": subject,
                            "files": [{"path": str(path), "sha256": checksum} for path, checksum in files.items()],
@@ -467,7 +482,7 @@ def predict_csv(source, data, *, run_dir, subject=None, interval=False, units=No
         "interval": model.metadata if interval else None, "source_runtime": producer, "execution_runtime": execution_runtime,
         "use_decision": point.metadata.get("decision"),
         "valid_meaning": "Finite frozen execution of this output only; not accuracy, joint support, adopted use or coverage",
-        "residual_meaning": "Declared R(X,y) on supplied observed targets; not target prediction. Invalid rows reject the entire operation" if residual else None,
+        "residual_meaning": "Declared R(X,y) on supplied observed targets. Invalid rows retain their reasons and row positions" if residual else None,
         "residual_unit_meaning": residual_quantity["scale_meaning"] if residual else None,
         "use_meaning": "Saved decisions and calibration remain conditional on their original purpose/data; new execution adds no support",
         "training_range_meaning": "Working-coordinate marginal Train ranges only; not joint support",

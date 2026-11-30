@@ -8,7 +8,8 @@ from copy import deepcopy
 import numpy as np
 
 from ..coordinates import source_equation
-from ..domains import rational_domain_check, validate_bounds
+from ..domains import validate_bounds
+from ..rational_domain import check_source
 
 OPTION = "rational_domain_admission"
 
@@ -89,15 +90,14 @@ class Admission:
         else:
             self.calls += 1
             try:
-                source, variables = source_equation(equation, self.coordinates)
-                variables[0]["domain"] = deepcopy(self.policy["interval"])
                 # Reserve one charge: common gate reports limit+1 when rejecting
                 # the next operation, so even attempted-charge totals stay bounded.
-                result = rational_domain_check(source, variables, max_operations=min(20000, remaining - 1))
+                result = check_source(equation, self.coordinates, column=self.policy["column"],
+                                      interval=self.policy["interval"], include_source_hash=stage in {"final", "fixed"},
+                                      max_operations=min(20000, remaining - 1))
                 if result["status"] == "safe" and stage in {"final", "fixed"}:
-                    for name, value in [("working_equation", equation), ("source_equation", source)]:
-                        payload = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-                        result[name + "_sha256"] = hashlib.sha256(payload).hexdigest()
+                    payload = json.dumps(equation, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+                    result["working_equation_sha256"] = hashlib.sha256(payload).hexdigest()
             except (ValueError, TypeError, NotImplementedError, KeyError) as error:
                 result = {"status": "unknown", "reason": "source_composition_failed", "detail": str(error)}
             self.operations += result.get("arithmetic_operations", 0)

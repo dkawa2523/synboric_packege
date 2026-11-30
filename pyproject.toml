@@ -8,7 +8,6 @@ dependencies = ["ml-platform-symbolic"]
 pysr = ["ml-platform-symbolic[pysr]"]
 physo = ["ml-platform-symbolic[physo]"]
 torchsisso = ["ml-platform-symbolic[torchsisso]"]
-clearml = ["clearml==2.1.12"]
 
 [dependency-groups]
 quality = ["pytest>=8", "ruff>=0.12", "build>=1.2"]

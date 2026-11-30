@@ -459,7 +459,8 @@ def equation_rows(view, *, report_reference=None):
                    eligible=card.get("eligible"), reason=card.get("reason"), variant=card.get("variant"),
                    subject=deepcopy(card.get("subject")), execution_view=deepcopy(card.get("execution_view")),
                    uncertainty_scope=deepcopy(card.get("uncertainty_scope")),
-                   subject_conditions=deepcopy([row for row in conditions if row["subject_id"] == card["id"]]),
+                   subject_conditions=deepcopy([row for row in conditions
+                       if row["subject_id"] == card["id"] or card["id"] in row.get("associated_subject_ids", [])]),
                    branch=deepcopy((card.get("residual") or {}).get("branch")),
                    prediction_unavailable_reason=(card.get("residual") or {}).get("prediction_unavailable_reason"),
                    native_result=deepcopy(card.get("native_result")))
@@ -486,7 +487,7 @@ def equation_rows(view, *, report_reference=None):
                     from .data import value_digest
 
                     row["native_result"]["original_evidence_ref"] = {**report_reference,
-                        "reader": "native_output_evidence(unpack_hypotheses(report.hypotheses)[record_index])",
+                        "reader": "native_output_evidence(unpack_hypotheses(read_report_document(output, path=['hypotheses']))[record_index])",
                         "record_index": index, "record_sha256": view["hypotheses"]["records"][index]["sha256"],
                         "value_sha256": value_digest(evidence)}
                     if output is None:

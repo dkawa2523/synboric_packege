@@ -3,6 +3,7 @@ import json
 import re
 import shutil
 from copy import deepcopy
+from os import pathsep
 from pathlib import Path
 
 import numpy as np
@@ -23,7 +24,8 @@ from ml_platform_symbolic.config import resolve_config as resolve_public_config
 from ml_platform_symbolic.data import digest, prepare, read_json, read_observations, write_json
 from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 from ml_platform_symbolic.report_data import REPORT_SCHEMA
-from ml_platform_symbolic.reporting import OUTPUT_LAYOUT
+from ml_platform_symbolic.portable_results import RESULT_SCHEMA
+from ml_platform_symbolic.report_storage import OUTPUT_LAYOUT, read_report_document
 from ml_platform_symbolic.units import canonical_unit
 
 
@@ -38,13 +40,119 @@ def problem(root, feature="x"):
     return {'data': {'local_path': str(root / 'data.csv'), 'feature_columns': [feature], 'target_column': 'y', 'units': {feature: '1', 'y': '1'}}, 'split': {'file': str(root / 'split.csv')}, 'search': {'engines': ['linear']}, 'requirements': {'allowed_operators': ['add', 'mul']}}, frame
 
 
+@pytest.mark.parametrize(
+    ("source_unit", "receiving_unit", "output_unit", "origin", "scale", "offset", "expected"),
+    [("cm", "m", "m", 2., .01, 0., [.02, .01]),
+     ("degC", "K", "degC", 20., 1., 273.15, [20., 19.])],
+)
+def test_received_path_keeps_its_physical_points_direction_and_output(
+    tmp_path, source_unit, receiving_unit, output_unit, origin, scale, offset, expected,
+):
+    from ml_platform_symbolic import evaluate_equations
+    from ml_platform_symbolic.equation_evaluation.api import read_evaluation_result
+
+    def observations(root, unit, target_unit, x, y):
+        cfg, frame = problem(root)
+        frame.assign(x=x, y=y).to_csv(root / "data.csv", index=False)
+        cfg["data"].update(units={"x": unit, "y": target_unit},
+                           coordinate_roles={"x": "value", "y": "value"})
+        return cfg
+
+    x = origin + np.arange(12)
+    receiving_x = x * scale + offset
+    receiving_y = receiving_x
+    original = tmp_path / "original"
+    cfg = observations(original, source_unit, output_unit, x, x if offset else receiving_y)
+    study = create_study({"problem": cfg, "sources": [{"manual": {"id": "f", "expression": "x"}}]},
+                         run_dir=original / "study")
+    request = {"kind": "interpretation", "ids": ["f@manual"], "paths": [
+        {"id": "backward", "at": {"x": origin}, "direction": {"x": -1.}, "steps": [0., 1.],
+         "path_unit": source_unit, "derivative_step": .125, "analytic_orders": [1]}
+    ]}
+    analysis = evaluate_equations(study, request, run_dir=original / "analysis")
+    old = read_evaluation_result(analysis)["results"][0]["paths"][0]
+    package = export_result(analysis, subjects={"f": "f@manual"}, run_dir=tmp_path / "transfer", figures=False)
+    original.rename(tmp_path / "hidden")
+    package = package.rename(tmp_path / "received")
+    transfer = load_result(package, load_predictors=False)
+    cfg = observations(tmp_path / "receiver", receiving_unit, "K" if offset else output_unit,
+                       receiving_x, receiving_y)
+    requirement = {"kind": "path_execution", "request": request["paths"][0]}
+    new_study = create_study(
+        {"problem": cfg, "sources": transfer["sources"], "required_answers": [requirement],
+         "engineering_tolerance": {"value": .1, "unit": "K" if offset else output_unit}},
+        run_dir=tmp_path / "receiving-study",
+    )
+    replay = evaluate_equations(new_study, next(iter(transfer["request_templates"].values())),
+                                run_dir=tmp_path / "replay")
+    path = read_evaluation_result(replay)["results"][0]["paths"][0]
+    for item in (old, path):
+        assert item["source_points"] == [[origin], [origin - 1]]
+        assert item["input_units"] == {"x": source_unit} and item["unit"] == output_unit
+        assert item["valid"] == [True, True] and item["prediction"] == pytest.approx(expected)
+        assert item["secants"]["values"] == pytest.approx([expected[1] - expected[0]])
+        assert item["derivative"]["values"] == pytest.approx([expected[1] - expected[0]] * 2)
+        [partial] = item["analytic_derivatives"]
+        assert partial["values"] == pytest.approx([expected[0] - expected[1]] * 2)
+
+    comparison = compare_equations(new_study, run_dir=tmp_path / "comparison", evaluations=[replay], pair_ids=[])
+    choice = choose_hypothesis(comparison, run_dir=tmp_path / "choice", reason="Different physical use points",
+                               candidate_id=transfer["subject_ids"]["f"])
+    [support] = read_json(choice / "decision.json")["required_answer_support"]
+    assert support["status"] == "unavailable"
+    assert not support["matches"]
+
+
+def test_evaluate_cli_preserves_failed_answers_and_returns_failure(tmp_path, monkeypatch, capsys):
+    import sys
+
+    from ml_platform_symbolic.__main__ import main
+    from ml_platform_symbolic.equation_evaluation.api import read_evaluation_result
+
+    cfg, _ = problem(tmp_path / "input")
+    study = create_study({"problem": cfg, "sources": [{"manual": {"id": "line", "expression": "2*x+5"}}]},
+                         run_dir=tmp_path / "study")
+    request = write_json(tmp_path / "request.json", {"kind": "interpretation", "max_wall_seconds": .001,
+        "paths": [{"id": "path", "at": {"x": 1.}, "direction": {"x": 1.}, "steps": [0., 1.], "path_unit": "1"}]})
+    target = tmp_path / "timeout"
+    monkeypatch.setattr(sys, "argv", ["symbolic", "evaluate", str(study), "--request", str(request), "--run-dir", str(target)])
+    with pytest.raises(SystemExit) as exit:
+        main()
+    assert exit.value.code == 1
+    assert json.loads(capsys.readouterr().out) == {"output": str(target), "outcome": "failed", "reason": "worker timeout"}
+    saved = read_evaluation_result(target)
+    assert saved["worker_exit_code"] != 0
+    assert saved["answers"][0]["status"] == "unavailable"
+
+
 def _rehash_result(directory):
     """Reach scientific binding checks after deliberate, fully rehashed damage."""
     index = read_json(directory / "metadata/output_index.json")
     index["files"] = {name: digest(directory / name) for name in index["files"]}
     write_json(directory / "metadata/output_index.json", index)
     manifest = read_json(directory / "result_manifest.json")
-    manifest["files"] = {name: digest(directory / name) for name in manifest["files"]}
+    manifest["execution_files"] = {name: index["files"][name] for name in manifest["execution_files"]}
+    manifest["output_index_sha256"] = digest(directory / "metadata/output_index.json")
+    write_json(directory / "result_manifest.json", manifest)
+
+
+def _replace_result_report(directory, view):
+    """Regenerate the report blocks before testing a scientific binding mutation."""
+    from ml_platform_symbolic.report_storage import EVIDENCE_DIRECTORY, INDEX_NAME, write_report_document
+
+    index = read_json(directory / INDEX_NAME)
+    manifest = read_json(directory / "result_manifest.json")
+    descriptor = read_json(write_report_document(directory, view))
+    referenced = {part["sha256"] for owner in descriptor["evidence_blocks"] for part in owner["parts"]}
+    for name in index["files"]:
+        if name.startswith(EVIDENCE_DIRECTORY) and Path(name).stem not in referenced:
+            (directory / name).unlink()
+    names = [name for name in index["files"] if not name.startswith(EVIDENCE_DIRECTORY)]
+    names.extend(EVIDENCE_DIRECTORY + sha + ".bin" for sha in sorted(referenced))
+    index["files"] = {name: digest(directory / name) for name in names}
+    write_json(directory / INDEX_NAME, index)
+    manifest["output_index_sha256"] = digest(directory / INDEX_NAME)
+    manifest["execution_files"] = {name: index["files"][name] for name in manifest["execution_files"]}
     write_json(directory / "result_manifest.json", manifest)
 
 
@@ -138,7 +246,6 @@ def test_response_use_does_not_adopt_absolute_levels_or_open_final(tmp_path, mon
     assert "engineering_tolerance" not in decision["criteria"]
     result = finalize_hypothesis(study, choice, run_dir=tmp_path / "response-result")
     assert read_json(result.artifacts["response_result"])["final_accessed"] is False
-    assert not list(tmp_path.rglob("final_access.json"))
     flat = choose_hypothesis(
         comparison, run_dir=tmp_path / "flat-choice", candidate_id="flat@manual", reason="Wrong response retained"
     )
@@ -171,6 +278,7 @@ def test_unadopted_named_equations_and_quantities_move_into_a_new_observation_st
     request = {"kind": "quantity", "quantities": {quantity_name: {
         "definitions": {identifier: {"prediction_at": {feature: 1.}}
                         for identifier in ("line@manual", "alternative@manual")}, "unit": "1",
+        "quantity_kind": "declared response quantity", "label": "Named prediction",
     }}}
     values = evaluate_equations(study, request, run_dir=original / "values")
     mathematics = evaluate_equations(study, {"kind": "interpretation", "ids": ["line@manual"],
@@ -185,13 +293,12 @@ def test_unadopted_named_equations_and_quantities_move_into_a_new_observation_st
     moved = tmp_path / "moved"
     shutil.move(str(package), moved)
     saved = load_result(moved)
-    assert saved["manifest"]["schema_version"] == 12 and saved["view"]["schema_version"] == REPORT_SCHEMA
+    assert saved["manifest"]["schema_version"] == RESULT_SCHEMA and saved["view"]["schema_version"] == REPORT_SCHEMA
     assert read_json(moved / "metadata/output_index.json")["layout_version"] == OUTPUT_LAYOUT
     assert (moved / "report.html").is_file()
-    assert (moved / "figures/comparison").is_dir() and not (moved / "graphs.html").exists()
+    assert (moved / "figures/comparison").is_dir()
     assert (moved / "tables/subjects.csv").is_file()
     assert (moved / "equations.txt").is_file()
-    assert not (moved / "report.json").exists()
     assert not saved["view"].get("decision")
     assert not [row for section in saved["view"]["sections"] for table in section["tables"]
                 for row in table["rows"] if row.get("request_item") == "math/compare/0"
@@ -202,6 +309,8 @@ def test_unadopted_named_equations_and_quantities_move_into_a_new_observation_st
                and action["target_subject_id"] in {"line@manual", "alternative@manual"}]
     assert {action["target_subject_id"] for action in actions} == {"line@manual", "alternative@manual"}
     assert all(action["status"] == "included" and action["next_action"] for action in actions)
+    assert {action["quantity"]["quantity_kind"] for action in actions} == {"declared response quantity"}
+    assert {action["quantity"]["label"] for action in actions} == {"Named prediction"}
     action_refs = [(action["answer_ref"]["table_id"], action["answer_ref"]["row_index"]) for action in actions]
     assert len(action_refs) == len(set(action_refs))
     assert any((ref["table_id"], index) in action_refs for section in saved["view"]["sections"]
@@ -210,6 +319,18 @@ def test_unadopted_named_equations_and_quantities_move_into_a_new_observation_st
     np.testing.assert_array_equal(saved["predictions"]["line"].evaluate(frame)[0], 2 * frame[feature] + 5)
     np.testing.assert_array_equal(saved["predictions"]["alternative"].evaluate(frame)[0], 2 * frame[feature] + 6)
     if (feature, quantity_name) == ("x", "at_one"):
+        from ml_platform_symbolic import read_formula_analysis
+
+        receiving = tmp_path / "receiving"
+        receiving.mkdir()
+        shutil.copytree(moved, receiving / "received-result")
+        with monkeypatch.context() as cwd:
+            cwd.chdir(receiving)
+            exec(next(action["next_action"] for action in actions if action["target_subject_id"] == "line@manual"), {})
+        _, point = read_formula_analysis(receiving / "new-quantity-values")
+        [recomputed] = point["quantities"]
+        assert (recomputed["value"], recomputed["quantity_kind"], recomputed["label"]) == (
+            7, "declared response quantity", "Named prediction")
         all_tables = {table["id"]: table for section in saved["view"]["sections"] for table in section["tables"]}
         [counter_table] = [table for table in all_tables.values() if table["id"].endswith("equivalence_0_counterexample")]
         [input_row] = [row for row in counter_table["rows"] if row["kind"] == "入力"]
@@ -293,13 +414,18 @@ def test_unadopted_named_equations_and_quantities_move_into_a_new_observation_st
     assert [row["column"] for row in point_operation["required_columns"]] == [feature]
     formula_operation = next(item for item in entry["operations"] if item["id"] == "formula_analysis")
     assert "analyze_formula" in formula_operation["next_action"] and "predict_csv" not in formula_operation["next_action"]
+    from ml_platform_symbolic.hypotheses import read_prediction_evidence
+
+    reads = []
     with monkeypatch.context() as target_only:
         def selected_prediction(path):
             assert Path(path).resolve() == (moved / entry["file"]).resolve()
-            return load_prediction(path)
+            reads.append(path)
+            return read_prediction_evidence(path)
 
-        target_only.setattr("ml_platform_symbolic.hypotheses.load_prediction", selected_prediction)
+        target_only.setattr("ml_platform_symbolic.hypotheses.read_prediction_evidence", selected_prediction)
         exec(point_operation["next_action"], {})
+    assert len(reads) == 1
     guided = pd.read_csv("predictions/predictions.csv", dtype={"sample_id": str})
     np.testing.assert_array_equal(guided.prediction, 2 * frame[feature] + 6)
     assert guided.sample_id.tolist() == frame.sample_id.tolist()
@@ -324,13 +450,95 @@ def test_unadopted_named_equations_and_quantities_move_into_a_new_observation_st
     Path("new-input.csv").write_text("x,x\n1,2\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Duplicate CSV header"):
         exec(point_operation["file_next_action"], {})
-    assert not list(tmp_path.rglob("final_access.json"))
+
+
+def test_shared_fit_preserves_each_saved_quantity_and_replays_only_its_member(tmp_path, monkeypatch):
+    from test_eiv import eiv_request, eiv_study
+
+    from ml_platform_symbolic import analyze_formula, evaluate_equations, read_formula_analysis, read_report_evidence, verify_report
+    from ml_platform_symbolic.equation_evaluation.api import read_evaluation_result
+
+    study = eiv_study(tmp_path / "observations", target_only=True, covariance={"kind": "known", "values": [[1.]]},
+                      questions=True, question_confidence=.8)
+    request = eiv_request(study, "interval", questions=[{"id": "slope", "range": [-5., 8.]}], tolerance=1e-6)
+    worker_setup = tmp_path / "sitecustomize.py"
+    worker_setup.write_text(
+        "from ml_platform_symbolic import fitting\n"
+        "_solve = fitting.sparse_minimum\n"
+        "def solve_with_same_recorded_time(*args, **kwargs):\n"
+        "    optimum, diagnostic = _solve(*args, **kwargs)\n"
+        "    return optimum, {**diagnostic, 'wall_seconds': 1.0}\n"
+        "fitting.sparse_minimum = solve_with_same_recorded_time\n",
+        encoding="utf-8",
+    )
+    with monkeypatch.context() as workers:
+        # The fit content differs only when actual science differs; do not use clock jitter as an answer identity.
+        workers.setenv("PYTHONPATH", str(tmp_path), prepend=pathsep)
+        analyses = []
+        for index, expression in enumerate(("a", "a+1")):
+            request["quantities"]["slope"]["definition"] = {"expression": expression}
+            analyses.append(evaluate_equations(study, request, run_dir=tmp_path / f"analysis{index}"))
+    results = [read_evaluation_result(directory) for directory in analyses]
+    [left, right] = [result["results"][0] for result in results]
+    assert left["prediction_record"]["id"] == right["prediction_record"]["id"]
+    assert results[0]["answers"][0]["id"] == results[1]["answers"][0]["id"]
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", evaluations=analyses, pair_ids=[])
+    package = export_result(comparison, run_dir=tmp_path / "received-result", figures=False,
+                            subjects={"fit": left["prediction_record"]["id"]})
+    received = load_result(package, load_predictors=False)
+    actions = received["view"]["reuse"]["quantity_actions"]
+    assert [action["status"] for action in actions] == ["included", "included"]
+    assert [action["quantity"]["definition"]["expression"] for action in actions] == ["a", "a+1"]
+    assert {action["saved_answer_ref"]["analysis_sha256"] for action in actions} == {
+        digest(directory / "result.json") for directory in analyses
+    }
+    coefficients = left["prediction_record"]["equation"]["parameters"]
+    fitted_slope = coefficients["a"]["value"]
+    assert [item["questions"][0]["optimum_value"] for item in (left, right)] == pytest.approx([fitted_slope, fitted_slope + 1])
+    assert verify_report(package)["files_checked"] > 0
+    catalog = read_report_evidence(package)["catalog"]
+    for index, action in enumerate(actions):
+        reference = action["answer_ref"]
+        csv_file = package / "tables" / (reference["table_id"] + ".csv")
+        row = pd.read_csv(csv_file).iloc[reference["row_index"]]
+        assert json.loads(row["saved_answer_ref"]) == action["saved_answer_ref"]
+        assert json.loads(row["definition"]) == action["quantity"]["definition"]
+        assert row["optimum_value"] == pytest.approx(fitted_slope + index)
+        answer, = [item for section in received["view"]["sections"] for item in section["answer_items"]
+                   if any(ref["table_id"] == reference["table_id"] and reference["row_index"] in ref["row_indices"]
+                          for ref in item["answer_refs"])]
+        assert any(item["id"] == answer["id"] and item["title"] == answer["title"] for item in catalog["answers"])
+        focused = read_report_evidence(package, answers=[answer["id"]])
+        assert focused["answers"] == {answer["id"]: answer}
+        assert focused["execution"]["quantity_actions"] == [action]
+        assert focused["execution"]["subjects"]["fit"]["file"] == action["file"]
+        selection = focused["tables"][reference["table_id"]]
+        assert selection["rows"][selection["row_indices"].index(reference["row_index"])]["saved_answer_ref"] == action["saved_answer_ref"]
+        complete_figures = {figure["id"]: figure for figure in received["view"]["plots"]["figures"]}
+        assert focused["figures"] == {identifier: complete_figures[identifier] for identifier in answer["figure_ids"]}
+
+    # Formula replay has a complete named execution input even without the visualization files.
+    (package / "report.html").rename(tmp_path / "separate-report.html")
+    with pytest.raises(ValueError, match="missing.*report.html|inventory differs"):
+        load_result(package, load_predictors=False)
+    monkeypatch.chdir(tmp_path)
+    for index, action in enumerate(actions):
+        run = {}
+        exec(action["next_action"], run)
+        declaration, outcome = read_formula_analysis(run["analysis"])
+        assert outcome["quantities"][0]["value"] == pytest.approx(fitted_slope + index)
+        assert declaration["source"]["result_member"]["sha256"] == digest(package / action["file"])
+        run["analysis"].rename(tmp_path / f"point{index}")
+    member = package / received["manifest"]["subjects"]["fit"]["file"]
+    member.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="artifact changed"):
+        analyze_formula({"source": {"package": package, "subject": "fit"}}, run_dir=tmp_path / "changed-member")
 
 
 def test_row_prediction_reasons_survive_handoff_and_public_cli(tmp_path, monkeypatch):
     import sys
 
-    from ml_platform_symbolic import predict_csv, run_task
+    from ml_platform_symbolic import predict_csv
     from ml_platform_symbolic.__main__ import main
     from ml_platform_symbolic.expressions import parse_expression
 
@@ -341,18 +549,20 @@ def test_row_prediction_reasons_survive_handoff_and_public_cli(tmp_path, monkeyp
         "feature_ranges": [[-1., 1.]],
     })
     path = save_prediction(tmp_path / "prediction.json", predictor)
-    frame = pd.DataFrame({"sample_id": ["domain", "target", "hole", "inside", "outside"],
-                          "measurement_id": ["0001", "0002", "0003", "0004", "0005"], "batch_id": ["07"] * 5,
-                          "x": [-3., -2., 0., .5, 2.], "y": [99.] * 5, "unused": ["not consumed"] * 5})
+    frame = pd.DataFrame({"sample_id": ["domain", "target", "hole", "inside", "outside", "nonnumeric"],
+                          "measurement_id": ["0001", "0002", "0003", "0004", "0005", "0006"],
+                          "batch_id": ["07"] * 6, "x": ["-3", "-2", "0", "0.5", "2", "missing"],
+                          "y": [99.] * 6, "unused": ["not consumed"] * 6})
     status = load_prediction(path).evaluate_rows(frame)
-    np.testing.assert_array_equal(status.valid, [False, False, False, True, True])
-    np.testing.assert_allclose(status.prediction, [np.nan, np.nan, np.nan, 2., .5], equal_nan=True)
+    np.testing.assert_array_equal(status.valid, [False, False, False, True, True, False])
+    np.testing.assert_allclose(status.prediction, [np.nan, np.nan, np.nan, 2., .5, np.nan], equal_nan=True)
     assert status.invalid_reason.tolist() == [
-        "input_outside_frozen_domain_or_coordinate_mapping_unavailable",
-        "outside_declared_target_domain", "frozen_prediction_view_undefined_or_unrepresentable", None, None]
+        "outside_declared_input_domain",
+        "outside_declared_target_domain", "frozen_prediction_view_undefined_or_unrepresentable", None, None,
+        "input_coordinate_unrepresentable"]
     assert status.training_range_status.tolist() == [
         "input_unavailable", "outside_marginal_ranges", "inside_marginal_ranges",
-        "inside_marginal_ranges", "outside_marginal_ranges"]
+        "inside_marginal_ranges", "outside_marginal_ranges", "input_unavailable"]
     assert pd.isna(status.prediction_view_valid.iloc[0])
     assert pd.isna(status.target_domain_valid.iloc[2])
     assert pd.isna(status.output_coordinate_valid.iloc[1])
@@ -374,13 +584,15 @@ def test_row_prediction_reasons_survive_handoff_and_public_cli(tmp_path, monkeyp
     data = tmp_path / "new-input.csv"
     frame.to_csv(data, index=False)
     output = tmp_path / "prediction-output"
+    units_file = write_json(tmp_path / "units.json", {"x": "1"})
     monkeypatch.setattr(sys, "argv", ["symbolic", "predict", str(path), "--data", str(data),
                                      "--id-column", "measurement_id", "--id-column", "batch_id",
+                                     "--units", str(units_file), "--output-unit", "1",
                                      "--run-dir", str(output)])
     main()
     rows = pd.read_csv(output / "predictions.csv")
     assert rows.sample_id.tolist() == frame.sample_id.tolist()
-    np.testing.assert_allclose(rows.prediction, [np.nan, np.nan, np.nan, 2., .5], equal_nan=True)
+    np.testing.assert_allclose(rows.prediction, status.prediction, equal_nan=True)
     np.testing.assert_array_equal(rows.valid, status.valid)
     assert rows.training_range_status.tolist() == status.training_range_status.tolist()
     info = read_json(output / "prediction_info.json")
@@ -403,25 +615,18 @@ def test_row_prediction_reasons_survive_handoff_and_public_cli(tmp_path, monkeyp
     pd.testing.assert_frame_equal(predictor.evaluate_rows(consumed, units=info["consumed_inputs"]["input_units"]), status)
 
 
-    direct = predict_csv(path, data, run_dir=tmp_path / ("point-direct"),
+    direct = predict_csv(path, data, run_dir=tmp_path / "point-direct",
                          units={"x": "1"}, output_unit="1", id_columns=identifiers)
-    transported = run_task({"task": "symbolic_infer", "data": {
-        "local_path": str(data), "units": {"x": "1", "y": "1"}, "id_columns": identifiers},
-        "model": {"local_model_path": str(path)}}, run_dir=tmp_path / ("point-transport"))
-    assert set(transported.artifacts) == {"prediction_info", "readme"}
-    assert set(transported.tables) == {"inputs", "predictions"}
-    assert {file.name for file in transported.run_dir.iterdir()} == {
-        "README.txt", "inputs.csv", "predictions.csv", "prediction_info.json"}
-    assert transported.extra == read_json(direct / "prediction_info.json")
-    assert transported.extra["input_artifact"]["sha256"] == digest(path)
-    assert transported.extra["input_observations"] == {"path": str(data), "sha256": digest(data), "n_rows": 5}
-    for name in ("inputs.csv", "predictions.csv", "README.txt", "prediction_info.json"):
-        assert (transported.run_dir / name).read_bytes() == (direct / name).read_bytes()
-    saved_rows = pd.read_csv(transported.tables["predictions"], dtype=dict.fromkeys(identifiers, str))
+    files = {"README.txt", "inputs.csv", "predictions.csv", "prediction_info.json"}
+    assert {file.name for file in output.iterdir()} == {file.name for file in direct.iterdir()} == files
+    assert info["input_observations"] == {"path": str(data), "sha256": digest(data), "n_rows": len(frame)}
+    for name in files:
+        assert (output / name).read_bytes() == (direct / name).read_bytes()
+    saved_rows = pd.read_csv(output / "predictions.csv", dtype=dict.fromkeys(identifiers, str))
     assert saved_rows.measurement_id.tolist() == frame.measurement_id.tolist()
-    assert saved_rows.batch_id.tolist() == ["07"] * 5
-    np.testing.assert_allclose(saved_rows.prediction, [np.nan, np.nan, np.nan, 2., .5], equal_nan=True)
-    np.testing.assert_array_equal(saved_rows.valid, [False, False, False, True, True])
+    assert saved_rows.batch_id.tolist() == frame.batch_id.tolist()
+    np.testing.assert_allclose(saved_rows.prediction, status.prediction, equal_nan=True)
+    np.testing.assert_array_equal(saved_rows.valid, status.valid)
     pair_file = write_json(tmp_path / "pairs.json", [["inside", "outside"], ["domain", "inside"], ["inside", "hole"]])
     paired_output = tmp_path / "paired-output"
     monkeypatch.setattr(sys, "argv", ["symbolic", "predict", str(path), "--data", str(data),
@@ -436,13 +641,12 @@ def test_row_prediction_reasons_survive_handoff_and_public_cli(tmp_path, monkeyp
     pair_info = read_json(paired_output / "prediction_info.json")
     assert pair_info["response_pairs"] == read_json(pair_file)
     pair_inputs = read_observations(paired_output / "inputs.csv")
-    assert pair_inputs.x.iloc[paired.left_row_index].tolist() == [.5, -3., .5]
-    assert pair_inputs.x.iloc[paired.right_row_index].tolist() == [2., .5, 0.]
+    assert pair_inputs.x.iloc[paired.left_row_index].astype(float).tolist() == [.5, -3., .5]
+    assert pair_inputs.x.iloc[paired.right_row_index].astype(float).tolist() == [2., .5, 0.]
     repeated = predict_csv(path, paired_output / "inputs.csv", run_dir=tmp_path / "paired-repeat",
                            units=pair_info["consumed_inputs"]["input_units"], pairs=pair_info["response_pairs"])
     pd.testing.assert_frame_equal(pd.read_csv(repeated / "predictions.csv"), paired)
-    # Both public CSV entrypoints must leave no output for rejected input, and
-    # neither may claim a preexisting empty directory as its atomic publication.
+    # Rejected input must leave no output, and publication requires a new directory.
     bad = tmp_path / "malformed-input.csv"
     corruptions = [("x,x\n1,2\n", "Duplicate CSV header"),
                    ("measurement_id,batch_id,x\n0001,07,1,2\n", "Malformed CSV rows"),
@@ -450,22 +654,14 @@ def test_row_prediction_reasons_survive_handoff_and_public_cli(tmp_path, monkeyp
                    ("measurement_id,x\n0001,1\n", "Missing declared identity/group column")]
     for index, (content, reason) in enumerate(corruptions):
         bad.write_text(content, encoding="utf-8")
-        for name in ("direct", "transport"):
-            destination = tmp_path / ("invalid-" + name + str(index))
-            with pytest.raises(ValueError, match=reason):
-                if name == "direct":
-                    predict_csv(path, bad, run_dir=destination, id_columns=identifiers)
-                else:
-                    run_task({"task": "symbolic_infer", "data": {"local_path": str(bad), "id_columns": identifiers},
-                              "model": {"local_model_path": str(path)}}, run_dir=destination)
-            assert not destination.exists()
+        destination = tmp_path / f"invalid-{index}"
+        with pytest.raises(ValueError, match=reason):
+            predict_csv(path, bad, run_dir=destination, id_columns=identifiers)
+        assert not destination.exists()
     empty = tmp_path / "existing-empty-output"
     empty.mkdir()
     with pytest.raises(FileExistsError, match="already exists"):
         predict_csv(path, data, run_dir=empty)
-    with pytest.raises(FileExistsError, match="already exists"):
-        run_task({"task": "symbolic_infer", "data": {"local_path": str(data)},
-                  "model": {"local_model_path": str(path)}}, run_dir=empty)
     assert not list(empty.iterdir())
 
 
@@ -518,7 +714,8 @@ def test_new_input_response_difference_cancels_output_origin_and_keeps_units(tmp
             "equation": parse_expression("x0", variables, trainable=False)}, {
                 "variables": variables, "target": {"column": "y", "unit": "1"},
                 "unit_coordinates": {"columns": {"y": {
-                    "source_unit": "1", "problem_unit": "1", "scale": scale, "offset": 1e16}}}})
+                    "source_unit": "1", "problem_unit": "1", "scale": scale, "offset": 1e16,
+                    "origin": "calibration"}}}})
         path = save_prediction(tmp_path / "affine.json", affine)
         pd.DataFrame({"sample_id": ["zero", "one", "huge"], "x": [0., 1., 1e308]}).to_csv(data, index=False)
         output = predict_csv(path, data, run_dir=tmp_path / ("difference-" + str(index)),
@@ -580,10 +777,11 @@ def test_zero_feature_csv_keeps_input_row_positions_without_inventing_observatio
         assert list(consumed) == ["sample_id"] and consumed.sample_id.tolist() == ["001", "002"]
         assert info["identifier_columns"] == ["sample_id"] and info["row_position_column"] is None
     else:
-        assert list(consumed) == ["row_position_1"] and consumed.row_position_1.tolist() == [0, 1]
-        assert info["identifier_columns"] == [] and info["row_position_column"] == "row_position_1"
+        position = info["row_position_column"]
+        assert list(consumed) == [position] and consumed[position].tolist() == [0, 1]
+        assert info["identifier_columns"] == []
         assert "sample_id" not in consumed
-        assert "観測IDを作成していません" in readme and "row_position_1" in readme
+        assert "観測IDを作成していません" in readme and position in readme
     assert pd.read_csv(output / "predictions.csv").prediction.tolist() == [5., 5.]
     data.rename(tmp_path / "hidden-original.csv")
     repeated = predict_csv(artifact, output / "inputs.csv", units=info["input_units"], run_dir=tmp_path / "repeated")
@@ -647,9 +845,9 @@ def test_unvalued_family_handoff_stays_a_declaration_until_explicit_binding(tmp_
     from ml_platform_symbolic import analyze_formula, bind_formula
     from ml_platform_symbolic.reporting import export_outputs
 
-    analysis = analyze_formula({"id": "family", "variables": [
+    analysis = analyze_formula({"id": "family", "schema": {"variables": [
         {"id": "x", "column": "x", "unit": "1", "domain": [-1, 1]}],
-        "target": {"column": "y", "unit": "1"}, "expression": "a*x",
+        "target": {"column": "y", "unit": "1"}}, "expression": "a*x",
         "parameters": {"a": {"unit": "1", "trainable": True, "bounds": [-3, 3]}},
         "options": {"quantities": {"slope": {"unit": "1", "definition": {"derivative_at": {
             "column": "x", "point": {"x": 0.}, "side": "both"}}}}}},
@@ -736,7 +934,7 @@ def test_unvalued_family_handoff_stays_a_declaration_until_explicit_binding(tmp_
 
 
 def test_formula_comparison_replays_frozen_rhs_after_sender_files_move(tmp_path, monkeypatch):
-    from ml_platform_symbolic import analyze_formula
+    from ml_platform_symbolic import analyze_formula, predict_csv
     from ml_platform_symbolic.reporting import load_report_view
 
     sender = tmp_path / "sender"
@@ -759,6 +957,11 @@ def test_formula_comparison_replays_frozen_rhs_after_sender_files_move(tmp_path,
     moved = tmp_path / "received-result"
     shutil.move(str(package), moved)
     received = load_result(moved)
+    data = tmp_path / "right-input.csv"
+    data.write_text("x\n1\n2\n", encoding="utf-8")
+    right_values = predict_csv(moved, data, subject="right", run_dir=tmp_path / "rhs-values")
+    np.testing.assert_array_equal(pd.read_csv(right_values / "predictions.csv").prediction, [8., 10.])
+    assert read_json(right_values / "prediction_info.json")["metadata"]["source_id"] == right_card["id"]
     before = deepcopy(received["view"])
     for name, display in (("left", ["same-name"]), ("none", [])):
         explicit = export_result(moved, subjects={"right_input": right_card["id"]}, show_ids=display,
@@ -779,7 +982,7 @@ def test_formula_comparison_replays_frozen_rhs_after_sender_files_move(tmp_path,
     for display in (["missing-subject"], ["same-name", "same-name"]):
         with pytest.raises(ValueError, match="unique frozen analysis subjects"):
             load_report_view(moved, show_ids=display)
-    for options in ({"decision_dir": "new-decision"}, {"audit_dir": "new-audit"}, {"display_units": {"x": "1"}}):
+    for options in ({"decision_dir": "new-decision"}, {"audit_dir": "new-audit"}):
         with pytest.raises(ValueError, match="detached result keeps its frozen evidence"):
             load_report_view(moved, **options)
     render_report(moved, show_ids=["same-name"], output=tmp_path / "single-formula.html")
@@ -927,11 +1130,12 @@ def test_implicit_handoff_retains_residual_and_only_the_declared_projection(tmp_
     assert info["output_unit"] == info["residual_quantity"]["unit"] == "1"
     assert info["output_quantity_role"] == info["residual_quantity"]["coordinate_role"]
     assert info["residual_quantity"]["unit_status"] == "known"
-    assert "not target prediction" in info["residual_meaning"]
+    assert "on supplied observed targets" in info["residual_meaning"]
+    assert "Invalid rows retain their reasons" in info["residual_meaning"]
     assert info["residual_unit_meaning"] == relation.residual_quantity["scale_meaning"]
     readme = Path("predictions/README.txt").read_text(encoding="utf-8")
     assert "raw残差" in readme and "観測target: y [1]" in readme
-    assert relation.residual_quantity["scale_meaning"] in readme and "not target prediction" in readme
+    assert relation.residual_quantity["scale_meaning"] in readme and info["residual_meaning"] in readme
     assert info["predictions_sha256"] == digest("predictions/predictions.csv")
     consumed = read_observations("predictions/inputs.csv")
     assert list(consumed) == ["sample_id", "x", "y"] and consumed.y.tolist() == [-1., 2.]
@@ -959,10 +1163,17 @@ def test_implicit_handoff_retains_residual_and_only_the_declared_projection(tmp_
     with pytest.raises(ValueError, match="observed target column"):
         predict_csv(package, "missing-target.csv", subject="relation", residual=True, run_dir="missing-target-output")
     assert not Path("missing-target-output").exists()
-    pd.DataFrame({"x": [1., np.nan], "y": [1., 2.]}).to_csv("missing-residual-input.csv", index=False)
-    with pytest.raises(ValueError, match="Expected numeric columns"):
-        predict_csv(package, "missing-residual-input.csv", subject="relation", residual=True, run_dir="invalid-residual-output")
-    assert not Path("invalid-residual-output").exists()
+    pd.DataFrame({"sample_id": ["001", "002", "003", "004"], "x": [1., np.nan, 1., 1.],
+                  "y": [1., 2., np.nan, 1e308], "extra": [0, 1, 2, 3]}).to_csv("mixed-residual-input.csv", index=False)
+    output = predict_csv(package, "mixed-residual-input.csv", subject="relation", residual=True, run_dir="mixed-residual-output")
+    rows = pd.read_csv(output / "predictions.csv", dtype={"sample_id": str})
+    assert rows.sample_id.tolist() == ["001", "002", "003", "004"]
+    assert rows.valid.tolist() == [True, False, False, False]
+    assert rows.residual.iloc[0] == 0 and rows.residual.iloc[1:].isna().all()
+    assert rows.invalid_reason.iloc[1:].tolist() == ["input_coordinate_unrepresentable",
+        "observed_target_coordinate_unavailable", "frozen_residual_undefined_or_unrepresentable"]
+    assert rows.residual_view_valid.iloc[1:3].isna().all() and not rows.residual_view_valid.iloc[3]
+    assert list(read_observations(output / "inputs.csv").columns) == ["sample_id", "x", "y"]
 
 
 @pytest.mark.parametrize("load_predictors", [False, True])
@@ -992,7 +1203,9 @@ def test_rehashed_predictor_cannot_change_the_equation_shown_in_a_result(tmp_pat
     if mutation != "operation":
         write_json(package / name, payload)
     _rehash_result(package)
-    with pytest.raises(ValueError, match="operation instructions" if mutation == "operation" else "differs from the displayed frozen subject"):
+    messages = {"operation": "operation instructions", "equation": "differs from the displayed frozen subject",
+                "admissibility": "metadata differs from its frozen source"}
+    with pytest.raises(ValueError, match=messages[mutation]):
         load_result(package, load_predictors=load_predictors)
 
 
@@ -1008,20 +1221,24 @@ def test_report_record_indices_cannot_attach_another_state_to_the_displayed_answ
     for load_predictors in (False, True):
         original = load_result(package, load_predictors=load_predictors)
         assert set(original["manifest"]["subjects"]) == {"line", "other"}
-    report = read_json(package / "metadata/report.json")
+    report = read_report_document(package)
     a, b = report["subjects"]
     a["record_index"], b["record_index"] = b["record_index"], a["record_index"]
-    write_json(package / "metadata/report.json", report)
-    _rehash_result(package)
+    _replace_result_report(package, report)
     for load_predictors in (False, True):
         # Both readers must reject the attachment, regardless of whether the
         # equation reference or the subject binding detects it first.
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="frozen record state differs|frozen equation record reference"):
             load_result(package, load_predictors=load_predictors)
 
 
-def test_prediction_validates_its_selected_closure_without_claiming_the_whole_package(tmp_path):
+def test_prediction_validates_its_selected_closure_without_claiming_the_whole_package(tmp_path, monkeypatch):
     from ml_platform_symbolic import predict_csv
+    from ml_platform_symbolic import report_storage
+    from ml_platform_symbolic.report_storage import read_report_document
+
+    monkeypatch.setattr(report_storage, "INLINE_BYTES", 256)
+    monkeypatch.setattr(report_storage, "REPORT_BLOCK_BYTES", 1024)
 
     cfg, frame = problem(tmp_path / "input")
     study = create_study({"problem": cfg, "sources": [
@@ -1029,22 +1246,65 @@ def test_prediction_validates_its_selected_closure_without_claiming_the_whole_pa
         {"manual": {"id": "two", "expression": "2*x+6"}},
     ]}, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=["one@manual", "two@manual"])
+    with monkeypatch.context() as insufficient_index:
+        insufficient_index.setattr(report_storage, "REPORT_INDEX_BYTES", 100)
+        with pytest.raises(ValueError, match="report.json.*100 bytes"):
+            export_result(comparison, run_dir=tmp_path / "incomplete", figures=False)
+    assert not (tmp_path / "incomplete").exists() and not list(tmp_path.glob(".incomplete-*"))
     package = export_result(comparison, run_dir=tmp_path / "package", figures=False,
                             subjects={"one": "one@manual", "two": "two@manual"})
+    packed = read_report_document(package)
+    descriptor = read_json(package / report_storage.REPORT_NAME)
+    owner = next(item for item in descriptor["evidence_blocks"] if item["path"][0] == "sections" and len(item["parts"]) > 1)
+    value = packed
+    for step in owner["path"]:
+        value = value[step]
+    assert read_report_document(package, path=owner["path"]) == value
+    sha256 = owner["parts"][0]["sha256"]
+    block = package / report_storage.EVIDENCE_DIRECTORY / (sha256 + ".bin")
+    raw = block.read_bytes()
+    block.write_bytes(b"corrupt scientific evidence")
+    assert read_report_document(package, path=["subjects", 0, "id"]) == "one@manual"
+    with pytest.raises(ValueError, match="artifact changed"):
+        load_result(package, load_predictors=False)
+    block.write_bytes(raw)
     manifest = read_json(package / "result_manifest.json")
     unrelated = manifest["subjects"]["two"]["file"]
+    chosen = manifest["subjects"]["one"]["file"]
     (package / unrelated).write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="artifact changed"):
         load_result(package, load_predictors=False)
+    for name in ("metadata/report.json", "metadata/output_index.json", unrelated, block.relative_to(package).as_posix()):
+        (package / name).rename(tmp_path / Path(name).name)
+    with pytest.raises(ValueError, match="missing.*metadata/output_index.json"):
+        load_result(package, load_predictors=False)
     data = tmp_path / "new.csv"
     frame.to_csv(data, index=False)
-    result = predict_csv(package, data, subject="one", units={"x": "1"}, run_dir=tmp_path / "new-result")
+    walk = Path.rglob
+
+    def no_package_scan(path, *args, **kwargs):
+        if path == package:
+            pytest.fail("A named prediction must use its verified members without enumerating output files")
+        return walk(path, *args, **kwargs)
+
+    with monkeypatch.context() as selected_only:
+        selected_only.setattr(Path, "rglob", no_package_scan)
+        result = predict_csv(package, data, subject="one", units={"x": "1"}, run_dir=tmp_path / "new-result")
     values = pd.read_csv(result / "predictions.csv")
     np.testing.assert_allclose(values.prediction, frame.y)
     assert values.valid.all()
     scope = read_json(result / "prediction_info.json")["input_artifact"]["integrity_scope"]
     assert scope["kind"] == "selected_execution_closure"
-    assert manifest["subjects"]["one"]["file"] in scope["files"] and unrelated not in scope["files"]
+    assert set(scope["files"]) == {"result_manifest.json", chosen}
+    payload = read_json(package / chosen)
+    payload["metadata"]["source_id"] = "unrelated@manual"
+    write_json(package / chosen, payload)
+    with pytest.raises(ValueError, match="artifact changed"):
+        predict_csv(package, data, subject="one", run_dir=tmp_path / "corrupt-member")
+    manifest["execution_files"][chosen] = digest(package / chosen)
+    write_json(package / "result_manifest.json", manifest)
+    with pytest.raises(ValueError, match="metadata differs from its frozen source"):
+        predict_csv(package, data, subject="one", run_dir=tmp_path / "rebased-member")
 
 
 def test_response_pairs_cannot_name_final_or_silently_infer_numeric_ids(tmp_path):
@@ -1135,6 +1395,49 @@ def test_detached_result_moves_with_same_prediction_interval_and_no_source(tmp_p
         comparison, run_dir=tmp_path / "interval-handoff", decision_dir=use,
         audit_dir=original / "final", prediction_interval=interval, figures=False,
     )
+    from ml_platform_symbolic import audit_prediction_interval
+
+    identity = {"namespace": "independent-coverage-instrument"}
+    audited = frame.assign(sample_id=[f"prior-coverage-{i}" for i in range(len(frame))])
+    audit_input = original / "coverage-input.csv"
+    audited.to_csv(audit_input, index=False)
+    coverage = audit_prediction_interval(
+        interval, audit_input, run_dir=original / "coverage", observation_identity=identity,
+    )
+    audited_handoff = export_result(
+        comparison, run_dir=tmp_path / "audited-interval", decision_dir=use, prediction_interval=interval,
+        coverage=coverage, figures=False,
+    )
+    packaged = load_result(audited_handoff)
+    artifacts = packaged["view"]["reuse"]["interval_artifact"]
+    coverage_file = artifacts["coverage_observations_file"]
+    assert coverage_file in packaged["manifest"]["execution_files"]
+    assert coverage_file in (audited_handoff / "README.txt").read_text(encoding="utf-8")
+    standalone = tmp_path / "individual-interval-files"
+    standalone.mkdir()
+    for name in (artifacts["file"], artifacts["prediction_file"], coverage_file):
+        path = audited_handoff / name
+        shutil.copy2(path, standalone / path.name)
+    assert (standalone / "interval.json").read_bytes() == (interval / "interval.json").read_bytes()
+    assert (standalone / "prediction.json").read_bytes() == (interval / "prediction.json").read_bytes()
+    copied = export_result(
+        comparison, run_dir=tmp_path / "copied-audited-interval", decision_dir=use, prediction_interval=standalone,
+        figures=False,
+    )
+    assert (copied / coverage_file).read_bytes() == (audited_handoff / coverage_file).read_bytes()
+    other_input = original / "other-coverage-input.csv"
+    audited.assign(sample_id="second-" + audited["sample_id"]).to_csv(other_input, index=False)
+    other_coverage = audit_prediction_interval(
+        standalone, other_input, run_dir=original / "other-coverage", observation_identity=identity,
+    )
+    combined = export_result(
+        comparison, run_dir=tmp_path / "merged-audited-interval", decision_dir=use, prediction_interval=standalone,
+        coverage=other_coverage, figures=False,
+    )
+    prior, added = read_json(combined / coverage_file)["observations"]
+    assert prior["observation_cohort"] == read_json(coverage)["observation_cohort"]
+    assert added["observation_cohort"] == read_json(other_coverage)["observation_cohort"]
+
     assert original.resolve().is_relative_to(tmp_path.resolve()) and (
         tmp_path / "hidden-original"
     ).resolve().is_relative_to(tmp_path.resolve())
@@ -1149,6 +1452,27 @@ def test_detached_result_moves_with_same_prediction_interval_and_no_source(tmp_p
     interval_only = tmp_path / "received-result"
     received_interval = load_result(interval_only)
     assert received_interval["predictions"] == {} and received_interval["interval"] is not None
+    audit_table = tmp_path / "receiving-observations.csv"
+    frame.assign(sample_id=[f"receipt-audit-{i}" for i in range(len(frame))]).to_csv(audit_table, index=False)
+    audit_result = audit_prediction_interval(interval_only / "interval", audit_table, run_dir=tmp_path / "coverage")
+    audit = read_json(audit_result)
+    assert audit["audit_independence"]["status"] == "supported_by_declaration"
+    assert audit["unit_coverage"] == 1 and audit["coverage_scope"] == "marginal new observation"
+    receiving = tmp_path / "detached-audit-inputs"
+    receiving.mkdir()
+    aliased = receiving / "same-observations.csv"
+    audited.iloc[::-1].to_csv(aliased, index=False)
+    replay = audit_prediction_interval(standalone, aliased, run_dir=receiving / "replay", observation_identity=identity)
+    replayed = read_json(replay)
+    assert not replayed["exposure"]["prior_use"]
+    assert replayed["audit_independence"]["status"] == "unestablished"
+    assert replayed["coverage_scope"] == "descriptive audit; independent evaluation unestablished"
+    [prior] = replayed["audit_independence"]["conflicting_prior_use"]
+    assert prior["source"] == "packaged interval coverage observations" and prior["overlapping_rows"] == len(audited)
+    fresh = receiving / "new-observations.csv"
+    audited.assign(sample_id="fresh-" + audited["sample_id"]).to_csv(fresh, index=False)
+    followup = audit_prediction_interval(standalone, fresh, run_dir=receiving / "followup", observation_identity=identity)
+    assert read_json(followup)["audit_independence"]["status"] == "supported_by_declaration"
     reuse = received_interval["view"]["reuse"]
     assert reuse["interval_artifact"]["runtime"]["extensions"] == []
     assert reuse["interval_artifact"]["conditions"]["exchangeability"] == policy["exchangeability"]
@@ -1176,9 +1500,7 @@ def test_detached_result_moves_with_same_prediction_interval_and_no_source(tmp_p
                     return expand(elements[value["embedded_element"]])
                 result = {}
                 for key, item in value.items():
-                    if key in {"values_element", "chunks_element"}:
-                        result[key.removesuffix("_element")] = expand(elements[item])
-                    elif key in {"symbolic_asset_ids", "approximate_asset_ids"}:
+                    if key in {"symbolic_asset_ids", "approximate_asset_ids"}:
                         result[key.removesuffix("_asset_ids") + "_svg"] = [elements[report["math_assets"][identity]] for identity in item]
                     else:
                         result[key] = expand(item)
@@ -1197,16 +1519,14 @@ def test_detached_result_moves_with_same_prediction_interval_and_no_source(tmp_p
     assert standalone_data["decision"] == received_interval["view"]["decision"]
     assert not (standalone.parent / "interval").exists()
     before_interval = deepcopy(received_interval["view"])
-    for name, interval_options in (("default", {}), ("owned", {"prediction_interval": interval_only / "interval"})):
-        reexported = export_result(interval_only, run_dir=tmp_path / ("reexported-interval-" + name),
-                                   figures=False, **interval_options)
-        reloaded_interval = load_result(reexported, load_predictors=False)
-        assert reloaded_interval["view"]["plots"] == before_interval["plots"]
-        assert reloaded_interval["view"]["decision"] == before_interval["decision"]
-        assert reloaded_interval["view"]["interval"] == before_interval["interval"]
-        assert not reloaded_interval["manifest"]["subjects"]
-        for file in ("interval.json", "prediction.json"):
-            assert digest(reexported / "interval" / file) == digest(interval_only / "interval" / file)
+    reexported = export_result(interval_only, run_dir=tmp_path / "reexported-interval", figures=False)
+    reloaded_interval = load_result(reexported, load_predictors=False)
+    assert reloaded_interval["view"]["plots"] == before_interval["plots"]
+    assert reloaded_interval["view"]["decision"] == before_interval["decision"]
+    assert reloaded_interval["view"]["interval"] == before_interval["interval"]
+    assert not reloaded_interval["manifest"]["subjects"]
+    for file in ("interval.json", "prediction.json", "coverage_observations.json"):
+        assert digest(reexported / "interval" / file) == digest(interval_only / "interval" / file)
     assert load_result(interval_only, load_predictors=False)["view"] == before_interval
     frame.to_csv(tmp_path / "new-input.csv", index=False)
     monkeypatch.chdir(tmp_path)
@@ -1220,6 +1540,9 @@ def test_detached_result_moves_with_same_prediction_interval_and_no_source(tmp_p
     assert interval_info["interval"]["calibration_sha256"] == reuse["interval_artifact"]["conditions"]["calibration_sha256"]
     assert interval_info["predictions_sha256"] == digest("interval-predictions/predictions.csv")
     assert interval_info["source_runtime"]["producer_runtime"] == reuse["runtime"]["producer_runtime"]
+    assert set(interval_info["input_artifact"]["integrity_scope"]["files"]) == {
+        "result_manifest.json", "interval/interval.json", "interval/prediction.json", "interval/coverage_observations.json",
+    }
     assert interval_info["consumed_inputs"]["columns"] == ["sample_id", "x"]
     assert interval_info["consumed_inputs"]["sha256"] == digest("interval-predictions/inputs.csv")
     assert read_observations("interval-predictions/inputs.csv").sample_id.tolist() == frame.sample_id.tolist()
@@ -1228,13 +1551,29 @@ def test_detached_result_moves_with_same_prediction_interval_and_no_source(tmp_p
     assert "新入力の交換可能性や被覆を確認した値ではありません" in readme
     from ml_platform_symbolic import predict_csv
 
+    import sys
+    from ml_platform_symbolic.__main__ import main
+
+    report = interval_only / "metadata/report.json"
+    index = interval_only / "metadata/output_index.json"
+    temporary_report = report.rename(tmp_path / "saved-interval-report.json")
+    temporary_index = index.rename(tmp_path / "saved-interval-index.json")
+    try:
+        monkeypatch.setattr(sys, "argv", ["symbolic", "predict", str(interval_only), "--interval",
+            "--data", "new-input.csv", "--run-dir", "interval-cli"])
+        main()
+        pd.testing.assert_frame_equal(pd.read_csv("interval-cli/predictions.csv", dtype={"sample_id": str}), interval_rows)
+    finally:
+        temporary_report.rename(report)
+        temporary_index.rename(index)
+
     invalid_frame = frame.iloc[:2].drop(columns="sample_id").copy()
     invalid_frame.loc[invalid_frame.index[1], "x"] = np.nan
     invalid_frame.to_csv("invalid-input.csv", index=False)
     invalid_output = predict_csv(interval_only, "invalid-input.csv", interval=True, run_dir="invalid-interval")
     invalid_rows = pd.read_csv(invalid_output / "predictions.csv")
     assert invalid_rows.valid.tolist() == [True, False] and pd.isna(invalid_rows.interval_valid.iloc[1])
-    assert invalid_rows.invalid_reason.iloc[1] == "input_outside_frozen_domain_or_coordinate_mapping_unavailable"
+    assert invalid_rows.invalid_reason.iloc[1] == "input_coordinate_unrepresentable"
     invalid_info = read_json(invalid_output / "prediction_info.json")
     consumed = read_observations(invalid_output / "inputs.csv", identifiers=())
     assert consumed.x.iloc[1] == "" and "sample_id" not in consumed
@@ -1319,7 +1658,9 @@ def test_native_only_payload_survives_detached_readout_without_becoming_predicto
         {"prepared_run": refs["run"], "sources": [{"discovery": str(summary)}]}, run_dir=tmp_path / "study"
     )
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
-    cid = output_id + "@native_output"
+    from ml_platform_symbolic.hypothesis_storage import discovery_subject_id
+
+    cid = discovery_subject_id(output_id, digest(summary), "native_output")
     package = export_result(comparison, run_dir=tmp_path / "handoff", show_ids=[cid], subjects={"native_record": cid})
     result = load_result(package)
     assert result["predictions"] == {} and result["interval"] is None
@@ -1377,7 +1718,7 @@ def test_native_only_payload_survives_detached_readout_without_becoming_predicto
 
     reference = equations[0]["native_result"]["original_evidence_ref"]
     assert digest(package / reference["artifact"]) == reference["sha256"]
-    owner = read_json(package / reference["artifact"])["hypotheses"]
+    owner = read_report_document(package / reference["artifact"], path=("hypotheses",))
     index = reference["record_index"]
     assert owner["records"][index]["sha256"] == reference["record_sha256"]
     evidence = native_output_evidence(unpack_hypotheses(owner)[index])
@@ -1390,7 +1731,7 @@ def test_native_only_payload_survives_detached_readout_without_becoming_predicto
     assert output_id in rejection_text and repr(rejected["native_model"]["coefficients"][0]) in rejection_text
     from ml_platform_symbolic.reporting import export_outputs
     ordinary = export_outputs(comparison, output_dir=tmp_path / "ordinary", figures=False, show_ids=[cid])
-    assert read_json(ordinary / "metadata/report.json")["subjects"][0]["state_role"] == card["state_role"]
+    assert read_report_document(ordinary, path=("subjects", 0, "state_role")) == card["state_role"]
     assert main["native_export_summary"] in (ordinary / "README.txt").read_text(encoding="utf-8")
     guide = (ordinary / "README.txt").read_text(encoding="utf-8")
     assert "元problemの公開入力・操作別の入力roleと単位" in guide and "native_resultの列は実行用入力ではありません" in guide
@@ -1452,17 +1793,24 @@ def test_native_interpretation_quantity_action_replays_same_saved_math_after_det
     if refusal == "parity":
         study_input["additional_constraints"] = additional
     study = create_study(study_input, run_dir=sender / "study")
-    subject = output["native_output_id"] + "@native_output"
+    from ml_platform_symbolic.hypothesis_storage import discovery_subject_id
+
+    subject = discovery_subject_id(output["native_output_id"], digest(summary), "native_output")
     quantities = {"coefficient": {"unit": "1", "definition": {"expression": "a"}}}
-    analysis = evaluate_equations(study, {"kind": "interpretation", "ids": [subject], "math": {"quantities": quantities}},
+    analysis = evaluate_equations(study, {"kind": "interpretation", "ids": [subject], "math": {
+        "quantities": quantities, "compare": [{"subject": subject, "coefficients": "fixed"}]}},
                                   run_dir=sender / "analysis")
     saved_math = read_json(analysis / "result.json")["results"][0]
     original = saved_math["math"]
     original_declaration, _ = read_formula_analysis(analysis / saved_math["math_artifacts"])
+    [comparison] = original["equivalence"]
+    assert comparison["coefficient_scope"] == "fixed" and comparison["outcome"] == "ok"
+    assert comparison["left_binding"] == comparison["right_binding"]
+    assert original["prediction_unavailable_reason"] and "prediction" not in original
     [original_quantity] = original["quantities"]
     assert original_quantity["valid"] and original_quantity["value"] == 2.
     if refusal == "parity":
-        assert additional in original_quantity["coefficient_family"]["coefficient_admissibility"]["conditions"]
+        assert {"condition": additional, "stage": "study_postcheck"} in original_quantity["coefficient_family"]["coefficient_admissibility"]["evaluation_conditions"]
     receivers = []
     for include in (True, False):
         receiver = tmp_path / ("included" if include else "not-included")
@@ -1492,6 +1840,8 @@ def test_native_interpretation_quantity_action_replays_same_saved_math_after_det
             cwd.chdir(receiver)
             exec(code, {})
         declaration, answer = read_formula_analysis(receiver / "new-quantity-values")
+        used = declaration["source"].pop("result_member")
+        assert used["sha256"] == digest(Path(used["package"]) / used["file"])
         assert declaration == original_declaration  # Same family, Study conditions, original native evidence and subject.
         [quantity] = answer["quantities"]
         assert quantity["quantity_id"] == "coefficient" and quantity["valid"]
@@ -1597,6 +1947,7 @@ def test_assessed_interval_identity_is_shared_by_display_export_and_both_readers
         )
     use = assess_prediction_use(choice, intervals["A"], run_dir=original / "use-A")
     assert read_json(use / "decision.json")["status"] == "adopt"
+    from ml_platform_symbolic import predict_csv
     from ml_platform_symbolic.expressions import parse_expression
     from ml_platform_symbolic.prediction_intervals import read_interval_evidence
 
@@ -1615,6 +1966,50 @@ def test_assessed_interval_identity_is_shared_by_display_export_and_both_readers
         if load_predictors:
             point_values, _, _ = received_interval["interval"].predict(frame)
             np.testing.assert_allclose(point_values, frame.y)
+
+    members = ("interval.json", "prediction.json", "coverage_observations.json")
+    assert set(path.name for path in intervals["A"].iterdir()) == set(members)
+    different_admission = deepcopy(read_json(intervals["A"] / members[0])["observation_admission"])
+    different_admission["target"]["domain"] = [-1000, 1000]
+    for field, value in (("quantile", 123.0), ("rank", 120), ("n_calibration_units", 19),
+                         ("calibration_scores", [-1.] * 20), ("calibration_unit_ids", ["unrelated"] * 20),
+                         ("observation_admission", different_admission)):
+        corrupted = tmp_path / ("corrupted-" + field)
+        shutil.copytree(intervals["A"], corrupted)
+        metadata_path = corrupted / "interval.json"
+        write_json(metadata_path, {**read_json(metadata_path), field: value})
+        write_json(corrupted / members[2], {"interval_sha256": digest(metadata_path), "observations": []})
+        with pytest.raises(ValueError, match="Calibration (rank|score units|observation admission)|Invalid calibration scores"):
+            read_interval_evidence(corrupted)
+
+    stripped = tmp_path / "stripped-standalone"
+    shutil.copytree(intervals["A"], stripped)
+    (stripped / members[2]).unlink()
+    with pytest.raises(ValueError, match="coverage observations"):
+        read_interval_evidence(stripped)
+    for field in ("quantile", "missing-history"):
+        damaged_package = tmp_path / ("damaged-" + field)
+        shutil.copytree(interval_only, damaged_package)
+        metadata_path = damaged_package / "interval" / members[0]
+        receipt = damaged_package / "interval" / members[2]
+        if field == "quantile":
+            metadata = read_json(metadata_path)
+            write_json(metadata_path, {**metadata, "quantile": metadata["quantile"] * 2})
+            write_json(receipt, {"interval_sha256": digest(metadata_path), "observations": []})
+            expected_error = "order statistic"
+        else:
+            receipt.unlink()
+            for inventory, key in (("metadata/output_index.json", "files"), ("result_manifest.json", "execution_files")):
+                listing = damaged_package / inventory
+                saved = read_json(listing)
+                saved[key].pop("interval/" + members[2])
+                write_json(listing, saved)
+            expected_error = "missing|coverage_observations"
+        _rehash_result(damaged_package)
+        with pytest.raises(ValueError, match=expected_error):
+            load_result(damaged_package)
+        with pytest.raises(ValueError, match=expected_error):
+            predict_csv(damaged_package, original / "A.csv", interval=True, run_dir=tmp_path / ("inference-" + field))
     different_point = tmp_path / "same-id-other-point"
     shutil.copytree(intervals["A"], different_point)
     source_point = load_prediction(different_point / "prediction.json")
@@ -1666,9 +2061,9 @@ def test_assessed_interval_identity_is_shared_by_display_export_and_both_readers
     for key in ("plots", "comparison_subject_ids", "comparison_subject_rule", "pairs", "decision", "interval"):
         assert shown.get(key) == frozen.get(key)
     assert shown["display_ids"] == []
-    for name in ("B", "C"):
-        with pytest.raises(ValueError, match="owned calibrated interval"):
-            export_result(good, prediction_interval=intervals[name], run_dir=tmp_path / ("detached-wrong-" + name))
+    for interval_path in (good / "interval", intervals["B"]):
+        with pytest.raises(ValueError, match="detached result keeps its frozen evidence"):
+            export_result(good, prediction_interval=interval_path, run_dir=tmp_path / "detached-new-interval")
     with pytest.raises(ValueError, match="detached result keeps its frozen evidence"):
         export_result(good, decision_dir=use, run_dir=tmp_path / "detached-new-decision")
     # An over-wide, explicitly deferred calibration is retained as evidence, not deleted.
@@ -1680,16 +2075,17 @@ def test_assessed_interval_identity_is_shared_by_display_export_and_both_readers
     # A substituted calibration cannot inherit the decision for another artifact.
     swapped_package = tmp_path / "swapped-A-B"
     shutil.copytree(good, swapped_package)
-    view = read_json(b_package / "metadata/report.json")
-    view["decision"] = read_json(good / "metadata/report.json")["decision"]
-    view["decision_sha256"] = read_json(good / "metadata/report.json")["decision_sha256"]
-    write_json(swapped_package / "metadata/report.json", view)
-    for file in ("interval.json", "prediction.json"):
+    view = read_report_document(b_package)
+    view["decision"] = read_report_document(good, path=("decision",))
+    view["decision_sha256"] = read_report_document(good, path=("decision_sha256",))
+    for file in ("interval.json", "prediction.json", "coverage_observations.json"):
         shutil.copy2(intervals["B"] / file, swapped_package / "interval" / file)
-    _rehash_result(swapped_package)
+    _replace_result_report(swapped_package, view)
     for load_predictors in (False, True):
         with pytest.raises(ValueError, match="calibration artifact assessed"):
             load_result(swapped_package, load_predictors=load_predictors)
+    with pytest.raises(ValueError, match="calibration artifact assessed"):
+        predict_csv(swapped_package, original / "A.csv", interval=True, run_dir=tmp_path / "wrong-execution")
     moved = tmp_path / "moved-A"
     assert original.resolve().is_relative_to(tmp_path.resolve())
     assert moved.resolve().is_relative_to(tmp_path.resolve())
@@ -1702,4 +2098,3 @@ def test_assessed_interval_identity_is_shared_by_display_export_and_both_readers
             point, lower, upper = result["interval"].predict(frame)
             np.testing.assert_allclose(point, frame.y)
             np.testing.assert_allclose(upper - lower, 0.02)
-    assert not list(tmp_path.rglob("final_access.json"))

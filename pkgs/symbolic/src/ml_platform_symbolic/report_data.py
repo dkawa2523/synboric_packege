@@ -9,21 +9,29 @@ import math
 from collections import Counter, defaultdict
 from copy import deepcopy
 from fractions import Fraction
+from functools import cache
 from itertools import combinations
 from pathlib import Path
 
 import numpy as np
 
-from .data import digest, input_variables, model_output, public_unit, read_json, value_digest
+from .data import digest, input_variables, model_output, observation_columns, observation_text, public_unit, read_json, value_digest
 from .detail_plots import project_detail_plots
-from .equation_evaluation.api import _observation_context, open_study_evidence, read_final_claim
-from .equation_evaluation.numerical import source_public
+from .equation_evaluation.api import _observation_context, open_study_evidence
+from .equation_evaluation.numerical import public_points, source_public
 from .equation_output import condition_text, equation_outputs
 from .question_results import resolved_questions
-from .selection import COMPARISON_SCHEMA, load_audit
-from .units import Unit, coherent_unit_label, conversion, output_difference, unit_policy, unit_spec
+from .selection import AUDIT_SCOPE, EXTERNAL_EXPOSED, EXTERNAL_HOLDOUT, load_comparison_audit, read_comparison
+from .units import Unit, coherent_unit_label, output_difference, unit_policy, unit_spec
 
-REPORT_SCHEMA = 11
+REPORT_SCHEMA = 13
+ANALYSIS_MEMBER_NAMES = {
+    "equation_evaluation": "result.json",
+    "formula_analysis": "result.json",
+    "formula_binding": "result.json",
+    "stability_result": "result.json",
+    "finite_measurement_plan": "measurement_plan.json",
+}
 
 
 def _report_tables(view):
@@ -102,22 +110,27 @@ def _pack_display_output(output, owner):
     return result
 
 
-def _display_tables(saved, shared_values):
-    if (not isinstance(saved, dict) or set(saved) != {"schema_version", *_DISPLAY_TABLES}
-            or type(saved["schema_version"]) is not int or saved["schema_version"] != 1):
+def _display_rows(saved):
+    if (not isinstance(saved, dict) or set(saved) != set(_DISPLAY_TABLES)
+            or any(not isinstance(rows, list) for rows in saved.values())):
         raise ValueError("Unsupported equation display storage")
-    tables = {}
-    for kind in _DISPLAY_TABLES:
-        if not isinstance(saved[kind], dict) or saved[kind].get("id") != "equation_display_" + kind:
-            raise ValueError("Equation display table identity differs")
-        tables[kind] = _resolve_table_rows(saved[kind], shared_values)
-    return tables
+    return saved
 
 
-def _display_row(tables, kind, reference):
-    rows = tables.get(kind, [])
-    if type(reference) is not int or not 0 <= reference < len(rows):
-        raise ValueError("Invalid equation display " + kind + " reference")
+def _saved_owner(load, reference, reason):
+    if type(reference) is not int or reference < 0:
+        raise ValueError(reason)
+    try:
+        return load(reference)
+    except (IndexError, KeyError) as error:
+        raise ValueError(reason) from error
+
+
+def _display_row(display, kind, reference):
+    reason = "Invalid equation display " + kind + " reference"
+    row = _saved_owner(lambda index: display(kind, index), reference, reason)
+    if not isinstance(row, dict):
+        raise ValueError(reason)
     # Display sharing never aliases mutable state between two candidate views.
     def independent(value):
         if isinstance(value, dict):
@@ -126,7 +139,7 @@ def _display_row(tables, kind, reference):
             return [independent(item) for item in value]
         return value
 
-    return independent(rows[reference])
+    return independent(row)
 
 
 def _resolve_display_text(item, fields, tables, *, line_fields=()):
@@ -220,30 +233,40 @@ def _pack_request_subjects(attachments, hypotheses):
     return result
 
 
-def _resolve_request_subjects(attachments, hypotheses):
-    from .hypothesis_storage import unpack_hypotheses
+def _resolve_request_subject_attachment(attachment, record):
+    if "request_subject_refs" not in attachment:
+        return attachment
+    references, evidence = attachment["request_subject_refs"], attachment.get("result")
+    if not isinstance(references, dict) or not references or not isinstance(evidence, dict):
+        raise ValueError("Invalid saved request subject references")
+    requested = dict(evidence.get("request_subjects", {}))
+    for identifier, reference in references.items():
+        if not isinstance(reference, dict) or set(reference) != {"record_index", "record_sha256"}:
+            raise ValueError("Invalid saved request subject reference")
+        snapshot, checksum = _saved_owner(record, reference["record_index"], "Invalid saved request subject location")
+        if identifier in requested or snapshot["id"] != identifier or reference["record_sha256"] != checksum:
+            raise ValueError("Saved request subject state differs from its frozen owner")
+        requested[identifier] = deepcopy(snapshot)
+    return {**{key: value for key, value in attachment.items() if key != "request_subject_refs"},
+            "result": {**evidence, "request_subjects": requested}}
 
-    records = unpack_hypotheses(hypotheses) if any("request_subject_refs" in item for item in attachments) else []
-    result = []
-    for attachment in attachments:
-        if "request_subject_refs" not in attachment:
-            result.append(attachment)
-            continue
-        references, evidence = attachment["request_subject_refs"], attachment.get("result")
-        if not isinstance(references, dict) or not references or not isinstance(evidence, dict):
-            raise ValueError("Invalid saved request subject references")
-        requested = dict(evidence.get("request_subjects", {}))
-        for identifier, reference in references.items():
-            if not isinstance(reference, dict) or set(reference) != {"record_index", "record_sha256"}:
-                raise ValueError("Invalid saved request subject reference")
-            index = reference["record_index"]
-            if (identifier in requested or type(index) is not int or not 0 <= index < len(records)
-                    or records[index]["id"] != identifier or reference["record_sha256"] != hypotheses["records"][index]["sha256"]):
-                raise ValueError("Saved request subject state differs from its frozen owner")
-            requested[identifier] = deepcopy(records[index])
-        result.append({**{key: value for key, value in attachment.items() if key != "request_subject_refs"},
-                       "result": {**evidence, "request_subjects": requested}})
-    return result
+
+def _report_record_resolver(records, contexts, digests):
+    from .hypothesis_storage import checked_context_digest, resolve_hypothesis_entry
+
+    @cache
+    def context(index):
+        reason = "Invalid report hypothesis context location"
+        saved = _saved_owner(contexts, index, reason)
+        expected = _saved_owner(digests, index, reason)
+        return saved, checked_context_digest(saved, expected)
+
+    @cache
+    def record(index):
+        saved = _saved_owner(records, index, "Invalid subject frozen record reference")
+        return resolve_hypothesis_entry(saved, context)
+
+    return record
 
 
 def _pack_equation_item(item, private=None, record_index=None, equation_path=None, display=None):
@@ -296,7 +319,7 @@ def _pack_equation_item(item, private=None, record_index=None, equation_path=Non
     return result
 
 
-def _resolve_equation_item(item, pool, *, record_index=None, equation_path=None, display=None, contexts=()):
+def _resolve_equation_item(item, record, *, record_index=None, equation_path=None, display):
     if record_index is None:
         record_index = item.get("record_index")
         equation_path = (["formal_declaration", "equation"] if item.get("kind") == "native_result" else
@@ -304,19 +327,16 @@ def _resolve_equation_item(item, pool, *, record_index=None, equation_path=None,
     result = dict(item)
     native = item.get("native_result") or {}
     owner = None
-    if "record_fields" in item or "admission_output_ref" in native:
-        if type(record_index) is not int or not 0 <= record_index < len(pool):
-            raise ValueError("Invalid subject frozen record reference")
-        entry = pool[record_index]
-        context = entry.get("context")
-        if (entry.get("sha256") != item.get("record_sha256") or type(context) is not int or not 0 <= context < len(contexts)):
+    if record_index is not None:
+        owner, sha256 = record(record_index)
+        if "record_index" in item and item.get("record_sha256") != sha256:
             raise ValueError("Subject frozen record state differs from its owner")
-        owner = {**contexts[context], **entry["record"]}
+    if owner is None and ("record_fields" in item or "admission_output_ref" in native):
+        raise ValueError("Subject has no frozen record owner")
     if "record_fields" in result:
         fields = result.pop("record_fields")
         if (not isinstance(fields, list) or any(key not in _CARD_RECORD_FIELDS for key in fields)
-                or len(fields) != len(set(fields)) or set(fields) & set(result)
-                or type(record_index) is not int or not 0 <= record_index < len(pool)):
+                or len(fields) != len(set(fields)) or set(fields) & set(result)):
             raise ValueError("Invalid subject frozen record field reference")
         if set(fields) - set(owner):
             raise ValueError("Subject frozen record field is missing")
@@ -333,13 +353,13 @@ def _resolve_equation_item(item, pool, *, record_index=None, equation_path=None,
                                    "admission": deepcopy(outputs[reference]["admission"])}
     output = item.get("equation_output")
     if isinstance(output, dict):
-        output = _resolve_display_output(output, display or {})
+        output = _resolve_display_output(output, display)
         if "equation_record_path" in output:
             path = output.pop("equation_record_path")
-            if (not isinstance(path, list) or len(path) < 2 or type(path[0]) is not int
-                    or not 0 <= path[0] < len(pool) or path != [record_index, *equation_path]):
-                raise ValueError("Invalid frozen equation record reference")
-            equation = pool[path[0]]["record"]
+            reason = "Invalid frozen equation record reference"
+            if owner is None or not isinstance(path, list) or len(path) < 2 or path != [record_index, *equation_path]:
+                raise ValueError(reason)
+            equation = owner
             try:
                 for key in path[1:]:
                     if type(key) not in (str, int):
@@ -359,41 +379,40 @@ def _resolve_equation_item(item, pool, *, record_index=None, equation_path=None,
     elif "output_fields" in item:
         raise ValueError("Display fields have no equation output owner")
     if isinstance(item.get("residual"), dict):
-        result["residual"] = _resolve_equation_item(item["residual"], pool, record_index=record_index, equation_path=["residual"], display=display, contexts=contexts)
+        result["residual"] = _resolve_equation_item(item["residual"], record, record_index=record_index, equation_path=["residual"], display=display)
     if isinstance(item.get("members"), list):
-        result["members"] = [_resolve_equation_item(member, pool, record_index=record_index,
-                             equation_path=["members", index, "equation"], display=display, contexts=contexts) for index, member in enumerate(item["members"])]
+        result["members"] = [_resolve_equation_item(member, record, record_index=record_index,
+                             equation_path=["members", index, "equation"], display=display) for index, member in enumerate(item["members"])]
     return result
 
 
 def _pack_table_rows(table):
-    """Column schema and typed value dictionary for this scientific table only."""
+    """Bind each independently readable row block to its table and column schema."""
     rows = table.get("rows", [])
     keys = list(dict.fromkeys(key for row in rows for key in row))
-    values, index, matrix = [], {}, []
-    for row in rows:
-        cells = []
-        for key in keys:
-            if key not in row:
-                cells.append(-1)  # absent field, distinct from a saved null
-                continue
-            value = row[key]
-            encoded = _storage_key(value)
-            reference = index.get(encoded)
-            if reference is None:
-                reference = len(values)
-                index[encoded] = reference
-                values.append(value)
-            cells.append(reference)
-        matrix.append(cells)
-    schema_sha = value_digest({"table_id": table["id"], "keys": keys, "values": values})
+    schema_sha = value_digest({"table_id": table["id"], "keys": keys, "row_count": len(rows)})
     chunks = []
-    for offset in range(0, len(matrix), 512):
+    for offset in range(0, len(rows), 512):
+        values, index, matrix = [], {}, []
+        for row in rows[offset:offset + 512]:
+            cells = []
+            for key in keys:
+                if key not in row:
+                    cells.append(-1)  # absent field, distinct from a saved null
+                    continue
+                value = row[key]
+                encoded = _storage_key(value)
+                reference = index.get(encoded)
+                if reference is None:
+                    reference = len(values)
+                    index[encoded] = reference
+                    values.append(value)
+                cells.append(reference)
+            matrix.append(cells)
         content = {"table_id": table["id"], "schema_sha256": schema_sha,
-                   "offset": offset, "count": len(matrix[offset:offset + 512]),
-                   "rows": matrix[offset:offset + 512]}
+                   "offset": offset, "count": len(matrix), "rows": matrix, "values": values}
         chunks.append({**content, "sha256": value_digest(content)})
-    return {"schema_version": 1, "keys": keys, "values": values, "schema_sha256": schema_sha,
+    return {"schema_version": 2, "keys": keys, "schema_sha256": schema_sha,
             "row_count": len(rows), "chunks": chunks}
 
 
@@ -425,108 +444,147 @@ def _share_table_values(storages):
     return shared
 
 
-def _resolve_table_rows(table, shared_values=()):
-    storage = table.get("row_storage")
-    if storage is None:
-        return table.get("rows", [])
-    if (set(storage) - {"shared_values"} != {"schema_version", "keys", "values", "schema_sha256", "row_count", "chunks"}
-            or type(storage["schema_version"]) is not int or storage["schema_version"] != 1 or type(storage["row_count"]) is not int
-            or storage["row_count"] < 0 or not isinstance(storage["keys"], list)
-            or any(not isinstance(key, str) for key in storage["keys"])
-            or len(set(storage["keys"])) != len(storage["keys"])
-            or not isinstance(storage["values"], list) or not isinstance(storage["chunks"], list)):
-        raise ValueError("Unsupported scientific table row storage")
+def _table_chunk_rows(table_id, keys, schema_sha, chunk, offset, count, shared_value, positions):
+    if (not isinstance(chunk, dict)
+            or set(chunk) - {"shared_values"} != {"table_id", "schema_sha256", "offset", "count", "rows", "values", "sha256"}
+            or chunk["table_id"] != table_id or chunk["schema_sha256"] != schema_sha
+            or type(chunk["offset"]) is not int or chunk["offset"] != offset
+            or type(chunk["count"]) is not int or chunk["count"] != count
+            or not isinstance(chunk["values"], list) or not isinstance(chunk["rows"], list) or len(chunk["rows"]) != count):
+        raise ValueError("Scientific table chunk order/count differs: " + table_id)
     from .hypothesis_storage import _shared
 
-    keys, values = storage["keys"], list(storage["values"])
-    references = storage.get("shared_values", [])
+    values = list(chunk["values"])
+    references = chunk.get("shared_values", [])
     local_indices = set()
     if not isinstance(references, list):
         raise ValueError("Invalid shared scientific table values")
     for reference in references:
         if (not isinstance(reference, list) or len(reference) != 2
                 or type(reference[0]) is not int or not 0 <= reference[0] < len(values)
-                or reference[0] in local_indices or values[reference[0]] is not None
-                or type(reference[1]) is not int or not 0 <= reference[1] < len(shared_values)):
+                or reference[0] in local_indices or values[reference[0]] is not None):
             raise ValueError("Invalid shared scientific table value reference")
         local, owner = reference
         local_indices.add(local)
-        values[local] = shared_values[owner]
+        values[local] = _saved_owner(shared_value, owner, "Invalid shared scientific table value reference")
     values = _shared(values, {})
-    expected = value_digest({"table_id": table["id"], "keys": keys, "values": values})
-    if storage["schema_sha256"] != expected:
-        raise ValueError("Scientific table schema/values checksum differs: " + table["id"])
+    content = {key: value for key, value in chunk.items() if key not in {"shared_values", "sha256"}}
+    if chunk["sha256"] != value_digest({**content, "values": values}):
+        raise ValueError("Scientific table chunk checksum differs: " + table_id)
     rows = []
-    for chunk in storage["chunks"]:
-        content = {key: item for key, item in chunk.items() if key != "sha256"}
-        if (set(chunk) != {"table_id", "schema_sha256", "offset", "count", "rows", "sha256"}
-                or chunk["table_id"] != table["id"] or chunk["schema_sha256"] != expected
-                or type(chunk["offset"]) is not int or chunk["offset"] != len(rows)
-                or type(chunk["count"]) is not int or not 0 < chunk["count"] <= 512
-                or not isinstance(chunk["rows"], list) or chunk["count"] != len(chunk["rows"])
-                or chunk["sha256"] != value_digest(content)):
-            raise ValueError("Scientific table chunk order/count/checksum differs: " + table["id"])
-        for cells in chunk["rows"]:
-            if (not isinstance(cells, list) or len(cells) != len(keys)
-                    or any(type(cell) is not int or not -1 <= cell < len(values) for cell in cells)):
-                raise ValueError("Scientific table cell reference differs: " + table["id"])
-            rows.append({key: values[cell] for key, cell in zip(keys, cells, strict=True) if cell != -1})
-    if len(rows) != storage["row_count"]:
-        raise ValueError("Scientific table complete row count differs: " + table["id"])
+    for position in positions:
+        cells = chunk["rows"][position]
+        if (not isinstance(cells, list) or len(cells) != len(keys)
+                or any(type(cell) is not int or not -1 <= cell < len(values) for cell in cells)):
+            raise ValueError("Scientific table cell reference differs: " + table_id)
+        rows.append({key: values[cell] for key, cell in zip(keys, cells, strict=True) if cell != -1})
     return rows
 
 
-def resolve_plot_data(view_or_plots):
-    """Resolve one call's figure inputs with shallow overlays, never recompute data."""
-    view = view_or_plots if "plots" in view_or_plots else None
-    plots = view["plots"] if view is not None else view_or_plots
-    tables = {table["id"]: table for table in _report_tables(view)} if view is not None else {}
-    shared_values = view.get("shared_table_values", []) if view is not None else []
-    row_cache = {}
-    owners = plots.get("models", [])
-    model_map = owners if isinstance(owners, dict) else {model["candidate_id"]: model for model in owners}
-    subjects = {card["id"]: card for card in view.get("subjects", [])} if view is not None else {}
-    model_cache = {}
-    for identifier, model in model_map.items():
-        resolved = dict(model)
-        if "subject_fields" in resolved:
-            card = subjects.get(resolved["candidate_id"])
-            if card is None:
-                raise ValueError("Plot model references a missing subject")
-            for key, path in resolved.pop("subject_fields").items():
-                item = card
-                for step in path:
-                    item = item[step]
-                resolved[key] = item
-        model_cache[identifier] = resolved
-    figures = []
-    for figure in plots.get("figures", []):
-        projected = dict(figure)
-        if "model_ids" in figure:
-            try:
-                projected["models"] = [model_cache[identifier] for identifier in figure["model_ids"]]
-            except KeyError as error:
-                raise ValueError("Figure references a missing model") from error
-            projected.pop("model_ids", None)
-        if "row_storage" in figure:
-            projected["rows"] = _resolve_table_rows({"id": "figure_" + figure["id"], "row_storage": figure["row_storage"]},
-                                                     shared_values)
-            projected.pop("row_storage", None)
-        elif "rows" not in figure:
-            identifier = figure.get("source_table")
-            if identifier not in tables:
-                raise ValueError("Figure references a missing scientific table: " + str(identifier))
-            if identifier not in row_cache:
-                row_cache[identifier] = _resolve_table_rows(tables[identifier], shared_values)
-            rows = row_cache[identifier]
-            indices = figure.get("row_indices")
-            if indices is not None:
-                if (not isinstance(indices, list) or any(type(i) is not int or not 0 <= i < len(rows) for i in indices)):
-                    raise ValueError("Figure row selection is outside its complete table")
-                rows = [rows[i] for i in indices]
-            projected["rows"] = rows
-        figures.append(projected)
-    return {**plots, "models": list(model_cache.values()), "figures": figures}
+def _resolve_table_rows(table, shared_value, *, indices=None, read_chunk=None):
+    storage = table.get("row_storage")
+    if (not isinstance(storage, dict) or "rows" in table
+            or set(storage) != {"schema_version", "keys", "schema_sha256", "row_count", "chunks"}
+            or type(storage["schema_version"]) is not int or storage["schema_version"] != 2 or type(storage["row_count"]) is not int
+            or storage["row_count"] < 0 or not isinstance(storage["keys"], list)
+            or any(not isinstance(key, str) for key in storage["keys"]) or len(set(storage["keys"])) != len(storage["keys"])
+            or not isinstance(storage["chunks"], list) or len(storage["chunks"]) != (storage["row_count"] + 511) // 512):
+        raise ValueError("Unsupported scientific table row storage")
+    table_id, keys, count = table["id"], storage["keys"], storage["row_count"]
+    schema_sha = value_digest({"table_id": table_id, "keys": keys, "row_count": count})
+    if storage["schema_sha256"] != schema_sha:
+        raise ValueError("Scientific table schema checksum differs: " + table_id)
+    if read_chunk is None:
+        read_chunk = storage["chunks"].__getitem__
+    if indices is None:
+        rows = []
+        for block, offset in enumerate(range(0, count, 512)):
+            size = min(512, count - offset)
+            rows.extend(_table_chunk_rows(table_id, keys, schema_sha, read_chunk(block), offset, size, shared_value, range(size)))
+        return rows
+    grouped = {}
+    for index in indices:
+        if type(index) is not int or not 0 <= index < count:
+            raise ValueError("Saved answer references an unavailable table row: " + table_id)
+        block, position = divmod(index, 512)
+        grouped.setdefault(block, []).append(position)
+    saved = {}
+    for block, positions in grouped.items():
+        offset = block * 512
+        rows = _table_chunk_rows(table_id, keys, schema_sha, read_chunk(block), offset, min(512, count - offset),
+                                 shared_value, positions)
+        saved.update(zip((offset + index for index in positions), rows, strict=True))
+    return [saved[index] for index in indices]
+
+
+def _resolve_plot_model(model, subject):
+    resolved = dict(model)
+    if "subject_fields" not in resolved:
+        return resolved
+    card = subject(resolved["candidate_id"])
+    if card is None:
+        raise ValueError("Plot model references a missing subject")
+    for key, path in resolved.pop("subject_fields").items():
+        item = card
+        for step in path:
+            item = item[step]
+        resolved[key] = item
+    return resolved
+
+
+def _resolve_plot_figure(figure, model, table_rows, shared_value):
+    if {"rows", "models", "row_indices"}.intersection(figure):
+        raise ValueError("Unsupported normalized figure storage")
+    projected = dict(figure)
+    try:
+        projected["models"] = [model(identifier) for identifier in projected.pop("model_ids")]
+    except KeyError as error:
+        raise ValueError("Figure references a missing model") from error
+    if "row_storage" in figure:
+        storage = projected.pop("row_storage")
+        projected["rows"] = _resolve_table_rows({"id": "figure_" + figure["id"], "row_storage": storage}, shared_value)
+    else:
+        identifier = figure.get("source_table")
+        projected["rows"] = table_rows(identifier)
+        if projected["rows"] is None:
+            raise ValueError("Figure references a missing scientific table: " + str(identifier))
+    return projected
+
+
+def _resolve_plot_data(plots, subjects, table_rows, shared_value):
+    """Bind the packed figures to their saved models and exact rows."""
+    owners = plots.get("models")
+    if not isinstance(owners, dict):
+        raise ValueError("Unsupported normalized plot models")
+    subjects = {card["id"]: card for card in subjects}
+    models = {identifier: _resolve_plot_model(model, subjects.get) for identifier, model in owners.items()}
+    figures = [_resolve_plot_figure(figure, models.__getitem__, table_rows.get, shared_value) for figure in plots["figures"]]
+    return {**plots, "models": list(models.values()), "figures": figures}
+
+
+def _figure_row_bases(figures):
+    def observation_series(figure):
+        return figure.get("candidate_id"), figure.get("partition"), figure.get("collection")
+
+    residuals = {observation_series(figure): figure["source_table"] for figure in figures
+                 if figure["kind"] == "residual" and figure.get("source_table")}
+    return {figure["source_table"]: residuals[observation_series(figure)] for figure in figures
+            if figure["kind"] in {"observed_prediction", "residual_by_input"} and figure.get("source_table")
+            and observation_series(figure) in residuals}
+
+
+def _changed_figure_rows(rows, base):
+    """Keep only changed fields of a point table with the same ordered observations."""
+    if len(rows) != len(base) or not rows:
+        return None
+    keys = ("candidate_id", "partition", "sample_id", "point_index")
+    changed = []
+    for row, original in zip(rows, base, strict=True):
+        if not original.keys() <= row.keys() or any(key not in original or row[key] != original[key] for key in keys):
+            return None
+        changed.append({key: value for key, value in row.items() if key not in original or
+                        (value is not original[key] and _storage_key(value) != _storage_key(original[key]))})
+    return changed
 
 
 def pack_report_view(view):
@@ -535,13 +593,10 @@ def pack_report_view(view):
     All subjects, answers, table rows and invalid values remain present. Display
     selection and named executable exports never reduce the saved collection.
     """
-    if view.get("schema_version") != REPORT_SCHEMA:
-        raise ValueError("Current report storage requires schema 8")
-    if "storage_version" in view:
-        resolve_report_view(view)  # validate rather than pack references twice
-        return view
+    if view.get("schema_version") != REPORT_SCHEMA or "storage_version" in view:
+        raise ValueError("Report storage requires the current materialized view")
     packed = dict(view)
-    packed["storage_version"] = 1
+    packed["storage_version"] = 4
     table_ids = [table["id"] for table in _report_tables(view)]
     if len(set(table_ids)) != len(table_ids):
         raise ValueError("Report scientific table IDs must be unique")
@@ -581,28 +636,29 @@ def pack_report_view(view):
                 source.pop("source_complexity_budget")
                 source["source_complexity_budget_context"] = context
     packed["sources"], packed["subjects"] = sources, cards
-    packed["equation_display"] = {"schema_version": 1, **{
-        kind: {"id": "equation_display_" + kind,
-               "row_storage": _pack_table_rows({"id": "equation_display_" + kind, "rows": display["rows"][kind]})}
-        for kind in _DISPLAY_TABLES}}
+    packed["equation_display"] = display["rows"]
     if "attachments" in view:
         packed["attachments"] = _pack_request_subjects(view["attachments"], view.get("hypotheses"))
-    table_rows = {}
+    table_rows = {table["id"]: table.get("rows", []) for table in _report_tables(view)}
+    row_bases = _figure_row_bases(view["plots"]["figures"])
     for group in ("sections", "requests"):
         owners = []
         for owner in view.get(group, []):
             tables = []
             for table in owner.get("tables", []):
                 rows = table.get("rows", [])
-                table_rows[table["id"]] = rows
+                base = row_bases.get(table["id"])
+                item = {key: value for key, value in table.items() if key != "rows"}
+                if table.get("role") == "figure_rows" and base is not None and base in table_rows:
+                    if (changed := _changed_figure_rows(rows, table_rows[base])) is not None:
+                        item["row_base"], rows = base, changed
                 if table["id"] == "execution_states":
                     rows = [{"subject_id": row["subject_id"], "method": row.get("method"),
                              "source_ref": source_by_subject[row["subject_id"]]} for row in rows]
-                tables.append({**{key: item for key, item in table.items() if key != "rows"},
-                               "row_storage": _pack_table_rows({"id": table["id"], "rows": rows})})
+                tables.append({**item, "row_storage": _pack_table_rows({"id": table["id"], "rows": rows})})
             owners.append({**owner, "tables": tables} if "tables" in owner else dict(owner))
         packed[group] = owners
-    plots = view.get("plots", {})
+    plots = view["plots"]
     model_owners, model_index = {}, {}
     subjects = {card["id"]: card for card in view.get("subjects", [])}
     def model_ref(model):
@@ -631,13 +687,13 @@ def pack_report_view(view):
         model_owners[identifier] = item
         model_index[encoded] = identifier
         return identifier
-    for model in plots.get("models", []):
+    for model in plots["models"]:
         model_ref(model)
     figures = []
-    for figure in plots.get("figures", []):
+    for figure in plots["figures"]:
         item = {key: value for key, value in figure.items() if key not in {"rows", "models"}}
-        item["model_ids"] = [model_ref(model) for model in figure.get("models", [])]
-        rows, source = figure.get("rows", []), table_rows.get(figure.get("source_table"))
+        item["model_ids"] = [model_ref(model) for model in figure["models"]]
+        rows, source = figure["rows"], table_rows.get(figure.get("source_table"))
         if source is None or (rows is not source and _storage_key(rows) != _storage_key(source)):
             # Existing source_table may identify an answer while the figure has
             # additional saved layout columns. Keep that distinct projection.
@@ -645,61 +701,117 @@ def pack_report_view(view):
         figures.append(item)
     packed["plots"] = {**plots, "models": model_owners, "figures": figures}
     storages = [table["row_storage"] for table in _report_tables(packed)]
-    storages.extend(table["row_storage"] for kind, table in packed["equation_display"].items()
-                    if kind in _DISPLAY_TABLES)
     storages.extend(figure["row_storage"] for figure in figures if "row_storage" in figure)
-    shared_values = _share_table_values(storages)
+    shared_values = _share_table_values(chunk for storage in storages for chunk in storage["chunks"])
     if shared_values:
         packed["shared_table_values"] = shared_values
     return packed
 
 
-def resolve_report_view(view):
-    """Validate and resolve the current normalized, data-only report document."""
+def _check_report_storage(view):
     if view.get("schema_version") != REPORT_SCHEMA:
         raise ValueError("Unsupported saved report format; generate a fresh output")
-    if type(view.get("storage_version")) is not int or view["storage_version"] != 1 or not isinstance(view.get("sources"), list):
+    if type(view.get("storage_version")) is not int or view["storage_version"] != 4 or not isinstance(view.get("sources"), list):
         raise ValueError("Unsupported normalized report storage")
+
+
+def _report_source(saved, contexts):
+    item = dict(saved)
+    if "source_complexity_budget_context" in item:
+        reference = item.pop("source_complexity_budget_context")
+        context = _saved_owner(contexts, reference, "Invalid run context for the source complexity budget")
+        try:
+            item["source_complexity_budget"] = context["origin"]["summary"]["source_complexity_budget"]
+        except KeyError as error:
+            raise ValueError("Referenced run context has no source complexity budget") from error
+    return item
+
+
+def _resolve_report_card(card, source, record, display):
+    item = {key: value for key, value in card.items() if key != "source_ref"}
+    if "source_ref" in card:
+        item["source"] = source(card["source_ref"])
+    return _resolve_equation_item(item, record, display=display)
+
+
+def _resolve_report_table(table, shared_value, source, *, base_rows=None, indices=None, read_chunk=None):
+    rows = _resolve_table_rows(table, shared_value, indices=indices, read_chunk=read_chunk)
+    if "row_base" in table:
+        if (table.get("role") != "figure_rows" or not isinstance(base_rows, list) or len(rows) != len(base_rows)
+                or any(set(row) & {"candidate_id", "partition", "sample_id", "point_index"} for row in rows)):
+            raise ValueError("Figure table changes differ from their saved observation rows")
+        rows = [{**base, **changed} for base, changed in zip(base_rows, rows, strict=True)]
+    if table["id"] == "execution_states":
+        rows = [{**source(row["source_ref"]), **{key: item for key, item in row.items() if key != "source_ref"}}
+                for row in rows]
+    return {**{key: item for key, item in table.items() if key not in {"row_storage", "row_base"}}, "rows": rows}
+
+
+def _figure_row_base(table, get_table):
+    if "row_base" not in table:
+        return None
+    reference = table["row_base"]
+    base = get_table(reference) if isinstance(reference, str) else None
+    if base is None or "row_base" in base or base.get("role") != "figure_rows":
+        raise ValueError("Missing complete observation point table for " + table["id"])
+    return base
+
+
+def _report_table_resolver(get_table, shared_value, source, *, table_chunk=None):
+    resolved = {}
+
+    def resolve(table, indices=None):
+        identifier = table["id"]
+        identity = (identifier, None if indices is None else tuple(indices))
+        if identity not in resolved:
+            base = _figure_row_base(table, get_table)
+            if base is not None and base["row_storage"]["row_count"] != table["row_storage"]["row_count"]:
+                raise ValueError("Figure table row count differs from its saved observation rows")
+            base_rows = None if base is None else resolve(base, indices)["rows"]
+            read_chunk = None if table_chunk is None else lambda block: table_chunk(identifier, block)
+            resolved[identity] = _resolve_report_table(table, shared_value, source, base_rows=base_rows,
+                                                        indices=indices, read_chunk=read_chunk)
+        return resolved[identity]
+
+    return resolve
+
+
+def resolve_report_view(view):
+    """Validate and resolve the current normalized, data-only report document."""
+    _check_report_storage(view)
     shared_values = view.get("shared_table_values", [])
     if not isinstance(shared_values, list):
         raise ValueError("Invalid shared scientific table values")
     result = {key: item for key, item in view.items() if key not in {"storage_version", "sources", "equation_display"}}
-    display = _display_tables(view["equation_display"], shared_values) if "equation_display" in view else {}
-    sources = []
-    contexts = view.get("hypotheses", {}).get("contexts", [])
-    for saved in view["sources"]:
-        item = dict(saved)
-        if "source_complexity_budget_context" in item:
-            reference = item.pop("source_complexity_budget_context")
-            if type(reference) is not int or not 0 <= reference < len(contexts):
-                raise ValueError("Invalid run context for the source complexity budget")
-            try:
-                item["source_complexity_budget"] = contexts[reference]["origin"]["summary"]["source_complexity_budget"]
-            except KeyError as error:
-                raise ValueError("Referenced run context has no source complexity budget") from error
-        sources.append(item)
+    display_rows = _display_rows(view.get("equation_display"))
+    shared_value = shared_values.__getitem__
+    hypotheses = view["hypotheses"]
+    contexts = hypotheses["contexts"].__getitem__
+    sources = [_report_source(saved, contexts) for saved in view["sources"]]
     def source(reference):
         if type(reference) is not int or not 0 <= reference < len(sources):
             raise ValueError("Invalid shared report source reference")
         return sources[reference]
-    result["subjects"] = [_resolve_equation_item({**{key: item for key, item in card.items() if key != "source_ref"},
-                           **({"source": source(card["source_ref"])} if "source_ref" in card else {})},
-                           view.get("hypotheses", {}).get("records", []), display=display, contexts=contexts)
+    record = _report_record_resolver(hypotheses["records"].__getitem__, contexts, hypotheses["context_sha256s"].__getitem__)
+
+    def display(kind, reference):
+        return display_rows[kind][reference]
+
+    result["subjects"] = [_resolve_report_card(card, source, record, display)
                           for card in view.get("subjects", [])]
     if "attachments" in view:
-        result["attachments"] = _resolve_request_subjects(view["attachments"], view.get("hypotheses"))
+        result["attachments"] = [_resolve_request_subject_attachment(item, record) for item in view["attachments"]]
+    packed_tables = {table["id"]: table for table in _report_tables(view)}
+    resolve_table = _report_table_resolver(packed_tables.get, shared_value, source)
+
     for group in ("sections", "requests"):
         owners = []
         for owner in view.get(group, []):
-            tables = []
-            for table in owner.get("tables", []):
-                rows = _resolve_table_rows(table, shared_values)
-                if table["id"] == "execution_states":
-                    rows = [{**source(row["source_ref"]), **{key: item for key, item in row.items() if key != "source_ref"}} for row in rows]
-                tables.append({**{key: item for key, item in table.items() if key != "row_storage"}, "rows": rows})
+            tables = [resolve_table(table) for table in owner.get("tables", [])]
             owners.append({**owner, "tables": tables} if "tables" in owner else dict(owner))
         result[group] = owners
-    result["plots"] = resolve_plot_data(result)
+    table_rows = {table["id"]: table["rows"] for table in _report_tables(result)}
+    result["plots"] = _resolve_plot_data(view["plots"], result["subjects"], table_rows, shared_value)
     result.pop("shared_table_values", None)
     return result
 
@@ -761,6 +873,9 @@ def _property_row(value):
         claim = relation.get(request.get("relation"), str(request.get("relation", kind)))
     elif kind == "monotonicity":
         claim = str(request.get("variable", "宣言変数")) + "について" + direction.get(request.get("direction"), str(request.get("direction", kind)))
+    elif kind == "range" and "bounds" in request:
+        bounds = [f"{bound['value']} [{bound['unit']}]" if bound is not None else "指定なし" for bound in request["bounds"]]
+        claim = "出力範囲 " + " ～ ".join(bounds)
     else:
         claim = str(kind or value.get("id") or "保存した性質")
     bindings = value.get("symbol_bindings") or {}
@@ -770,6 +885,10 @@ def _property_row(value):
         name = binding.get("input", binding.get("parameter", symbol))
         unit = binding.get("unit")
         domain.append(str(name) + (" [" + str(unit) + "]" if unit else " [単位はschema参照]") + " ∈ " + str(bounds))
+    joint = value.get("joint_input_premises") or {}
+    domain.extend(joint.get("display_conditions", []))
+    if joint:
+        domain.extend(f"{column} = {point} [{value['input_units'][column]}]" for column, point in request.get("at", {}).items())
     proxy = "outer_box_evidence" in value
     return {**value, "claim": claim, "domain_display": "; ".join(domain),
             "domain_scope_display": "代理検査の外側box。元の可行族とは別" if proxy else "元の要求で指定した領域と係数条件",
@@ -856,26 +975,49 @@ def _endpoint_kind_label(kind):
 
 def _interval_result_text(row):
     parts = []
+    statistical = row.get("statistical_support")
+    validation = row.get("endpoint_validation") or {}
+    scope = row.get("numerical_scope") or row.get("scope")
+    local = (isinstance(scope, dict) and scope.get("extent") == "local_numerical"
+             and "maximum_unprobed_gap" in validation)
     if _finite(row.get("optimum_value")):
         parts.append("基準fit Q ≈" + format(row["optimum_value"], ".6g"))
     elif row.get("optimum_value_reason"):
         parts.append("基準fit Q点値は利用不可: " + str(row["optimum_value_reason"]))
     endpoints = row.get("endpoints")
-    if row.get("status") == "established" and isinstance(endpoints, (list, tuple)) and len(endpoints) == 2:
+    if statistical is not None:
+        if statistical["status"] == "established":
+            level = format(statistical["confidence_level"] * 100, ".6g")
+            components = " ∪ ".join("[" + ", ".join(
+                format(value, ".6g") if value is not None else ("−∞" if i == 0 else "∞")
+                for i, value in enumerate(bounds)) + "]" for bounds in statistical["components"]) or "∅"
+            parts.append(level + "% 信頼集合 " + components + "（固定傾き検定）")
+            if statistical.get("reason"):
+                parts.append(statistical["reason"])
+        else:
+            parts.append("指定水準の信頼集合は未確定 · " + statistical["reason"])
+        if row.get("accepted_endpoints"):
+            parts.append("局所の尤度差による数値交差")
+    elif row.get("status") == "established" and isinstance(endpoints, (list, tuple)) and len(endpoints) == 2:
         level = format(row["confidence_level"] * 100, ".6g") + "%" if _finite(row.get("confidence_level")) else "保存水準の"
         text = ", ".join("≈" + format(value, ".6g") if _finite(value) else str(value) for value in endpoints)
-        parts.append(level + "条件付き区間 [" + text + "]")
+        parts.append(level + ("局所数値の" if local else "") + "条件付き区間 [" + text + "]")
     else:
         parts.append("区間は未確立" + ("（回答記録なし）" if row.get("answer_available") is False else ""))
     kinds = row.get("endpoint_kinds") or {}
     accepted = row.get("accepted_endpoints") or {}
-    reasons = (row.get("endpoint_validation") or {}).get("reasons") or {}
+    reasons = validation.get("reasons") or {}
+    gaps = validation.get("maximum_unprobed_gap") or {}
     if kinds or accepted:
         for side, label in (("left", "下端"), ("right", "上端")):
             value = accepted.get(side)
             text = label + ": " + _endpoint_kind_label(kinds.get(side))
-            if row.get("status") != "established" and _finite(value):
+            if (statistical is not None or row.get("status") != "established") and _finite(value):
                 text += "（受理済み≈" + format(value, ".6g") + "）"
+            if local and _finite(gaps.get(side)):
+                text += " · 最大未評価幅≈" + format(gaps[side], ".6g")
+                if row.get("unit"):
+                    text += " " + str(row["unit"])
             if reasons.get(side):
                 text += " · " + str(reasons[side])
             parts.append(text)
@@ -902,7 +1044,8 @@ def _prediction_interval_context(interval):
     saved = heldout.get("rows") or {}
     schema = heldout.get("schema") or {}
     public = public_unit(schema, schema["target"]) if schema.get("target") else None
-    context = {key: deepcopy(interval.get(key)) for key in ("alpha", "exchangeability", "n_calibration_units", "group_column", "coverage_scope", "limits")}
+    context = {key: deepcopy(interval.get(key)) for key in ("alpha", "exchangeability", "n_calibration_units", "group_column",
+                                                            "coverage_scope", "calibration_support", "limits")}
     context.update(audit_role="別指定の保存評価CSVに対する被覆監査", unit=public or saved.get("unit") or heldout.get("unit") or interval.get("unit"),
         coordinates="public target" if public else "saved working target", working_unit=saved.get("unit"), source_coordinates=saved.get("coordinates"),
         conditions=deepcopy(heldout.get("conditions")), evaluation_sha256=heldout.get("evaluation_sha256"), calibration_sha256=interval.get("calibration_sha256"))
@@ -920,7 +1063,7 @@ def _quantity_columns():
             ("subject_id", "対象式"), ("quantity_id", "数量ID"), ("id", "元の数量ID"), ("quantity_name", "数量名"),
             ("definition_display", "元の数量定義"), ("calculation_display", "この式での計算用表現"), ("value_display", "保存点値"), ("unit", "単位"),
             ("status_display", "点値の状態"), ("point_scope_display", "どの状態の値か"), ("reason", "理由"), ("definition", "元の定義"),
-            ("value", "全精度値"), ("coordinate_role", "数量role"), ("status", "保存状態"),
+            ("value", "全精度値"), ("coordinate_role", "数量role"), ("quantity_kind", "数量種別"), ("status", "保存状態"),
             ("valid", "数値有効性"), ("missing_parameters", "未値の係数"),
             ("point_response", "保存係数点での機能的数量と根拠"),
             ("family_status_display", "宣言族での一定性"), ("family_claim_display", "族についての問い"),
@@ -929,10 +1072,19 @@ def _quantity_columns():
 
 
 def _equality_row(value):
+    agreement = [{"path_id": sample["path_id"], **{key: data for key, data in sample["numerical_agreement"].items()
+                  if key not in {"within_tolerance", "working_allowance"}}}
+                 for sample in value.get("sampled_comparisons", []) if "numerical_agreement" in sample]
+    finite = [f"{item['path_id']} · " + {True: "全点が許容内", False: "許容外の点あり", None: "判定未確定"}[
+        item["all_requested_points_agree"]] for item in agreement]
+    if value.get("sampled_comparison_unavailable_reason"):
+        finite.append(value["sampled_comparison_unavailable_reason"])
     return {**value, "equality_status_display": {"proved_equal": "等しさを証明", "refuted": "反例あり",
         "unknown": "未確定", "inapplicable": "この条件では対象外"}.get(value.get("equality_status"), value.get("equality_status")),
         "whole_domain_substitution_display": {"proved": "指定D全域で代替可能と確認", "refuted": "指定D全域では代替不可の根拠あり",
             "unknown": "指定D全域での代替は未確定"}.get((value.get("whole_domain_substitution") or {}).get("status")),
+        "finite_tolerance_display": " / ".join(finite) if finite else None,
+        "finite_tolerance_answers": agreement,
         "coefficient_scope_display": {"fixed": "保存した指定係数値", "family": "宣言した係数族"}.get(value.get("coefficient_scope"), value.get("coefficient_scope"))}
 
 
@@ -980,7 +1132,7 @@ def _admissibility_condition_rows(evidence, association):
               "owner_scope": evidence.get("scope")}
     rows = []
 
-    def emit(kind, declaration, index, *, parent=None, check_index=None, points=None):
+    def emit(kind, declaration, index, *, parent=None, check_index=None, points=None, application_role=None):
         saved = declaration if isinstance(declaration, dict) else {}
         parent = parent if isinstance(parent, dict) else {}
         limits = saved.get("bounds", saved.get("response_bounds"))
@@ -999,6 +1151,7 @@ def _admissibility_condition_rows(evidence, association):
         for point_index, point in enumerate(raw_points):
             row = {**common, "condition_index": index, "check_index": check_index,
                 "point_index": point_index if isinstance(points, list) and points else None,
+                "application_role": application_role,
                 "condition_kind": kind, "enforcement": enforcement,
                 "enforcement_display": enforcement if enforcement is not None else "不明",
                 "quantity": saved.get("quantity"), "lower": lower, "upper": upper,
@@ -1054,6 +1207,12 @@ def _admissibility_condition_rows(evidence, association):
             response_keys = {"bounds", "response_bounds", "points", "probes", "checks", "response_checks", "enforcement", "response_enforcement"}
             if not represented and set(declaration) - response_keys:
                 emit("その他の元宣言", declaration, index)
+    stages = {"study_postcheck": "Studyの事後確認", "source_postcheck": "元の事後filter",
+              "source_soft_objective": "元のsoft目的", "prepared_request": "準備時の応答要求"}
+    for index, use in enumerate(evidence.get("evaluation_conditions", [])):
+        condition = use["condition"]
+        emit(stages.get(use["stage"], use["stage"]), condition, index, points=condition.get("points", condition.get("probes")),
+             application_role="実験条件の参照。数学の宣言係数族への追加条件なし")
     for name, bounds in (evidence.get("coefficient_bounds") or {}).items():
         rows.append({**common, "condition_kind": "有効な係数上下限", "quantity": name,
                      "bounds": deepcopy(bounds), "bounds_display": str(bounds),
@@ -1114,7 +1273,8 @@ def _project_answer_conditions(view):
                             "owner_attachment_id": section.get("evidence_id"), "owner_evidence_path": path}
                         projected = _admissibility_condition_rows(value, association)
                         for condition in projected:
-                            matches = [saved for saved in catalog if saved.get("subject_id") == condition.get("subject_id")
+                            matches = [saved for saved in catalog if (saved.get("subject_id") == condition.get("subject_id")
+                                       or condition.get("subject_id") in saved.get("associated_subject_ids", []))
                                        and saved.get("saved_declaration") == condition.get("saved_declaration")]
                             if not matches:
                                 continue
@@ -1136,9 +1296,10 @@ def _project_answer_conditions(view):
                 [("subject_id", "対象式"), ("question_id", "問い・数量"), ("evidence_side", "数学比較の側"),
                  ("condition_kind", "保存条件の種類"), ("inputs_display", "保存入力と明示単位"), ("quantity", "保存数量"),
                  ("bounds_display", "保存上下限"), ("enforcement_display", "要求したhard/soft"), ("actual_application", "保存された実適用段階"),
+                 ("application_role", "この数学回答での役割"),
                  ("quantity_unit", "保存数量の単位"), ("coordinate_scope", "保存座標"),
                  ("owner_status", "元条件全体についての判定"), ("owner_reason", "全体判定の理由")], rows,
-                primary_columns=["subject_id", "question_id", "evidence_side", "condition_kind", "inputs_display", "bounds_display", "enforcement_display", "actual_application", "quantity_unit", "coordinate_scope"],
+                primary_columns=["subject_id", "question_id", "evidence_side", "condition_kind", "inputs_display", "bounds_display", "enforcement_display", "actual_application", "application_role", "quantity_unit", "coordinate_scope"],
                 role="condition", scope="関連する元宣言を列挙しています。全体の未確定は各条件の不成立を意味しません。未保存の単位・座標は推定しません。"))
 
 def _local_parameter_condition_summary(local):
@@ -1236,7 +1397,8 @@ def _project_axis_results(view, result, prefix):
             confidence = question.get("confidence_level", profile.get("confidence_level", native.get("confidence_level")))
             declared_question = ((result.get("request") or {}).get("questions") or {}).get(question.get("question_id"), {})
             conditions = {**declared_question, **question}
-            inference_scope = deepcopy(question.get("scope", declared_question.get("scope")))
+            statistical = question.get("statistical_support")
+            inference_scope = deepcopy(question.get("numerical_scope") or question.get("scope", declared_question.get("scope")))
             extent = inference_scope.get("extent") if isinstance(inference_scope, dict) else None
             scope_label = {"full_parameter_domain": "全係数域での保存認定", "local_numerical": "局所の数値解"}.get(extent, "推論範囲は未保存" if inference_scope is None else "保存した推論範囲")
             condition_summary = _request_condition_summary(conditions, (result.get("request") or {}).get("method"))
@@ -1246,11 +1408,14 @@ def _project_axis_results(view, result, prefix):
             crossing_status = deepcopy(profile.get("crossing_status") or question.get("crossing_status"))
             endpoint_evidence = {"accepted_endpoints": accepted_endpoints, "endpoint_kinds": endpoint_kinds,
                 "endpoint_validation": endpoint_validation, "crossing_status": crossing_status}
+            if statistical is not None:
+                endpoint_evidence.update(statistical_support=deepcopy(statistical), threshold_basis=profile.get("threshold_basis"))
             scope = scope_label + "。" + condition_summary + "。推論範囲の完全な宣言: " + json.dumps(inference_scope, ensure_ascii=False) +                 "。solver失敗はgap。端点だけの結果から曲線を補間しません。係数域の認定は入力全域・有限標本被覆の保証とは別です。"
             tables.append(_readout_table(identifier + "_state", "尤度profileの条件と成立状態",
                 [("subject_id", "式ID"), ("name", "数量"), ("kind", "計算の種類"), ("unit", "単位"),
-                 ("coordinate_role", "数量role"), ("confidence_level", "confidence"),
+                 ("coordinate_role", "数量role"), ("confidence_level", "要求水準"),
                  ("threshold_increment", "保存閾値増分"), ("accepted_endpoints", "検証済み端点"),
+                 *([("threshold_basis", "数値閾値の意味"), ("statistical_support", "信頼集合の統計的根拠")] if statistical is not None else []),
                  ("endpoint_kinds", "保存された端種別"), ("endpoint_validation", "端点の検証根拠"),
                  ("retcodes", "native終了状態"), ("crossing_status", "閾値交差状態"),
                  ("curve_sampling", "保存点を得た方法"), ("scan_failures", "失敗した走査点"),
@@ -1292,11 +1457,12 @@ def _project_axis_results(view, result, prefix):
                         "threshold": profile.get("threshold_increment", native.get("threshold_increment")),
                         "x_label": quantity_axis, "quantity_label": quantity_label, "quantity_definition": quantity_definition,
                         "quantity_calculation": quantity_calculation,
-                        "quantity_unit": quantity_unit, "confidence_level": confidence,
+                        "quantity_unit": quantity_unit, "confidence_level": confidence if statistical is None else None,
                         "inference_scope": inference_scope, "inference_scope_label": scope_label, "inference_conditions": conditions,
                         "inference_contexts": inference_contexts, "inference_summary": [context["summary"] for context in inference_contexts],
                         "y_label": "Delta negative log likelihood [1]", "optimum_value": profile.get("optimum_value"),
-                        "interval_endpoints": deepcopy(question.get("endpoints")), **endpoint_evidence,
+                        "interval_endpoints": deepcopy(question.get("numerical_endpoints" if statistical is not None else "endpoints")),
+                        **endpoint_evidence,
                         "endpoint_kind_labels": {side: _endpoint_kind_label((endpoint_kinds or {}).get(side)) for side in ("left", "right")},
                         "curve_sampling": sampling, "line_omission_reason": line_omission}]))
             names = profile.get("parameter_names", native.get("parameter_names", []))
@@ -1396,139 +1562,144 @@ def _readout_path_identity(path):
     return value_digest({key: path.get(key) for key in ("at", "direction", "steps", "path_unit", "input_units", "source_points", "unit")})
 
 
-def _complete_requested_answers(view, result, section, request, analysis_sha256):
-    """Join saved request items to their actual answer rows, keeping unanswered items."""
-    kind = request.get("kind")
-    options = request.get("options", {}) if kind == "formula" else request
-    section["request_item_order"] = [field + "/" + str(key) for field, declarations in options.items()
-        if field in {"quantities", "questions", "properties", "compare", "forms", "paths", "surfaces", "boundaries"}
-        for key in (declarations if isinstance(declarations, dict) else range(len(declarations)) if isinstance(declarations, list) else ())]
-    results = {row["id"]: row for row in result.get("results", []) if isinstance(row.get("id"), str)}
-    targets = request.get("ids") or list(results)
-    if kind == "formula":
-        targets = [request.get("source_id") or result.get("id")]
-    elif not targets:
-        targets = list(result.get("request_subjects", {}))
-    targets = [identifier for identifier in targets if identifier is not None]
-    tables = section["tables"]
-    missing = []
+def _path_answer_rows(common, path, *, formula=False):
+    invalid_reasons = path.get("invalid_reason")
+    identity = _readout_path_identity(path) if formula else path.get("path_identity")
+    for index, value in enumerate(path["prediction"]):
+        yield {**common, "point_index": index, "step": path["steps"][index],
+               "point": path["source_points"][index], "prediction": value, "valid": path["valid"][index],
+               "unit": path.get("unit"), "reason": invalid_reasons[index] if invalid_reasons else None,
+               "at": deepcopy(path.get("at")), "direction": deepcopy(path.get("direction")), "path_unit": path.get("path_unit"),
+               "path_identity": identity,
+               "source_columns": path.get("source_columns"), "input_units": path.get("input_units"),
+               "horizontal_scale": path.get("horizontal_scale"), "scope": path.get("scope"),
+               "train_ranges": (path.get("reference_geometry") or {}).get("ranges", [])}
 
-    def record_missing(identifier, item, declaration, reason=None):
-        missing.append({"subject_id": identifier, "request_item": item, "requested_definition": deepcopy(declaration),
-                        "answer_available": False, "answer_reason": reason or (results.get(identifier) or {}).get("reason") or result.get("reason") or "この要求項目への回答記録がありません。"})
 
-    def quantity_items(name, declarations, interval=False):
-        if not declarations:
-            return
-        table = next((table for table in tables if table["id"] == section["id"] + "_" + name), None)
-        if table is None:
-            columns = _quantity_columns() if not interval else [("subject_id", "対象式"), ("question_id", "区間要求"),
-                ("target_state_display", "対象の式と係数状態"), ("quantity_display", "数量名・元の定義"),
-                ("quantity_name", "数量名"), ("definition_display", "数量の定義"), ("lower", "下端"), ("upper", "上端"),
-                ("unit", "単位"), ("confidence_level", "信頼水準"), ("status", "保存状態"),
-                ("condition_summary", "要求した区間の必要条件")]
-            table = _readout_table(section["id"] + "_" + name, "要求した数量区間への回答" if interval else "要求した数量への回答", columns, [],
-                primary_columns=["subject_id", "quantity_display", "calculation_display", "value_display", "unit", "status_display", "answer_reason"])
-            tables.append(table)
-        for identifier in targets:
-            for item, declaration in declarations.items():
-                found = [row for row in table["rows"] if (row.get("subject_id") in {None, identifier}) and
-                         (row.get("question_id") == item if interval else row.get("quantity_id") == item)]
-                if found:
-                    for row in found:
-                        row.update(request_item=("questions/" if interval else "quantities/") + str(item), answer_available=True)
-                    continue
-                quantity = declaration.get("quantity") if interval else item
-                definition = (options.get("quantities") or {}).get(quantity, declaration)
-                if "definitions" in definition:
-                    definition = {**definition, "definition": deepcopy(definition["definitions"].get(identifier))}
-                value = _quantity_row({"subject_id": identifier, "quantity_id": quantity, **deepcopy(definition),
-                                       **({"kind": "conditional_interval"} if interval else {})})
-                value.update(request_item=("questions/" if interval else "quantities/") + str(item), answer_available=False,
-                    answer_reason=(results.get(identifier) or {}).get("reason") or result.get("reason") or "この数量への回答記録がありません。",
-                    value_display="回答記録なし", requested_definition=deepcopy(declaration))
+_PATH_ANSWER_COLUMNS = [("subject_id", "対象式"), ("path_id", "指定経路"), ("step", "経路座標"), ("point", "公開入力"),
+                        ("prediction", "保存した出力"), ("unit", "出力単位"), ("valid", "実行有効性"), ("reason", "無効理由")]
+
+
+def _project_saved_answers(view, result, section, request, analysis_sha256, answer_owner):
+    from .question_results import answer_evidence
+
+    owner_sha256, owner_path = answer_owner
+    tables = {table["id"].removeprefix(section["id"] + "_"): table for table in section["tables"]}
+    quantity_rows = {
+        (suffix, row.get("subject_id"), row.get(key)): row
+        for suffix, key in (("quantity_values", "quantity_id"), ("formula_quantities", "quantity_id"), ("intervals", "question_id"))
+        for row in tables.get(suffix, {}).get("rows", [])
+    }
+    order, missing, paths, fitted_requirements = {}, [], [], []
+    for answer in result.get("answers", []):
+        field, _, name = answer.get("request_item", "").partition("/")
+        if not name:
+            continue
+        order[answer["request_item"]] = None
+        identifier = answer["subject_id"]
+        if field != "math" and request.get("kind") == "formula" and identifier == result["id"]:
+            identifier = request.get("source_id") or identifier
+        common = {"subject_id": identifier, "request_item": answer["request_item"], "saved_answer_id": answer["id"],
+                  "analysis_sha256": analysis_sha256, "answer_status": answer["status"], "answer_reason": answer["reason"],
+                  "answer_available": answer["evidence_ref"] is not None, "requested_definition": answer["request"],
+                  "answer_subject": answer["subject"], "evidence_ref": answer["evidence_ref"]}
+        evidence = answer_evidence(result, answer)
+        kind = answer["kind"]
+        if field == "required_fit_answers":
+            fitted_requirements.append({**common, "evidence_kind": answer["evidence_kind"], "evidence": deepcopy(evidence)})
+            if kind == "path_execution" and isinstance(evidence, dict) and "prediction" in evidence:
+                paths.extend(_path_answer_rows({**common, "path_id": evidence["id"]}, evidence))
+            continue
+        if kind in {"quantity_point", "conditional_interval"}:
+            interval = kind == "conditional_interval"
+            suffix = ("intervals" if interval else "formula_quantities" if request.get("kind") == "formula" else "quantity_values")
+            table = tables.get(suffix)
+            if table is None:
+                columns = (_quantity_columns() if not interval else [("subject_id", "対象式"), ("question_id", "区間要求"),
+                    ("quantity_display", "数量名・元の定義"), ("confidence_level", "信頼水準"),
+                    ("condition_summary", "要求した区間の必要条件"), ("lower", "下端"), ("upper", "上端"), ("unit", "単位")])
+                table = _readout_table(section["id"] + "_" + suffix, "要求した数量への回答", columns, [],
+                    primary_columns=["subject_id", "quantity_display", "calculation_display", "value_display", "unit"])
+                section["tables"].append(table)
+                tables[suffix] = table
+            row = quantity_rows.get((suffix, identifier, name)) or quantity_rows.get((suffix, None, name))
+            if row is None and evidence is None:
+                definition = answer["request"]
+                quantity = name
                 if interval:
-                    value.update(question_id=item, confidence_level=declaration.get("confidence_level"), lower=None, upper=None,
-                        condition_summary=_request_condition_summary(declaration, request.get("method")))
-                table["rows"].append(value)
-        for key, label in (("request_item", "要求項目"), ("answer_available", "回答記録の有無"), ("answer_reason", "未回答の理由")):
-            if key not in {column["key"] for column in table["columns"]}:
-                table["columns"].append({"key": key, "label": label})
-        if any(row.get("answer_available") is False for row in table["rows"]):
-            table["primary_columns"] = list(dict.fromkeys([*table["primary_columns"], "answer_reason"]))
-        # Complete saved rows and the original declaration remain available in all formats.
-        known = {column["key"] for column in table["columns"]}
-        table["columns"].extend({"key": key, "label": key} for key in dict.fromkeys(key for row in table["rows"] for key in row) if key not in known)
-
-    if kind in {"quantity", "formula"}:
-        quantity_items("formula_quantities" if kind == "formula" else "quantity_values", options.get("quantities") or {})
-    if kind == "interval":
-        quantity_items("intervals", request.get("questions") or {}, interval=True)
-    if kind in {"formula", "interpretation"}:
-        paths = []
-        owners = [(targets[0] if targets else None, result)] if kind == "formula" else list(results.items())
-        original_id = owners[0][0] if kind == "formula" else None
-        if original_id is not None and analysis_sha256:
-            owners.extend((card["id"], saved) for card in view["candidates"]
-                if (card.get("figure_origin") or {}).get("subject_id") == original_id
-                for saved in card.get("interpretations", []) if saved.get("analysis_sha256") == analysis_sha256)
-        requested_paths = options.get("paths") or []
-        for identifier, owner in owners:
-            saved = {path.get("id"): path for path in owner.get("paths", [])}
-            for index, declaration in enumerate(requested_paths):
-                path = saved.get(declaration.get("id"))
-                if path is None:
-                    if kind != "formula" or identifier == original_id:
-                        record_missing(identifier, "paths/" + str(index), declaration)
+                    quantity = definition["quantity"]
+                    definition = request["quantities"][quantity]
+                if "definitions" in definition:
+                    definition = {**definition, "definition": definition["definitions"].get(identifier)}
+                row = _quantity_row({"subject_id": identifier, "quantity_id": quantity, **definition,
+                                     **({"kind": "conditional_interval"} if interval else {})})
+                row["value_display"] = "回答記録なし"
+                if interval:
+                    row.update(question_id=name, confidence_level=answer["request"].get("confidence_level"),
+                               condition_summary=_request_condition_summary(answer["request"], request.get("method")),
+                               lower=None, upper=None)
+                table["rows"].append(row)
+                table["primary_columns"] = list(dict.fromkeys([*table["primary_columns"], "answer_reason"]))
+            if row is not None:
+                reference = answer["evidence_ref"]
+                row.update(common, saved_answer_ref={
+                    "analysis_sha256": owner_sha256,
+                    "id": answer["id"],
+                    "owner_path": list(owner_path),
+                    "evidence_path": reference,
+                })
+            continue
+        if field == "math" or evidence is None:
+            missing.append(common)
+            continue
+        if kind == "formula_path" and "prediction" in evidence:
+            if len(answer["evidence_ref"]) > 2:
+                transformed = result["transformations"][answer["evidence_ref"][1]]
+                card = next((candidate for candidate in view["candidates"] if candidate.get("source", {}).get("formula") == transformed["formula"]
+                    and any(saved.get("analysis_sha256") == analysis_sha256 and saved.get("equation") == transformed["equation"]
+                            for saved in candidate.get("interpretations", []))), None)
+                if card is None:
                     continue
-                for point_index, value in enumerate(path.get("prediction", [])):
-                    paths.append({"subject_id": identifier, "path_id": path.get("id"), "point_index": point_index,
-                        "step": path.get("steps", [None] * len(path["prediction"]))[point_index],
-                        "point": path.get("source_points", [None] * len(path["prediction"]))[point_index],
-                        "prediction": value, "valid": path["valid"][point_index], "unit": path.get("unit"),
-                        "reason": (path.get("invalid_reason") or [None] * len(path["prediction"]))[point_index],
-                        "at": deepcopy(path.get("at")), "direction": deepcopy(path.get("direction")),
-                        "path_unit": path.get("path_unit"),
-                        "path_identity": _readout_path_identity(path) if kind == "formula" else path.get("path_identity"),
-                        "source_columns": path.get("source_columns"), "input_units": path.get("input_units"),
-                        "horizontal_scale": path.get("horizontal_scale"),
-                        "train_ranges": (path.get("reference_geometry") or {}).get("ranges", []),
-                        "analysis_sha256": analysis_sha256,
-                        "scope": path.get("scope"), "request_item": "paths/" + str(index), "answer_available": True})
-        if paths:
-            tables.append(_readout_table(section["id"] + "_path_answers", "指定した経路の各点に対する答え",
-                [("subject_id", "対象式"), ("path_id", "指定経路"), ("step", "経路座標"), ("point", "公開入力"),
-                 ("prediction", "保存した出力"), ("unit", "出力単位"), ("valid", "実行有効性"), ("reason", "無効理由")], paths,
-                primary_columns=["subject_id", "path_id", "step", "point", "prediction", "unit", "valid", "reason"], detail="path"))
-    if kind == "interpretation" and request.get("math"):
-        for identifier in targets:
-            if (results.get(identifier) or {}).get("math") is not None:
-                continue
-            for field, declarations in request["math"].items():
-                if isinstance(declarations, (dict, list)):
-                    iterator = declarations.items() if isinstance(declarations, dict) else enumerate(declarations)
-                    for index, declaration in iterator:
-                        record_missing(identifier, "math/" + field + "/" + str(index), declaration)
-                else:
-                    record_missing(identifier, "math/" + field, declarations)
-    if kind == "formula":
-        for field, saved_field, table_suffix in (("forms", "transformations", "transformations"),
-            ("properties", "properties", "properties"), ("boundaries", "boundaries", "boundaries"),
-            ("compare", "equivalence", None)):
-            requested = options.get(field) or []
-            saved = result.get(saved_field) or []
-            for index, declaration in enumerate(requested):
-                if index >= len(saved):
-                    record_missing(targets[0] if targets else None, field + "/" + str(index), declaration)
-                elif table_suffix:
-                    table = next((t for t in tables if t["id"] == section["id"] + "_" + table_suffix), None)
-                    if table is not None and index < len(table["rows"]):
-                        table["rows"][index].update(request_item=field + "/" + str(index), answer_available=True)
+                common["subject_id"] = card["id"]
+            paths.extend(_path_answer_rows({**common, "path_id": evidence["id"]}, evidence, formula=True))
+            continue
+        if kind in {"formula_path", "formula_surface"}:
+            suffix = "numerical_requests" if evidence.get("outcome") == "unavailable" else f"surface_points_{answer['evidence_ref'][1]}"
+            table = tables.get(suffix, {})
+            for row in table.get("rows", []):
+                if row["request_item"] == answer["request_item"]:
+                    row.update(common)
+            continue
+        suffix = {"forms": "transformations", "compare": f"equivalence_{name}"}.get(field, field)
+        table = tables.get(suffix, {})
+        rows = table.get("rows", [])
+        index = 0 if field == "compare" else answer["evidence_ref"][1]
+        if index < len(rows):
+            # Comparison and transformation rows have their own display subjects.
+            rows[index].update({key: value for key, value in common.items() if key != "subject_id"})
+    section["request_item_order"] = list(order)
+    if fitted_requirements:
+        section["tables"].append(_readout_table(section["id"] + "_required_fit_answers", "基準fitと係数族の用途条件への回答",
+            [("subject_id", "名指しした基準fit"), ("request_item", "要求項目"), ("requested_definition", "元の要求"),
+             ("answer_status", "回答状態"), ("answer_reason", "根拠・未確定の理由"), ("evidence_kind", "根拠の種類"),
+             ("evidence", "保存した証拠")], fitted_requirements,
+            primary_columns=["subject_id", "requested_definition", "answer_status", "answer_reason", "evidence_kind"]))
+    if paths:
+        section["tables"].append(_readout_table(section["id"] + "_path_answers", "指定した経路の各点に対する答え",
+            _PATH_ANSWER_COLUMNS, paths,
+            primary_columns=["subject_id", "path_id", "step", "point", "prediction", "unit", "valid", "reason"], detail="path"))
     if missing:
-        tables.append(_readout_table(section["id"] + "_unanswered", "回答記録のない要求項目",
+        section["tables"].append(_readout_table(section["id"] + "_unanswered", "回答記録のない要求項目",
             [("subject_id", "対象式"), ("request_item", "要求項目"), ("answer_available", "回答記録"),
              ("answer_reason", "未回答の理由"), ("requested_definition", "元の要求")], missing,
             primary_columns=["subject_id", "request_item", "answer_reason"]))
+    for table in section["tables"]:
+        known = {column["key"] for column in table["columns"]}
+        if any("saved_answer_id" in row for row in table["rows"]):
+            labels = {"request_item": "要求項目", "answer_available": "回答記録の有無", "answer_reason": "回答の理由",
+                      "saved_answer_id": "保存回答ID"}
+            table["columns"].extend({"key": key, "label": labels.get(key, key)}
+                for key in dict.fromkeys(key for row in table["rows"] for key in row) if key not in known)
 
 
 def _formula_comparison_subjects(view, result, directory=None):
@@ -1576,7 +1747,7 @@ def _formula_comparison_subjects(view, result, directory=None):
     return identifiers
 
 
-def _eiv_measurement_tables(view, result, prefix, *, main=False):
+def _eiv_measurement_tables(view, result, prefix, *, main=False, original=None):
     """Project the same saved measurement vector, mean, residual and joint covariance."""
     evidence = result["eiv"]
     subject = result.get("candidate_id") or (result.get("prediction_record") or {}).get("id")
@@ -1593,6 +1764,9 @@ def _eiv_measurement_tables(view, result, prefix, *, main=False):
     inputs = evidence["latent_input_columns"]
     schemas = {column: {**schema, "target": definitions[column]} for column in columns}
     units = {column: public_unit(schema, definitions[column]) for column in columns}
+    original_positions = {column: index for index, column in enumerate(original["input_columns"])} if original else {}
+    if original is not None and original["sample_ids"] != evidence["sample_ids"]:
+        raise ValueError("Original Train readings differ from the EIV fit rows")
     measurements, covariance = [], []
     for index, sample in enumerate(evidence["sample_ids"]):
         common = {"subject_id": subject, "sample_id": sample,
@@ -1607,6 +1781,10 @@ def _eiv_measurement_tables(view, result, prefix, *, main=False):
             residual = evidence["residual"][index][position]
             values = {"observed": _public_number(observed, schemas[column]), "fitted_mean": _public_number(mean, schemas[column]),
                       "raw_residual": _signed_number(residual, schemas[column])}
+            if original is not None:
+                values["original_reading"] = (original["target_text"][index] if target
+                                              else original["input_text"][index][original_positions[column]])
+                values["original_unit"] = original["target_unit"] if target else original["input_units"][column]
             measurements.append({**common, "measurement_column": column, **values, "unit": units[column],
                 "mean_role": "解析内のモデル応答" if target else "解析内の潜在真入力",
                 "coordinate_role": definitions[column].get("coordinate_role"), "residual_role": "difference",
@@ -1630,8 +1808,9 @@ def _eiv_measurement_tables(view, result, prefix, *, main=False):
                     "unit": "Δ(" + str(units[column] or "単位不明") + ") · Δ(" + str(units[other] or "単位不明") + ")",
                     "working_value": working, "working_unit": str(evidence.get("measurement_units", {}).get(column)) + " · " + str(evidence.get("measurement_units", {}).get(other)),
                     "conversion_reason": reason})
-    return [_readout_table(prefix + "_eiv_measurements", "同じ測定IDで読む元測定・潜在量・残差",
+    tables = [_readout_table(prefix + "_eiv_measurements", "同じ測定IDで読む元測定・潜在量・残差",
         [("subject_id", "対象fit"), ("sample_id", "測定ID"), ("measurement_column", "測定量"),
+         *([("original_reading", "原表値"), ("original_unit", "原表単位")] if original is not None else []),
          ("observed", "元の観測値"), ("fitted_mean", "解析内の潜在量/モデル平均"), ("mean_role", "平均の役割"),
          ("raw_residual", "元測定−解析内平均"), ("unit", "物理単位"), ("replicate_site", "反復測定site"),
          ("error_group", "誤差群"), ("conversion_reason", "表示変換の不足")], measurements,
@@ -1646,6 +1825,20 @@ def _eiv_measurement_tables(view, result, prefix, *, main=False):
         primary_columns=["sample_id", "row_column", "column_column", "value", "unit", "covariance_kind", "conversion_reason"],
         role="evidence",
         scope="各測定ベクトルのjoint共分散です。対角以外を独立誤差へ落とさず、既知値と反復測定からの推定を区別します。係数の共分散や信頼区間ではありません。")]
+    if problem := evidence.get("real_problem"):
+        response = problem.get("response") or {}
+        source_bounds = [{"column": name, "unit": definitions[name].get("unit"), "bounds": bounds}
+                         for name, bounds in zip(inputs, problem["source_bounds"], strict=True)]
+        tables.append(_readout_table(prefix + "_eiv_conditions", "同じ実測を使うEIVの可行条件",
+            [("subject_id", "対象fit"), ("real_problem_sha256", "実測と可行条件の参照"),
+             ("source_bounds", "潜在入力の元座標・域"), ("target_bounds", "潜在応答のworking域"),
+             ("target_unit", "応答のworking単位"), ("fixed_response_points", "固定応答点数"),
+             ("response_enforcement", "応答の適用")],
+            [{"subject_id": subject, "real_problem_sha256": evidence["real_problem_sha256"],
+              "source_bounds": source_bounds, "target_bounds": problem["target_bounds"], "target_unit": schema["target"].get("unit"),
+              "fixed_response_points": len(response.get("points", [])), "response_enforcement": problem["response_enforcement"]}],
+            role="condition", scope="潜在行はfitが変数として求めます。固定応答点と可行集合は、初期値を変更しても同じです。"))
+    return tables
 
 
 def _project_analysis(view, item, index):
@@ -1654,7 +1847,9 @@ def _project_analysis(view, item, index):
     prefix = f"analysis_{index:03d}"
     request = item.get("request", result.get("request")) or {}
     purpose = request.get("kind")
-    titles = {"quantity": "指定した数量はどの値をとるか", "interval": "指定した数量の条件付き区間はどこまでか",
+    titles = {"quantity": "指定した数量はどの値をとるか", "quantity_difference": "同じ観測から推定した二式の数量差はどこまでか",
+        "group_fit": "共通の式形と共有・実験別係数を同じTrainでfitする",
+        "interval": "指定した数量の条件付き区間はどこまでか",
         "measurement": "明示した追加測定で何を区別・推定できるか", "interpretation": "指定した条件で式はどう応答するか",
         "effects": "保存観測を参照した変化と支持はどうか", "structure": "保存した構造はどう対応するか",
         "formula": "宣言した式・数量・領域について何が分かるか"}
@@ -1672,6 +1867,9 @@ def _project_analysis(view, item, index):
                "requested": bool(request), "request_kind": purpose, "evidence_id": prefix, "tables": [],
                "primary": purpose in titles or result.get("result_kind") in {"formula.analysis/v2", "stability"} or bool(result.get("eiv")) or result.get("kind") == "finite_measurement_plan"}
     tables = section["tables"]
+    if (original := result.get("fit_observations")) is not None:
+        tables.append(_original_observation_table(prefix + "_original_fit_observations", "Train",
+                                                  original["sample_ids"], original, original.get("input_invalid_reason")))
 
     def add(name, title, columns, rows, **options):
         table = _readout_table(prefix + "_" + name, title, columns, rows, **options)
@@ -1680,6 +1878,124 @@ def _project_analysis(view, item, index):
         return table
 
     state_columns = [("status", "状態（この解析）"), ("reason", "理由")]
+
+    if purpose == "group_fit":
+        from .coordinates import prediction_schema
+        from .expressions import equation_text
+
+        declaration, fit = result["declaration"], result.get("fit") or {}
+        basis = fit.get("affine_combinations") or {}
+        summary, points = [], []
+        for row in result["results"]:
+            fit_id = row.get("prediction_record", {}).get("id")
+            group = row["group"]
+            summary.append({"subject_id": row["id"], "fit_subject_id": fit_id, "request_item": "group/" + group,
+                "answer_available": True, "group": group, "group_column": declaration["group_column"],
+                "shared_coefficients": fit.get("shared"), "group_coefficients": fit.get("by_group", {}).get(group),
+                "representative_factors": basis.get("representative_factors"),
+                "identified_combinations": {
+                    equation_text({"ast": term["expression"], "parameters": {}}, [], parameter_names=True):
+                    term["groups"][group] if "groups" in term else term["value"]
+                    for term in basis.get("terms", [])
+                } or None,
+                "fit_risk": declaration["fit_risk"], "problem_sha256": fit.get("problem_sha256"),
+                "n_train": len(row["sample_ids"]), "train_rmse": row.get("metrics", {}).get("rmse"),
+                "status": row["outcome"], "reason": row["reason"]})
+            if "predicted" in row:
+                schema = prediction_schema(row.get("prediction_record") or result["request_subjects"][row["id"]])
+                for sample, observed, prediction in zip(row["sample_ids"], row["observed"], row["predicted"], strict=True):
+                    points.append({"subject_id": row["id"], "fit_subject_id": fit_id, "group": group, "sample_id": sample,
+                        "observed": observed, "prediction": prediction, "unit": schema["target"].get("unit"),
+                        "state": ("確認した係数の組合せによる凍結式" if basis else "凍結式") if fit_id else "可行な代表係数点"})
+        add("group_fit", "共同fitと既知実験用の凍結式",
+            [("subject_id", "要求元の式"), ("fit_subject_id", "既知実験用の式"), ("group_column", "実験列"), ("group", "実験ID"),
+             ("shared_coefficients", "全Train実験で共有する値"), ("group_coefficients", "この実験の値"), ("fit_risk", "fit目的"),
+             ("representative_factors", "代表点の値を表示した因子"), ("identified_combinations", "Trainで定まる係数の組合せ"),
+             ("n_train", "実使用Train行"), ("train_rmse", "working座標でのTrain RMSE"), ("problem_sha256", "同じ共同fitの参照"), *state_columns],
+            summary, primary_columns=["group", "fit_subject_id", "identified_combinations", "representative_factors",
+                                      "shared_coefficients", "group_coefficients", "n_train", "status", "reason"],
+            scope=result["scope"])
+        add("group_fit_points", "実験ごとの同じTrain行での観測と予測",
+            [("subject_id", "要求元の式"), ("fit_subject_id", "既知実験用の式"), ("group", "実験ID"), ("sample_id", "観測ID"),
+             ("observed", "観測のworking値"), ("prediction", "予測のworking値"), ("unit", "working単位"), ("state", "予測の係数状態")],
+            points, role="evidence", scope="共同fitのTrain行上の予測です。可行な代表係数点は観測から係数を分離できない場合の値です。")
+
+    if purpose == "quantity_difference":
+        left, right = result["pair"]
+        summary, draws = [], []
+        for answer in result["answers"]:
+            quantity_id = answer["quantity_id"]
+            definition = result["definitions"][quantity_id]
+            definitions = definition.get("definitions") or {left: definition["definition"], right: definition["definition"]}
+            summary.append({**answer, "request_item": "quantities/" + quantity_id, "answer_available": True,
+                "quantity": definition.get("label") or quantity_id, "left_definition": definitions[left],
+                "right_definition": definitions[right], "sampling_unit": request["sampling_unit"], "fit_risk": result["fit_risk"],
+                "assumptions": request["assumptions"],
+                "condition_summary": f"Train / {request['sampling_unit']} / fit {result['fit_risk']} / {request['draws']} draws / {request['confidence_level']:.6g}"})
+            for draw in result["draws"]:
+                operands = draw.get("operands", {})
+                a, b = operands.get(left, {}), operands.get(right, {})
+                draws.append({"quantity_id": quantity_id, "draw": draw["index"], "status": draw["status"], "left": left, "right": right,
+                    "sampled_units": [result["units"][index]["id"] for index in draw["unit_indices"]],
+                    "left_quantity": a.get("quantities", {}).get(quantity_id), "right_quantity": b.get("quantities", {}).get(quantity_id),
+                    "left_coefficients": a.get("coefficients"), "right_coefficients": b.get("coefficients"),
+                    "left_representative_factors": a.get("representative_factors"),
+                    "right_representative_factors": b.get("representative_factors"),
+                    "left_reason": a.get("quantity_failures", {}).get(quantity_id) or a.get("reason"),
+                    "right_reason": b.get("quantity_failures", {}).get(quantity_id) or b.get("reason"),
+                    "difference": draw.get("differences", {}).get(quantity_id), "reason": draw.get("reason")})
+        add("quantity_difference", "順序付き数量差と対応再標本化の区間",
+            [("quantity", "数量"), ("left", "左式"), ("right", "右式"), ("left_fit_id", "左の基準fit"), ("right_fit_id", "右の基準fit"),
+             ("left_definition", "左の数量定義"), ("right_definition", "右の数量定義"), ("left_baseline", "左の基準値"),
+             ("right_baseline", "右の基準値"), ("baseline_difference", "左−右の基準差"), ("unit", "差の単位"),
+             ("endpoints", "対応drawの区間"), ("sampling_unit", "再標本化単位"), ("fit_risk", "fitで等重みにした対象"), ("confidence_level", "信頼水準"),
+             ("successful_draws", "対応値のあるdraw"), ("planned_draws", "予定draw"), ("assumptions", "標本の仮定"), *state_columns],
+            summary, primary_columns=["quantity", "left", "right", "left_fit_id", "right_fit_id", "baseline_difference",
+                                      "unit", "endpoints", "successful_draws", "planned_draws", "status", "reason"], scope=result["scope"])
+        add("paired_draws", "共通drawでの両式の量と差",
+            [("quantity_id", "数量"), ("draw", "draw"), ("sampled_units", "選んだ元row/groupの順序"),
+             ("left_quantity", "左の量"), ("right_quantity", "右の量"), ("difference", "左−右"),
+             ("left_coefficients", "左の再fit係数"), ("right_coefficients", "右の再fit係数"),
+             ("left_representative_factors", "左で代表点の値を表示した因子"),
+             ("right_representative_factors", "右で代表点の値を表示した因子"),
+             ("left_reason", "左の未確定理由"), ("right_reason", "右の未確定理由"), *state_columns],
+            draws, role="evidence", scope="各drawで同じ元行または群を同じ順に両式へ渡します。反復は出現順を保持します。")
+
+    if purpose == "interpretation" and result.get("answers"):
+        from .question_results import answer_evidence
+
+        path_answers, path_conditions, interval_answers = [], [], []
+        analysis_sha256 = item.get("analysis_sha256") or result.get("analysis_sha256")
+        for answer in result["answers"]:
+            evidence = answer_evidence(result, answer)
+            common = {"subject_id": answer["subject_id"], "request_item": answer["request_item"],
+                      "saved_answer_id": answer["id"], "analysis_sha256": analysis_sha256,
+                      "answer_subject": answer["subject"], "request": answer["request"],
+                      "answer_status": answer["status"], "answer_reason": answer["reason"],
+                      "answer_available": True, "evidence_kind": answer["evidence_kind"], "evidence_ref": answer["evidence_ref"]}
+            if answer["kind"] == "path_execution":
+                common["path_id"] = answer["request"]["id"]
+                path_conditions.append({"subject_id": common["subject_id"], "path_id": common["path_id"],
+                                        "request_item": common["request_item"], "saved_answer_id": common["saved_answer_id"],
+                                        "request": common.pop("request")})
+                if evidence and "prediction" in evidence:
+                    path_answers.extend(_path_answer_rows(common, evidence))
+                else:
+                    path_answers.append({**common, "reason": answer["reason"], "valid": None})
+            elif answer["kind"] == "rational_interval":
+                interval_answers.append({**(evidence or {}), **common})
+        answer_columns = [("answer_status", "保存回答の状態"), ("answer_reason", "判定の理由"), ("saved_answer_id", "保存回答ID")]
+        path_table = add("path_answers", "指定した経路の各点に対する答え", [*_PATH_ANSWER_COLUMNS, *answer_columns], path_answers,
+            primary_columns=["subject_id", "path_id", "step", "point", "prediction", "unit", "valid", "reason", "answer_status"],
+            detail="path")
+        if path_conditions:
+            conditions = add("path_conditions", "実行可否を問うた元の経路",
+                [("subject_id", "対象式"), ("path_id", "指定経路"), ("request", "指定した条件"),
+                 ("saved_answer_id", "保存回答ID")], path_conditions, role="condition")
+            path_table["condition_table_ids"] = [conditions["id"]]
+        add("rational_interval", "指定した閉区間の定義域と単調性", [("subject_id", "対象式"), *answer_columns,
+            ("request", "指定した条件"), ("status", "定義域の判定"), ("monotonicity", "単調性の証拠"), ("scope", "証明の範囲")], interval_answers,
+            primary_columns=["subject_id", "request", "status", "monotonicity", "answer_status", "answer_reason"])
 
     sobol_owners = [result] if "sobol" in result else [owner for owner in result.get("results", []) if "sobol" in owner]
     for owner_index, owner in enumerate(sobol_owners):
@@ -1712,13 +2028,13 @@ def _project_analysis(view, item, index):
             [{**row, "request_item": key, "subject_ids": saved["subject_ids"]} for row in saved.get("supports", [])], role="evidence")
 
     for grid_index, grid in enumerate(result.get("disagreement", {}).get("grids", [])):
-        condition = {key: grid.get(key) for key in ("axes", "at", "input_units", "grid_shape", "surface_identity")}
+        condition = {key: grid.get(key) for key in ("axes", "at", "input_units", "input_reading_units", "grid_shape", "surface_identity")}
         condition["axes"] = [{key: axis[key] for key in ("column", "unit")} for axis in grid["axes"]]
         rows = [{**row, "surface_id": grid["surface_id"], "subject_ids": grid["subject_ids"], "unit": grid["unit"],
                  "answer_cohort_ids": grid["subject_ids"], "condition": condition, "weights": grid["weights"],
                  "request_item": "disagreement"} for row in grid["rows"]]
         add(f"disagreement_{grid_index}", "固定した式の重み付き予測標準偏差",
-            [("subject_ids", "固定した対象式"), ("point", "公開入力"), ("mean", "重み付き平均"),
+            [("subject_ids", "固定した対象式"), ("input_reading", "指定した入力"), ("point", "公開入力"), ("mean", "重み付き平均"),
              ("spread", "重み付き標準偏差"), ("unit", "単位"), ("weights", "候補重み"),
              ("valid_subject_ids", "有効な候補"), ("valid", "有効性"), ("reason", "無効理由")], rows,
             scope="この固定候補群の予測の広がり。予測区間・精度・実験費用を表さない。", detail="disagreement")
@@ -1796,32 +2112,35 @@ def _project_analysis(view, item, index):
                         [{"subject_id": identifier, "surface_id": surface["id"],
                           "status": surface["outcome"], "reason": surface["reason"]}])
                 continue
-            condition = {key: surface[key] for key in ("axes", "at", "input_units", "grid_shape", "surface_identity")}
+            condition = {key: surface[key] for key in ("axes", "at", "input_units", "input_reading_units", "grid_shape", "surface_identity")}
             condition["axes"] = [{key: axis[key] for key in ("column", "unit")} for axis in surface["axes"]]
             contrast = surface.get("interaction")
             if contrast is not None:
                 condition.update(reference=contrast["reference"], contrast_meaning=contrast["meaning"])
             request_item = "surfaces/" + str(surface.get("request_index", surface_index))
-            fields = ("prediction", "valid", "input_valid", "working_prediction", "working_valid")
+            fields = ("prediction", "valid", "input_valid", "working_prediction", "working_valid", "input_invalid_reason")
             points = []
             for point_index, point in enumerate(surface["source_points"]):
                 row = {"subject_id": identifier, "surface_id": surface["id"], "request_item": request_item,
                     "surface_subject_order": surface_subjects,
                     "point_index": point_index, "point": dict(zip(surface["source_columns"], point, strict=True)),
+                    "input_reading": dict(zip(surface["source_columns"], surface["input_readings"][point_index], strict=True)),
                     "unit": surface["unit"], "working_unit": surface["working_unit"], "condition": condition,
                     **{key: surface[key][point_index] for key in fields}}
                 if contrast is not None:
                     row.update(contrast=contrast["values"][point_index], contrast_valid=contrast["valid"][point_index],
                         contrast_working=contrast["working_values"][point_index], contrast_unit=contrast["unit"],
-                        operands=[{"label": item["label"], **{key: item[key][point_index] for key in
-                            ("source_points", "prediction", "valid", "working_prediction", "working_valid", "input_valid")}}
+                        operands=[{"label": item["label"], "input_reading_units": item["input_reading_units"],
+                            **{key: item[key][point_index] for key in
+                            ("source_points", "input_readings", "prediction", "valid", "working_prediction", "working_valid",
+                             "input_valid", "input_invalid_reason")}}
                             for item in contrast["operands"]])
                 points.append(row)
-            columns = [("subject_id", "対象式"), ("surface_id", "指定格子"), ("point", "公開入力"),
+            columns = [("subject_id", "対象式"), ("surface_id", "指定格子"), ("input_reading", "指定した入力"), ("point", "公開入力"),
                        ("prediction", "保存した出力"), ("unit", "出力単位"), ("valid", "有限実行")]
             if contrast is not None:
                 columns.extend([("contrast", "四点有限差"), ("contrast_unit", "差の単位"), ("contrast_valid", "差の数値有効性")])
-            columns.append(("condition", "格子の固定条件と公開入力単位"))
+            columns.extend([("input_invalid_reason", "入力の無効理由"), ("condition", "格子の固定条件と入力単位")])
             title = "指定した格子の出力・四点有限差" if contrast is not None else "指定した格子の出力"
             table = f"surface_points_{surface_index}" if owner is result else f"surface_points_{owner_index}_{surface_index}"
             add(table, title, columns, points, scope=surface.get("scope"), detail="surface")
@@ -1829,13 +2148,14 @@ def _project_analysis(view, item, index):
                 rows = [{"subject_id": identifier, "surface_id": surface["id"], "surface_subject_order": surface_subjects,
                          "request_item": request_item,
                          "point_index": i, "point": dict(zip(surface["source_columns"], point, strict=True)),
+                         "input_reading": dict(zip(surface["source_columns"], surface["input_readings"][i], strict=True)),
                          "condition": condition, "derivative_columns": derivative["columns"], "order": derivative["order"],
                          "definition": derivative.get("definition"), "expression_latex": derivative.get("expression_latex"),
                          "method": derivative["method"], "unit": derivative["unit"],
                          "value": derivative["values"][i], "valid": derivative["valid"][i],
                          "reason": derivative["invalid_reason"][i]} for i, point in enumerate(surface["source_points"])]
                 add(f"surface_partial_{owner_index}_{surface_index}_{derivative_index}", "指定格子上の解析偏微分",
-                    [("subject_id", "式"), ("point", "公開入力"), ("derivative_columns", "微分する入力"),
+                    [("subject_id", "式"), ("input_reading", "指定した入力"), ("point", "公開入力"), ("derivative_columns", "微分する入力"),
                      ("definition", "解析式"), ("value", "保存値"), ("unit", "単位"), ("valid", "有効性"), ("reason", "理由")],
                     rows, scope=surface.get("scope"), detail="surface_partial")
 
@@ -1949,6 +2269,7 @@ def _project_analysis(view, item, index):
                 card.setdefault("figure_origin", origin)
             output = (equation_outputs(value["equation"], transformation_schema, declaration=True, include_parts=False)
                       if value.get("equation") else {})
+            preservation = value.get("domain_preservation") or {}
             transformed.append({"kind": value.get("kind"), "status": value.get("outcome"),
                                 "reason": value.get("reason"), "source_subject_id": identifier,
                                 "subject_id": card["id"] if card else identifier,
@@ -1957,16 +2278,21 @@ def _project_analysis(view, item, index):
                                 "equation_sha256": value_digest(value["equation"]) if value.get("equation") else None,
                                 "schema_sha256": value_digest(transformation_schema),
                                 "equation": value.get("display_expression") if value.get("kind") == "cse" else output.get("public_display_text"),
-                                "definitions": deepcopy(value.get("display_definitions")),
+                                "definitions": deepcopy(value.get("display_definitions", value.get("definitions"))),
                                 "symbol_bindings": deepcopy(value.get("display_symbol_bindings")),
                                 "coordinates": value.get("display_coordinates", "public inputs and output; original coefficient meanings"),
                                 "conditions": "; ".join(output.get("public_domain_conditions", output.get("domain_conditions", []))),
+                                "domain_preservation": deepcopy(value.get("domain_preservation")),
+                                "domain_preservation_display": {"proved": "元の実数域を保持", "refuted": "元の有効点を除く反例あり",
+                                    "unknown": "元の実数域を保持するか未確定"}.get(preservation.get("status")),
                                 "scope": value.get("equivalence_scope", value.get("scope"))})
         add("transformations", "元の条件を保つ数式変形", [("kind", "変形"), ("subject_id", "式ID"), ("subject_role", "式IDの役割"),
-            ("source_subject_id", "変形元の式ID"), ("equation", "保存した変形式"), ("definitions", "共通部分式の表示用記号の定義"),
-            *state_columns, ("conditions", "元の成立条件"), ("scope", "範囲")], transformed,
+            ("source_subject_id", "変形元の式ID"), ("equation", "保存した変形式"), ("definitions", "変形に使った記号の定義"),
+            *state_columns, ("conditions", "元の成立条件"), ("domain_preservation_display", "元の実数域を保持するか"),
+            ("domain_preservation", "元の実数域の保存根拠・反例"), ("scope", "範囲")], transformed,
             primary_columns=["kind", "subject_id", "subject_role", "equation", *(["definitions"] if any(row["definitions"] for row in transformed) else []),
-                             "status", "reason", "conditions"])
+                             "status", "reason", "conditions", *(["domain_preservation_display"]
+                                if any(row["domain_preservation"] for row in transformed) else [])])
         boundary_card = next((card for card in view["candidates"] if card["id"] == identifier), {})
         boundary_symbols = {symbol["id"]: symbol for symbol in
             ((boundary_card.get("equation_output") or {}).get("readable") or {}).get("symbols", [])
@@ -2051,6 +2377,9 @@ def _project_analysis(view, item, index):
             ("declared_input_domains", "宣言した適用域"), ("meaning", "解釈範囲")], boundary_rows,
             primary_columns=["subject_id", "request_display", "answer_display", "answer_quantity_display", "status", "reason", "display_effective_domain"])
         for equivalence_index, equivalence in enumerate(result.get("equivalence", [])):
+            answer = _equality_row({**equivalence, "left": request.get("source_id", result.get("id")),
+                "original_right_id": equivalence.get("right"), "right": comparison_subjects.get(equivalence.get("right_index"), equivalence.get("right")),
+                "status": equivalence.get("outcome"), "request_item": "compare/" + str(equivalence_index)})
             add(f"equivalence_{equivalence_index}", "同値・反例・未確定", [("right", "比較対象"), ("equality_status_display", "共通実定義域での値の等しさ"),
                 ("whole_domain_substitution_display", "指定D全域での代替可否"), ("whole_domain_definition", "D全域で両式が定義される根拠"),
                 ("comparison_domain", "明示した比較領域Dと単位"),
@@ -2059,11 +2388,12 @@ def _project_analysis(view, item, index):
                 ("same_guard_descriptions", "guard構文の記述一致"),
                 ("same_bound_domain_conditions", "束縛係数での元実数域条件の一致"),
                 ("domain_evidence", "左・右の領域条件と係数scope"), ("domain_equivalence", "領域比較"),
-                ("scope", "成立範囲"), *state_columns], [_equality_row({**equivalence, "left": request.get("source_id", result.get("id")),
-                    "original_right_id": equivalence.get("right"), "right": comparison_subjects.get(equivalence.get("right_index"), equivalence.get("right")),
-                    "status": equivalence.get("outcome"), "request_item": "compare/" + str(equivalence_index)})],
+                ("family_equivalence", "同じ係数座標での族の対応"), ("finite_tolerance_display", "指定有限点の許容判定"),
+                ("finite_tolerance_answers", "許容判定の保存根拠"), ("request", "元の比較要求"),
+                ("scope", "成立範囲"), *state_columns], [answer],
                 primary_columns=["right", "equality_status_display", *(["whole_domain_substitution_display"] if equivalence.get("comparison_domain") else []),
-                                 "coefficient_scope_display", "same_bound_domain_conditions", "domain_equivalence", "reason"])
+                                 "coefficient_scope_display", "same_bound_domain_conditions", "domain_equivalence", "reason",
+                                 *(["finite_tolerance_display"] if answer["finite_tolerance_display"] else [])])
             association = {"left": request.get("source_id", result.get("id")),
                 "right": comparison_subjects.get(equivalence.get("right_index"), equivalence.get("right")),
                 "request_item": "compare/" + str(equivalence_index), "claim": "共通実定義域で両式の値は一致するか"}
@@ -2076,17 +2406,22 @@ def _project_analysis(view, item, index):
             for sample_index, sample in enumerate(equivalence.get("sampled_comparisons", [])):
                 count = len(sample.get("difference", []))
                 path = next((p for p in result.get("paths", []) if p.get("id") == sample.get("path_id")), {})
+                numerical = sample.get("numerical_agreement")
+                tolerance_columns = [("within_tolerance", "許容内か"), ("working_allowance", "計算座標の許容幅"),
+                    ("working_difference", "計算座標の左−右"), ("tolerance_working_unit", "許容幅と差の計算単位")] if numerical else []
                 add(f"equivalence_points_{equivalence_index}_{sample_index}", "同じ有限点での値と差", [("point", "公開入力"),
                     ("left", "左の値"), ("right", "右の値"), ("difference", "左−右"),
                     ("left_valid", "左式の元条件で数値有効"), ("right_valid", "右式の元条件で数値有効"),
                     ("comparison_domain_valid", "指定した比較域D内"),
-                    ("valid", "差の数値有効性"), ("reason", "理由")],
+                    ("valid", "差の数値有効性"), ("reason", "理由"), *tolerance_columns],
                     [{"point": path.get("source_points", [None] * count)[i], "request_item": association["request_item"],
                       "pair_left": association["left"], "pair_right": association["right"], "unit": sample.get("unit"),
                       "path_id": sample.get("path_id"), "step": path.get("steps", [None] * count)[i],
                       "comparison_domain": equivalence.get("comparison_domain"),
                       **{key: path.get(key) for key in ("path_unit", "at", "direction", "input_units", "source_columns", "path_identity")},
                       **{key: sample.get(key, [None] * count)[i] for key in ("left", "right", "difference", "valid", "left_valid", "right_valid", "comparison_domain_valid")},
+                      **({"within_tolerance": numerical["within_tolerance"][i], "working_allowance": numerical["working_allowance"][i],
+                          "working_difference": sample["working_difference"][i], "tolerance_working_unit": numerical["working_unit"]} if numerical else {}),
                       "reason": sample.get("invalid_reason", [None] * count)[i]} for i in range(count)],
                     scope=sample.get("scope", "保存有限点の比較。点間・全域の同値証明ではありません。"), role="evidence", detail="sampled_comparison")
         add("properties", "指定した領域・係数族についての性質", [("id", "問いID"), ("claim", "問い・主張"),
@@ -2193,9 +2528,13 @@ def _project_analysis(view, item, index):
               "fit_source": deepcopy(result.get("fit_source")),
               "uncertainty": (result.get("assumptions") or {}).get("uncertainty")}], role="condition")
         add("runs", "全予定の実行と失敗", [("run_id", "実行ID"), ("resample_seed", "Train再標本seed"),
-            ("search_seed", "探索seed"), ("status", "実行状態"), ("reason", "理由")],
-            [{key: run.get(key) for key in ("run_id", "resample_seed", "search_seed", "status", "reason", "train_draw", "data_use")}
+            ("search_seed", "探索seed"), ("status", "実行状態"), ("reason", "理由"), ("data_use", "実使用した観測の参照")],
+            [{key: run.get(key) for key in ("run_id", "resample_seed", "search_seed", "status", "reason", "data_use")}
              for run in result["runs"]], scope=result.get("assumptions", ""), role="evidence")
+        add("train_draws", "再標本化したTrainの行対応", [("resample_seed", "Train再標本seed"),
+            ("source_sample_ids", "元観測のID"), ("sample_ids", "各抽出で使うID"),
+            ("occurrences", "再標本化の出現順"), ("groups", "抽出後の独立群")],
+            [{"resample_seed": seed, **draw} for seed, draw in result["draws"].items()], role="evidence")
         add("families", "構造族の出現（真式確率ではない）", [("family", "保存族"), ("n", "出現数"),
             ("denominator", "全予定run数"), ("subject_ids", "保存式ID"), ("meaning", "意味")],
             [{"family": i, **family} for i, family in enumerate(result.get("families", []), 1)],
@@ -2251,11 +2590,22 @@ def _project_analysis(view, item, index):
     rows = result.get("results", result.get("selected", []))
     rival_rows, information, quantities, intervals, draws, states, point_values, saved_answers = [], [], [], [], [], [], [], []
     feasible_information, feasible_quantities = [], []
+    bootstrap = result.get("result_kind") == "evidence.bootstrap/v1"
+    inference_design = (result.get("observation_context") or {}).get("coefficient_inference")
     for item_index, row in enumerate(rows):
         identifier = row.get("id")
         diagnostics = row.get("fit_diagnostics")
         fitted = row.get("prediction_record")
         fit_id = fitted.get("id") if isinstance(fitted, dict) else None
+        if compatibility := row.get("observational_compatibility"):
+            checked = add(f"observation_compatibility_{item_index}", "同じ基準fitの観測仮定との整合",
+                [("fit_subject_id", "基準fit"), ("fit_sha256", "基準fitの指紋"), ("status", "整合の判定"),
+                 ("level", "参照水準"), ("method", "参照方法"), ("statistic", "統計量"), ("degrees_of_freedom", "自由度"),
+                 ("cutoff", "参照境界"), ("fit_statistic", "基準fitの絶対残差"), ("fit_degrees_of_freedom", "絶対残差の参照自由度"),
+                 ("fit_cutoff", "絶対残差の参照境界"), ("reason", "判定理由"), ("scope", "根拠の範囲")],
+                [{"fit_subject_id": fit_id, "fit_sha256": row.get("fit_sha256"), **compatibility}], role="evidence",
+                primary_columns=["fit_subject_id", "status", "level", "statistic", "cutoff", "reason"])
+            checked["answer_adjacent"] = True
         if diagnostics:
             fit_questions = [(index, question) for index, question in enumerate(row.get("questions", []))
                 if fit_id is not None and diagnostics.get("fit_subject_id") == fit_id
@@ -2296,12 +2646,9 @@ def _project_analysis(view, item, index):
             summary["answer_adjacent"] = True
             if diagnostics.get("sample_ids") is not None:
                 samples = diagnostics.get("sample_ids") or []
-                public_inputs, input_reason = None, None
-                if schema and samples:
-                    try:
-                        public_inputs = source_public(np.asarray(diagnostics["X"], dtype=float), schema, allow_invalid=True)
-                    except (ValueError, TypeError, OverflowError) as error:
-                        input_reason = str(error)
+                original = result["fit_observations"]
+                if samples != original["sample_ids"]:
+                    raise ValueError("Original Train readings differ from the profile fit rows")
                 detail = []
                 for index, sample in enumerate(samples):
                     detail.append({**support, "sample_id": sample,
@@ -2315,19 +2662,27 @@ def _project_analysis(view, item, index):
                         "working_input": diagnostics["X"][index], "input_columns": diagnostics["input_columns"],
                         "input_units": diagnostics["input_units"], "working_target_unit": diagnostics["target_unit"],
                         "residual_definition": "観測−同じ基準fitの予測",
-                        "public_input": ({variable["column"]: public_inputs[index, position]
-                            for position, variable in enumerate(input_variables(schema))} if public_inputs is not None else None),
-                        "public_input_reason": input_reason,
+                        "public_input": dict(zip(original["input_columns"], original["public_inputs"][index], strict=True)),
+                        "original_input": dict(zip(original["input_columns"], original["input_text"][index], strict=True)),
+                        "original_input_units": original["input_units"],
+                        "original_target": original["target_text"][index],
+                        "original_target_unit": original["target_unit"],
                         "observation_model": deepcopy(diagnostics.get("observation_model")), "data_role": "train"})
                 add(f"fit_observations_{item_index}", "同じTrain基準fitの観測・予測・残差",
                     [("subject_id", "元の式"), ("fit_subject_id", "同じ基準fit"), ("sample_id", "観測ID"),
                      ("observed", "観測値"), ("prediction", "基準fitの予測"), ("residual", "観測−予測"),
+                     ("original_input", "原表入力"), ("original_input_units", "原表入力単位"),
+                     ("original_target", "原表目的値"), ("original_target_unit", "原表目的単位"),
+                     ("public_input", "計算に用いた観測の公開座標"), ("working_input", "fitの作業座標"),
                      ("unit", "公開単位"), ("valid", "保存値の有効性"), ("reason", "無効理由")], detail,
                     role="evidence",
                     scope=diagnostics.get("scope", "同じTrain fitの保存値。未知データの精度ではありません。"))
         saved_eiv = (row.get("native") or {}).get("eiv")
         if saved_eiv and isinstance(fitted, dict):
-            tables.extend(_eiv_measurement_tables(view, {"candidate_id": fit_id, "prediction_record": fitted, "eiv": saved_eiv}, prefix + f"_fit_{item_index}"))
+            tables.extend(_eiv_measurement_tables(
+                view, {"candidate_id": fit_id, "prediction_record": fitted, "eiv": saved_eiv},
+                prefix + f"_fit_{item_index}", original=result.get("fit_observations"),
+            ))
         states.append({"subject_id": identifier, "measurement_id": row.get("measurement_id"),
                        "status": row.get("outcome", row.get("status")), "reason": row.get("reason"),
                        "native_eclass": row.get("native_eclass")})
@@ -2338,6 +2693,7 @@ def _project_analysis(view, item, index):
                   "protocol": row.get("protocol"), "input_units": row.get("input_units"), "status": row.get("outcome"), "reason": row.get("reason")}
         if purpose == "measurement" or row.get("kind") in {"parameter_information", "rival_refit"}:
             baseline = (result.get("subjects") or {}).get(identifier) or {}
+            real_fit = (result.get("real_fits") or {}).get(identifier) or {}
             baseline_subject = baseline.get("subject") if isinstance(baseline, dict) else None
             baseline_parameters = (baseline.get("equation") or {}).get("parameters") if isinstance(baseline, dict) else None
             common.update(request_item="measurement/" + str(row.get("measurement_id")), candidate_point_id=point.get("id"),
@@ -2346,8 +2702,9 @@ def _project_analysis(view, item, index):
                 baseline_state_display=("測定解析のTrain基準fit · " + baseline_subject["relation_state_sha256"][:12]
                                         if baseline_subject else "基準fitの状態参照なし"),
                 candidate_coordinates="measurement request input units", covariance=deepcopy(row.get("covariance")),
-                source_X=deepcopy(row.get("source_X")), measurement_family=(row.get("real_fit") or {}).get("family"),
-                real_fit_scope=deepcopy((row.get("real_fit") or {}).get("inference_scope")),
+                source_X=deepcopy(row.get("source_X")), measurement_family=real_fit.get("family"),
+                real_fit_scope=deepcopy(real_fit.get("inference_scope")),
+                real_fit_owner_ref={"attachment_id": prefix, "evidence_path": ["real_fits", identifier]} if real_fit else None,
                 simulation_role="宣言した仮想測定候補（観測を追加・取得した結果ではない）",
                 question_title="指定候補の仮想測定で何を区別できるか" if row.get("kind") == "rival_refit" else "指定候補の仮想測定で数量・係数の局所情報はどう変わるか")
         for rival in row.get("rivals", []):
@@ -2404,7 +2761,7 @@ def _project_analysis(view, item, index):
                     "after_reason": (feasible.get("after") or {}).get("reason")})
         for question in row.get("questions", []):
             if question.get("kind") != "conditional_interval":
-                saved_answers.append({"subject_id": identifier, **deepcopy(question)})
+                saved_answers.append({**deepcopy(question), "subject_id": identifier})
                 continue
             quantity_declaration = ((result.get("request") or {}).get("quantities") or {}).get(question.get("quantity"))
             intervals.append(_quantity_row({"subject_id": identifier, "quantity_id": question.get("quantity"), **question,
@@ -2414,15 +2771,18 @@ def _project_analysis(view, item, index):
                     **{key: deepcopy(question[key]) for key in ("scope", "confidence_level", "assumptions", "meaning") if key in question}}, request.get("method")),
                 "planned_draws": question.get("planned_draws", row.get("planned_draws")),
                 "successful_draws": question.get("successful_draws"),
+                **({"coefficient_inference": inference_design} if inference_design is not None else {}),
                 "lower": (question.get("endpoints") or [None, None])[0],
                 "upper": (question.get("endpoints") or [None, None])[1]}))
             for draw in row.get("draws", []):
-                value = (draw.get("quantities") or {}).get(question.get("quantity"))
+                question_id = question.get("question_id")
+                value = (draw.get("quantities") or {}).get(question_id)
+                failure = (draw.get("quantity_failures") or {}).get(question_id) or draw.get("reason")
                 draws.append({"subject_id": identifier, "quantity": question.get("quantity"),
                     "question_id": question.get("question_id"), "draw": draw["index"], "value": value,
                     "quantity_definition": _quantity_row(question).get("definition_display"), "quantity_label": question.get("label") or question.get("quantity"),
                     "coordinate_role": question.get("coordinate_role"),
-                    "unit": question.get("unit"), "status": draw.get("status"), "reason": draw.get("reason"),
+                    "unit": question.get("unit"), "status": draw.get("status"), "reason": failure,
                     "valid": draw.get("status") == "ok" and value is not None})
     add("quantity_values", "指定した数量の点値（CI前提を必要としない）", _quantity_columns(),
         [_quantity_row(value) for value in point_values],
@@ -2461,18 +2821,25 @@ def _project_analysis(view, item, index):
         ("after_status", "追加後状態"), ("after_reason", "追加後理由"), ("scope", "範囲")], feasible_quantities,
         primary_columns=["subject_id", "measurement_id", "quantity_display", "baseline_state_display", "before", "after", "proxy_unit", "status", "reason"],
         detail="feasible_information_proxy")
+    eiv_columns = ([("statistical_support", "信頼集合と統計的根拠"),
+                    ("numerical_endpoints", "再標本化refitの記述分位点" if bootstrap else "局所尤度差の両交差"),
+                    ("accepted_endpoints", "各方向の局所尤度差の交差"), ("threshold_basis", "局所尤度差の閾値条件")]
+                   if any("statistical_support" in row for row in intervals) else [])
+    design_columns = [("coefficient_inference", "構造の確定と係数推定に使った観測の関係")] if inference_design is not None else []
     add("intervals", "数量区間と全予定drawの成立状態", [("subject_id", "対象式"), ("question_id", "区間要求ID"),
         ("target_state_display", "対象の式と係数状態"), ("quantity_display", "数量名・元の定義"),
         ("fit_subject_id", "この解析内の基準fit"),
         ("quantity", "数量ID"), ("quantity_name", "数量名"), ("definition_display", "数量の定義"), ("optimum_value", "同じ解析の基準fit Q"),
         ("optimum_value_reason", "基準fit Q点値の未回答理由"), ("lower", "下端"), ("upper", "上端"), ("unit", "単位"),
         ("endpoints", "保存された条件付き区間"), ("condition_summary", "この区間の必要条件"), ("status_display", "回答状態"),
-        ("confidence_level", "confidence"), *state_columns, ("planned_draws", "全予定draw"),
+        ("confidence_level", "要求水準"), *eiv_columns, *design_columns, *state_columns, ("planned_draws", "全予定draw"),
         ("successful_draws", "成功draw"), ("monte_carlo_resolution", "MC解像度"), ("assumptions", "条件")], intervals,
-        primary_columns=["target_state_display", "quantity_display", "optimum_value", "endpoints", "unit", "condition_summary", "status_display", "reason"])
+        primary_columns=["target_state_display", "quantity_display", "optimum_value", "endpoints",
+                         *(["numerical_endpoints"] if bootstrap else []), "unit", "condition_summary", "status_display", "reason"])
     if any(row.get("optimum_value") is not None for row in intervals):
         table = next(table for table in tables if table["id"] == prefix + "_intervals")
-        table["scope"] = "区間はこの解析内の基準fitに対する結果です。要求元の保存係数点・同梱Predictionをその点へ上書きしません。局所計算を大域最適・全域保証と呼びません。"
+        table["scope"] = ("分位点は、この基準fitから生成した全予定の再標本化refitを記述します。統計的支持と元の要求水準は別欄で確認します。"
+                          if bootstrap else "区間はこの解析内の基準fitに対する結果です。要求元の保存係数点・同梱Predictionをその点へ上書きしません。局所計算を大域最適・全域保証と呼びません。")
     fit_points = []
     cards = {card["id"]: card for card in view["candidates"]}
     for question in intervals:
@@ -2495,16 +2862,26 @@ def _project_analysis(view, item, index):
     add("draws", "全予定bootstrap draw", [("subject_id", "対象式"), ("question_id", "区間要求ID"),
         ("quantity", "数量"), ("quantity_definition", "数量の定義"), ("draw", "予定draw番号"), ("value", "保存値"), ("unit", "単位"), *state_columns], draws,
         scope="固定構造・plug-in潜在設計に条件付きの再生成・再fit。順番は時間ではなく、失敗drawを除外しません。", role="evidence", detail="bootstrap")
+    add("saved_questions", "保存した拡張解析の回答", [("subject_id", "対象式"), ("kind", "回答の種類"),
+        ("values", "保存値"), ("unit", "単位"), ("data_role", "使用した観測区画"), ("n_rows", "観測行数"),
+        ("n_points", "指定点数"), ("n_valid", "有効点数"), *state_columns], saved_answers,
+        primary_columns=["subject_id", "kind", "values", "unit", "data_role", "n_rows", "n_points", "n_valid", "status", "reason"])
     section["unavailable"] = [
         {"candidate_id": row.get("id"), "measurement_id": row.get("measurement_id"),
          "reason": row.get("reason") or "Requested item has no completed numerical result",
          "status": row.get("status", row.get("outcome"))}
         for row in rows if row.get("outcome") in {"failed", "unavailable"}]
     section["tables"].extend(_project_axis_results(view, result, prefix))
-    _complete_requested_answers(view, result, section, request, item.get("analysis_sha256") or result.get("analysis_sha256"))
+    analysis_sha256 = item.get("analysis_sha256") or result.get("analysis_sha256")
+    if analysis_sha256 is None and item.get("formula_directory") is not None:
+        analysis_sha256 = digest(Path(item["formula_directory"]) / "result.json")
+    _project_saved_answers(view, result, section, request, analysis_sha256,
+                           item.get("answer_owner", (analysis_sha256, ())))
     if purpose == "interpretation":
         section["primary"] = has_response or bool(section["unavailable"]) or any(
             table["role"] == "answer" and table["rows"] for table in section["tables"])
+    if saved_answers:
+        section["primary"] = True
     return section
 
 
@@ -2515,41 +2892,38 @@ def _project_interval_operand(row, side, attachments):
             owner = attachment["result"]
             if owner.get("analysis_sha256") != reference.get("analysis_sha256"):
                 continue
-            questions = resolved_questions(owner)
-            question_index = reference.get("question_index")
-            if type(question_index) is not int or not 0 <= question_index < len(questions):
-                continue
-            question = questions[question_index]
-            if (question.get("candidate_id") != row[side] or
-                    value_digest(question) != row.get(side + "_question_sha256")):
-                continue
-            offset = 0
-            for item_index, item in enumerate(owner.get("results", [])):
-                count = len(item.get("questions") or [])
-                if offset <= question_index < offset + count:
-                    record = item.get("prediction_record")
-                    row.update({side + "_fit_subject_id": record.get("id") if isinstance(record, dict) else None,
-                                side + "_optimum_value": question.get("optimum_value"),
-                                side + "_optimum_value_reason": question.get("optimum_value_reason"),
-                                side + "_definition": deepcopy(question.get("definition")),
-                                side + "_quantity_name": (((owner.get("request") or {}).get("quantities") or {}).get(question.get("quantity")) or {}).get("label") or question.get("quantity") or question.get("label"),
-                                side + "_response_quantity": deepcopy(question.get("response_quantity")),
-                                side + "_confidence_level": question.get("confidence_level"),
-                                side + "_scope": deepcopy(question.get("scope")),
-                                side + "_endpoint_kinds": deepcopy(question.get("endpoint_kinds")),
-                                side + "_accepted_endpoints": deepcopy(question.get("accepted_endpoints")),
-                                side + "_endpoint_validation": deepcopy(question.get("endpoint_validation")),
-                                side + "_crossing_status": deepcopy(question.get("crossing_status")),
-                                side + "_fit_parameters": deepcopy(question.get("fit_parameters")),
-                                side + "_fit_artifact": question.get("fit_artifact"),
-                                side + "_fit_sha256": question.get("fit_sha256"),
-                                side + "_answer_ref": {"attachment_id": f"analysis_{index:03d}",
-                                    "analysis_sha256": reference["analysis_sha256"],
-                                    "evidence_path": ["results", item_index, "questions", question_index - offset]},
-                                side + "_state_scope": "要求元の保存係数状態と、この区間の解析内Train fitは別状態"})
-                    return
-                offset += count
+            path = reference["evidence_path"]
+            _, item_index, _, question_index = path
+            item = owner["results"][item_index]
+            question = item["questions"][question_index]
+            policy = ({"inference_policy_version": item["question_schema_version"]} if "question_schema_version" in item else {})
+            if item["id"] != row[side] or value_digest({"candidate_id": item["id"], **question, **policy}) != row[side + "_question_sha256"]:
+                raise ValueError("Saved comparison points to a different conditional interval")
+            record = item.get("prediction_record")
+            row.update({side + "_fit_subject_id": record.get("id") if isinstance(record, dict) else None,
+                        **{side + "_" + key: deepcopy(question.get(key)) for key in (
+                            "optimum_value", "optimum_value_reason", "definition", "response_quantity", "confidence_level",
+                            "scope", "endpoint_kinds", "accepted_endpoints", "endpoint_validation", "crossing_status",
+                            "statistical_support", "numerical_scope", "numerical_endpoints", "threshold_basis",
+                            "fit_parameters", "fit_artifact", "fit_sha256")},
+                        side + "_quantity_name": (((owner.get("request") or {}).get("quantities") or {}).get(question.get("quantity")) or {}).get("label") or question.get("quantity") or question.get("label"),
+                        side + "_answer_ref": {"attachment_id": f"analysis_{index:03d}", "analysis_sha256": reference["analysis_sha256"],
+                                                "evidence_path": path, "id": reference.get("saved_answer_id")},
+                        side + "_state_scope": "要求元の保存係数状態と、この区間の解析内Train fitは別状態"})
+            return
     row[side + "_state_reason"] = "比較元の保存回答参照を解決できないため、基準fit Qを補いません。"
+
+
+def _comparison_answer_refs(row, sides=("left", "right")):
+    return [{"id": ref["saved_answer_id"], "analysis_sha256": ref["analysis_sha256"]}
+            for side in sides for ref in row.get(side + "_sources", []) if ref.get("saved_answer_id")]
+
+
+def _comparison_quantity_ref(reference):
+    if reference is None or not reference.get("id"):
+        return None
+    return {"analysis_sha256": reference["analysis_sha256"], "id": reference["id"],
+            "owner_path": [], "evidence_path": reference["evidence_path"]}
 
 
 def project_report_view(view):
@@ -2578,13 +2952,14 @@ def project_report_view(view):
     view["sections"] = [_project_analysis(view, item, i) for i, item in enumerate(attachments, 1)]
     view["attachments"] = [{"id": f"analysis_{i:03d}",
         **{key: value for key, value in item.items() if key not in {"result", "stored_result"}},
+        "analysis_sha256": item.get("analysis_sha256") or item["result"].get("analysis_sha256"),
         "result": item.get("stored_result", item["result"])} for i, item in enumerate(attachments, 1)]
     for attachment in view["attachments"]:
         result = attachment["result"]
         if result.get("result_kind") != "interpretation.readout/v3":
             continue
         for item_index, item in enumerate(result.get("results", [])):
-            if item.get("math"):
+            if item.get("math_artifacts"):
                 math_directory = None
                 source_directory = attachment.get("source_directory")
                 if source_directory is None and result.get("analysis_path"):
@@ -2596,6 +2971,7 @@ def project_report_view(view):
                         raise ValueError("Mathematical artifacts must remain inside their verified analysis")
                 section = _project_analysis(view, {"title": str(item.get("id")) + " / 数学解析", "result": item["math"],
                     "formula_directory": math_directory,
+                    "answer_owner": (attachment["analysis_sha256"], ("results", item_index, "math")),
                     "request": {"kind": "formula", "source_id": item.get("id"), "options": deepcopy((result.get("request") or {}).get("math", {}))}},
                                             len(view["sections"]) + 1)
                 section.update(evidence_id=attachment["id"], evidence_path=["results", item_index, "math"])
@@ -2604,14 +2980,23 @@ def project_report_view(view):
     interval_comparisons = [deepcopy(row) for row in view.get("analysis_comparisons", []) if row.get("axis") == "conditional_quantity"]
     comparison_tables = []
     if point_comparisons:
+        quantity_values = (["left_value", "left_unit", "right_value", "right_unit"]
+                           if any(not row["comparable"] or row.get("left_unit") != row.get("right_unit")
+                                  for row in point_comparisons)
+                           else ["left_value", "right_value"])
+        for row in point_comparisons:
+            row["saved_answer_refs"] = _comparison_answer_refs(row)
         comparison_tables.append(_readout_table("quantity_point_comparisons", "同じ明示数量の凍結点値比較",
-            [("left", "左の式"), ("right", "右の式"), ("quantity", "数量ID"), ("unit", "数量固有の単位"),
-             ("left_value", "左の値"), ("right_value", "右の値"), ("difference", "左−右"),
+            [("left", "左の式"), ("right", "右の式"), ("quantity", "数量ID"), ("unit", "比較単位"),
+             ("left_value", "左の値"), ("left_unit", "左の単位"), ("left_coordinate_role", "左の値・差の区別"),
+             ("right_value", "右の値"), ("right_unit", "右の単位"), ("right_coordinate_role", "右の値・差の区別"),
+             ("right_value_in_comparison_unit", "比較単位へ換算した右の値"), ("difference", "左−右"),
              ("comparable", "定義・bindingの比較可否"), ("left_status", "左の状態"), ("right_status", "右の状態"),
-             ("reason", "未比較・無効の理由"), ("left_definition", "左の明示定義"), ("right_definition", "右の明示定義")],
+             ("reason", "未比較・無効の理由"), ("left_definition", "左の明示定義"), ("right_definition", "右の明示定義"),
+             ("saved_answer_refs", "左・右の保存回答")],
             point_comparisons,
-            primary_columns=["left", "right", "quantity", "unit", "left_value", "right_value", "difference", "comparable", "reason"],
-            scope="quantity固有の単位・定義・凍結状態で比較。target単位へ換算せず、差を物理的優位や推論と呼びません。"))
+            primary_columns=["left", "right", "quantity", *quantity_values, "difference", "unit", "comparable", "reason"],
+            scope="両式の凍結状態を比較します。異なる尺度で同じ量を表した場合は、差を左の数量単位で示します。"))
     if interval_comparisons:
         operands = []
         for row in interval_comparisons:
@@ -2630,11 +3015,17 @@ def project_report_view(view):
                     "accepted_endpoints": deepcopy(row.get(side + "_accepted_endpoints")),
                     "endpoint_validation": deepcopy(row.get(side + "_endpoint_validation")),
                     "crossing_status": deepcopy(row.get(side + "_crossing_status")),
+                    "statistical_support": deepcopy(row.get(side + "_statistical_support")),
+                    "numerical_scope": deepcopy(row.get(side + "_numerical_scope")),
+                    "numerical_endpoints": deepcopy(row.get(side + "_numerical_endpoints")), "threshold_basis": row.get(side + "_threshold_basis"),
                     "optimum_value": row.get(side + "_optimum_value"), "optimum_value_reason": row.get(side + "_optimum_value_reason"),
                     "endpoints": deepcopy(row.get(side + "_endpoints")),
-                    "unit": row.get("unit"), "status": row.get(side + "_status"), "reason": row.get(side + "_state_reason") or row.get("reason"),
+                    "unit": row[side + "_unit"], "coordinate_role": row[side + "_coordinate_role"],
+                    "status": row.get(side + "_status"), "reason": row.get(side + "_state_reason") or row.get("reason"),
                     "request": deepcopy(row.get(side + "_request")), "left": row["left"], "right": row["right"],
                     "comparable": row.get("comparable"), "answer_ref": deepcopy(row.get(side + "_answer_ref")),
+                    "saved_answer_refs": _comparison_answer_refs(row, (side,)),
+                    "saved_answer_ref": _comparison_quantity_ref(row.get(side + "_answer_ref")),
                     "condition_summary": _request_condition_summary({**(row.get(side + "_request") or {}),
                         "scope": deepcopy(row.get(side + "_scope")), "confidence_level": row.get(side + "_confidence_level")}, None)}
                 operands.append(_quantity_row(question))
@@ -2644,16 +3035,23 @@ def project_report_view(view):
         comparison_tables.append(_readout_table("quantity_interval_operands", "比較した両式の数量・基準fit・区間",
             [("target_state_display", "対象の式と係数状態"), ("quantity_display", "数量名・元の定義"),
              ("optimum_value", "解析内fitの点値"), ("endpoints", "保存された条件付き区間"), ("unit", "数量の単位"),
-             ("condition_summary", "この区間の必要条件"), ("status_display", "回答状態"), ("reason", "不足・未比較の理由")], operands,
+             *([("statistical_support", "信頼集合と統計的根拠"), ("numerical_endpoints", "局所尤度差の両交差"),
+                ("accepted_endpoints", "各方向の局所尤度差の交差"), ("threshold_basis", "局所尤度差の閾値条件")]
+               if any(row.get("statistical_support") is not None for row in operands) else []),
+             ("condition_summary", "この区間の必要条件"), ("status_display", "回答状態"), ("reason", "不足・未比較の理由"),
+             ("saved_answer_refs", "保存回答")], operands,
             primary_columns=["target_state_display", "quantity_display", "optimum_value", "endpoints", "unit", "condition_summary", "status_display", "reason"],
             scope="左右それぞれの元状態から解析内Train fitへの対応です。点値比較と区間の比較は異なる状態を対象とし、区間の重なりは優位や同等性の判定ではありません。"))
         comparison_tables.append(_readout_table("quantity_interval_comparisons", "同じ数量・推論条件の区間比較",
-            [("left", "左の式"), ("right", "右の式"), ("quantity", "数量ID"), ("unit", "数量固有の単位"),
+            [("left", "左の式"), ("right", "右の式"), ("quantity", "数量ID"), ("unit", "比較単位"),
+             ("left_unit", "左の単位"), ("left_coordinate_role", "左の値・差の区別"),
+             ("right_unit", "右の単位"), ("right_coordinate_role", "右の値・差の区別"),
              ("left_fit_subject_id", "左の解析内Train fit"), ("right_fit_subject_id", "右の解析内Train fit"),
              ("left_optimum_value", "左の基準fit Q"), ("right_optimum_value", "右の基準fit Q"),
              ("left_definition", "左の数量定義"), ("right_definition", "右の数量定義"),
              ("left_question_id", "左の区間要求"), ("right_question_id", "右の区間要求"),
              ("left_lower", "左の下端"), ("left_upper", "左の上端"), ("right_lower", "右の下端"),
+             ("right_endpoints_in_comparison_unit", "比較単位へ換算した右の区間"),
              ("right_upper", "右の上端"), ("comparable", "比較可否"), ("reason", "未比較の理由"),
              ("left_status", "左の成立状態"), ("right_status", "右の成立状態"),
              ("left_request", "左の推論条件"), ("right_request", "右の推論条件"),
@@ -2710,8 +3108,8 @@ def project_report_view(view):
         method_rows = []
         for summary in view.get("method_summaries", []):
             representative = cards.get(summary.get("representative_id")) or {}
-            native_records = [card for card in cards.values() if card.get("kind") == "native_result"
-                              and card.get("method") == summary.get("engine") and card.get("seed") == summary.get("seed")]
+            native_records = [cards[identifier] for identifier in summary["candidate_ids"]
+                              if identifier in cards and cards[identifier].get("kind") == "native_result"]
             source_card = representative or (native_records[0] if len(native_records) == 1 else {})
             region = summary.get("region")
             regional = summary.get("reference_rule") == "declared prediction_comparison" or region not in {None, "all"}
@@ -2733,7 +3131,8 @@ def project_report_view(view):
                 "use_scope": "今回の手法・seed・観測条件に限る差と費用。用途の優位や未知データ性能は認定しません。"})
         if method_rows:
             view["sections"][0]["tables"].insert(0, _readout_table("method_usefulness", "手法の今回の利点・代償と比較できない理由",
-                [("method", "手法"), ("subject_id", "今回の代表式"), ("reference_id", "同条件の対照式"),
+                [("method", "手法"), ("attempt_id", "探索実行"), ("condition_sha256", "適用条件"),
+                 ("subject_id", "今回の代表式"), ("reference_id", "同条件の対照式"),
                  ("rmse_improvement", "対照RMSE−当該RMSE"), ("unit", "差の単位"), ("n_nodes", "元AST要素数"),
                  ("wall_seconds", "実行費用 [s]"), ("evaluation_display", "評価と未比較の理由"),
                  ("risk_summary", "保存Selectionの集約対象と重み"),
@@ -2796,9 +3195,16 @@ def project_report_view(view):
                 role="evidence", primary_columns=["subject_id", "index", "stage", "reason", "native_descriptors", "native_inputs_display"],
                 scope="保存したnative生成値と拒否段階の証拠です。係数・演算・入力単位を補修せず、可搬式が存在しない理由を示します。未記録の式・段階・単位は推定しません。"))
     audit = view.get("audit") or {}
-    audit_rows = []
+    site_scope = audit.get("site_scope")
+    partition = audit.get("partition") or ("External" if audit.get("external_observations") else "Final")
+    residual_points = audit.pop("native_residual_rows", [])
+    audit_rows, residuals = [], []
     for identifier, candidate in audit.get("rows", {}).items():
-        partition = audit.get("partition") or ("External" if audit.get("external_observations") else "Final")
+        if native := candidate.get("native_residual_evidence"):
+            residuals.append({"subject_id": identifier, "partition": partition,
+                "history": audit["history"], "role": audit["role"], "history_scope": audit["history_scope"],
+                "source_sha256": audit["source_sha256"], **{key: value for key, value in native.items() if key != "quantity"},
+                **native["quantity"]})
         for kind, subsets in (("all", {"all": candidate.get("target_metrics")}),
                               *((key, candidate.get(key, {})) for key in ("strata", "train_range", "regions"))):
             for label, metrics in subsets.items():
@@ -2809,15 +3215,46 @@ def project_report_view(view):
                 audit_rows.append(_observation_metric_row(metrics, identifier, view.get("unit"),
                     partition=partition, scope=kind, subset=label, history=audit.get("history"),
                     role=audit.get("role"), prediction_valid_fraction=candidate.get("coverage") if kind == "all" else metrics.get("coverage"),
-                    prediction_support=support.get("established"), support_reason=support.get("reason")))
+                    prediction_support=support.get("established"), support_reason=support.get("reason"),
+                    rmse_max=(support.get("criteria") or {}).get("rmse_max"),
+                    **(site_scope or {})))
+    audit_tables = []
+    if release := audit.get("deferred_final_labels"):
+        audit_tables.append(_readout_table("final_label_source", "準備後に受領したFinalラベル", [
+            ("table", "実際のラベル出典"), ("sha256", "ラベルCSVの指紋"), ("id_column", "行ID列"),
+            ("target_column", "観測target列"), ("source_unit", "入力元の単位"),
+        ], [release], role="evidence",
+            scope="Finalの入力とIDは準備済みの行を使い、ラベルはこの監査で同じIDへ結び付けました。"))
     if audit_rows:
-        view["sections"].append({"id": "observation_audit", "title": "固定式の観測監査", "tables": [
-            _readout_table("audit_metrics", "観測監査のriskと有効予測率", _observation_columns() +
+        audit_tables.append(_readout_table("audit_metrics", "観測監査の絶対誤差と有効予測率", _observation_columns() +
                 [("prediction_valid_fraction", "予測を計算できた割合（区間被覆ではない）"),
-                 ("prediction_support", "指定用途基準の充足"), ("support_reason", "判定理由"),
-                 ("history", "観測の履歴"), ("role", "監査の役割")], audit_rows,
-                primary_columns=["subject_id", "partition", "history", "role", "subset", "rmse", "unit", "risk_summary", "prediction_valid_fraction", "prediction_support", "support_reason"],
-                scope="露出済み・独立性不明を未使用testと呼びません。予測有効率と観測予測区間の被覆率は別です。")]} )
+                 ("rmse_max", "絶対RMSE上限"), ("prediction_support", "絶対RMSE基準の充足"), ("support_reason", "判定理由"),
+                 ("history", "観測の履歴"), ("role", "監査の役割")] +
+                ([("site_scope", "宣言した地点範囲"), ("overlaps_prepared_sites", "準備済み地点との重複")] if site_scope else []), audit_rows,
+                primary_columns=["subject_id", "partition", "history", "role"] +
+                (list(site_scope) if site_scope else []) +
+                ["subset", "rmse", "unit", "risk_summary", "prediction_valid_fraction", "rmse_max", "prediction_support", "support_reason"],
+                scope="露出済み・独立性不明を未使用testと呼びません。予測有効率と観測予測区間の被覆率は別です。"))
+    if residuals:
+        audit_tables.append(_readout_table("audit_residuals", "観測値を使う陰関係式の残差", [
+            ("subject_id", "式ID"), ("partition", "観測区画"), ("history", "観測の履歴"), ("role", "監査の役割"),
+            ("n_rows", "全行数"), ("n_finite", "有効な残差の行数"), ("residual_rms", "元残差のRMS"),
+            ("unit", "元残差の作業単位"), ("unit_status", "単位の確認状態"), ("unit_reason", "単位の根拠"),
+            ("unit_definition", "作業単位の定義"), ("coordinate_role", "残差の量の種類"),
+            ("residual_rms_reason", "RMSの算出条件"), ("coordinates", "残差の計算座標"),
+            ("scale_meaning", "元の残差尺度の解釈"), ("history_scope", "履歴の範囲"), ("source_sha256", "監査の指紋"),
+        ], residuals, primary_columns=["subject_id", "partition", "history", "role", "n_rows", "n_finite",
+                                       "residual_rms", "unit", "unit_reason", "residual_rms_reason"],
+            scope="各式の元の残差を監査の全行で確認します。観測されたtargetを残差式の入力に使い、式固有の作業座標と尺度で保存します。"))
+        audit_tables.append(_readout_table("audit_residual_rows", "陰関係式の残差と元の観測行", [
+            ("subject_id", "式ID"), ("partition", "観測区画"), ("sample_id", "元の観測ID"),
+            ("row_index", "監査内の行番号"), ("residual", "保存した元残差"), ("valid", "元残差の有効性"),
+            ("source_sha256", "監査の指紋"),
+        ], residual_points, role="evidence"))
+    if relative := audit.get("prediction_comparison"):
+        audit_tables.extend(_audit_prediction_comparison_tables(relative))
+    if audit_tables:
+        view["sections"].append({"id": "observation_audit", "title": "固定式の観測監査", "tables": audit_tables})
     tables = []
     for card in view["candidates"]:
         values = card.get("quantities", [])
@@ -2862,38 +3299,6 @@ def project_report_view(view):
                     "decision", "audit", "interval", "exposure", "study_sha256", "comparison_sha256", "decision_sha256"):
             view.pop(key, None)
     return _finish_report_view(view)
-
-
-def _display_unit_labels(schema, display_units):
-    """Label public-coordinate values only; never convert or establish dimensions.
-
-    Raw labels can supplement unknown/unit-1 identity coordinates. For physical
-    coordinates the declared label must name the SAME numeric coordinate, not
-    merely a dimensionally compatible unit. Frozen source maps remain authority.
-    """
-    definitions = [*input_variables(schema), schema["target"]]
-    by_column = {item["column"]: item for item in definitions}
-    if not isinstance(display_units, dict) or set(display_units) - set(by_column):
-        raise ValueError("Display units must map known public columns to source labels")
-    labels = {}
-    for column, label in display_units.items():
-        if not isinstance(label, str) or not label.strip() or "\n" in label:
-            raise ValueError("Display units require nonempty single-line source labels")
-        definition = by_column[column]
-        public = public_unit(schema, definition)
-        frozen = (schema.get("unit_coordinates") or {}).get("columns", {}).get(column, {})
-        if public in (None, "1"):
-            if (frozen.get("scale", 1) != 1 or frozen.get("offset", 0) != 0
-                    or definition.get("unit") not in (None, "1")):
-                raise ValueError(f"Display label for {column} cannot relabel transformed coordinates")
-            labels[column] = f"{label} source label; model={public or 'unknown'}"
-        else:
-            with unit_policy(schema):
-                scale, offset = conversion(label, public)
-            if abs(scale - 1) > 1e-14 or offset != 0:
-                raise ValueError(f"Display label for {column} differs from plotted coordinate {public}")
-            labels[column] = label
-    return labels
 
 
 def _equation_fields(output):
@@ -2945,19 +3350,19 @@ def _public_number(value, schema, *, difference=False):
         return None
 
 
-def _counterexample_point(values, schema):
-    """Label a saved working witness and format its frozen source coordinates."""
-    if "counterexample_X" not in values:
+def _public_execution_probe(values, schema):
+    """Present the saved numerical probe without evaluating either subject."""
+    probe = values.get("execution_probe_difference")
+    if probe is None:
         return {}
     working = schema.get("variables", [])
-    result = dict(counterexample_coordinates="working inputs",
-                  counterexample_working_columns=[v["column"] for v in working],
-                  counterexample_working_units=[v.get("unit") for v in working],
-                  counterexample_inputs=None, counterexample_input_units=None,
-                  counterexample_input_coordinates="public source inputs",
-                  counterexample_conversion_reason=None)
+    result = dict(execution_probe_working_columns=[v["column"] for v in working],
+                  execution_probe_working_units=[v.get("unit") for v in working],
+                  execution_probe_public_inputs=None, execution_probe_public_units=None,
+                  execution_probe_public_approximation=None,
+                  execution_probe_conversion_reason=None)
     try:
-        point = np.asarray(values["counterexample_X"], dtype=float)
+        point = np.asarray(probe["working_point"], dtype=float)
         if point.shape != (len(working),) or not np.isfinite(point).all():
             raise ValueError("Saved witness is not a finite point in the frozen working schema")
         if not schema.get("input_geometry"):
@@ -2967,10 +3372,15 @@ def _counterexample_point(values, schema):
             public = source_public(point[None, :], schema)[0]
         if public.shape != (len(variables),) or not np.isfinite(public).all():
             raise ValueError("Saved witness cannot be represented in public source coordinates")
-        result.update(counterexample_inputs={v["column"]: float(x) for v, x in zip(variables, public, strict=True)},
-                      counterexample_input_units={v["column"]: public_unit(schema, v) for v in variables})
+        public_values = {v["column"]: float(x) for v, x in zip(variables, public, strict=True)}
+        result["execution_probe_public_units"] = {v["column"]: public_unit(schema, v) for v in variables}
+        returned, _ = public_points(public[None, :], schema)
+        if not (np.array_equal(point, returned[0]) and np.array_equal(np.signbit(point), np.signbit(returned[0]))):
+            result["execution_probe_public_approximation"] = public_values
+            raise ValueError("Public coordinate round-trip does not reproduce the saved working point exactly")
+        result["execution_probe_public_inputs"] = public_values
     except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
-        result["counterexample_conversion_reason"] = str(exc)
+        result["execution_probe_conversion_reason"] = str(exc)
     return result
 
 
@@ -2985,10 +3395,13 @@ def _public_pair_metrics(values, schema):
         role = {"Selection comparison; not an independent observation audit": "選択比較（独立監査ではない）",
                 "post-selection audit; prior exposure not excluded": "選択後監査（以前の露出を否定できない）",
                 "holdout under explicit user declaration": "利用者の未使用宣言に基づく局所holdout監査",
+                EXTERNAL_HOLDOUT: "未使用宣言と照合可能な履歴に基づく外部監査",
+                EXTERNAL_EXPOSED: "既使用が記録された外部観測の監査",
+                "External existing-site observation audit": "既存サイトでの別観測の監査",
                 "External observation audit": "外部観測の監査"}.get(values.get("role"), values.get("role"))
         result["condition_summary"] = " / ".join(str(item) for item in
             (values["partition"], result.get("history_display"), role, "全保存観測", result.get("risk_summary")) if item)
-    result.update(_counterexample_point(values, schema))
+    result.update(_public_execution_probe(values, schema))
     for key in ("prediction_rms_difference", "maximum_prediction_difference"):
         if key in values:
             result[key] = _public_number(values[key], schema, difference=True)
@@ -3049,6 +3462,53 @@ def _audit_support(support, schema):
                     support["display_reason"] = "Saved RMSE or limit cannot be represented in the public unit"
         support["unit"] = public_unit(schema, schema["target"])
     return support
+
+
+def _audit_prediction_comparison(evidence, schema, *, cohort=(), source_sha256):
+    """Convert widths for presentation while retaining the saved judgment and its scale."""
+    protocol = evidence["protocol"]
+    minimum = protocol["minimum_rmse_improvement"]
+    unit = public_unit(schema, schema["target"])
+    rows = []
+    for answer in evidence["results"]:
+        working = {key: answer[key] for key in ("reference_rmse", "candidate_rmse", "rmse_improvement")}
+        working["minimum_rmse_improvement"] = minimum["value"]
+        public = {key: _public_number(value, schema, difference=True) for key, value in working.items()}
+        reason = ("Some saved widths cannot be represented in the public unit; working values are retained"
+                  if any(value is not None and public[key] is None for key, value in working.items()) else None)
+        rows.append({**answer, **public, "working_values": working, "working_unit": minimum["unit"],
+                     "subject_id": answer["id"], "reference_id": protocol["reference_id"],
+                     "reference": protocol["reference"], "region": protocol["region"],
+                     "bounds": protocol["bounds"], "bound_units": protocol["bound_units"],
+                     "declared_minimum": protocol["declared_minimum_rmse_improvement"],
+                     "n_rows": evidence["n_rows"], "partition": evidence["partition"],
+                     "history": evidence.get("history"), "role": evidence.get("evidence_role"),
+                     "unit": unit, "coordinate_role": "difference", "display_reason": reason,
+                     "risk": evidence.get("risk"), "risk_summary": _risk_summary(evidence["risk"]) if evidence.get("risk") else None,
+                     "source_sha256": source_sha256, "request_item": "prediction_comparison",
+                     "answer_cohort_ids": list(dict.fromkeys(identifier for identifier in
+                         (answer["id"], protocol["reference_id"]) if identifier is not None))})
+    return {"scope": evidence["scope"], "rows": rows, "cohort": list(cohort)}
+
+
+def _audit_prediction_comparison_tables(evidence):
+    columns = [("subject_id", "対象式"), ("reference_id", "対照式"), ("partition", "観測区画"),
+               ("region", "指定領域"), ("n_rows", "領域の行数"), ("n_joint_valid", "共同有効行数"),
+               ("reference_rmse", "対照RMSE"), ("candidate_rmse", "対象RMSE"),
+               ("rmse_improvement", "改善幅（対照−対象）"), ("minimum_rmse_improvement", "必要な改善幅"),
+               ("unit", "差の単位"), ("status", "相対基準の判定"), ("reason", "理由"),
+               ("risk_summary", "評価尺度"), ("history", "観測の履歴"), ("role", "監査の役割"),
+               ("bounds", "領域の境界"), ("bound_units", "境界の公開単位"), ("reference", "指定した対照条件"),
+               ("declared_minimum", "指定した値と単位"), ("working_values", "保存した作業座標の値"),
+               ("working_unit", "作業単位"), ("display_reason", "表示値の欠測理由"), ("source_sha256", "保存根拠SHA-256")]
+    main = _readout_table("audit_prediction_comparison", "対照に対する最小RMSE改善の判定", columns, evidence["rows"],
+        primary_columns=[name for name, _ in columns[:14]], scope=evidence["scope"])
+    if not evidence["cohort"]:
+        return [main]
+    cohort = _readout_table("audit_prediction_comparison_cohort", "相対基準で使用した領域の観測行",
+        [("sample_id", "観測ID"), ("row_index", "監査配列の行位置（0始まり）")], evidence["cohort"], role="evidence")
+    main["condition_table_ids"] = [cohort["id"]]
+    return [main, cohort]
 
 
 def _audit_scatter(scatter, schema, fields, *, difference=False):
@@ -3181,7 +3641,7 @@ def _audit_pair_evidence(audit, arrays, sample_ids, schema):
     if not pairs:
         return None
 
-    source = arrays["pair_inputs"]
+    source = arrays["public_inputs"]
     variables = input_variables(schema)
     if source.shape != (n_rows, len(variables)):
         raise ValueError("Saved audit pair inputs do not align with public input columns and observation IDs")
@@ -3200,101 +3660,104 @@ def _audit_view(directory, comparison, decision, decision_hash, records, *, comp
     if directory is None:
         return {"provided": False, "label": "Final監査未読込。この表示からFinal支持を判断できません。", "rows": {}}
     directory = Path(directory)
-    support = directory / "audit_support.json"
-    raw = directory / "audit.json"
     summary = directory / "result_summary.json"
-    finalized = read_json(summary) if summary.exists() else None
-    data = None
-    if finalized is not None and finalized.get("audit_path"):
+    audit_path = directory / "audit.json"
+    if summary.exists():
+        finalized = read_json(summary)
         if (decision is None or finalized.get("decision") != decision
                 or finalized.get("selected_id") != decision.get("selected_id")):
             raise ValueError("Final result and displayed decision differ")
-        if digest(directory / "frozen_prediction.json") != finalized["frozen_prediction_sha256"]:
-            raise ValueError("Frozen prediction changed")
-        data = {
-            "study_sha256": decision["study_sha256"], "decision_sha256": decision_hash,
-            "audit_path": str(directory / finalized["audit_path"]),
-            "audit_sha256": finalized["audit_sha256"],
-            "scope": "Frozen predictor evaluated on stored Final observations; see its recorded exposure at choice",
-        }
-        support = summary
-    if data is not None or support.exists() or raw.exists():
-        if data is None:
-            data = read_json(support) if support.exists() else None
-        if data is None:
-            audit, pool = load_audit(directory)
-            explicit_ids = (decision or {}).get("audit_ids")
-            if pool.get("decision_sha256") is not None:
-                if not explicit_ids:
-                    raise ValueError("Full-pool audit requires its explicit support assessment")
-                if (pool["decision_sha256"] != decision_hash or pool["scored_ids"] != explicit_ids
-                        or decision["comparison_sha256"] != comparison_hash):
-                    raise ValueError("Explicit audit subjects differ from the frozen decision/comparison")
-                scope = "Explicit Selection hypotheses evaluated on the stored observations"
-            elif "scored_indices" not in pool:
-                raise ValueError("Full-pool audit requires its explicit support assessment")
-            else:
-                scope = "Frozen Selection representatives evaluated on the stored observations"
-            if pool.get("comparison_sha256") is not None and pool["comparison_sha256"] != comparison_hash:
-                raise ValueError("Final audit uses a different frozen representative comparison")
-            if pool.get("scored_ids") != [pool["ids"][i] for i in pool["scored_indices"]]:
-                raise ValueError("Frozen representative indices differ")
-            if pool["scored_ids"] != [row["id"] for row in audit["results"]]:
-                raise ValueError("Scored representatives differ from frozen choice")
-            data = {"study_sha256": audit["study_sha256"], "decision_sha256": decision_hash,
-                    "audit_path": str(raw), "audit_sha256": digest(raw), "results": audit["results"],
-                    "scope": scope}
-            support = raw
-        else:
-            audit_path = Path(data["audit_path"])
-            if audit_path.name != "audit.json" or digest(audit_path) != data["audit_sha256"]:
-                raise ValueError("Final audit changed after support assessment")
-            audit, pool = load_audit(audit_path.parent)
-            if finalized is not None and finalized.get("audit_path"):
-                if (pool.get("decision_sha256") != decision_hash
-                        or pool.get("scored_ids") != [decision["selected_id"]]
-                        or pool.get("scored_ids") != [row["id"] for row in audit["results"]]
-                        or pool["scored_ids"] != [pool["ids"][i] for i in pool["scored_indices"]]
-                        or audit.get("external_observations") is not None):
-                    raise ValueError("Final audit subjects differ from the adopted predictor")
-                data["results"] = audit["results"]
-        if data["study_sha256"] != comparison["study_sha256"] or data["decision_sha256"] != decision_hash:
-            raise ValueError("Final support belongs to a different study/decision")
-        if audit["study_sha256"] != comparison["study_sha256"]:
-            raise ValueError("Final audit study differs")
-        if audit.get("pairs") and pool.get("comparison_sha256") != comparison_hash:
-            raise ValueError("Audit pairs use a different frozen comparison")
+        from .hypotheses import read_prediction_evidence
+
+        prediction = directory / "prediction.json"
+        expected = finalized.pop("prediction_sha256", None)
+        if not isinstance(expected, str):
+            raise ValueError("Final prediction changed or is missing")
+        try:
+            predictor, _, metadata = read_prediction_evidence(prediction, expected_sha256=expected)
+        except (OSError, ValueError) as error:
+            raise ValueError("Final prediction changed, is missing, or is invalid") from error
+        if (predictor["id"] != decision["selected_id"] or predictor["subject"] != decision["subject"]
+                or metadata != finalized):
+            raise ValueError("Final prediction differs from the saved adopted subject or result")
+        reference = finalized.get("audit_path")
+        if reference is None:
+            if finalized["final_metrics"] is not None:
+                raise ValueError("Final result is missing its saved audit reference")
+            return {"provided": False, "label": finalized["final_evidence_role"], "rows": {}}
+        audit_path = (directory / reference).resolve()
+        if (Path(reference).is_absolute() or audit_path.name != "audit.json"
+                or not audit_path.is_relative_to(directory.resolve())):
+            raise ValueError("Final audit reference differs from the saved result")
+        if not audit_path.is_file() or digest(audit_path) != finalized["audit_sha256"]:
+            raise ValueError("Final audit changed")
+    if audit_path.exists():
+        audit, pool = load_comparison_audit(
+            audit_path.parent, comparison, records, comparison_hash=comparison_hash,
+            decision=decision, decision_hash=decision_hash,
+        )
+        scope = pool["scope"]
+        if summary.exists() and scope != "adopted":
+            raise ValueError("Final audit scope differs from the adopted predictor")
+        audit_hash = digest(audit_path)
         external = audit.get("external_observations")
         partition = "External" if external is not None else "Final"
         pair_context = {"partition": partition,
                         "history": external["history"] if external is not None else audit.get("final_history"),
                         "history_scope": audit.get("history_scope"), "role": audit["final_evidence_role"],
-                        "source_sha256": data["audit_sha256"]}
-        rows = {row["id"]: row for row in data["results"]}
-        prediction_path = Path(data["audit_path"]).with_name("predictions.npz")
-        input_distance = pair_evidence = None
+                        "source_sha256": audit_hash}
+        rows = {row["id"]: dict(row) for row in audit["results"]}
+        prediction_path = audit_path.with_name("predictions.npz")
+        input_distance = pair_evidence = prediction_comparison = None
+        native_residual_rows = []
         with np.load(prediction_path, allow_pickle=False) as arrays:
             observed = arrays["observed"]
             sample_ids = arrays["sample_id"]
+            if relative := audit.get("prediction_comparison"):
+                mask = arrays["prediction_comparison_region"]
+                if mask.shape != sample_ids.shape or mask.dtype.kind != "b" or np.count_nonzero(mask) != relative["n_rows"]:
+                    raise ValueError("Stored prediction comparison differs from its observation cohort")
+                cohort = [{"sample_id": str(sample_ids[i]), "row_index": int(i)} for i in np.flatnonzero(mask)]
+                prediction_comparison = _audit_prediction_comparison(relative, schema, cohort=cohort, source_sha256=audit_hash)
             input_distance = _input_distance_view(
                 audit.get("input_distance"), arrays, sample_ids, partition=partition,
             )
             if audit.get("pairs"):
                 pair_evidence = _audit_pair_evidence(audit, arrays, sample_ids, schema)
-            public_input_values = arrays["public_inputs"].tolist() if "public_inputs" in arrays else None
+            columns = audit["observation_columns"]
+            input_text, target_text = observation_text(arrays, len(sample_ids), len(columns["input_columns"]))
+            input_reasons = arrays["input_invalid_reason"] if "input_invalid_reason" in arrays else None
+            if input_reasons is not None and input_reasons.shape != sample_ids.shape:
+                raise ValueError("Stored audit input validity reasons differ from the observation rows")
             audit_observations = {"role": partition, "sample_id": sample_ids.tolist(),
-                                  "source_points": public_input_values,
+                                  "source_points": arrays["public_inputs"].tolist(),
                                   "columns": [v["column"] for v in input_variables(schema)],
                                   "input_units": {v["column"]: public_unit(schema, v) for v in input_variables(schema)},
-                                  **({"coordinate_valid": arrays["input_observation_valid"].tolist()}
-                                     if "input_observation_valid" in arrays else {}),
+                                  "readings": {**columns, "input_text": input_text.tolist(), "target_text": target_text.tolist()},
+                                  **({"coordinate_valid": (input_reasons == "").tolist(),
+                                      "coordinate_reason": [reason or None for reason in input_reasons.tolist()]}
+                                     if input_reasons is not None else {}),
                                   "scope": audit["final_evidence_role"]}
             train_range = arrays["train_range"].tolist() if "train_range" in arrays else None
             if train_range is not None and len(train_range) != len(sample_ids):
                 raise ValueError(f"Stored {partition} range labels have a different length")
             for index, candidate_id in enumerate(pool["ids"]):
                 prefix = f"c{index}"
-                if candidate_id not in rows or f"{prefix}_prediction" not in arrays:
+                if candidate_id not in rows:
+                    continue
+                if evidence := rows[candidate_id].get("native_residual_evidence"):
+                    residual = arrays[f"{prefix}_native_residual"]
+                    valid = arrays[f"{prefix}_native_residual_valid"]
+                    if (residual.shape != sample_ids.shape or valid.shape != sample_ids.shape or valid.dtype.kind != "b"
+                            or evidence["n_rows"] != len(sample_ids) or evidence["n_finite"] != np.count_nonzero(valid)
+                            or not np.isfinite(residual[valid]).all()):
+                        raise ValueError(f"Stored {partition} native residual differs from its observation rows")
+                    native_residual_rows.extend({
+                        "subject_id": candidate_id, "partition": partition, "sample_id": str(sample_id),
+                        "row_index": row_index, "residual": float(value) if np.isfinite(value) else None,
+                        "valid": bool(is_valid), "source_sha256": audit_hash,
+                    } for row_index, (sample_id, value, is_valid) in enumerate(zip(sample_ids, residual, valid, strict=True)))
+                if f"{prefix}_prediction" not in arrays:
                     continue
                 prediction, valid = arrays[f"{prefix}_prediction"], arrays[f"{prefix}_valid"]
                 if not len(observed) == len(prediction) == len(valid) == len(sample_ids):
@@ -3319,37 +3782,32 @@ def _audit_view(directory, comparison, decision, decision_hash, records, *, comp
         ]
         return dict(
             provided=True,
-            label=data["scope"],
+            label=AUDIT_SCOPE[scope],
+            scope=scope,
             partition=partition,
             history=pair_context["history"],
             history_scope=audit.get("history_scope"),
             role=audit["final_evidence_role"],
+            **({"site_scope": {key: external[key] for key in ("site_scope", "overlaps_prepared_sites")}}
+               if external is not None and "site_scope" in external else {}),
+            exposure=deepcopy(audit["exposure"]),
+            observation_use=audit["observation_use"],
+            observation_subject_ids=[row["id"] for row in audit["results"]],
             comparison_risk=deepcopy(audit.get("comparison_risk")),
             selection_changed=audit.get("selection_changed"), refit=audit.get("refit"),
             rows=rows,
-            source=str(support.resolve()),
-            source_sha256=digest(support), audit_sha256=data["audit_sha256"], observations=audit_observations,
+            source=str(audit_path.resolve()),
+            source_sha256=audit_hash, audit_sha256=audit_hash, observations=audit_observations,
             **({"external_observations": external} if external is not None else {}),
+            **({"deferred_final_labels": audit["deferred_final_labels"]} if "deferred_final_labels" in audit else {}),
             **({"train_ranges": audit["train_ranges"]} if "train_ranges" in audit else {}),
             **({"input_distance": input_distance} if input_distance is not None else {}),
             **({"pairs": pairs} if pairs else {}),
             **({"pair_evidence": pair_evidence} if pair_evidence is not None else {}),
+            **({"native_residual_rows": native_residual_rows} if native_residual_rows else {}),
+            **({"prediction_comparison": prediction_comparison} if prediction_comparison is not None else {}),
         )
-    path = directory / "result_summary.json"
-    if not path.exists():
-        raise ValueError(
-            "Use a finalized result or explicitly assessed audit_support; raw audit metrics are not an adoption decision"
-        )
-    data = read_json(path)
-    if decision is None:
-        raise ValueError("Final result display requires the explicitly bound decision")
-    if data.get("decision") != decision or data.get("selected_id") != decision.get("selected_id"):
-        raise ValueError("Final result and displayed decision differ")
-    if digest(directory / "frozen_prediction.json") != data["frozen_prediction_sha256"]:
-        raise ValueError("Frozen prediction changed")
-    if data["final_metrics"] is not None:
-        raise ValueError("Final result is missing its saved audit reference")
-    return {"provided": False, "label": data["final_evidence_role"], "rows": {}}
+    raise ValueError("Provide a completed audit or final result directory")
 
 
 def _interpretation_views(analysis_sources, comparisons):
@@ -3486,8 +3944,7 @@ def _slice_pair_rows(context, records, arrays, schema, comparisons):
                         continue
                     seen.add(identity)
                     spec = slices[name]
-                    working = np.asarray(spec["X"], dtype=float)
-                    in_domain = np.isfinite(working).all(axis=1)
+                    in_domain = np.asarray(spec["input_valid"], dtype=bool)
                     variables = input_variables(schema)
                     points = spec["source_points"]
                     input_units = spec["input_units"]
@@ -3521,16 +3978,12 @@ def _slice_pair_rows(context, records, arrays, schema, comparisons):
 
 def _verify_comparison(path, comparison, *, primary=None):
     """Check saved comparison evidence without resolving any new comparison."""
-    if comparison.get("schema_version") != COMPARISON_SCHEMA:
-        raise ValueError("Unsupported comparison format; create a fresh comparison")
     if primary is None:
         if digest(Path(comparison["study"]) / "study.json") != comparison["study_sha256"]:
             raise ValueError("Comparison context changed")
     elif (comparison["study_sha256"] != primary["study_sha256"]
           or comparison["candidates"] != primary["candidates"]):
         raise ValueError("Supplement must preserve the exact frozen hypothesis/numerical pool")
-    if digest(path.parent / "pair_arrays.npz") != comparison["pair_arrays_sha256"]:
-        raise ValueError("Pair evidence changed" if primary is None else "Supplementary comparison evidence changed")
     for analysis in comparison["analyses"]:
         if digest(analysis["path"]) != analysis["sha256"]:
             raise ValueError("Analysis evidence changed" if primary is None else "Supplementary analysis changed")
@@ -3549,28 +4002,30 @@ def _read_decision(directory, comparison_hash, records):
     return decision, fingerprint
 
 
-def _read_interval(directory, coverage, decision, decision_hash, study_hash):
-    if directory is None and decision and decision.get("interval_sha256"):
-        directory = decision.get("interval_path")
-        if directory is None:
+def interval_directory(directory, decision, decision_dir):
+    if directory is None and decision_dir is not None and decision and decision.get("interval_sha256"):
+        if not decision.get("interval_path"):
             raise ValueError("Provide the calibration artifact assessed by the displayed use decision")
+        directory = Path(decision_dir) / decision["interval_path"]
+    return directory
+
+
+def _read_interval(directory, coverage, decision, decision_hash, study_hash, *, decision_dir):
+    directory = interval_directory(directory, decision, decision_dir)
     if coverage is not None and directory is None:
         raise ValueError("Coverage requires its named prediction interval")
     if directory is None:
         return None
-    from .prediction_intervals import read_interval_evidence
+    from .prediction_intervals import coverage_observation_use, read_interval_evidence
 
-    interval, _, fingerprint = read_interval_evidence(
+    interval, point, fingerprint = read_interval_evidence(
         directory, decision=decision, decision_sha256=decision_hash,
     )
     if interval.get("study_sha256") != study_hash:
         raise ValueError("Prediction interval belongs to another immutable study")
     interval = {**interval, "artifact_sha256": fingerprint, "heldout": read_json(coverage) if coverage else None}
-    if coverage and (interval["heldout"].get("kind") != "heldout_interval_coverage"
-                     or interval["heldout"].get("schema_version") != 2):
-        raise ValueError("Unsupported interval coverage evidence; generate a current audit")
-    if coverage and interval["heldout"]["interval_sha256"] != fingerprint:
-        raise ValueError("Coverage belongs to another calibration")
+    if coverage:
+        coverage_observation_use(interval["heldout"], fingerprint, calibration=interval, schema=point["schema"])
     return interval
 
 
@@ -3580,7 +4035,7 @@ def _card_equations(record, row, context, summary, inference, *, include_parts=T
     if record["kind"] == "explicit":
         fields.update(_equation_fields(equation_outputs(record["equation"], context, n_nodes=row.get("n_nodes"), include_parts=include_parts)))
     elif record["kind"] == "ensemble":
-        fields["formula"] = "Native ensemble: " + str(record.get("execution_view", record.get("prediction_view")))
+        fields["formula"] = "Native ensemble: " + record["execution_view"]["name"]
         fields["uncertainty_scope"] = record.get("uncertainty_scope")
         # Exact serialized-state groups only. They are not algebraic or mechanism groups.
         groups = {}
@@ -3651,7 +4106,7 @@ def _card_equations(record, row, context, summary, inference, *, include_parts=T
 def _candidate_cards(context, records, rows, comparison, arrays, *, schema, audit, interpretations,
                      questions, output_rule, mappings, observed, part_ids):
     """Project saved candidate, equation and Selection evidence into public coordinates."""
-    array_names = set(arrays.files)
+    array_names = set(arrays)
     unit = public_unit(schema, context["target"])
     cards, budget_owners, budget_fingerprints = [], {}, {}
     for record, row, compared in zip(records, rows, comparison["candidates"], strict=True):
@@ -3809,20 +4264,19 @@ def build_report_view(
     coverage=None,
     audit_dir=None,
     supplemental_comparison=None,
-    display_units=None,
 ):
     path = Path(comparison_dir) / "comparison.json"
-    comparison = read_json(path)
+    comparison = read_comparison(path)
     with open_study_evidence(comparison["study"]) as evidence:
         return project_report_view(_assemble_report_view(
             path, comparison, evidence, decision_dir=decision_dir, show_ids=show_ids,
             prediction_interval=prediction_interval, coverage=coverage, audit_dir=audit_dir,
-            supplemental_comparison=supplemental_comparison, display_units=display_units,
+            supplemental_comparison=supplemental_comparison,
         ))
 
 
 def _assemble_report_view(path, comparison, evidence, *, decision_dir, show_ids, prediction_interval,
-                          coverage, audit_dir, supplemental_comparison, display_units):
+                          coverage, audit_dir, supplemental_comparison):
     comparison_dir = path.parent
     comparison_hash = digest(path)
     context, records, rows, arrays = evidence
@@ -3831,20 +4285,21 @@ def _assemble_report_view(path, comparison, evidence, *, decision_dir, show_ids,
     schema, columns, mappings, output_rule = _public_mapping(context)
     audit = _audit_view(audit_dir, comparison, decision, decision_hash, records, comparison_hash=comparison_hash,
                         schema=schema)
+    if "prediction_comparison" not in audit and (unavailable := comparison.get("prediction_comparison_unavailable")):
+        audit["prediction_comparison"] = _audit_prediction_comparison(unavailable, schema, source_sha256=comparison_hash)
     unit = public_unit(schema, context["target"])
-    display = context.get("display_units", {}) if display_units is None else display_units
-    labels = _display_unit_labels(schema, display)
     audit = {
         **audit,
         "rows": {key: _audit_quantities(row, schema) for key, row in audit["rows"].items()},
         "unit": unit,
         "quantity_coordinate": "public",
     }
-    interval = _read_interval(prediction_interval, coverage, decision, decision_hash, comparison["study_sha256"])
+    interval = _read_interval(prediction_interval, coverage, decision, decision_hash, comparison["study_sha256"],
+                              decision_dir=decision_dir)
     supplemental = None
     if supplemental_comparison is not None:
         supplemental_path = Path(supplemental_comparison) / "comparison.json"
-        supplemental = read_json(supplemental_path)
+        supplemental = read_comparison(supplemental_path)
         _verify_comparison(supplemental_path, supplemental, primary=comparison)
     cross_method_pareto = comparison.get("cross_method_pareto")
     if cross_method_pareto is None and supplemental is not None:
@@ -3876,11 +4331,7 @@ def _assemble_report_view(path, comparison, evidence, *, decision_dir, show_ids,
     }
     interpretations, analysis_comparisons = _interpretation_views(analysis_sources, analysis_comparisons.values())
     questions = [q for analysis in analyses for q in resolved_questions(analysis)]
-    from .coordinates import source_input_values
-
-    points = arrays.get("selection_source_X")
-    if points is None:
-        points = source_input_values(arrays["selection_X"], context.get("input_geometry"))
+    points = arrays["selection_source_X"]
     observed = _public_values(arrays["selection_y"], schema).tolist()
     cards = _candidate_cards(
         context, records, rows, comparison, arrays, schema=schema, audit=audit, interpretations=interpretations,
@@ -3899,7 +4350,6 @@ def _assemble_report_view(path, comparison, evidence, *, decision_dir, show_ids,
     for card in cards:
         card["label"] = f"E{numbers[card['id']]}"
         card["color"] = method_color(card.get("method"))
-    claim = read_final_claim(Path(context["prepared"]["run"]).parent.parent / "final_access.json")
     candidate_cards = {card["id"]: card for card in cards}
     slice_rows = _slice_pair_rows(
         context, records, arrays, schema,
@@ -3915,15 +4365,12 @@ def _assemble_report_view(path, comparison, evidence, *, decision_dir, show_ids,
         tolerance_display["engineering_tolerance_display_reason"] = "Saved tolerance cannot be represented in the public unit"
     return dict(
         schema_version=REPORT_SCHEMA, artifact_kind="observation_comparison",
-        observations=_observation_view(context, arrays, schema, audit),
+        observations=_observation_view(arrays, schema, audit),
         observation_context=_observation_context(context, arrays),
         question=context["question"],
         purpose=context["purpose"],
         data_kind=context.get("data_kind"),
         unit=unit,
-        unit_label=labels.get(context["target"]["column"]),
-        display_units=dict(display),
-        display_unit_scope="Source labels only; no conversion or dimensional validation" if display else None,
         working_unit=context["target"].get("unit"),
         engineering_tolerance=tolerance,
         **tolerance_display,
@@ -3944,8 +4391,7 @@ def _assemble_report_view(path, comparison, evidence, *, decision_dir, show_ids,
                 **context["final_exposure"],
                 "declared_history": context.get("final_history", "unknown"),
             },
-            current_access_record=claim is not None,
-            current_record=claim,
+            audit_at_execution=deepcopy(audit.get("exposure")),
         ),
         method_groups=deepcopy(comparison["method_groups"]),
         cross_method_pareto=deepcopy(cross_method_pareto),
@@ -4000,22 +4446,26 @@ def _assemble_report_view(path, comparison, evidence, *, decision_dir, show_ids,
     )
 
 
-def _observation_view(context, arrays, schema, audit):
+def _observation_view(arrays, schema, audit):
     """Project frozen input coordinates; do not open Final or predict at new points."""
     columns = [v["column"] for v in input_variables(schema)]
     units = {v["column"]: public_unit(schema, v) for v in input_variables(schema)}
+    original = observation_columns(schema)
     sets = []
     for partition, label in (("train", "Train"), ("selection", "Selection")):
-        if partition + "_X" not in arrays:
-            continue
-        source = arrays.get(partition + "_source_X")
-        points = source_public(arrays[partition + "_X"], schema, source=source, allow_invalid=True)
+        points = source_public(arrays[partition + "_X"], schema, source=arrays[partition + "_source_X"],
+                               allow_invalid=True)
+        input_text, target_text = observation_text(arrays, len(points), len(columns), prefix=partition + "_")
+        input_reasons = arrays.get(partition + "_input_invalid_reason")
         sets.append({"role": label, "sample_id": arrays[partition + "_ids"].tolist(),
                      "source_points": points.tolist(), "columns": columns, "input_units": units,
+                     "readings": {**original, "input_text": input_text.tolist(), "target_text": target_text.tolist()},
                      "coordinate_valid": (np.isfinite(points).all(axis=1)
                                           & np.asarray(arrays.get(partition + "_input_observation_valid", np.ones(len(points), dtype=bool)))).tolist(),
+                     **({"coordinate_reason": [reason or None for reason in input_reasons.tolist()]}
+                        if input_reasons is not None else {}),
                      "scope": "Frozen observed input coordinates; geometry is not a proof of joint support or accuracy"})
-    if audit.get("observations", {}).get("source_points") is not None:
+    if "observations" in audit:
         sets.append(audit["observations"])
     return {"available": True, "sets": sets, "default_axes": columns[:2]}
 
@@ -4077,7 +4527,7 @@ def _append_fit_subjects(view, result):
     known = {card["id"]: card for card in view["candidates"]}
     for item in result.get("results", []):
         record = item.get("prediction_record")
-        if not isinstance(record, dict) or (record.get("origin") or {}).get("kind") != "derived_fit":
+        if not isinstance(record, dict) or (record.get("origin") or {}).get("kind") not in {"derived_fit", "group_fit"}:
             continue
         identifier = record["id"]
         if identifier in known:
@@ -4086,9 +4536,11 @@ def _append_fit_subjects(view, result):
             continue
         origin = record["origin"]
         parent = origin["parent"]["id"]
+        group = origin.get("experiment")
         card = _saved_subject_card(identifier, record, prediction_schema(record), method="解析内Train fit",
                                   origin="Owner-verified baseline fit; request subject retained separately")
-        card.update(role="analysis_fit", parent_id=parent, state_role="解析内のTrain基準fit",
+        card.update(role="analysis_fit", parent_id=parent,
+                    state_role=("共同fitの既知実験 " + group["value"]) if group is not None else "解析内のTrain基準fit",
                     source={**card["source"], **deepcopy(origin)})
         view["candidates"].append(card)
         known[identifier] = card
@@ -4175,23 +4627,19 @@ def _build_statistical_view(directory):
     """Read each analysis owner's artifact; project stored values without rerunning it."""
     directory = Path(directory).resolve()
     if directory.is_file():
-        manifest = directory.parent / "manifest.json"
-        if manifest.is_file() and read_json(manifest).get("kind") == "equation_evaluation":
-            return _evaluation_artifact_view(directory, "equation_evaluation")
-        payload = read_json(directory)
-        kind = payload.get("result_kind", payload.get("kind"))
-        if kind == "finite_measurement_plan":
-            from .measurement_design import read_measurement_plan
-            return _evaluation_result_view(read_measurement_plan(directory), "measurement_plan", directory)
-        if kind == "derived_equation" and payload.get("variant") == "train_eiv_fit":
-            return _eiv_view(directory)
-        if kind == "formula.analysis/v2":
-            return build_formula_view(directory.parent)
-        if kind != "stability":
-            raise ValueError(f"Unsupported statistical result file: {kind}")
+        manifest_path = directory.parent / "manifest.json"
+        manifest = read_json(manifest_path) if manifest_path.is_file() else {}
+        if ANALYSIS_MEMBER_NAMES.get(manifest.get("kind")) != directory.name:
+            payload = read_json(directory)
+            if payload.get("kind") == "derived_equation" and payload.get("variant") == "train_eiv_fit":
+                return _eiv_view(directory)
+            raise ValueError(f"Unsupported statistical result file: {directory.name}")
         directory = directory.parent
-    manifest = read_json(directory / "manifest.json")
+    else:
+        manifest = read_json(directory / "manifest.json")
     kind = manifest.get("kind")
+    if kind in {"formula_analysis", "formula_binding"}:
+        return build_formula_view(directory)
     if kind == "finite_measurement_plan":
         from .measurement_design import read_measurement_plan
         return _evaluation_result_view(read_measurement_plan(directory), "measurement_plan", directory)
@@ -4311,7 +4759,9 @@ def _evaluation_result_view(result, kind, source_path):
     from .coordinates import prediction_schema
     schema = prediction_schema(records[0]) if records else {"variables": [], "target": {"column": "quantity", "unit": None}}
     request = result.get("request") or {}
-    titles = {"quantity": "凍結式での明示数量の点値", "interval": "指定した数量区間と推論条件への回答",
+    titles = {"quantity": "凍結式での明示数量の点値", "quantity_difference": "同じ観測を用いた二式の数量差",
+              "group_fit": "共有・実験別係数の共同fit",
+              "interval": "指定した数量区間と推論条件への回答",
               "measurement": "有限測定候補の費用・数量情報と保存された比較", "interpretation": "式の構造・成立条件・指定経路への回答",
               "effects": "宣言した参照観測に基づく効果と支持件数", "structure": "保存した式の構造比較への回答"}
     question = ("明示的に選んだ有限測定条件と計画の理由" if kind == "measurement_plan" else
@@ -4596,7 +5046,10 @@ def _candidate_inventory(rows):
 
 def _method_figures(view, cards, add, unavailable, unit):
     groups, candidate_groups = [], {}
-    for saved in view.pop("method_groups", []):
+    saved_groups = view.pop("method_groups", [])
+    repetitions = Counter((group["method"], group["seed"]) for group in saved_groups)
+    conditions_by_run = Counter(group.get("attempt_id") for group in saved_groups)
+    for saved in saved_groups:
         group = dict(saved)
         method_id, ids = group["id"], group["candidate_ids"]
         pareto_ids = set(group["pareto_ids"])
@@ -4605,8 +5058,14 @@ def _method_figures(view, cards, add, unavailable, unit):
                              representative=identifier == group["representative_id"]) for identifier in ids]
         for index, row in enumerate(rows):
             row["point_index"] = index
-        title = f"{group['method']} candidates (seed {group['seed']}) · Selection"
-        scope = "All saved candidates in this method, seed and condition group. The Pareto front uses eligible finite Selection scores. The fixed representative follows the saved rule."
+        method, seed = group["method"], group["seed"]
+        qualifier = ""
+        if repetitions[(method, seed)] > 1 and group.get("attempt_id"):
+            qualifier = " · Run " + group["attempt_id"][:10]
+            if conditions_by_run[group["attempt_id"]] > 1:
+                qualifier += " · Conditions " + (group["condition_sha256"] or "unevaluated")[:10]
+        title = f"{method} candidates (seed {seed}){qualifier} · Selection"
+        scope = "All saved candidates in this discovery attempt and applicability group. The Pareto front uses eligible finite Selection scores. The representative is fixed in the comparison."
         counts = _candidate_inventory(rows)
         group.update(scope=scope, figure_id=None, **counts,
                      status="available" if counts["n_plotted"] else "unavailable",
@@ -4731,6 +5190,7 @@ def _observation_figures(view, cards, candidate_groups, add, unavailable, unit):
                 sample_ids = saved.get("sample_id", observation.get("sample_id"))
                 source_points = observation.get("source_points")
                 source_valid = observation.get("coordinate_valid")
+                source_reason = observation.get("coordinate_reason")
                 if sample_ids is not None:
                     _aligned(rows, sample_ids)
                     if observation.get("sample_id") is not None and sample_ids != observation["sample_id"]:
@@ -4739,6 +5199,8 @@ def _observation_figures(view, cards, candidate_groups, add, unavailable, unit):
                     _aligned(rows, source_points)
                 if source_valid is not None:
                     _aligned(rows, source_valid)
+                if source_reason is not None:
+                    _aligned(rows, source_reason)
                 _aligned(rows, saved["observed"], saved["predicted"], saved["valid"])
                 for index, row in enumerate(rows):
                     row.update({key: saved[key][index] for key in ("observed", "predicted", "train_range") if key in saved})
@@ -4754,6 +5216,8 @@ def _observation_figures(view, cards, candidate_groups, add, unavailable, unit):
                     if not row["working_prediction_valid"]:
                         row["plot_reason"] = ("Saved observation input is invalid" if row.get("input_coordinates_valid") is False
                                               else "Saved point prediction is invalid")
+                        if source_reason is not None and source_reason[index] is not None:
+                            row["input_invalid_reason"] = source_reason[index]
                     elif not row["valid"]:
                         row["plot_reason"] = "Saved residual is invalid"
                     else:
@@ -4894,6 +5358,8 @@ def _comparison_observations(view, ids, labels, observations, add):
                            "audit_sha256": audit.get("audit_sha256"), "n_rows": len(sample_ids) if sample_ids is not None else None,
                            "risk": audit.get("comparison_risk"),
                            **{key: audit.get(key) for key in ("role", "history", "history_scope")}})
+    if any(row["partition"] == "Audit plan" for row in (audit.get("prediction_comparison") or {}).get("rows", [])):
+        partitions.append({"partition": "Audit plan", "role": "Audit criterion could not be assessed"})
     for partition in partitions:
         role = partition["partition"]
         partition["diagnostics"] = []
@@ -5050,7 +5516,7 @@ def _comparison_figures(view, cards, observations, add, unit):
                 reference_id=next(iter(references)) if len(references) == 1 else None,
                 conditions_table_ids=[key for key in ("observation_context_summary", "subject_conditions") if key in tables],
                 metrics_table_ids=[key for key in ("observation_summary", "method_usefulness", "audit_metrics",
-                                                    "simpler_alternatives", "use_decision") if key in tables],
+                                                    "audit_prediction_comparison", "simpler_alternatives", "use_decision") if key in tables],
                 details_table_ids=[key for key in ("comparison_structure", "physical_consistency") if key in tables],
                 distance_reason=("A distance matrix needs the same ordered Selection rows, risk and valid predictions for every fixed pair."
                                  if len(ids) > 1 and "comparison_prediction_distance" not in overview_figure_ids else None))
@@ -5107,7 +5573,7 @@ def _request_figures(view, cards, add):
                     fit_ids = list(dict.fromkeys(row["fit_subject_id"] for row in rows if row.get("fit_subject_id") in cards))
                     metadata.update(axis_latex={"y": r"-2\Delta\log L"},
                                     source_threshold_delta_nll=threshold,
-                                    likelihood_quantity="-2 log L + 2 log L at the saved optimum",
+                                    likelihood_quantity="-2 log L + 2 log L at the named baseline fit",
                                     formula_subject_ids=fit_ids or ids)
                     if _finite(threshold):
                         metadata["threshold"] = 2.0 * threshold if _finite(2.0 * threshold) else None
@@ -5126,7 +5592,7 @@ def _request_figures(view, cards, add):
 def _project_plot_data(view):
     """Project saved groups, candidate observations and explicitly compared pairs."""
     figures, unavailable = [], []
-    unit = view.get("unit_label") or view.get("unit") or "unknown unit"
+    unit = view.get("unit") or "unknown unit"
     cards = {card["id"]: card for card in view.get("candidates", [])}
     audit = view.get("audit") or {}
     external = audit.get("external_observations")
@@ -5178,7 +5644,7 @@ def _project_plot_data(view):
     return _clean(dict(schema_version=2, figures=figures, method_groups=groups, comparison=comparison,
                        equation_symbols=equation_symbols, unavailable=unavailable, models=list(models.values()),
                        provenance={key: view.get(key) for key in
-                           ("study_sha256", "comparison_sha256", "decision_sha256", "purpose", "unit", "display_units", "display_unit_scope")},
+                           ("study_sha256", "comparison_sha256", "decision_sha256", "purpose", "unit")},
                        scope="Frozen evidence only; no prediction, fit, score, selection or Final access.",
                        **({"external_observations": external} if external is not None else {})))
 
@@ -5217,6 +5683,7 @@ def _project_subject_conditions(view):
     from .formula import coefficient_condition_metadata
 
     rows = []
+    premise_rows, fit_rows = {}, {}
     for card in view["candidates"]:
         def execution_guards(target, output, role, path, subject_id=card["id"], **association):
             public = output.get("public_display_text") is not None and "public_domain_conditions" in output
@@ -5242,6 +5709,72 @@ def _project_subject_conditions(view):
         record = card.get("record") or {}
         supplied = {"constraint_application": view["context"]["constraint_application"]} if "constraint_application" in view.get("context", {}) else None
         metadata = coefficient_condition_metadata(record, supplied)
+        origin = record.get("origin") or {}
+        premise = metadata.get("declared_response_premise")
+        if premise is not None:
+            identity = value_digest(premise)
+            if identity not in premise_rows:
+                schema = premise.get("schema") or {}
+                coordinates = {"coordinates": premise.get("coordinates"),
+                               "input_units": {column["column"]: column.get("unit") for column in schema.get("variables", [])},
+                               "response_unit": schema.get("target", {}).get("unit")}
+                premise_rows[identity] = _admissibility_condition_rows({"conditions": [premise]}, {
+                    "subject_id": card["id"], "condition_origin": "元の係数族に対する宣言",
+                    "source_path": "declared_response_premise", "application_stage": "coefficient_premise",
+                    "condition_coordinates": coordinates, "response_unit": coordinates["response_unit"],
+                    "declared_input_domain": {column["column"]: column.get("domain") for column in schema.get("variables", [])},
+                    "declared_execution_domain": schema.get("execution_domain"), "premise_sha256": identity})
+                rows.extend(premise_rows[identity])
+            for row in premise_rows[identity]:
+                row.setdefault("associated_subject_ids", []).append(card["id"])
+        response = origin.get("fit_response")
+        if response is not None and response["compiled"] is not None:
+            problem = origin.get("problem_sha256")
+            binding = (problem or origin.get("fit_sha256") or card["id"], value_digest(response))
+            if binding in fit_rows:
+                for row in fit_rows[binding]:
+                    row["associated_subject_ids"].append(card["id"])
+            else:
+                schema = record.get("applicable_schema") or card.get("applicable_schema") or {}
+                variables = schema.get("variables") or record.get("variables", [])
+                units = {column["column"]: column.get("unit") for column in variables}
+                target = schema.get("target") or record.get("target") or {}
+                compiled = response["compiled"]
+                conditions = [(response["enforcement"], compiled)]
+                conditions.extend((mode, compiled[key]) for key, mode in (("soft_response", "soft"), ("post_response", "filter"))
+                                  if key in compiled)
+                owned = []
+                default_stage = [] if compiled.get("source_premise_sha256") else ["study_coefficient_requirement"]
+                association = {"subject_id": card["id"], "condition_origin": "保存されたfit",
+                    "source_path": "origin/fit_response", "coordinate_scope": "working",
+                    "input_units": units, "response_unit": target.get("unit"),
+                    "response_coordinate_role": target.get("coordinate_role"),
+                    "problem_sha256": problem, "fit_sha256": origin.get("fit_sha256"),
+                    "premise_sha256": compiled.get("source_premise_sha256")}
+                for enforcement, condition in conditions:
+                    for term in condition["terms"]:
+                        points = [dict(zip(units, condition["points"][point], strict=True)) for point in term["indices"]]
+                        point_text = " / ".join(", ".join(f"{name}={value} [{units[name]}]" for name, value in point.items())
+                                                for point in points)
+                        owned.append({**association, "associated_subject_ids": [card["id"]],
+                            "condition_kind": "係数fitで解決した条件",
+                            "application_stage": "coefficient_fit" if enforcement in {"hard", "soft"} else "postcheck",
+                            "actual_application": enforcement,
+                            "quantity": term["name"], "inputs_display": point_text, "term_role": term["role"],
+                            "source_stages": deepcopy(term.get("origins", default_stage if enforcement == "hard" else ["study_coefficient_requirement"])),
+                            "bounds_display": str([term["lower"], term["upper"]]), "term": deepcopy(term),
+                            "inputs": points})
+                support = compiled.get("target_support")
+                if support is not None:
+                    owned.append({**association, "associated_subject_ids": [card["id"]], "condition_kind": "fitで確認した応答の支持域",
+                        "source_path": "origin/fit_response/compiled/target_support", "application_stage": "coefficient_fit",
+                        "actual_application": "hard", "term_role": "target_support", "quantity": target.get("column"),
+                        "source_stages": ["study_target_support"],
+                        "inputs_display": f"保存したworking入力 {len(support['points'])} 点",
+                        "bounds_display": str(support["bounds"]), "scope": "保存した有限点における応答域",
+                        "bounds": support["bounds"], "inputs": support["points"], "input_columns": list(units)})
+                fit_rows[binding] = owned
+                rows.extend(owned)
         card["coefficient_condition_rows"] = deepcopy(metadata.get("coefficient_condition_rows", []))
         for index, condition in enumerate(card["coefficient_condition_rows"]):
             # The execution guard rows above already retain this input condition
@@ -5251,18 +5784,22 @@ def _project_subject_conditions(view):
             rows.append({"subject_id": card["id"], "condition_kind": "元の宣言係数条件", "condition_origin": "元の式の係数宣言",
                 "source_path": "coefficient_condition_rows/" + str(index), **deepcopy(condition)})
         native = card.get("constraint_application") or {}
-        for stage, field, label in (("search", "search_application", "対象別に保存した探索/fitへの適用"),
+        for stage, field, label in (("search_plan", "search_plan", "探索での適用設定"),
+                                    ("search", "search_application", "対象別に保存した探索/fitへの適用"),
                                     ("native_capability", "native_declaration", "native能力の宣言（今回の実適用とは別）")):
             facts = native.get(field)
+            if stage == "search" and isinstance(facts, dict) and "response_enforcement" in native:
+                facts = {**facts, "response_enforcement": native["response_enforcement"]}
             if isinstance(facts, str):
                 rows.append({"subject_id": card["id"], "condition_kind": label, "condition_origin": "対象別の保存探索記録",
                     "source_path": "candidate.constraint_application/" + field, "application_stage": stage,
                     "actual_application": None, "owner_status": "not_established", "owner_reason": facts, "text": facts})
                 continue
             for name, fact in (facts or {}).items():
+                execution = (fact.get("execution") or {}) if isinstance(fact, dict) else {}
                 rows.append({"subject_id": card["id"], "condition_kind": label, "condition_origin": "対象別の保存探索記録",
                     "source_path": "candidate.constraint_application/" + field + "/" + name, "quantity": name,
-                    "application_stage": stage, "actual_application": str(fact) if stage == "search" else None,
+                    "application_stage": stage, "actual_application": str(fact) if stage == "search" and execution.get("evaluated") is True else None,
                     "text": str(fact), "requested_constraints_ref": "candidate.constraint_application/requested",
                     "search_conditions_match": native.get("search_conditions_match")})
         for index, check in enumerate(native.get("evaluation") or []):
@@ -5284,6 +5821,7 @@ def _project_subject_conditions(view):
             for name, declaration in declarations:
                 source_request = name == "discovery_constraints" and isinstance(declaration, dict)
                 native_match = source_request and native.get("requested") == declaration
+                coordinates_key = "additional_condition_coordinates" if name == "additional" else "condition_coordinates"
                 association = {"subject_id": card["id"], "condition_origin": origin, "source_path": path + "/" + name,
                     "requested_enforcement": declaration.get("response_enforcement", declaration.get("enforcement")) if isinstance(declaration, dict) else None,
                     "actual_application": ("元の探索要求。実適用は対象別の保存探索/fit記録、事後確認は別記" if native_match else
@@ -5291,7 +5829,7 @@ def _project_subject_conditions(view):
                     "application_stage": "source_request" if source_request else "additional_postcheck" if name == "additional" else None,
                     "search_application": deepcopy(native.get("search_application")) if native_match else
                                           deepcopy(application.get("search_application")) if isinstance(application, dict) else None,
-                    "condition_coordinates": deepcopy(application.get("condition_coordinates")) if isinstance(application, dict) else None}
+                    "condition_coordinates": deepcopy(application.get(coordinates_key)) if isinstance(application, dict) else None}
                 response_keys = {"bounds", "response_bounds", "points", "probes", "checks", "response_checks", "enforcement", "response_enforcement"}
                 if source_request:
                     structural = {key: value for key, value in declaration.items() if key not in response_keys and value is not None}
@@ -5314,16 +5852,18 @@ def _project_subject_conditions(view):
         labels = {"subject_id": "対象式", "condition_kind": "条件の種類", "condition_origin": "条件の由来", "text": "実行条件",
                   "quantity": "数量", "inputs_display": "指定入力と単位", "bounds_display": "指定上下限", "quantity_unit": "数量単位",
                   "coordinate_scope": "条件の座標", "coordinates": "実行条件の座標", "actual_application": "保存された実適用段階",
+                  "response_unit": "応答のworking単位", "source_stages": "条件の元段階", "term_role": "項の役割",
                   "application_stage": "宣言・適用・確認の役割", "scope": "この条件の範囲",
                   "enforcement_display": "要求したhard/soft", "source_path": "元条件の保存位置",
                   "equation_role": "実行式の役割", "member_index": "ensemble member", "member_weight": "保存重み",
                   "execution_view": "元の保存実行view", "membership_scope": "member条件の意味"}
         table = _readout_table("subject_conditions", "式の定義と関連する元の宣言条件", [(key, labels.get(key, key)) for key in keys], rows,
-            primary_columns=[key for key in ("subject_id", "equation_role", "member_index", "member_weight", "condition_kind", "condition_origin", "application_stage", "text", "enforcement_display", "actual_application", "quantity", "inputs_display", "bounds_display", "quantity_unit", "coordinate_scope", "coordinates") if key in keys],
+            primary_columns=[key for key in ("subject_id", "equation_role", "member_index", "member_weight", "condition_kind", "condition_origin", "application_stage", "text", "enforcement_display", "actual_application", "quantity", "term_role", "source_stages", "inputs_display", "bounds_display", "quantity_unit", "response_unit", "coordinate_scope", "coordinates") if key in keys],
             role="condition", scope="実行guard、元の要求、有限点検査は異なる条件です。列挙は充足・全域保証の証明ではありません。未保存の単位・座標は不明です。")
         view["sections"].append({"id": "subject_definitions", "title": "式の定義と元の条件", "tables": [table]})
         for card in view["candidates"]:
-            card["condition_ids"] = [row["condition_id"] for row in rows if row["subject_id"] == card["id"]]
+            card["condition_ids"] = [row["condition_id"] for row in rows
+                                     if row["subject_id"] == card["id"] or card["id"] in row.get("associated_subject_ids", [])]
             output = card.get("equation_output") or {}
             parts = (output.get("readable") or {}).get("parts", [])
             if not parts or not output.get("equation"):
@@ -5351,10 +5891,41 @@ def _project_subject_conditions(view):
             card["part_conditions"] = bindings
 
 
+def _original_observation_table(identifier, role, sample_ids, original, reasons=None):
+    if reasons is None:
+        reasons = [None] * len(sample_ids)
+    points = [
+        {"sample_id": sample,
+         "original_input": dict(zip(original["input_columns"], inputs, strict=True)),
+         "original_input_units": original["input_units"],
+         "target_column": original["target_column"], "original_target": target,
+         "original_target_unit": original["target_unit"], "input_invalid_reason": reason}
+        for sample, inputs, target, reason in zip(sample_ids, original["input_text"], original["target_text"], reasons, strict=True)
+    ]
+    return _readout_table(
+        identifier, f"原表の使用列と単位 · {role}",
+        [("sample_id", "観測ID"), ("original_input", "原表入力"), ("original_input_units", "原表入力単位"),
+         ("target_column", "目的列"), ("original_target", "原表目的値"), ("original_target_unit", "原表目的単位"),
+         ("input_invalid_reason", "通常予測での入力無効理由")],
+        points, role="evidence",
+        scope="使用列の原表値と実単位を保持した表です。図の座標と観測IDで照合できます。EIVが使う測定と潜在条件は測定誤差の表を参照します。",
+    )
+
+
 def _project_observation_context(view):
     """Explain the frozen available observations, without claiming they were used."""
+    tables = []
+    for observation in (view.get("observations") or {}).get("sets", []):
+        original = observation.pop("readings", None)
+        if original is None:
+            continue
+        role = observation["role"]
+        tables.append(_original_observation_table(f"original_observations_{role.lower()}", role,
+                                                  observation["sample_id"], original, observation.get("coordinate_reason")))
     snapshot = view.get("observation_context")
     if snapshot is None:
+        if tables:
+            view["sections"].append({"id": "observation_context", "title": "観測の原表値", "tables": tables})
         return
     roles = snapshot.get("available_rows") or {}
     rows = []
@@ -5362,6 +5933,7 @@ def _project_observation_context(view):
         groups = available.get("groups")
         rows.append({"data_role": role, "data_kind": snapshot.get("data_kind"),
             "source_metadata": deepcopy(snapshot.get("source_metadata")), "n_available_rows": len(available.get("sample_ids", [])),
+            "observation_identity": deepcopy(snapshot.get("observation_identity")),
             "n_available_groups": len(set(groups)) if groups is not None else None,
             "sample_ids": deepcopy(available.get("sample_ids")), "groups": deepcopy(groups),
             "replicate_site": deepcopy(available.get("replicate_site")), "error_group": deepcopy(available.get("error_group")),
@@ -5375,11 +5947,12 @@ def _project_observation_context(view):
                  "usage_scope": "観測行の保存なし。式のみの計算へ観測支持を付け加えません。"}]
     table = _readout_table("observation_context_summary", "何の観測を利用可能として解析したか",
         [("data_kind", "観測の種別・宣言"), ("source_metadata", "観測の出典・由来"), ("data_role", "利用可能だった区画"),
+         ("observation_identity", "観測元・測定量・群の照合ID"),
          ("n_available_rows", "利用可能行数"), ("n_available_groups", "利用可能群数"), ("group_column", "独立単位に使う群列"),
          ("usage_scope", "今回の実使用との区別"), ("final_history", "Finalの宣言履歴")], rows,
-        primary_columns=["data_kind", "data_role", "n_available_rows", "n_available_groups", "usage_scope"], role="condition",
+        primary_columns=["data_kind", "data_role", "n_available_rows", "n_available_groups", "observation_identity", "usage_scope"], role="condition",
         scope="観測値の同梱・独立性の証明・全行の使用を意味しません。元表の出典と分割、実際の要求条件を区別します。")
-    view["sections"].append({"id": "observation_context", "title": "観測の由来と解析で使える区画", "tables": [table]})
+    view["sections"].append({"id": "observation_context", "title": "観測の由来と解析で使える区画", "tables": [table, *tables]})
 
 
 def _project_quantity_families(view):
@@ -5433,7 +6006,8 @@ def _saved_request_subjects(result):
 
 def _row_subject_ids(row, known):
     return list(dict.fromkeys(row[key] for key in ("subject_id", "candidate_id", "fit_subject_id", "left", "right",
-        "left_fit_subject_id", "right_fit_subject_id", "rival", "saved_candidate_id", "representative_id", "alternative_id")
+        "left_fit_subject_id", "right_fit_subject_id", "left_fit_id", "right_fit_id", "rival", "saved_candidate_id",
+        "representative_id", "alternative_id")
         if isinstance(row.get(key), str) and row[key] in known))
 
 
@@ -5484,9 +6058,17 @@ def _organize_answer_items(view):
                          "保存観測に対する固定構造fit・測定移動・可行性" if request_item == "fit" else
                          row.get("question_title") or row.get("quantity_display") or row.get("claim") or table["title"])
                 target = item(key, title)
+                row_refs = row.get("saved_answer_refs", [])
+                if identifier := row.get("saved_answer_id"):
+                    row_refs = [{"id": identifier, "analysis_sha256": row["analysis_sha256"]}, *row_refs]
+                if row_refs:
+                    refs = target.setdefault("saved_answer_refs", [])
+                    refs.extend(ref for ref in row_refs if ref not in refs)
                 target["target_subject_ids"] = list(dict.fromkeys([*target["target_subject_ids"], *subjects]))
                 target["subject_ids"] = list(target["target_subject_ids"])
-                if table["id"] == "method_usefulness" or cohort:
+                if paired and all(identifier in known for identifier in paired[:2]):
+                    target["comparison_subject_ids"] = list(paired[:2])
+                elif table["id"] == "method_usefulness" or cohort:
                     target["comparison_subject_ids"] = list(target["target_subject_ids"])
                 reference(target, "answer_refs", table["id"], index)
                 row_items[table["id"], index] = target
@@ -5542,86 +6124,64 @@ def _consolidate_quantity_answers(view):
     sections = {section["id"]: section for section in view["sections"]}
     figures = {figure["id"]: figure for figure in view["plots"]["figures"]}
 
-    def identity(row):
-        binding = row.get("quantity_binding") or {}
-        common = binding.get("common_quantity_sha256")
-        if not common:
-            left, right = row.get("left_quantity_binding") or {}, row.get("right_quantity_binding") or {}
-            common = left.get("common_quantity_sha256")
-            if common != right.get("common_quantity_sha256"):
-                common = None
-        return (common, row.get("unit")) if common else None
-
-    comparisons = []
+    comparisons, membership = {}, {}
     for row in view.get("analysis_comparisons", []):
-        if row.get("axis") not in {"quantity_point", "conditional_quantity"} or identity(row) is None:
+        key = row.get("quantity_group_sha256")
+        if key is None:
             continue
-        key = (identity(row), (row["left"], row["right"]))
-        if key not in comparisons:
-            comparisons.append(key)
+        comparisons.setdefault(key, row)
+        for ref in _comparison_answer_refs(row):
+            groups = membership.setdefault((ref["analysis_sha256"], ref["id"]), {})
+            groups[key] = None
     grouped, moved = {}, set()
     for section in view["sections"]:
         for item in section["answer_items"]:
-            rows = [tables[ref["table_id"]]["rows"][index] for ref in item["answer_refs"] for index in ref["row_indices"]]
-            quantities = [row for row in rows if identity(row) is not None]
-            identities = list(dict.fromkeys(identity(row) for row in quantities))
-            if len(identities) != 1:
-                continue
-            targets = list(dict.fromkeys(identifier for row in quantities for identifier in
-                ([row["subject_id"]] if row.get("subject_id") else [row.get("left"), row.get("right")]) if identifier))
-            if not targets:
-                continue
-            scopes = [key for key in comparisons if key[0] == identities[0] and set(targets) <= set(key[1])]
-            if not scopes:
-                scopes = [(identities[0], tuple(targets))]
+            scopes = dict.fromkeys(key for ref in item.get("saved_answer_refs", [])
+                                   for key in membership.get((ref["analysis_sha256"], ref["id"]), {}))
             for key in scopes:
-                grouped.setdefault(key, []).append((section, item, quantities[0]))
-
-    def interval_state(row):
-        return (row.get("subject_id"), row.get("fit_subject_id"), row.get("quantity_id"),
-                row.get("question_id"), value_digest(row.get("request") or {}))
+                grouped.setdefault(key, []).append((section, item))
 
     for key, members in grouped.items():
         if len(members) < 2:
             continue
-        host = sections.get("quantity_comparisons") if len(key[1]) == 2 else None
-        host = host or members[0][0]
-        first = members[0][2]
-        quantity = first.get("quantity_id", first.get("quantity"))
-        label = first.get("quantity_name") or first.get("label") or quantity or "保存数量"
-        item = {"id": host["id"] + "/quantity/" + value_digest(key)[:16],
+        host = sections["quantity_comparisons"]
+        comparison = comparisons[key]
+        pair = [comparison["left"], comparison["right"]]
+        quantity = comparison["quantity"]
+        item = {"id": host["id"] + "/quantity/" + key[:16],
                 "request_item": "quantities/" + str(quantity), "request_items": [],
-                "comparison_subject_ids": list(key[1]) if key in comparisons else [],
-                "title": str(label) + " · 元点・推定・宣言族の対応",
+                "comparison_subject_ids": pair, "saved_answer_refs": [],
                 "target_subject_ids": [], "subject_ids": [], "answer_refs": [], "detail_refs": [],
                 "figure_ids": [], "condition_table_ids": [], "evidence_ids": []}
         refs = {"answer_refs": {}, "detail_refs": {}}
-        for source, original, _ in members:
+        for source, original in members:
             moved.add(original["id"])
             for field in ("target_subject_ids", "subject_ids", "figure_ids", "condition_table_ids", "evidence_ids"):
                 item[field] = list(dict.fromkeys([*item[field], *original[field]]))
+            item["saved_answer_refs"].extend(ref for ref in original["saved_answer_refs"] if ref not in item["saved_answer_refs"])
             item["request_items"] = list(dict.fromkeys([*item["request_items"], *original.get("request_items", [original["request_item"]])]))
             for field in refs:
                 for ref in original[field]:
                     refs[field].setdefault(ref["table_id"], set()).update(ref["row_indices"])
             for field in ("request_ids", "evidence_ids", "subject_ids", "figure_ids"):
                 host[field] = list(dict.fromkeys([*host.get(field, []), *source.get(field, [])]))
-        if key in comparisons:
-            item["comparison_subject_ids"] = list(item["target_subject_ids"])
+        item["comparison_subject_ids"] = list(dict.fromkeys([*pair, *item["target_subject_ids"]]))
         item["request_items"] = [request for request in item["request_items"] if request.startswith(("quantities/", "questions/"))]
         answers = [tables[table_id]["rows"][index] for table_id, indices in refs["answer_refs"].items() for index in indices]
+        label = next((row["quantity_name"] for row in answers if row.get("quantity_name")), quantity)
         aspects = [label for label, present in (("元点", any("value_display" in row for row in answers)),
             ("推定", any(row.get("kind") == "conditional_interval" for row in answers)),
             ("宣言族", any(row.get("point_answer_table") for row in answers))) if present]
         item["title"] = str(label) + (" · " + "・".join(aspects) + "の対応" if aspects else "の比較")
-        original_intervals = {interval_state(tables[table_id]["rows"][index])
+        original_intervals = {(row["analysis_sha256"], row["saved_answer_id"])
             for table_id, indices in refs["answer_refs"].items() if table_id.endswith("_intervals")
-            for index in indices}
+            for index in indices for row in [tables[table_id]["rows"][index]] if row.get("saved_answer_id")}
         families = set()
         for table_id, indices in refs["answer_refs"].items():
             for index in sorted(indices):
                 row = tables[table_id]["rows"][index]
-                duplicate = table_id == "quantity_interval_operands" and interval_state(row) in original_intervals
+                duplicate = table_id == "quantity_interval_operands" and any(
+                    (ref["analysis_sha256"], ref["id"]) in original_intervals for ref in row["saved_answer_refs"])
                 if row.get("point_answer_table") in tables:
                     point = tables[row["point_answer_table"]]["rows"][row["point_answer_row"]]
                     family = point.get("coefficient_family") or (point.get("compiled_definition") or {}).get("coefficient_family")
@@ -5644,7 +6204,7 @@ def _consolidate_quantity_answers(view):
         item["detail_refs"] = [ref for ref in item["detail_refs"] if ref["row_indices"]]
         paired_figures = [figures[identifier] for identifier in item["figure_ids"] if
             figures[identifier].get("source_table") == "quantity_interval_operands" and
-            all((row.get("left"), row.get("right")) == key[1] for row in figures[identifier]["rows"])]
+            all([row.get("left"), row.get("right")] == pair for row in figures[identifier]["rows"])]
         paired_states = {(row.get("subject_id"), row.get("fit_subject_id"), row.get("quantity_id"),
                           row.get("confidence_level"), row.get("lower"), row.get("upper"))
                          for figure in paired_figures for row in figure["rows"]}
@@ -5755,13 +6315,27 @@ def _finish_report_view(view):
     if view.get("decision"):
         decision = deepcopy(view["decision"])
         decision["subject_id"] = decision.get("selected_id")
-        decision["history"] = (view.get("exposure") or {}).get("selection_snapshot")
+        decision["history"] = decision.get("final_exposure_at_choice")
+        design = [("coefficient_inference", "係数推定に使った観測と構造の確定"),
+                  ("coefficient_fit", "選定した基準fitと観測の整合")] if "coefficient_inference" in decision else []
         table = _readout_table("use_decision", "指定した用途基準への判断", [(key, label) for key, label in
             (("subject_id", "対象式"), ("status", "用途の判断"), ("reason", "根拠"), ("use_scope", "利用範囲"),
-             ("history", "観測の露出履歴"), ("missing_support", "不足する支持"))], [decision],
+             ("history", "判断時の観測露出"), ("missing_support", "不足する支持"),
+             *design,
+             ("selection_support", "保存Selectionの判定と作業座標の値"))], [decision],
             primary_columns=["subject_id", "status", "reason", "use_scope", "missing_support"],
             scope="採用・校正・監査の根拠は個別の条件に限られます。選択後の名目保証を補いません。")
-        view["sections"].insert(0, {"id": "use", "title": "用途への利用判断", "tables": [table]})
+        tables = [table]
+        if decision.get("required_answer_support"):
+            rows = [{**support, "subject_id": (support.get("subject") or {}).get("relation_ref", decision["selected_id"]),
+                     "answer_ids": [match["answer_id"] for match in support["matches"]]}
+                    for support in decision["required_answer_support"]]
+            tables.append(_readout_table("use_required_answers", "必要とした回答と用途判断の根拠",
+                [("subject_id", "対象式または基準fit"), ("fit_sha256", "基準fitの指紋"), ("requirement", "事前の必要条件"), ("status", "照合結果"),
+                 ("reason", "判定理由"), ("answer_ids", "照合した保存回答ID"), ("matches", "保存回答の参照")], rows,
+                primary_columns=["subject_id", "requirement", "status", "reason", "answer_ids"],
+                scope="計算時の保存回答を、同じ式状態と指定条件について照合した結果です。"))
+        view["sections"].insert(0, {"id": "use", "title": "用途への利用判断", "tables": tables})
     _project_subject_evidence(view)
     plot_data = _project_plot_data(view)
     subject_map = {card["id"]: card for card in cards}
@@ -5784,7 +6358,7 @@ def _finish_report_view(view):
             table = _readout_table("plot_" + figure["id"], figure["title"], [(key, key) for key in keys], rows,
                                   scope=figure["scope"], primary_columns=[key for key in
                                   ("candidate_id", "sample_id", "series", "x", "y", "valid", "plot_reason") if key in keys])
-            table["role"] = "evidence"
+            table["role"] = "figure_rows"
             section["tables"].append(table)
             figure["source_table"] = table["id"]
             table_sections[table["id"]] = section
@@ -5836,7 +6410,7 @@ def _finish_report_view(view):
         if references:
             card["interpretation_refs"] = references
         if evidence:
-            identifier = "subject_" + card["label"]
+            identifier = "subject_" + value_digest(card["id"])
             card["evidence_id"] = identifier
             view["attachments"].append({"id": identifier, "title": card["label"] + " の完全な保存根拠", "subject_ids": [card["id"]], "result": evidence})
         card["formula_display"] = (card.get("equation_output") or {}).get("public_display_text") or card.get("public_formula") or card.get("formula")
@@ -5979,9 +6553,13 @@ def _project_comparison_answers(view):
         ("prediction_rms_difference", "予測差のRMS"), ("maximum_prediction_difference", "最大の予測差"),
         ("target_unit", "予測差の単位"), ("paired_mse_difference", "左MSE−右MSE"),
         ("paired_mse_difference_unit", "MSE差の単位"), ("paired_mse_difference_reason", "誤差比較の理由"),
-        ("frozen_state_check_display", "保存AST・schemaの照合（数学回答とは別）"),
+        ("frozen_state_check_display", "保存AST・係数・適用schemaの照合"),
         ("mathematics_display", "明示数学要求への回答と対象範囲"),
-        ("equivalence", "当初のAST/probe照合記録"), ("equivalence_scope", "当初照合の範囲（明示数学回答とは別）"), ("reason", "理由")]
+        ("execution_probe_difference", "共有probeでの有限実行の相違（作業座標）"),
+        ("execution_probe_public_inputs", "共有probeの公開入力"),
+        ("execution_probe_public_approximation", "共有probeの近似公開座標"),
+        ("execution_probe_public_units", "共有probeの公開単位"),
+        ("execution_probe_conversion_reason", "公開入力への変換結果の理由"), ("reason", "理由")]
     audit_partition = (view.get("audit") or {}).get("partition")
     for name, rows, title in (("pair_metrics", view.get("pairs", []), "Selection：選択・比較に使用した観測での二式比較"),
         ("audit_pair_metrics", (view.get("audit") or {}).get("pairs", []),
@@ -5997,9 +6575,10 @@ def _project_comparison_answers(view):
                              (answer.get("equality_evidence") or {}).get("domain_scope") or answer.get("scope") or "元の数学要求を参照")
                     mathematics.append(str(index) + ": 共通実定義域の値: " + str(answer.get("equality_status_display") or "回答未確定") + " / "
                         + str(answer.get("coefficient_scope_display") or "係数scope未保存") + " / " + str(scope)
-                        + (" / 指定D全域の代替: " + str(answer.get("whole_domain_substitution_display")) if domain else ""))
-                frozen = {"identical frozen AST": "式AST・係数・適用schemaが同一", "domain counterexample": "保存probeに実行定義域の相違あり"}.get(
-                    saved.get("equivalence"), "保存AST照合では一致を認定していない（明示数学解析の結論ではない）")
+                        + (" / 指定D全域の代替: " + str(answer.get("whole_domain_substitution_display")) if domain else "")
+                        + (" / " + answer["finite_tolerance_display"] if answer["finite_tolerance_display"] else ""))
+                equal = saved.get("frozen_state_equal")
+                frozen = {True: "保存状態が一致", False: "保存状態が異なる", None: "対象外"}[equal]
                 projected.append({**deepcopy(saved), "frozen_state_check_display": frozen,
                     "mathematics_display": "\n".join(mathematics) if mathematics else "明示した数学要求の保存回答なし"})
             tables.append(_readout_table(name, title, pair_columns, projected,
@@ -6018,10 +6597,13 @@ def _project_comparison_answers(view):
              ("same_bound_domain_conditions", "元の定義域条件も同じか"), ("domain_equivalence", "領域比較の範囲"),
              ("reason", "理由"), ("orientation", "観測比較の向きとの対応"), ("pair_left", "観測比較の左"),
              ("pair_right", "観測比較の右"), ("equality_evidence", "数学的根拠・反例"),
+             ("family_equivalence", "同じ係数座標での族の対応"), ("finite_tolerance_display", "指定有限点の許容判定"),
+             ("finite_tolerance_answers", "許容判定の保存根拠"),
              ("request", "完全な数学要求"), ("source", "元解析への参照")], mathematics,
             primary_columns=["left", "right", "coefficient_scope_display", "equality_status_display",
                 *(["whole_domain_substitution_display"] if any(row.get("comparison_domain") for row in mathematics) else []),
-                "same_bound_domain_conditions", "reason", "orientation"],
+                "same_bound_domain_conditions", "reason", "orientation",
+                *(["finite_tolerance_display"] if any(row.get("finite_tolerance_display") for row in mathematics) else [])],
             scope="数学ownerの元の向きと条件を保持します。観測での誤差差や有限点の一致へ読み替えず、逆向きの符号を表示側で作りません。"))
     alternatives = deepcopy(view.get("simpler_alternatives", []))
     if alternatives:
@@ -6039,8 +6621,10 @@ def _project_comparison_answers(view):
     tables = [_readout_table("calibration_summary", "どの予測区間を何で校正したか",
         [("candidate_id", "対象式"), ("alpha", "指定した未被覆確率α"), ("quantile", "保存した校正分位値"),
          ("unit", "幅の単位"), ("n_calibration_units", "独立な校正単位数"), ("coverage_scope", "名目水準の対象"),
-         ("exchangeability", "交換可能性の要求"), ("group_column", "独立単位の列"), ("selection_status", "選択と露出"), ("limits", "保証の限界")],
-        [calibration], primary_columns=["candidate_id", "alpha", "quantile", "unit", "n_calibration_units", "coverage_scope", "selection_status", "limits"],
+         ("exchangeability", "交換可能性の要求"), ("group_column", "独立単位の列"), ("selection_status", "選択と露出"),
+         ("calibration_support", "独立校正の根拠"), ("observation_admission", "観測値の受理条件"), ("limits", "保証の限界")],
+        [calibration], primary_columns=["candidate_id", "alpha", "quantile", "unit", "n_calibration_units", "coverage_scope",
+                                       "selection_status", "calibration_support", "observation_admission", "limits"],
         scope="校正・採用・独立監査は別の段階です。幅による採用後の名目保証や条件別保証を付け加えません。")]
     heldout = interval.get("heldout")
     if heldout:
@@ -6050,19 +6634,23 @@ def _project_comparison_answers(view):
             [("candidate_id", "対象式"), ("n_rows", "全観測行数"), ("n_valid", "有効行数"),
              ("n_independent_units", "独立単位数"), ("row_coverage", "観測行の被覆率"),
              ("unit_coverage", "独立単位の同時被覆率"), ("mean_width", "保存区間の平均全幅"),
-             ("unit", "幅の単位"), ("coverage_scope", "被覆の対象"), ("limits", "成立条件と限界")], [summary],
-            primary_columns=["n_rows", "n_valid", "n_independent_units", "row_coverage", "unit_coverage", "mean_width", "unit", "coverage_scope", "limits"],
+             ("unit", "幅の単位"), ("coverage_scope", "被覆の対象"), ("audit_independence", "独立監査の根拠"),
+             ("coverage_reason", "被覆率を確定できない理由"), ("invalid_observation_ids", "観測受理条件を外れた行"),
+             ("limits", "成立条件と限界")], [summary],
+            primary_columns=["n_rows", "n_valid", "n_independent_units", "row_coverage", "unit_coverage", "mean_width", "unit",
+                             "coverage_scope", "audit_independence", "coverage_reason", "limits"],
             scope="行と独立単位では分母が違います。監査の履歴・独立性は保存した条件を参照し、未使用データと推測しません。"))
         if heldout.get("rows"):
             saved = heldout["rows"]
             count = heldout["n_rows"]
-            columns = ("sample_id", "group", "observed", "prediction", "lower", "upper", "valid", "covered")
+            columns = ("sample_id", "group", "observed_source", "observed", "prediction", "lower", "upper", "valid", "covered",
+                       "observation_valid", "observation_invalid_reason", "prediction_invalid_reason")
             if any(len(saved[key]) != count for key in columns) or any(len(values) != count for values in saved["inputs"].values()):
                 raise ValueError("Saved interval audit columns differ from the declared observation count")
             rows = [{**{key: deepcopy(saved[key][index]) for key in columns},
                      "subject_id": interval.get("candidate_id"), "request_item": "prediction_interval",
                      "inputs": {column: deepcopy(values[index]) for column, values in saved["inputs"].items()},
-                     **{key: deepcopy(saved[key]) for key in ("input_units", "unit", "coordinates")}}
+                     **{key: deepcopy(saved[key]) for key in ("input_units", "observed_source_unit", "unit", "coordinates")}}
                     for index in range(count)]
             keys = list(dict.fromkeys(key for row in rows for key in row))
             table = _readout_table("interval_audit_points", "監査した全観測点・区間・有効性", [(key, key) for key in keys], rows)
@@ -6170,6 +6758,7 @@ def _request_condition_tables(entry):
             "quantity_name": quantity.get("label") or quantity_id,
             "definition": quantity.get("definition"), "definitions": quantity.get("definitions"),
             "definition_display": _quantity_row(quantity).get("definition_display"), "unit": quantity.get("unit"),
+            "quantity_kind": quantity.get("quantity_kind"),
             "confidence_level": question.get("confidence_level"), "observation_model": question.get("observation_model"),
             "scope": question.get("scope"), "method": request.get("method"), "request": question,
             "condition_summary": _request_condition_summary(question, request.get("method"))})
@@ -6179,7 +6768,7 @@ def _request_condition_tables(entry):
             rows.append({"quantity_id": quantity_id, "quantity_name": quantity.get("label") or quantity_id,
                 "definition": quantity.get("definition"), "definitions": quantity.get("definitions"),
                 "definition_display": _quantity_row(quantity).get("definition_display"), "unit": quantity.get("unit"),
-                "coordinate_role": quantity.get("coordinate_role")})
+                "coordinate_role": quantity.get("coordinate_role"), "quantity_kind": quantity.get("quantity_kind")})
     expanded = []
     for row in rows:
         if row.get("definitions"):
@@ -6193,7 +6782,7 @@ def _request_condition_tables(entry):
         rows = [{"kind": request.get("kind"), "method": request.get("method"),
                  "source_id": request.get("source_id"), "request": request}]
     columns = [("subject_id", "対象式"), ("question_id", "区間要求"), ("quantity_id", "数量ID"), ("quantity_name", "数量名"),
-        ("definition_display", "数量の定義"), ("unit", "単位"), ("confidence_level", "信頼水準 [0–1]"),
+        ("definition_display", "数量の定義"), ("unit", "単位"), ("quantity_kind", "数量種別"), ("confidence_level", "信頼水準 [0–1]"),
         ("condition_summary", "観測モデル・条件付き推論の要求"),
         ("observation_model", "観測・測定モデル"), ("scope", "推論が答える範囲"), ("method", "要求した方法"),
         ("source_id", "元の対象式"), ("request", "完全な要求")]
@@ -6272,7 +6861,8 @@ def _consistency_table(view, evidence):
             if source == "response_checks" and row.get("point_origin"):
                 label += " · " + str(row["point_origin"]).replace("_", " ")
             condition = {key: row[key] for key in ("point_origin", "points", "direction", "order", "sign", "step",
-                "tolerance", "path_unit", "response_bounds", "request", "bounds_scope") if key in row}
+                "tolerance", "path_unit", "response_bounds", "request", "bounds_scope", "response_enforcement",
+                "required") if key in row}
             identity = (source, label, value_digest(condition))
             status = row["status"]
             if source == "domain_intervals":
@@ -6280,7 +6870,12 @@ def _consistency_table(view, evidence):
             elif status == "pass":
                 shown = "Finite check" if source == "response_checks" else "Verified"
             elif status == "fail":
-                shown = "Invalid rows" if row.get("n_invalid") and not row.get("n_violating") else "Violation"
+                if row.get("n_invalid"):
+                    shown = "Invalid rows"
+                elif row.get("response_enforcement") == "soft" and row.get("required") is False:
+                    shown = "Soft violation"
+                else:
+                    shown = "Violation"
             else:
                 shown = "Unresolved"
             cell = {"assessment": shown, "condition": condition, "source_table": source, "evidence": row}
@@ -6519,7 +7114,8 @@ def _project_subject_evidence(view):
             continue
         path = axis == "path_response_difference"
         conditions = (saved.get("path_conditions") or {}) if path else {
-            key: saved.get(key) for key in ("axes", "at", "source_columns", "source_points", "grid_shape", "input_units")}
+            key: saved.get(key) for key in ("axes", "at", "source_columns", "source_points", "grid_shape",
+                                           "input_units", "input_reading_units")}
         if not path:
             conditions["axes"] = [{key: axis[key] for key in ("column", "unit")} for axis in conditions["axes"]]
         coordinates = conditions.get("source_points")
@@ -6555,6 +7151,8 @@ def _project_subject_evidence(view):
                         if key not in {"source_points", "steps"}}}
                 if coordinates is not None:
                     row["point"] = dict(zip(conditions["source_columns"], coordinates[index], strict=True))
+                if not path:
+                    row["input_reading"] = dict(zip(conditions["source_columns"], saved["input_readings"][index], strict=True))
                 if path:
                     row["step"] = saved["steps"][index]
                 if quantity == "prediction":

@@ -1,25 +1,40 @@
 """Pure shared numerical evidence. No preparation, worker, Final or selection ownership."""
 
 from copy import deepcopy
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
 
+from ..candidate_pool import response_fit_check
 from ..constraints import check_constraints, equation_unit, prediction_constraints, response_evaluation
 from ..coordinates import (
-    execution_constraints,
+    additional_execution_region,
+    authored_response_batches,
+    authored_response_membership,
+    displaced_readings,
+    exact_probe_readings,
     execution_region,
-    map_input_values,
+    in_request_coordinates,
+    observation_region_mask,
     prediction_schema,
+    probe_coordinates,
+    request_coordinates,
+    source_axis_bounds,
     source_complexity,
     source_equation,
     source_input_values,
+    stencil_resolution,
+    working_direction,
 )
-from ..data import input_variables, model_matrix, model_output, public_unit, value_digest
+from ..data import input_variables, model_output, observation_columns, public_unit, value_digest
 from ..domains import region_mask, validation_constraints, within_bounds
 from ..execution_views import bind_view
 from ..expressions import equation_text, evaluate, inspect_equation
-from ..hypotheses import evaluate_prediction, prediction_equations, residual_evidence
+from ..hypotheses import (
+    Prediction, _prediction_evaluation, evaluate_observed_prediction, evaluate_prediction, observed_residual_evidence,
+    prediction_equations, prediction_response_view,
+)
 from ..metrics import prediction_metrics, score_prediction
 from ..parameters import (
     free_parameter_bounds,
@@ -29,16 +44,17 @@ from ..parameters import (
     with_parameters,
 )
 from ..profile_evidence import constraint_application
-from ..response_search import requested_response_constraints, response_denominator, stencil_difference
-from ..units import coherent_unit_label, output_difference
+from ..units import UnresolvedUnitConversion, _decimal_fraction, coherent_unit_label, output_difference, public_to_working_coefficients, unit_policy
 
 
-def input_membership(X, schema):
+def input_membership(X, schema, *, original_domain_checked=False):
     """Candidate-independent input membership, separate from operand/output validity."""
     X = np.asarray(X, dtype=float)
     valid = np.isfinite(X).all(axis=1)
     for i, variable in enumerate(schema["variables"]):
         valid &= within_bounds(X[:, i], variable.get("domain"))
+    if original_domain_checked:
+        return valid & region_mask(X, additional_execution_region(schema))
     domain = schema.get("execution_domain")
     if domain is None and schema.get("input_geometry"):
         from ..coordinates import execution_region
@@ -50,29 +66,40 @@ def input_membership(X, schema):
 def public_points(points, schema):
     """Resolve explicit public points once, retaining failed conversion/domain rows."""
     columns = [v["column"] for v in input_variables(schema)]
-    points = np.asarray(points, dtype=float)
-    if points.ndim != 2 or points.shape[1] != len(columns) or not np.isfinite(points).all():
+    displayed = np.asarray(points, dtype=float)
+    if displayed.ndim != 2 or displayed.shape[1] != len(columns) or not np.isfinite(displayed).all():
         raise ValueError("Explicit public input points must be finite in the declared source column order")
-    X = np.full((len(points), len(schema["variables"])), np.nan)
-    reasons = []
-    for i, point in enumerate(points):
-        try:
-            X[i] = model_matrix(pd.DataFrame([point], columns=columns), schema, allow_invalid=True)[0]
-            reasons.append(None if input_membership(X[i:i + 1], schema)[0] else
-                           "Outside declared input domain or unrepresentable chart coordinate")
-        except (ValueError, OverflowError) as exc:
-            reasons.append(str(exc))
-    valid = input_membership(X, schema)
+    X, _, source_reasons = probe_coordinates(points, schema)
+    valid = np.equal(source_reasons, None)
+    X[~valid] = np.nan
+    descriptions = {
+        "outside_declared_execution_input_domain": "Outside the separately declared working input domain",
+        "outside_declared_input_domain": "Outside declared input domain in the original coordinates",
+        "input_domain_membership_unresolved": "Original input domain membership is unresolved",
+        "input_chart_cannot_preserve_source": "The input chart cannot preserve this original point",
+        "input_coordinate_unrepresentable": "Input chart coordinate is not representable",
+    }
+    reasons = [None if accepted else descriptions[reason] for accepted, reason in zip(valid, source_reasons, strict=True)]
     return X, {
-        "source_columns": columns, "source_points": points.tolist(),
+        "source_columns": columns, "source_points": displayed.tolist(),
         "input_units": {v["column"]: public_unit(schema, v) for v in input_variables(schema)},
         "input_valid": valid.tolist(), "input_invalid_reason": reasons,
         "input_coordinates": "source public units",
     }
 
 
-def public_prediction(record, X, schema):
-    """Use the frozen executor and expose public-coordinate conversion failures by row."""
+def public_prediction(record, X, schema, *, source_points=None, source_units=None):
+    """Use the frozen executor in the coordinate where the caller supplied the points."""
+    if source_points is not None:
+        variables = input_variables(schema)
+        units = {v["column"]: public_unit(schema, v) for v in variables} if source_units is None else source_units
+        frame = pd.DataFrame(source_points, columns=list(units))
+        rows = Prediction(record, {}).evaluate_rows(frame, units=units, output_unit=public_unit(schema, schema["target"]))
+        input_valid = rows["input_valid"].to_numpy(dtype=bool)
+        view_valid = rows["prediction_view_valid"].to_numpy(dtype=bool, na_value=False)
+        target_valid = rows["target_domain_valid"].to_numpy(dtype=bool, na_value=False)
+        return (rows["prediction"].to_numpy(), rows["valid"].to_numpy(dtype=bool),
+                rows["working_prediction"].to_numpy(), input_valid, input_valid & view_valid & target_valid)
     X = np.asarray(X, dtype=float)
     input_valid = input_membership(X, prediction_schema(record))
     working, valid = np.full(len(X), np.nan), np.zeros(len(X), dtype=bool)
@@ -87,11 +114,23 @@ def public_prediction(record, X, schema):
     return public, valid & np.isfinite(public), working, input_valid, valid
 
 
+def path_step_widths(steps):
+    exact = [_decimal_fraction(step) for step in steps]
+    widths = np.empty(max(len(exact) - 1, 0))
+    for index, (left, right) in enumerate(zip(exact[:-1], exact[1:], strict=True)):
+        try:
+            widths[index] = float(right - left)
+        except OverflowError:
+            widths[index] = np.nan
+    return widths
+
+
 def path_secants(working_prediction, valid, steps, *, schema, unit):
     """Convert the working endpoint contrast before dividing; affine origins cancel."""
-    prediction, steps, valid = np.asarray(working_prediction), np.asarray(steps), np.asarray(valid)
+    prediction, valid = np.asarray(working_prediction), np.asarray(valid)
+    dt = path_step_widths(steps)
     with np.errstate(all="ignore"):
-        dt, working_difference = np.diff(steps), np.diff(prediction)
+        working_difference = np.diff(prediction)
     dy = np.full(len(dt), np.nan)
     for i in np.flatnonzero(valid[:-1] & valid[1:] & np.isfinite(working_difference)):
         try:
@@ -128,7 +167,7 @@ def path_local_exponent(spec, path):
     """Logarithmic slope of saved, positive differences from declared origins along one varying input."""
     from decimal import Decimal, localcontext
 
-    column, = (name for name, direction in spec["direction"].items() if direction != 0)
+    column, = (name for name, direction in spec["direction"].items() if _decimal_fraction(direction) != 0)
     index = spec["source_columns"].index(column)
     request = spec["local_exponent"]
     x_origin, y_origin, speed = (Decimal.from_float(float(value)) for value in (
@@ -208,31 +247,36 @@ def _partial_smooth_mask(equation, variables, points, active):
 
 
 def _partial_unit(output, inputs):
-    increments = ["delta_degC" if unit == "degC" else unit for unit in [output, *inputs]]
-    if not all(increments):
+    if not all(isinstance(unit, str) and unit for unit in [output, *inputs]):
         return None
-    numerator, *inputs = increments
-    denominator = [unit for unit in inputs if unit != "1"]
+
+    def increment(label):
+        source = label if label.isidentifier() else repr(label)
+        return "1" if label == "1" else f"Δ({source})"
+
+    numerator = increment(output)
+    denominator = [increment(unit) for unit in inputs if unit != "1"]
     if not denominator:
         return numerator
-    factors = [unit if unit == "1" or unit.isidentifier() else f"({unit})" for unit in [numerator, *denominator]]
-    product = factors[1] if len(denominator) == 1 else f"({'*'.join(factors[1:])})"
-    return f"{factors[0]}/{product}"
+    product = denominator[0] if len(denominator) == 1 else f"({'*'.join(denominator)})"
+    return f"{numerator}/{product}"
 
 
-def analytic_partials(record, X, evidence, requests, *, exponent_origins=None):
+def analytic_partials(record, X, evidence, requests, public_schema, *, exponent_origins=None):
     """Save public-coordinate analytic partials at the same original valid centers."""
     import sympy as sp
     from ..equation_output import latex_name
     from ..expression_graph import expanded_equation
-    from ..formula import _sympy_context, _working_axis_variables
+    from ..formula import _exact_number, _sympy_context, _working_axis_variables
     from ..symbolic_analysis import rational
+    from ..units import affine_reading_signs
 
     if not requests:
         return []
-    schema = prediction_schema(record)
+    schema = in_request_coordinates(prediction_schema(record), request_coordinates(public_schema))
     axes = _working_axis_variables(schema)
     points = np.asarray(evidence["source_points"], dtype=float)
+    readings = np.asarray(evidence["input_readings"], dtype=object) if "input_readings" in evidence else None
     center = np.asarray(evidence["valid"], dtype=bool)
     out_unit = evidence["unit"]
     input_units = evidence["input_units"]
@@ -248,6 +292,22 @@ def analytic_partials(record, X, evidence, requests, *, exponent_origins=None):
         latex = {symbols[v["id"]]: latex_name(v["column"]) for v in variables}
         latex.update({symbols[name]: latex_name(name) for name in public["parameters"] if not public["parameters"][name].get("tied_to")})
         positions = {variable["column"]: index for index, variable in enumerate(axes)}
+        if readings is not None:
+            working = expanded_equation(record["equation"])
+            working_expr, working_symbols, _ = _sympy_context(working, axes)
+            working_parameters = {working_symbols[name]: bound[symbols[name]] for name, parameter in public["parameters"].items()
+                                  if not parameter.get("tied_to")}
+            read_to_work = []
+            with unit_policy(schema):
+                for variable in axes:
+                    try:
+                        read_to_work.append(public_to_working_coefficients(
+                            schema, variable, source_unit=evidence["input_reading_units"][variable["column"]], require_exact=True,
+                        ))
+                    except UnresolvedUnitConversion:
+                        read_to_work.append(None)
+                public_to_work = [public_to_working_coefficients(schema, variable)[0] for variable in axes]
+                target_scale = public_to_working_coefficients(schema, schema["target"])[0]
 
     results = []
     for columns in requests:
@@ -262,34 +322,57 @@ def analytic_partials(record, X, evidence, requests, *, exponent_origins=None):
                        else "A classical public-axis approach is not established on this coupled or chart domain")
             reasons = [reason or failure for reason in reasons]
         else:
-            active = {by_column[column] for column in columns}
-            keep = center & _partial_smooth_mask(public, variables, points, active)
+            branch_failure = "No open smooth branch of the original formula and declared domains at this point"
+            if readings is None:
+                active = {by_column[column] for column in columns}
+                keep = center & _partial_smooth_mask(public, variables, points, active)
+            else:
+                active = {axes[positions[column]]["id"] for column in columns}
+                keep = center & _partial_smooth_mask(working, axes, X, active)
             for column in set(columns):
                 index = positions[column]
                 lower, upper = axes[index].get("domain") or [None, None]
-                if lower is not None:
-                    keep &= X[:, index] > lower
-                if upper is not None:
-                    keep &= X[:, index] < upper
+                for bound_value, sign in ((lower, 1), (upper, -1)):
+                    if bound_value is None:
+                        continue
+                    if readings is None:
+                        keep &= X[:, index] > bound_value if sign > 0 else X[:, index] < bound_value
+                    elif read_to_work[index] is None:
+                        keep[:] = False
+                        branch_failure = "Exact open axis applicability is unresolved for this input unit conversion"
+                    else:
+                        scale, offset = read_to_work[index]
+                        signs = affine_reading_signs(readings[:, index:index + 1], [scale], offset - bound_value)
+                        keep &= signs == sign
             domain = schema["target"].get("domain")
             if domain is not None:
-                working = np.asarray(evidence["working_prediction"], dtype=float)
+                working_prediction = np.asarray(evidence["working_prediction"], dtype=float)
                 lower, upper = domain
                 if lower is not None:
-                    keep &= working > lower
+                    keep &= working_prediction > lower
                 if upper is not None:
-                    keep &= working < upper
-            reasons = [reason or (None if ok else "No open smooth branch of the original formula and declared domains at this point")
-                       for reason, ok in zip(reasons, keep, strict=True)]
+                    keep &= working_prediction < upper
+            reasons = [reason or (None if ok else branch_failure) for reason, ok in zip(reasons, keep, strict=True)]
             try:
                 derivative = expr
                 for column in columns:
                     derivative = sp.diff(derivative, symbols[by_column[column]]).replace(sp.DiracDelta, lambda *_: sp.S.Zero)
                 expression_latex = sp.latex(derivative, symbol_names=latex)
                 if keep.any():
-                    derive = sp.lambdify([symbols[v["id"]] for v in variables], derivative.subs(bound), "numpy", dummify=True, docstring_limit=0)
+                    if readings is None:
+                        args, function, sample = [symbols[v["id"]] for v in variables], derivative.subs(bound), points
+                    else:
+                        function = working_expr
+                        scale = 1 / _exact_number(target_scale)
+                        for column in columns:
+                            index = positions[column]
+                            function = sp.diff(function, working_symbols[axes[index]["id"]])
+                            scale *= _exact_number(public_to_work[index])
+                        function = scale * function.subs(working_parameters).replace(sp.DiracDelta, lambda *_: sp.S.Zero)
+                        args, sample = [working_symbols[v["id"]] for v in axes], X
+                    derive = sp.lambdify(args, function, "numpy", dummify=True, docstring_limit=0)
                     with np.errstate(all="ignore"):
-                        computed = np.asarray(derive(*points[keep].T))
+                        computed = np.asarray(derive(*sample[keep].T))
                         if np.iscomplexobj(computed):
                             computed = np.where(computed.imag == 0, computed.real, np.nan)
                         values[keep] = computed
@@ -338,7 +421,7 @@ def validate_analytic_samples(owner, request):
             if declaration is None or sample.get("outcome", "ok") == "unavailable":
                 continue
             if topic == "paths":
-                axis, = (column for column, direction in declaration["direction"].items() if direction != 0)
+                axis, = (column for column, direction in declaration["direction"].items() if _decimal_fraction(direction) != 0)
                 expected = [[axis] * order for order in declaration[option]]
                 if any(sample.get(key) != declaration[key] for key in ("direction", "at", "steps", "path_unit", option)):
                     raise ValueError("Saved analytic path coordinates differ from their request")
@@ -367,60 +450,97 @@ def validate_analytic_samples(owner, request):
                         raise ValueError("An archived analytic derivative disagrees with its validity or center")
 
 
+def path_readings(spec, columns):
+    """Build the frozen origin plus each requested path displacement."""
+    steps = spec["steps"]
+    origin = np.broadcast_to(np.asarray([spec["at"][c] for c in columns], dtype=object), (len(steps), len(columns)))
+    return displaced_readings(origin, [spec["direction"][c] for c in columns], steps)
+
+
+def slice_readings(spec, columns):
+    return [[x if column == spec["feature"] else spec["at"][column] for column in columns] for x in spec["grid"]]
+
+
+def _public_stencil(record, readings, center, valid, units, direction, projection, widths, *, adaptive=False,
+                    certify=False):
+    """Evaluate a finite displacement in its original input coordinates."""
+    schema = prediction_schema(record)
+    authored_low, authored_high = (displaced_readings(readings, direction, sign * widths) for sign in (-1, 1))
+    lows, highs = (probe_coordinates(batch, schema, units) for batch in (authored_low, authored_high))
+    authored_widths = widths
+    widths = np.broadcast_to(np.asarray(widths, dtype=float), (len(readings),))
+    low, _, low_reason = lows
+    high, _, high_reason = highs
+    resolved = stencil_resolution(low, center, high, projection, widths)
+    usable = valid & resolved & np.equal(low_reason, None) & np.equal(high_reason, None)
+    with np.errstate(all="ignore"):
+        separation = 2 * widths
+        if adaptive and np.any(projection):
+            scale = max(abs(projection))
+            axis = projection / scale
+            separation = (((high - low) / scale) @ axis) / (axis @ axis)
+    usable &= np.isfinite(separation) & (separation > 0)
+    a, b = np.full(len(center), np.nan), np.full(len(center), np.nan)
+    if usable.any():
+        indexes = np.flatnonzero(usable)
+        mapped = []
+        for points in (low, high):
+            values, _, view, target = _prediction_evaluation(record, points[usable], original_domain_checked=True)
+            mapped.append(np.where(view & target, values, np.nan))
+        a[indexes], b[indexes] = mapped
+    with np.errstate(all="ignore"):
+        estimate = (b - a) / separation
+        noise = np.finfo(float).eps * 8 * (abs(a) / separation + abs(b) / separation)
+    if certify:
+        from ..response_arithmetic import stencil_response
+
+        equations = prediction_equations(record)
+        columns = [variable["id"] for variable in schema["variables"]]
+        view = prediction_response_view(record)
+        selected = np.flatnonzero(np.isfinite(a) & np.isfinite(b))
+        exact = [exact_probe_readings(np.asarray(batch, dtype=object)[selected], schema, units)
+                 for batch in (authored_low, readings, authored_high)]
+        exact_widths = np.broadcast_to(authored_widths, widths.shape)
+        for row, index in enumerate(selected):
+            value, _, _ = stencil_response(
+                equations, columns, tuple(batch[row] for batch in exact), 1,
+                2 * _decimal_fraction(exact_widths[index]), (None, None),
+                domain=schema["target"].get("domain"), **view,
+            )
+            estimate[index] = np.nan if value is None else value
+            with np.errstate(all="ignore"):
+                noise[index] = np.nan if value is None else abs(np.spacing(value))
+    return estimate, noise, (a, b), resolved
+
+
 def path_derivative(record, spec, schema):
-    """Declared-direction central h/h2 estimate; never move a boundary or use a one-sided substitute."""
-    h = spec["derivative_step"]
-    steps = np.asarray(spec["steps"], dtype=float)
+    """Declared-direction central h/h2 estimate; never move a boundary."""
+    h = _decimal_fraction(spec["derivative_step"])
     columns = spec["source_columns"]
-    base = np.asarray([spec["at"][c] for c in columns], dtype=float)
-    direction = np.asarray([spec["direction"][c] for c in columns], dtype=float)
-    center_points = np.asarray(spec["source_points"], dtype=float)
-    center_X, _ = public_points(spec["source_points"], schema)
-    _, center_valid, _, _, _ = public_prediction(record, center_X, schema)
+    direction = [_decimal_fraction(spec["direction"][c]) for c in columns]
+    center_points = path_readings(spec, columns)
+    units = [spec["input_units"][c] for c in columns]
+    bound_schema = prediction_schema(record)
+    projection = working_direction(bound_schema, direction, units)
+    center_X, _, _ = probe_coordinates(center_points, bound_schema, units)
+    _, center_valid, _, _, _ = public_prediction(record, None, schema, source_points=center_points)
     estimates, noises, samples = [], [], []
-    resolution_valid = np.ones(len(steps), dtype=bool)
-    for fraction in (1.0, 0.5):
-        width = h * fraction
-        with np.errstate(all="ignore"):
-            low_t, high_t = steps - width, steps + width
-            low_points = base + low_t[:, None] * direction
-            high_points = base + high_t[:, None] * direction
-            denominator = high_t - low_t
-            intended = width * direction
-            low_displacement, high_displacement = center_points - low_points, high_points - center_points
-            aligned = (abs((steps - low_t) - width) <= 1e-3 * width)
-            aligned &= abs((high_t - steps) - width) <= 1e-3 * width
-            aligned &= np.isfinite(intended).all() & ((direction == 0) | (intended != 0)).all()
-            aligned &= (abs(low_displacement - intended) <= 1e-3 * abs(intended)).all(axis=1)
-            aligned &= (abs(high_displacement - intended) <= 1e-3 * abs(intended)).all(axis=1)
-        aligned &= np.isfinite(low_points).all(axis=1) & np.isfinite(high_points).all(axis=1)
-        resolution_valid &= aligned
-        usable = center_valid & aligned & (low_t < steps) & (high_t > steps) & np.isfinite(denominator) & (denominator > 0)
-        a, b = np.full(len(steps), np.nan), np.full(len(steps), np.nan)
-        if usable.any():
-            lo, _ = public_points(low_points[usable], schema)
-            hi, _ = public_points(high_points[usable], schema)
-            _, av, aw, _, _ = public_prediction(record, lo, schema)
-            _, bv, bw, _, _ = public_prediction(record, hi, schema)
-            indexes = np.flatnonzero(usable)
-            a[indexes[av & bv]], b[indexes[av & bv]] = aw[av & bv], bw[av & bv]
-        with np.errstate(all="ignore"):
-            estimates.append((b - a) / denominator)
-            noises.append(np.finfo(float).eps * 8 * (abs(a) / denominator + abs(b) / denominator))
-        samples.extend((a, b))
-    independent, bound_schema = True, prediction_schema(record)
-    for equation in prediction_equations(record):
-        try:
-            source, variables = source_equation(equation, bound_schema)
-            used = inspect_equation(source, variables)["variables"]
-            independent = not any(spec["direction"][v["column"]] != 0 for v in variables if v["id"] in used)
-        except (ValueError, KeyError, NotImplementedError, OverflowError):
-            independent = False
-        if not independent:
-            break
-    estimate = _central_estimate(estimates, noises, samples, center_valid & resolution_valid, independent=independent)
+    resolution_valid = np.ones(len(center_points), dtype=bool)
+    for width in (h, h / 2):
+        estimate, noise, endpoints, resolved = _public_stencil(
+            record, center_points, center_X, center_valid, units, direction, projection,
+            width, certify=True,
+        )
+        resolution_valid &= resolved
+        estimates.append(estimate)
+        noises.append(noise)
+        samples.extend(endpoints)
+    variables = bound_schema["variables"]
+    used = set().union(*(inspect_equation(eq, variables)["variables"] for eq in prediction_equations(record)))
+    independent = not any(delta and v["id"] in used for v, delta in zip(variables, projection, strict=True))
+    estimate = _central_estimate(estimates, noises, samples, center_valid & resolution_valid, independent=True)
     keep = np.isfinite(estimate)
-    result = np.full(len(steps), np.nan)
+    result = np.full(len(center_points), np.nan)
     for i in np.flatnonzero(keep):
         try:
             result[i] = output_difference(estimate[i], schema)
@@ -429,9 +549,9 @@ def path_derivative(record, spec, schema):
     keep &= np.isfinite(result)
     return {
         "values": [float(v) if ok else None for v, ok in zip(result, keep, strict=True)], "valid": keep.tolist(),
-        "step": h, "unit": (f"{public_unit(schema, schema['target'])}/{spec['path_unit']}"
+        "step": spec["derivative_step"], "unit": (f"{public_unit(schema, schema['target'])}/{spec['path_unit']}"
                               if public_unit(schema, schema["target"]) is not None and spec["path_unit"] is not None else None),
-        "method": "central finite differences at declared h and h/2; agreement and roundoff checked; no one-sided substitution",
+        "method": "enclosed central differences at declared h and h/2; agreement checked; no one-sided substitution",
         "source_increment_valid": resolution_valid.tolist(),
         "source_increment_check": "At h and h/2, represented path-parameter and every source-coordinate displacement must match the declared direction/increment within relative 1e-3; zero-direction coordinates must remain unchanged",
         "independent_of_path": independent,
@@ -538,18 +658,14 @@ def input_reference_geometry(reference, points, columns, *, allow_invalid=False)
     }
 
 
-def save_input_distance(context, frozen, arrays, X, *, source=None, prefix=""):
+def save_input_distance(context, frozen, arrays, X, *, source, prefix=""):
     """Save candidate-independent geometry on frozen observation rows."""
     variables = input_variables(context)
     columns = [v["column"] for v in variables]
     units = {v["column"]: public_unit(context, v) for v in variables}
-    geometry = context.get("input_geometry")
-    saved_train = frozen.get("train_source_X")
-    with np.errstate(over="ignore", invalid="ignore"):
-        train_source = saved_train if saved_train is not None else source_input_values(frozen["train_X"], geometry)
-        point_source = source if source is not None else source_input_values(X, geometry)
+    train_source = frozen["train_source_X"]
     train = source_public(frozen["train_X"], context, source=train_source, allow_invalid=True)
-    points = source_public(X, context, source=point_source, allow_invalid=True)
+    points = source_public(X, context, source=source, allow_invalid=True)
     input_valid = np.isfinite(X).all(axis=1)
     public_valid = input_valid & np.isfinite(points).all(axis=1)
     if len(train) and np.isfinite(train).all():
@@ -575,7 +691,7 @@ def save_input_distance(context, frozen, arrays, X, *, source=None, prefix=""):
         if varying and len(zeros):
             signatures = set(map(tuple, train_source[:, varying]))
             for i in zeros:
-                if tuple(point_source[i, varying]) not in signatures:
+                if tuple(source[i, varying]) not in signatures:
                     distances[i] = np.nan
         finite = np.isfinite(distances)
         evidence["max_nearest_distance"] = float(distances[finite].max()) if finite.any() else None
@@ -590,10 +706,7 @@ def save_input_distance(context, frozen, arrays, X, *, source=None, prefix=""):
         f"{prefix}input_distance_outside_marginal_range": marginal,
         f"{prefix}input_distance_constant_feature_changed": constant,
     })
-    mapped = bool(geometry and geometry.get("map"))
     return {**evidence, "unit": "1", "input_units": units, "n_rows": len(X),
-            "train_recovered_from_chart": mapped and saved_train is None,
-            "observations_recovered_from_chart": mapped and source is None,
             "status_counts": {str(s): int((status == s).sum()) for s in np.unique(status)}}
 
 
@@ -707,12 +820,15 @@ def _feasible_parameter_evidence(equation, names, scales, jacobian, half_jacobia
     return {**result, "rank": rank, "nullity": basis.shape[1] - rank, "reason": None}
 
 
-def local_parameter_evidence(record, X, variables, target):
-    """Bounded coefficient sensitivity on all Selection inputs, never targets/Final."""
+def local_parameter_evidence(record, X, variables, target, *, data_role="selection", input_admitted=None):
+    """Bounded coefficient sensitivity on the caller's fixed input rows."""
+    from ..hypotheses import _prediction_evaluation
+
+    partition = data_role.capitalize()
     evidence = {
-        "status": "unavailable", "data_role": "selection", "n_samples": len(X),
+        "status": "unavailable", "data_role": data_role, "n_samples": len(X),
         "method": "bounded finite-difference scaled coefficient Jacobian SVD",
-        "scope": "explicit point equation at saved coefficients; all Selection inputs, unweighted",
+        "scope": f"explicit point equation at saved coefficients; all {partition} inputs, unweighted",
         "interpretation_limit": (
             "Full local rank does not prove global or structural identifiability. "
             "Rank deficiency may reflect this design, coefficient point, finite-difference resolution, "
@@ -723,6 +839,11 @@ def local_parameter_evidence(record, X, variables, target):
     if record["kind"] != "explicit":
         return {**evidence, "reason": "Only explicit point-equation coefficients are supported"}
     equation = record["equation"]
+
+    def at_coefficients(subject):
+        values, inputs, expression, outputs = _prediction_evaluation(subject, X, input_admitted=input_admitted)
+        return values, inputs & expression & outputs
+
     try:
         names = sorted(free_parameter_names(equation, require_origin=True))
         evidence.update(parameter_names=names, n_parameters=len(names))
@@ -730,10 +851,10 @@ def local_parameter_evidence(record, X, variables, target):
             return {**evidence, "status": "not_applicable", "reason": "No independent free parameters"}
         bounds = free_parameter_bounds(equation, names)
         values = np.asarray([equation["parameters"][name]["value"] for name in names], dtype=float)
-        center, valid = evaluate_prediction(record, X)
+        center, valid = at_coefficients(record)
         evidence["n_valid_center"] = int(valid.sum())
         if not len(X) or not valid.all() or not np.isfinite(center).all():
-            raise ValueError("All frozen Selection rows must have valid finite center predictions")
+            raise ValueError(f"All frozen {partition} rows must have valid finite center predictions")
         output_scale = float(np.max(abs(center))) or 1.0
         evidence.update(
             output_scale=output_scale,
@@ -782,9 +903,9 @@ def local_parameter_evidence(record, X, variables, target):
                 # of the saved execution subject or a published fitted variant.
                 if "subject" in record or "execution_view" in record:
                     trial = bind_view(trial, record.get("execution_view"))
-                prediction, probe_valid = evaluate_prediction(trial, X)
+                prediction, probe_valid = at_coefficients(trial)
                 if not probe_valid.all() or not np.isfinite(prediction).all():
-                    raise ValueError(f"Finite-difference probe invalid on frozen Selection rows: {name}")
+                    raise ValueError(f"Finite-difference probe invalid on frozen {partition} rows: {name}")
                 return prediction
 
             def difference(hi, lo, scale=scale, name=name, probe=probe):
@@ -866,7 +987,7 @@ def local_parameter_evidence(record, X, variables, target):
     return evidence
 
 
-def prerequisite_failure(record, row):
+def prerequisite_failure(record, row, *, for_refit=False):
     """Explain confirmed relation failure without conflating prediction/parameter evidence.
 
     An unfinished parameter audit does not erase supported mathematics.
@@ -880,9 +1001,16 @@ def prerequisite_failure(record, row):
         reason = availability.get("reason", record.get("unavailable_reason", "No numerical execution subject supplied"))
         return f"Numerical execution unavailable [{stage}]: {reason}; original native admission: {admission.get('status', 'unverified')}"
     if row["requirements_eligible"] is False:
-        return "Confirmed relation prerequisite failure: " + (
-            "; ".join(row.get("requirement_failures", [])) or row.get("reason") or "required constraints failed"
-        )
+        failures = row.get("requirement_failures", [])
+        fit_failures = {
+            f"{item['name']}:{item['status']}" for item in row.get("constraint_application", {}).get("evaluation", [])
+            if item.get("fit_dependent") and item["required"] and item["status"] != "pass"
+        } if for_refit else set()
+        remaining = [reason for reason in failures if reason not in fit_failures]
+        if remaining or not failures:
+            return "Confirmed relation prerequisite failure: " + (
+                "; ".join(remaining) or row.get("reason") or "required constraints failed"
+            )
     if record.get("native_check", {}).get("passed") is False:
         return "Confirmed relation prerequisite failure: native fidelity failed"
     return None
@@ -907,28 +1035,39 @@ def default_derivative_step(values, bounds=None):
     return step if np.isfinite(step) and step > 0 else None
 
 
-def _checked_central_column(record, source, X, valid, variables, target, i, step, delta, geometry=None, bounds=None):
+def default_source_derivative_step(readings):
+    """Use the original Train extent before an affine origin can erase it."""
+    exact = [_decimal_fraction(reading) for reading in readings]
+    if not exact:
+        return None
+    anchor = exact[0]
+    try:
+        centered = np.asarray([float(value - anchor) for value in exact])
+    except OverflowError:
+        return None
+    return default_derivative_step(centered)
+
+
+def _checked_central_column(record, X, valid, variables, i, step, bounds=None):
     """Check h against h/2; invalid or numerically unresolved evidence stays NaN."""
     result = np.full(len(X), np.nan)
-    if step is None or delta is None:
+    if step is None:
         return result
-    increments = np.full(len(X), delta)
+    increments = np.full(len(X), step)
     if bounds is not None:
         for endpoint, sign in zip(bounds, (1, -1), strict=True):
             if endpoint is not None:
                 with np.errstate(over="ignore", invalid="ignore"):
-                    increments = np.minimum(increments, (source[:, i] - endpoint) * sign / 2)
+                    increments = np.minimum(increments, (X[:, i] - endpoint) * sign / 2)
     estimates, noises, samples = [], [], []
     for fraction in (1.0, 0.5):
-        low, high = source.copy(), source.copy()
+        low, high = X.copy(), X.copy()
         with np.errstate(over="ignore", under="ignore", invalid="ignore"):
             low[:, i] -= increments * fraction
             high[:, i] += increments * fraction
-            denominator = (high[:, i] - low[:, i]) * (step / delta)
-        usable = valid & (low[:, i] < source[:, i]) & (high[:, i] > source[:, i])
+            denominator = high[:, i] - low[:, i]
+        usable = valid & (low[:, i] < X[:, i]) & (high[:, i] > X[:, i])
         usable &= np.isfinite(denominator) & (denominator > 0)
-        if geometry:
-            low, high = (map_input_values(points, geometry, allow_invalid=True) for points in (low, high))
         usable &= np.isfinite(low).all(axis=1) & np.isfinite(high).all(axis=1)
         usable &= np.any(low != X, axis=1) & np.any(high != X, axis=1)
         estimate, noise = np.full(len(X), np.nan), np.full(len(X), np.nan)
@@ -949,7 +1088,7 @@ def _checked_central_column(record, source, X, valid, variables, target, i, step
     # the stencil still resolves curvature. Identical rounded values from an
     # input-dependent expression do not establish zero sensitivity.
     used = set().union(*(inspect_equation(eq, variables)["variables"] for eq in prediction_equations(record)))
-    independent = not used or (not (geometry and geometry.get("map")) and variables[i]["id"] not in used)
+    independent = variables[i]["id"] not in used
     return _central_estimate(estimates, noises, samples, valid, independent=independent)
 
 
@@ -960,7 +1099,7 @@ def finite_jacobian(record, X, variables, target, steps, *, automatic):
     for i, step in enumerate(steps):
         if automatic[i]:
             jacobian[:, i] = _checked_central_column(
-                record, X, X, cv, variables, target, i, step, step, bounds=variables[i].get("domain"),
+                record, X, cv, variables, i, step, bounds=variables[i].get("domain"),
             )
             continue
         if step is None:
@@ -979,46 +1118,66 @@ def finite_jacobian(record, X, variables, target, steps, *, automatic):
     return jacobian
 
 
-def _source_jacobian(record, source_X, X, valid, context):
-    """Use the source stencil, with every center and endpoint valid."""
-    geometry = context.get("input_geometry")
-    variables, target = context["variables"], context["target"]
+def _source_jacobian(record, readings, X, valid, context):
+    """Resolve sensitivity around the actual saved readings in their original units."""
     if context["derivative_step_policy"] != "scale-aware-central/v1":
         raise ValueError("Unsupported derivative step policy")
-    jacobian = np.full(source_X.shape, np.nan)
-    for i, (step, delta) in enumerate(zip(context["derivative_steps"], context["source_derivative_deltas"], strict=True)):
-        if context["automatic_derivative_steps"][i]:
-            jacobian[:, i] = _checked_central_column(
-                record, source_X, X, valid, variables, target, i, step, delta,
-                geometry=geometry, bounds=input_variables(context)[i].get("domain"),
-            )
+    jacobian = np.full(readings.shape, np.nan)
+    if not valid.any():
+        return jacobian
+    rows, center = readings[valid], X[valid]
+    variables = input_variables(context)
+    units = [public_unit(context, variable) for variable in variables]
+    with unit_policy(context):
+        try:
+            axis_bounds = source_axis_bounds(context)
+        except UnresolvedUnitConversion:
+            axis_bounds = [None] * len(variables)
+        maps = [public_to_working_coefficients(context, variable, source_unit=unit)
+                for variable, unit in zip(variables, units, strict=True)]
+    bound_schema = prediction_schema(record)
+    working_variables = bound_schema["variables"]
+    used = set().union(*(inspect_equation(eq, working_variables)["variables"] for eq in prediction_equations(record)))
+    kept = np.ones(len(rows), dtype=bool)
+    for i, (step, automatic) in enumerate(zip(context["derivative_steps"], context["automatic_derivative_steps"], strict=True)):
+        if step is None:
             continue
-        low, high = source_X.copy(), source_X.copy()
-        with np.errstate(over="ignore", invalid="ignore"):
-            low[:, i] -= delta
-            high[:, i] += delta
-        usable = valid & (low[:, i] != source_X[:, i]) & (high[:, i] != source_X[:, i])
-        if geometry:
-            low, high = (map_input_values(points, geometry, allow_invalid=True) for points in (low, high))
-        usable &= np.isfinite(low).all(axis=1) & np.isfinite(high).all(axis=1)
-        usable &= np.any(low != X, axis=1) & np.any(high != X, axis=1)
-        if usable.any():
-            a, av = evaluate_prediction(record, low[usable])
-            b, bv = evaluate_prediction(record, high[usable])
-            response = stencil_difference(a, None, b, 1, response_denominator(step, 1))
-            jacobian[usable, i] = np.where(av & bv & np.isfinite(response), response, np.nan)
+        direction = [int(axis == i) for axis in range(len(variables))]
+        projection = working_direction(bound_schema, direction, units)
+        widths = np.full(len(rows), step) if automatic else _decimal_fraction(step)
+        scale, offset = maps[i]
+        if automatic and axis_bounds[i] is not None and isinstance(scale, Fraction) and isinstance(offset, Fraction):
+            public = [None if bound is None else (bound - offset) / scale for bound in axis_bounds[i]]
+            if scale < 0:
+                public.reverse()
+            center_axis = [_decimal_fraction(value) for value in rows[:, i]]
+            for bound, sign in zip(public, (1, -1), strict=True):
+                if bound is not None:
+                    widths = np.minimum(widths, np.asarray([float((value - bound) * sign / 2) for value in center_axis]))
+        if automatic:
+            widths = np.maximum(widths, 0)
+        independent = not any(delta and v["id"] in used for v, delta in zip(working_variables, projection, strict=True))
+        estimate, noise, samples, resolved = _public_stencil(
+            record, rows, center, kept, units, direction, projection, widths, adaptive=automatic,
+            certify=not automatic,
+        )
+        if automatic:
+            fine, fine_noise, endpoints, fine_resolved = _public_stencil(
+                record, rows, center, kept, units, direction, projection, widths / 2, adaptive=True,
+            )
+            estimate = _central_estimate((estimate, fine), (noise, fine_noise), (*samples, *endpoints),
+                                         resolved & fine_resolved, independent=independent)
+        else:
+            distinguishable = (noise <= 1e-3 * abs(estimate)) | (estimate == 0)
+            estimate = np.where(distinguishable & np.isfinite(estimate), estimate, np.nan)
+        jacobian[valid, i] = estimate
     return jacobian
 
 
-def study_region_mask(context, arrays, partition, name):
+def study_region_mask(context, arrays, partition, name, *, observed_units=None):
     """Named regions are source-coordinate predicates on the saved observations."""
-    selection = arrays[partition + "_X"]
-    selection = arrays.get(partition + "_source_X", selection)
-    variables, bounds = input_variables(context), context["region_bounds"][name]
-    mask = np.ones(len(selection), dtype=bool)
-    for i, variable in enumerate(variables):
-        mask &= within_bounds(selection[:, i], bounds.get(variable["column"]))
-    return mask
+    return observation_region_mask(arrays[partition + "_input_text"], context, context["regions"][name],
+                                   supplied=observed_units)
 
 
 def train_range_labels(X, feature_ranges):
@@ -1068,29 +1227,31 @@ def paired_response_evidence(request, ids, y, prediction, valid):
 
 
 def _numerical(context, records, arrays):
+    from ..problem import constraint_limits, working_limits
+
     variables, target = context["variables"], context["target"]
     geometry = context.get("input_geometry")
+    requirements = context["requirements"]
     cfg = {
         **context["config"],
-        "constraints": execution_constraints(context["config"]["constraints"], geometry, variables),
+        "constraints": working_limits(requirements, context),
     }
     constraints = validation_constraints(
-        cfg, variables, target, arrays["train_X"], domain=execution_region(geometry, variables)
+        cfg, variables, target, arrays["train_X"], domain=execution_region(geometry, variables), observed_train=True,
     )
-    origin = context.get("response_point_origin")
-    additional_values = None
-    if origin and "additional_value_checks" in origin:
-        additional_values = execution_constraints(origin["additional_value_checks"], geometry, variables)
+    applications = context["constraint_application"]
+    additional_responses = applications["additional_response_constraints"]
+    authored_prepared, supplied = authored_response_batches(constraint_limits(requirements["declaration"]), context)
+    authored_additional, _ = authored_response_batches(applications["additional"], context)
+    response_mode = requirements["required_responses"]["mode"]
     arrays["domain_X"] = np.asarray(
         [[p[v["column"]] for v in variables] for p in constraints.get("domain_probes", [])], dtype=float
     ).reshape(-1, len(variables))
     rows = []
+    selection_regions = {name: study_region_mask(context, arrays, "selection", name) for name in context["regions"]}
+    columns = observation_columns(context)
     parameter_evidence_ids = set(context.get("parameter_evidence_ids", []))
-    discovery_constraints = context.get("constraint_application", {}).get("discovery_constraints", context["config"]["constraints"])
-    require_response_fit = (
-        context["config"]["search"].get("response_mode") == "search"
-        and bool(requested_response_constraints(discovery_constraints))
-    )
+    discovery_constraints = applications["discovery_constraints"]
     for index, record in enumerate(records):
         row = {"id": record["id"], "kind": record["kind"], "eligible": False, "reason": None}
         row["local_parameter_identifiability"] = {
@@ -1108,18 +1269,12 @@ def _numerical(context, records, arrays):
         if record["kind"] == "implicit":
             row["residual_evidence"] = {}
             for partition in ("train", "selection"):
-                evidence, residual, valid = residual_evidence(
-                    record, arrays[partition + "_X"], arrays[partition + "_y"], variables, target
+                evidence, residual, valid = observed_residual_evidence(
+                    record, arrays[partition + "_X"], arrays[partition + "_y"],
+                    source=arrays[partition + "_source_X"], readings=arrays[partition + "_input_text"],
+                    target_readings=arrays[partition + "_target_text"], columns=columns,
+                    observation_valid=arrays.get(partition + "_input_observation_valid"),
                 )
-                observed_valid = arrays.get(partition + "_input_observation_valid")
-                if observed_valid is not None:
-                    if np.asarray(observed_valid).shape != valid.shape:
-                        raise ValueError("Saved input observation validity differs from the residual rows")
-                    valid = valid & np.asarray(observed_valid, dtype=bool)
-                    evidence["n_finite"] = int(valid.sum())
-                    if not valid.all():
-                        evidence.update(residual_rms=None,
-                                        residual_rms_reason="Invalid source-observation or residual coverage; all rows retained")
                 row["residual_evidence"][partition] = evidence
                 arrays[f"c{index}_{partition}_native_residual"] = residual
                 arrays[f"c{index}_{partition}_native_residual_valid"] = valid
@@ -1142,6 +1297,7 @@ def _numerical(context, records, arrays):
                 "data_role": "response evaluation unavailable: no X-only prediction",
                 "independence": "not_asserted",
             }]
+            row["constraint_application"] = constraint_application(record, [], context)
             rows.append(row)
             continue
         stats = {
@@ -1161,7 +1317,7 @@ def _numerical(context, records, arrays):
                 equation,
                 variables,
                 target,
-                context["config"]["search"]["operators"],
+                requirements["allowed_operators"],
                 constraints,
                 include_response=False,
                 context=context,
@@ -1175,7 +1331,7 @@ def _numerical(context, records, arrays):
                     record["source_operators"],
                     record["source_constraints"],
                     context=record["source_schema"],
-
+                    response_mode=record["origin"].get("search_response_mode", "search"),
                 )
                 checks.extend([{**c, "member": number, "name": "source/" + c["name"]} for c in source_checks])
 
@@ -1183,29 +1339,31 @@ def _numerical(context, records, arrays):
             values, valid = evaluate_prediction(record, points)
             return np.where(valid, values, np.nan)
 
-        checks.extend(prediction_constraints(view_prediction, variables, target, constraints))
-        if additional_values:
-            checks.extend({**item, "point_origin": "additional_study"} for item in
-                          prediction_constraints(view_prediction, variables, target, additional_values))
-        row["response_evaluation"] = response_evaluation(
-            view_prediction, variables, target, constraints, origin, additional_values=additional_values
-        )
-        response_fit_applied = record["native_check"].get("response_fit_applied")
-        if response_fit_applied is not None:
-            checks.append({
-                "name": "native_response_fit",
-                "status": "pass" if response_fit_applied else "not_applied",
-                "required": require_response_fit,
-                "reason": "Completed response-constrained coefficient stage" if response_fit_applied
-                else "Native predictor was saved before response-constrained coefficient fitting",
-            })
+        def authored_prediction(points, readings, record=record):
+            admitted = authored_response_membership(readings, points, context, prediction_schema(record), supplied)
+            values, valid, view, output = _prediction_evaluation(record, points, input_admitted=admitted)
+            return np.where(valid & view & output, values, np.nan)
+
+        response_view = prediction_response_view(record)
+        prepared = prediction_constraints(view_prediction, variables, target, constraints, response_mode=response_mode,
+                                          predict_authored=authored_prediction, authored_batches=authored_prepared,
+                                          equations=equations, response_view=response_view)
+        additional = prediction_constraints(view_prediction, variables, target, additional_responses, response_mode="filter",
+                                            predict_authored=authored_prediction, authored_batches=authored_additional,
+                                            equations=equations, response_view=response_view)
+        for origin, results in (("prepared_problem", prepared), ("additional_study", additional)):
+            checks.extend({**{name: value for name, value in item.items() if name != "points"}, "point_origin": origin}
+                          for item in results)
+        row["response_evaluation"] = response_evaluation(variables, prepared, additional)
+        fit_check = response_fit_check(record["native_check"], discovery_constraints, response_mode=response_mode)
+        if fit_check is not None:
+            checks.append(fit_check)
         row["constraint_application"] = constraint_application(record, checks, context)
         row["complexity_scope"] = (
             "sum of source-coordinate AST nodes over retained members; limits checked per member"
             if record["kind"] == "ensemble"
             else "expanded source-coordinate prediction AST"
         )
-        row["prediction_view"] = record.get("prediction_view", "explicit equation")
         failures = [c["name"] + ":" + c["status"] for c in checks if c["required"] and c["status"] != "pass"]
         if record["native_check"].get("passed") is False:
             failures.append("native fidelity failed")
@@ -1230,16 +1388,28 @@ def _numerical(context, records, arrays):
                     "status": "unavailable", "data_role": "selection",
                     "reason": "Source observations include invalid physical or chart coordinates; no row exclusion or projected-point sensitivity substituted",
                 }
+            elif failures:
+                row["local_parameter_identifiability"] = {
+                    "status": "unavailable", "reason": "; ".join(failures), "data_role": "selection",
+                }
             else:
-                row["local_parameter_identifiability"] = (
-                local_parameter_evidence(record, arrays["selection_X"], variables, target)
-                if not failures
-                else {"status": "unavailable", "reason": "; ".join(failures), "data_role": "selection"}
+                from ..hypotheses import observed_input_valid
+
+                selection = arrays["selection_X"]
+                admitted = observed_input_valid(
+                    schema, selection, arrays["selection_source_X"], arrays["selection_input_text"],
+                    units=columns["input_units"],
+                )
+                row["local_parameter_identifiability"] = local_parameter_evidence(
+                    record, selection, variables, target, input_admitted=admitted,
                 )
         metrics = {}
         for partition in ("train", "selection"):
             X, y = arrays[partition + "_X"], arrays[partition + "_y"]
-            prediction, valid = evaluate_prediction(record, X)
+            prediction, valid = evaluate_observed_prediction(
+                record, X, arrays[partition + "_source_X"], arrays[partition + "_input_text"],
+                units=columns["input_units"],
+            )
             observed_valid = arrays.get(partition + "_input_observation_valid")
             if observed_valid is not None:
                 if np.asarray(observed_valid).shape != valid.shape:
@@ -1250,7 +1420,7 @@ def _numerical(context, records, arrays):
             arrays[f"c{index}_{partition}_residual"] = y - prediction
             if context.get("compute_derivatives", False):
                 arrays[f"c{index}_{partition}_jacobian"] = _source_jacobian(
-                    record, arrays.get(partition + "_source_X", X), X, valid, context,
+                    record, arrays[partition + "_input_text"], X, valid, context,
                 )
                 arrays[f"c{index}_{partition}_jacobian_valid"] = np.isfinite(arrays[f"c{index}_{partition}_jacobian"])
             metrics[partition] = score_prediction(y, prediction, valid=valid, risk=context.get("comparison_risk", {}),
@@ -1268,16 +1438,12 @@ def _numerical(context, records, arrays):
         probe_prediction, probe_valid = evaluate_prediction(record, arrays["domain_X"])
         arrays[f"c{index}_domain_prediction"], arrays[f"c{index}_domain_valid"] = probe_prediction, probe_valid
         for name, points in context["slices"].items():
-            X = np.asarray(points["X"], dtype=float)
-            usable = np.isfinite(X).all(axis=1)
-            prediction, valid = np.full(len(X), np.nan), np.zeros(len(X), dtype=bool)
-            if usable.any():
-                prediction[usable], valid[usable] = evaluate_prediction(record, X[usable])
+            readings = slice_readings(points, points["source_columns"])
+            _, _, prediction, _, valid = public_prediction(record, None, context, source_points=readings)
             arrays[f"c{index}_slice_{name}_prediction"] = prediction
             arrays[f"c{index}_slice_{name}_valid"] = valid
         regions = {}
-        for name in context["regions"]:
-            mask = study_region_mask(context, arrays, "selection", name)
+        for name, mask in selection_regions.items():
             regions[name] = {
                 "n_rows": int(mask.sum()),
                 **score_prediction(

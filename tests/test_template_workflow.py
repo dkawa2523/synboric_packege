@@ -4,9 +4,9 @@ from copy import deepcopy
 
 import pytest
 from ml_platform_symbolic import compare_equations, create_study, prepare_problem, render_report
-from ml_platform_symbolic.data import read_json
+from ml_platform_symbolic.data import digest, read_json
 from ml_platform_symbolic.engines.runner import run_discovery
-from ml_platform_symbolic.problem import problem_config
+from ml_platform_symbolic.hypothesis_storage import discovery_subject_id
 from ml_platform_symbolic.report_data import build_report_view
 
 
@@ -45,7 +45,7 @@ def test_template_complete_fit_and_saved_readout(synthetic_problem, tmp_path, mo
     config = template_config(synthetic_problem, "known_form")
     refs = prepare_problem(config, run_dir=tmp_path / "prepare")
     provenance = read_json(refs["run"])
-    frozen = problem_config(provenance)["constraints"]["equation_template"]
+    frozen = provenance["requirements"]["equation_template"]
     assert frozen["knowledge"] == config["requirements"]["equation_template"]["knowledge"]
     assert frozen["parameters"]["a"]["bounds"] == [0.1, 3.0]
     assert frozen["parameters"]["k"]["trainable"] is False
@@ -58,13 +58,16 @@ def test_template_complete_fit_and_saved_readout(synthetic_problem, tmp_path, mo
         {
             "prepared_run": str(refs["run"]),
             "sources": [{"discovery": discovery["summary"]}],
-            "parameter_evidence_ids": [candidate["candidate_id"] + "@native"],
+            "parameter_evidence_ids": [discovery_subject_id(candidate["candidate_id"], digest(discovery["summary"]), "native")],
             "engineering_tolerance": {"value": 0.01, "unit": "1"},
             "final_history": "known_exposed",
         },
         run_dir=tmp_path / "study",
     )
-    saved = read_json(study / "numerical.json")[0]["local_parameter_identifiability"]
+    from ml_platform_symbolic.equation_evaluation.api import open_study_evidence
+
+    with open_study_evidence(study) as (_, _, rows, _):
+        saved = rows[0]["local_parameter_identifiability"]
     assert saved["status"] == "computed" and saved["rank"] == 1, saved.get("reason")
     assert saved["parameter_names"] == ["a"]  # derived b and fixed k are not free coordinates
     assert saved["data_role"] == "selection"

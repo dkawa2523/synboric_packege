@@ -37,13 +37,15 @@ def write(path, value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", default=Path("results/prediction-intervals"), type=Path, help="New result directory")
+    parser.add_argument("--seed", type=int, default=2026110101, help="Seed identifying one synthetic observation series")
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
     root = args.output.resolve() / "calculation"
     if not args.prepare_only and args.output.exists():
         raise ValueError("Result directory already exists; choose a new --output")
     root.mkdir(parents=True, exist_ok=False)
-    rng = np.random.default_rng(2026110101)
+    rng = np.random.default_rng(args.seed)
+    identity = {"namespace": f"synthetic-length-{args.seed}", "target": "response", "group": "measurement-group"}
 
     def observations(prefix, groups):
         x = rng.uniform(0.03, 0.30, groups * 3)
@@ -66,6 +68,7 @@ def main():
             "local_path": str(root / "table.csv"),
             "feature_columns": ["length_cm"],
             "target_column": "response_mm",
+            "observation_identity": identity,
             "units": {"length_cm": "cm", "response_mm": "mm"},
             "domain": {"length_cm": [3, 30], "response_mm": [-1000, 2000]},
         },
@@ -121,6 +124,7 @@ def main():
         exchangeability="exchangeable_groups",
         group_column="group",
         observation_model="Independent exchangeable synthetic three-observation groups; iid Gaussian noise within this generator",
+        observation_identity=identity,
         max_width=40.0,
         unit="mm",
     )
@@ -145,13 +149,16 @@ def main():
         observation_model="Independent exchangeable synthetic three-observation groups; iid Gaussian noise within this generator",
     )
     use = assess_prediction_use(decision, interval_dir, run_dir=root / "use")
-    final = finalize_hypothesis(study, use, run_dir=root / "final")
+    assessment = json.loads((use / "decision.json").read_text())
+    final = finalize_hypothesis(study, use, run_dir=root / "final") if assessment["status"] == "adopt" else None
     audit_frame = observations("audit", 40)
     audit_frame.to_csv(root / "audit.csv", index=False)
-    audit_path = audit_prediction_interval(interval_dir, root / "audit.csv", output=root / "interval_audit.json",
+    audit_path = audit_prediction_interval(interval_dir, root / "audit.csv", run_dir=root / "interval-audit",
+        observation_identity=identity,
         conditions={"regions": {"short_length": {"length_cm": [3, 15]},
                                 "long_length": {"length_cm": [15, 30]}}})
-    model = load_prediction(final.artifacts["model_bundle"])
+    model_path = final.artifacts["model_bundle"] if final else interval_dir / "prediction.json"
+    model = load_prediction(model_path)
     prediction = model.predict(audit_frame)
     interval = load_prediction_interval(interval_dir)
     point, low, high = interval.predict(audit_frame)
@@ -178,22 +185,24 @@ def main():
     np.testing.assert_allclose(cli[["prediction", "lower", "upper"]].to_numpy(), np.column_stack([point, low, high]))
     result_directory = export_outputs(
         comparison,
-        output_dir=args.output,
+        output_dir=args.output / "outputs",
         decision_dir=use,
         prediction_interval=interval_dir,
         coverage=audit_path,
-        audit_dir=root / "final",
+        audit_dir=root / "final" if final else None,
     )
     write(
         root / "summary.json",
         {
             "scope": "Synthetic technical onboarding; manual family is informed, not scientific mechanism acceptance",
-            "final_metrics_working_m": final.metrics,
-            "independent_prediction_support": model.metadata["prediction_support"],
+            "use_status": assessment["status"],
+            "missing_support": assessment["missing_support"],
+            "final_metrics_working_m": final.metrics if final else None,
+            "independent_prediction_support": model.metadata.get("prediction_support"),
             "interval_audit": json.loads(audit_path.read_text()),
             "public_prediction_unit": "mm",
             "api_cli_and_reordered_columns_match": True,
-            "model": str(final.artifacts["model_bundle"]),
+            "model": str(model_path),
             "interval": str(interval_dir),
             "results": str(result_directory),
         },

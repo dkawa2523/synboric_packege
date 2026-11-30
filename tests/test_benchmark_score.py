@@ -1,17 +1,16 @@
 
+import csv
 import runpy
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
-from ml_platform_symbolic import compare_equations, create_study, score_representatives
+from ml_platform_symbolic import compare_equations, create_study, export_outputs, score_representatives
 from ml_platform_symbolic.data import read_json, write_json
-from ml_platform_symbolic.equation_evaluation.api import open_study_evidence
 
 SCORE = runpy.run_path(str(Path(__file__).resolve().parents[1] / "benchmarks/score.py"))
 attempt_rows = SCORE["attempt_rows"]
-read_saved_audit = SCORE["read_saved_audit"]
 
 
 def test_attempt_inventory_joins_frozen_grid_and_keeps_partial_and_unevaluated_runs():
@@ -74,25 +73,28 @@ def test_manual_only_study_has_only_the_explicit_source():
     assert not row["planned"]
 
 
-def test_shared_saved_audit_reader_binds_records_without_loading_final(synthetic_problem, tmp_path):
+def test_saved_benchmark_audit_is_published_without_reopening_final(synthetic_problem, tmp_path):
     study = create_study({
         "problem": synthetic_problem,
         "sources": [{"manual": {"id": "manual", "expression": "2*x*x+1"}}],
     }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "compare", by_method=True)
+    another = compare_equations(study, run_dir=tmp_path / "individual", pair_ids=[])
     audit_dir = score_representatives(study, run_dir=tmp_path / "audit", comparison_dir=comparison)
-    with open_study_evidence(study) as (context, records, _, _arrays):
-        Path(context["prepared"]["final"]).unlink()
-        audit, pool = read_saved_audit(study, comparison, audit_dir, records)
-    assert pool["scored_ids"] == [audit["results"][0]["id"]]
-    path = comparison / "comparison.json"
-    saved = read_json(path)
-    write_json(path, {**saved, "display_ids": []})
-    with pytest.raises(ValueError, match="Stored audit differs"):
-        read_saved_audit(study, comparison, audit_dir, records)
+    (study / "prepare/final.npz").unlink()
+    output = export_outputs(comparison, output_dir=tmp_path / "output", audit_dir=audit_dir,
+                            figures=False, include_html=False)
+    [saved_audit] = read_json(audit_dir / "audit.json")["results"]
+    with (output / "tables/audit_metrics.csv").open(encoding="utf-8", newline="") as file:
+        [row] = [item for item in csv.DictReader(file) if item["scope"] == "all"]
+    assert row["subject_id"] == saved_audit["id"]
+    assert float(row["rmse"]) == saved_audit["target_metrics"]["rmse"]
+    with pytest.raises(ValueError, match="different frozen study/comparison"):
+        export_outputs(another, output_dir=tmp_path / "changed", audit_dir=audit_dir,
+                       figures=False, include_html=False)
 
 
-def test_named_regions_use_saved_public_bounds_for_final_external_and_replay(synthetic_problem, tmp_path, monkeypatch):
+def test_named_regions_use_saved_public_bounds_for_final_and_external(synthetic_problem, tmp_path, monkeypatch):
     config = synthetic_problem
     config["data"].update(units={"x": "cm", "y": "cm"}, domain={"x": [0, 3]})
     table = Path(config["data"]["local_path"])
@@ -117,7 +119,7 @@ def test_named_regions_use_saved_public_bounds_for_final_external_and_replay(syn
         "table": observations.name, "source": "Separate measurement batch", "units": {"x": "m", "y": "m"},
     })
     output = tmp_path / "external"
-    score(None, output, comparison=comparison, external=request)
+    score(comparison, output, external=request)
     summary = read_json(output / "summary.json")
     scopes = summary["regions"][candidate_id]
     assert summary["attempts"][0]["rmse"] is None and summary["attempts"][0]["coverage"] == 3 / 4
@@ -135,15 +137,8 @@ def test_named_regions_use_saved_public_bounds_for_final_external_and_replay(syn
         np.testing.assert_array_equal(arrays[keys["band"]], [True, True, False, False])
         np.testing.assert_array_equal(arrays[keys["overlapping"]], [False, True, True, False])
         np.testing.assert_array_equal(arrays[keys["empty"]], [False] * 4)
-    assert not list(tmp_path.rglob("final_access.json"))
-    observations.unlink()
-    request.unlink()
-    replay = tmp_path / "external-replay"
-    score(None, replay, comparison=comparison, saved_audit=output / "test")
-    assert read_json(replay / "summary.json") == {**summary, "external_read_in_this_run": False}
-
     final = tmp_path / "final"
-    score(None, final, comparison=comparison)
+    score(comparison, final)
     final_summary = read_json(final / "summary.json")
     assert final_summary["partition"] == "Final"
     assert final_summary["regions"][candidate_id]["band"]["n_rows"] == 12

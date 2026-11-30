@@ -3,18 +3,15 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .assets import verify_assets
 from .config import resolve_config
 from .data import load_prepared_run, prepare
-from .engines.base import effective_input_variables
-from .engines.registry import ENGINES, get_engine
-from .engines.runner import discovery_context, discovery_job, discovery_request, engine_input_issues
-from .profile_evidence import search_application
+from .engines.registry import engine_modules, get_engine
+from .engines.runner import discovery_job, resolve_discovery_inputs
 from .units import unit_policy
 
 
 def engine_catalog(name=None):
-    names = [name] if name is not None else sorted(ENGINES)
+    names = [name] if name is not None else sorted(engine_modules())
     return {engine: get_engine(engine).capabilities() for engine in names}
 
 
@@ -24,76 +21,35 @@ def review_inputs(config):
     data = cfg["data"]
     if not data["local_path"]:
         raise ValueError("data.local_path must point to the input CSV")
-    # Reuse the exact preparation path, including unit/domain and group checks.
-    # Final values are checked for integrity, never scored or shown in the review.
+    # Reuse preparation without interpreting any Final labels.
     with TemporaryDirectory(prefix="symbolic-input-review-") as temporary:
-        refs = prepare(cfg, Path(temporary) / "prepared")
+        refs = prepare(cfg, Path(temporary) / "prepared", record_exposure=False)
         return review_prepared(refs)
 
 
 def review_prepared(prepared_ref):
     """Use the same frozen Train request for the launcher and validate command."""
-    from .problem import problem_config
-
     refs, prepared = load_prepared_run(prepared_ref)
     with unit_policy(prepared):
-        return _review_prepared(problem_config(prepared), refs, prepared)
+        return _review_prepared(refs, prepared)
 
 
-def _review_prepared(cfg, refs, prepared):
+def _review_prepared(refs, prepared):
+    cfg = prepared["config"]
     data, search = cfg["data"], cfg["search"]
     engines = {}
     for engine in search["engines"]:
-        module = get_engine(engine)
-        capability = module.capabilities()
         runtime = search["runtimes"].get(engine, {})
         asset = cfg["model_assets"].get(engine, {})
         job = discovery_job(refs, prepared, engine, search["seeds"][0])
-        issues = engine_input_issues(job, capability)
-        adapter_issues, asset_issues = [], []
-        assets_dir = None
-        asset_info = None
-        manifest = job["asset_manifest"]
-        if manifest:
-            try:
-                assets_dir, asset_info = verify_assets(manifest, capability.get("asset_engine", engine))
-            except (ValueError, OSError) as exc:
-                asset_issues.append({"status": "failed", "reason": str(exc)})
-        validation = "not_available"
-        validator = getattr(module, "validate_request", None)
-        if callable(validator):
-            try:
-                # Exactly the worker's transformed coordinates, limits and
-                # TRAIN arrays; Selection and Final never reach an adapter.
-                request = discovery_request(job)
-                validator(request, discovery_context(job, Path(refs["run"]).parent, assets_dir, asset_info))
-                validation = "passed"
-            except (ValueError, TypeError, NotImplementedError) as exc:
-                validation = "blocked"
-                adapter_issues.append({
-                    "status": "unsupported" if isinstance(exc, NotImplementedError) else "failed",
-                    "reason": str(exc),
-                })
+        _, _, _, resolved = resolve_discovery_inputs(job, Path(refs["run"]).parent)
         engines[engine] = {
-            "declared_input_issues": issues,
-            "adapter_input_issues": adapter_issues,
-            "adapter_validation": validation,
-            "asset_input_issues": asset_issues,
-            "asset_verification": {
-                "status": "blocked" if asset_issues else "passed" if asset_info else "not_requested",
-                "manifest_sha256": asset_info["manifest_sha256"] if asset_info else None,
-                "files_verified": len(asset_info["files"]) if asset_info else 0,
-            },
+            **resolved,
             "options": search["engine_options"].get(engine, {}),
             "resolved_options": job["options"],
             "runtime": runtime,
             "assets": asset,
-            "effective_operator_subset": [op for op in search["operators"] if op in capability["operators"]],
-            "native_input_columns": [v["column"] for v in effective_input_variables(job, capability)],
-            "input_projection": capability.get("input_projection", False),
-            "capabilities": capability,
-            "constraint_application": search_application(job, capability),
-            "response_mode": search["response_mode"],
+            "response_mode": job["limits"]["response_mode"],
         }
     columns = prepared["unit_coordinates"]["columns"]
     return {
@@ -129,7 +85,7 @@ def _review_prepared(cfg, refs, prepared):
         "not_checked": [
             "Only adapter-provided static input checks ran. An extension without validate_request is explicitly not_available.",
             "Native libraries, runtime startup, GPU availability and checkpoint deserialization were not tested; verified file hashes and input checks are not native readiness evidence.",
-            "No search, fitting, predictions, Selection metrics or Final metrics were performed. No input files were changed.",
+            "No search, fitting, predictions or scoring were performed. Final labels are interpreted only in an explicit audit.",
         ],
     }
 

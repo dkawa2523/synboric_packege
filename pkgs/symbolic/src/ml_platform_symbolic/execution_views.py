@@ -5,6 +5,11 @@ from copy import deepcopy
 from .data import value_digest as _identity
 
 
+def execution_group(record):
+    """Literal experiment identity required for a bound group-specific view."""
+    return record.get("execution_view", {}).get("settings", {}).get("group")
+
+
 def bind_view(record, specification=None):
     result = deepcopy(record)
     kind = record["kind"]
@@ -29,6 +34,11 @@ def bind_view(record, specification=None):
     if name == "weighted_quantile":
         if set(settings) != {"q"} or not 0 < settings["q"] < 1:
             raise ValueError("Weighted structural quantile needs q in (0,1); not an observation interval")
+    elif name == "value" and "group" in settings:
+        group = settings["group"]
+        if (set(settings) != {"group"} or not isinstance(group, dict) or set(group) != {"column", "value"}
+                or any(not isinstance(value, str) or not value.strip() for value in group.values())):
+            raise ValueError("A group-specific prediction needs one frozen literal group column and value")
     elif settings:
         raise ValueError("This view has no configurable numerical settings")
     if name == "projection" and record.get("predictor") is None:

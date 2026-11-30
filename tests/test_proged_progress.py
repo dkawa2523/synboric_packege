@@ -12,7 +12,7 @@ pytestmark = pytest.mark.native
 @pytest.mark.parametrize("exit_kind", ["wall", "crash"])
 def test_completed_proged_snapshot_recovery(tmp_path, monkeypatch, exit_kind):
     pytest.importorskip("ProGED")
-    from ml_platform_symbolic.config import _resolve_config as resolve_config
+    from ml_platform_symbolic.config import resolve_config
     from ml_platform_symbolic.data import prepare, read_json
     from ml_platform_symbolic.engines import runner
 
@@ -27,10 +27,10 @@ def test_completed_proged_snapshot_recovery(tmp_path, monkeypatch, exit_kind):
                  "units": {"x": "1", "y": "1"}, "domain": {"x": [0.2, 2.0]}},
         "split": {"file": str(tmp_path / "split.csv")},
         "search": {"engines": ["proged"], "seeds": [17], "max_wall_seconds": 60, "allow_partial_engines": True,
-                   "operators": ["add", "mul", "pow_int"], "engine_options": {"proged": {
+                   "engine_options": {"proged": {
                        "grammar": grammar, "sample_size": 4, "max_attempts": 100,
                        "optimizer": "DE", "optimizer_iterations": 100, "optimizer_population": 20}}},
-        "constraints": {"max_nodes": 30}, "evaluation": {"mode": "exploratory"}})
+        "requirements": {"max_nodes": 30, "allowed_operators": ["add", "mul", "pow_int"]}, "evaluation": {"mode": "exploratory"}})
     refs = prepare(cfg, tmp_path / "prepared")
     provenance = read_json(refs["run"])
     directory = tmp_path / "discovery"

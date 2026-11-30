@@ -19,6 +19,6 @@ py -3.13 scripts/run_linux.py --profile core -- python benchmarks/score.py --com
 
 新しい出力先を指定します。入力生成時に観測範囲 $[-1,1]^2$、予測の宣言域 $[-1,2]^2$、ノイズなしの内挿32点と外挿32点を固定します。外挿点は観測範囲の外側で、宣言域の内側です。採点専用関数で生成したFinalに対し、Selectionで固定した代表を採点します。元fixtureとは別の点を生成しますが、公開合成族なので履歴は `known_exposed` です。ケースや手法は入力生成時に `--cases` と `--engines` で指定できます。[固定代表の明示監査](../README.md#固定代表の明示監査)
 
-data/partial_equations/syntheticの4ケース/1729は元の400行を保持します。入力生成はそのTrain120・Selection40を保持し、新しいFinal64点を加えます。test_data.pyでhash、ID対応、固定区画、倍率0の負の対照を確認します。元CSVを再生成して上書きする入口は持ちません。新しい比較用のFinal参照はdefinitions.pyのscorer-only関数で生成し、探索の設定や初期値には渡しません。
+data/partial_equations/syntheticの4ケース/1729は元の400行を保持します。入力生成はそのTrain120・Selection40を保持し、新しいFinal64点を加えます。通常の [入力テスト](../../tests/test_benchmark_data.py) がhash、ID対応、固定区画、倍率0の負の対照を確認します。元CSVを再生成して上書きする入口は持ちません。新しい比較用のFinal参照はdefinitions.pyのscorer-only関数で生成し、探索の設定や初期値には渡しません。
 
 同名関数を異なる引数へ共有する意味は既存のnative・保存テストで確認します。この4対照で評価するのは固定外枠と観測の意味が保たれるかです。[テストの責務](../../tests/README.md)

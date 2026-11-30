@@ -11,22 +11,25 @@ from pathlib import Path
 import numpy as np
 
 from ...constraints import equation_unit
-from ...coordinates import prediction_schema, source_equation
-from ...data import input_variables, public_unit, value_digest
-from ...domains import rational_domain_check, validate_bounds
+from ...coordinates import exact_chart, in_request_coordinates, prediction_schema, source_axis_bounds, source_equation
+from ...data import input_variables, observation_columns, public_unit, value_digest
+from ...domains import observation_bounds
 from ...equation_output import condition_text, format_equation
 from ...expression_graph import expanded_equation, structure_pattern_results
 from ...expressions import equation_text, evaluate, inspect_equation
-from ...hypotheses import Prediction, evaluate_prediction, prediction_equations
+from ...hypotheses import Prediction, _prediction_evaluation, observed_input_valid, prediction_equations
 from ...operators import guard_mask, operand_guard
 from ...parameters import free_parameter_names, infer_quantity_unit, parameter_table
-from ...units import coherent_unit_label
+from ...rational_domain import check_source
+from ...units import _decimal_fraction, coherent_unit_label, public_to_working_coefficients
 from ..numerical import (
     analytic_partials,
     input_membership,
     input_reference_geometry,
     path_derivative,
     path_local_exponent,
+    path_readings,
+    path_step_widths,
     path_secants,
     prerequisite_failure,
     public_points,
@@ -42,28 +45,54 @@ def describe_parts(equation, variables, target=None):
     return parts(equation, variables, target)
 
 
-def _paths(context, options, schema):
-    columns = [v["column"] for v in input_variables(schema)]
-    units = {v["column"]: public_unit(schema, v) for v in input_variables(schema)}
-    paths, names = [], set()
+def _path_requests(options):
     declarations = options.get("paths", [])
     if not isinstance(declarations, list) or any(not isinstance(spec, dict) for spec in declarations):
         raise ValueError("Paths must be an explicit list of objects")
-    requested = list(declarations)
+    names = [spec.get("id") for spec in declarations]
+    if any(not isinstance(name, str) or not name.strip() for name in names) or len(set(names)) != len(names):
+        raise ValueError("Interpretation paths need unique nonempty string IDs within one analysis")
+    return declarations
+
+
+def study_paths(context, options):
+    """Resolve the declared Study slices into the saved analysis request."""
+    paths = list(_path_requests(options))
+    columns = [variable["column"] for variable in input_variables(context)]
     for name, saved in context.get("slices", {}).items():
         feature = saved["feature"]
-        requested.append({
+        paths.append({
             "id": name, "at": {**saved["at"], feature: 0.0},
             "direction": {c: float(c == feature) for c in columns}, "steps": saved["grid"],
             "path_unit": saved["input_units"][feature],
             **({"derivative_step": saved["derivative_step"]} if "derivative_step" in saved else {}),
             "scope": "Explicit Study slice; domain membership checked, joint observational support not established",
         })
-    for spec in requested:
-        name = spec.get("id")
-        if not isinstance(name, str) or not name.strip() or name in names:
-            raise ValueError("Interpretation paths need unique nonempty string IDs within one analysis")
-        names.add(name)
+    return _path_requests({"paths": paths})
+
+
+def interpretation_schema(context):
+    schema = {key: context[key] for key in ("variables", "target", "unit_coordinates", "input_geometry", "public_units")
+              if key in context}
+    return in_request_coordinates(schema, context.get("coordinates"))
+
+
+def study_formula(record, context):
+    """Use the request's public coordinates without changing the frozen equation."""
+    from ...formula import _validate_declaration, mathematical_declaration
+
+    declaration = mathematical_declaration(record, context)
+    if record["kind"] == "explicit":
+        declaration["schema"] = in_request_coordinates(declaration["schema"], context.get("coordinates"))
+        _validate_declaration(declaration)
+    return declaration
+
+
+def _paths(context, options, schema):
+    columns = [v["column"] for v in input_variables(schema)]
+    units = {v["column"]: public_unit(schema, v) for v in input_variables(schema)}
+    paths = []
+    for spec in _path_requests(options):
         if (
             set(spec) - {"id", "at", "direction", "steps", "path_unit", "scope", "derivative_step", "local_exponent",
                          "analytic_orders", "horizontal_scale"}
@@ -71,7 +100,9 @@ def _paths(context, options, schema):
             or set(spec.get("direction", {})) != set(columns)
         ):
             raise ValueError("Path fixes every source column, direction, steps, units and assumptions")
-        varying = [column for column in columns if spec["direction"][column] != 0]
+        varying = [column for column in columns if _decimal_fraction(spec["direction"][column]) != 0]
+        for value in spec["at"].values():
+            _decimal_fraction(value)
         if not varying:
             raise ValueError("Path direction must be nonzero")
         analytic_orders = spec.get("analytic_orders", [])
@@ -79,13 +110,15 @@ def _paths(context, options, schema):
                 or any(type(order) is not int or order not in (1, 2) for order in analytic_orders)
                 or len(set(analytic_orders)) != len(analytic_orders)):
             raise ValueError("Path analytic_orders is a unique nonempty subset of [1, 2] for one varying input")
-        h = spec.get("derivative_step")
-        if "derivative_step" in spec and (type(h) not in (int, float) or not np.isfinite(h) or h <= 0 or h / 2 == 0):
-            raise ValueError("Path derivative_step must be a positive finite representable path-unit increment")
+        h = None
+        if "derivative_step" in spec:
+            h = float(_decimal_fraction(spec["derivative_step"]))
+            if not np.isfinite(h) or h <= 0 or h / 2 == 0:
+                raise ValueError("Path derivative_step must be a positive finite representable path-unit increment")
         if "local_exponent" in spec:
             origins = spec["local_exponent"]
             if (not isinstance(origins, dict) or set(origins) != {"input_origin", "output_origin"}
-                    or any(type(value) not in (int, float) or not np.isfinite(value) for value in origins.values())
+                    or any(not np.isfinite(float(_decimal_fraction(value))) for value in origins.values())
                     or (h is None or not spec.get("path_unit")) and 1 not in analytic_orders
                     or len(varying) != 1 or not units[varying[0]]
                     or not public_unit(schema, schema["target"])):
@@ -100,16 +133,16 @@ def _paths(context, options, schema):
             or (spec["path_unit"] is not None and (not isinstance(spec["path_unit"], str) or not spec["path_unit"].strip()))
         ):
             raise ValueError("Path needs1..301finite steps and a declared parameter unit")
-        points = np.array([[spec["at"][c] + t * spec["direction"][c] for c in columns] for t in steps])
+        readings = path_readings(spec, columns)
+        points = np.asarray(readings, dtype=float)
         if not np.isfinite(points).all():
             raise ValueError("Path inputs are not finite")
         scale = spec.get("horizontal_scale", "linear")
         if (scale not in ("linear", "log") or scale == "log" and
                 (len(varying) != 1 or not (points[:, columns.index(varying[0])] > 0).all())):
             raise ValueError("A logarithmic horizontal scale requires a single varying public input with strictly positive sampled values")
-        X, evidence = public_points(points, schema)
-        with np.errstate(over="ignore", invalid="ignore"):
-            step_widths = [float(width) if np.isfinite(width) else None for width in np.diff(steps)]
+        X, evidence = public_points(readings, schema)
+        step_widths = [float(width) if np.isfinite(width) else None for width in path_step_widths(spec["steps"])]
         paths.append(
             (
                 {
@@ -122,9 +155,8 @@ def _paths(context, options, schema):
                     "path_identity": value_digest({
                         "study_sha256": context.get("study_sha256") or context.get("formula_context_sha256"),
                         "source_columns": columns, "source_points": points.tolist(), "input_units": units,
-                        "at": {c: float(spec["at"][c]) for c in columns},
-                        "direction": {c: float(spec["direction"][c]) for c in columns},
-                        "steps": steps.tolist(), "path_unit": spec["path_unit"],
+                        "at": spec["at"], "direction": spec["direction"],
+                        "steps": spec["steps"], "path_unit": spec["path_unit"],
                         "target": schema["target"], "unit_coordinates": schema.get("unit_coordinates"),
                     }),
                     "scope": spec.get(
@@ -143,8 +175,8 @@ def add_path_rates(record, X, spec, schema, path):
     if "derivative_step" in spec:
         path["derivative"] = path_derivative(record, spec, schema)
     if orders := spec.get("analytic_orders"):
-        column, = (name for name, direction in spec["direction"].items() if direction != 0)
-        path["analytic_derivatives"] = analytic_partials(record, X, path, [[column] * order for order in orders],
+        column, = (name for name, direction in spec["direction"].items() if _decimal_fraction(direction) != 0)
+        path["analytic_derivatives"] = analytic_partials(record, X, path, [[column] * order for order in orders], schema,
                                                          exponent_origins=spec.get("local_exponent"))
     if "local_exponent" in spec:
         path["local_exponent"] = path_local_exponent(spec, path)
@@ -306,66 +338,279 @@ def _rational_request(options, schema):
     column = request["column"]
     if not isinstance(column, str) or column not in variables or request["unit"] != public_unit(schema, variables[column]):
         raise ValueError("The rational interval must name a source input and its saved public unit")
-    bounds = request["interval"]
-    validate_bounds(bounds)
+    bounds = observation_bounds(request["interval"])
     if None in bounds:
         raise ValueError("The rational interval needs finite closed endpoints")
     fixed = request.get("at", {})
     if not isinstance(fixed, dict) or set(fixed) != variables.keys() - {column}:
         raise ValueError("Fix every other source input explicitly in at, using its saved public unit")
     for value in fixed.values():
-        validate_bounds([value, value])
         if value is None:
             raise ValueError("Fixed source inputs must be finite")
+        _decimal_fraction(value)
     if "monotonicity" in request and request["monotonicity"] not in ("nondecreasing", "nonincreasing"):
         raise ValueError("Monotonicity must be nondecreasing or nonincreasing")
     return request
 
 
+def _interval_definition(request):
+    return {"at": {}, **request}
+
+
+def answer_requests(context, options):
+    """Freeze the interpretation questions before the worker starts."""
+    requests = [{"kind": "path_execution", "request_item": f"paths/{index}", "request": spec}
+                for index, spec in enumerate(_path_requests(options))]
+    if interval := _rational_request(options, interpretation_schema(context)):
+        requests.append({"kind": "rational_interval", "request_item": "rational_interval",
+                         "request": _interval_definition(interval)})
+    for field, declarations in options.get("math", {}).items():
+        if isinstance(declarations, (dict, list)):
+            items = declarations.items() if isinstance(declarations, dict) else enumerate(declarations)
+            requests.extend({"kind": "formula_question", "request_item": f"math/{field}/{key}", "request": spec}
+                            for key, spec in items)
+        else:
+            requests.append({"kind": "formula_question", "request_item": f"math/{field}", "request": declarations})
+    return requests
+
+
+def required_answers(requests, context, *, purpose=None):
+    """Resolve use criteria using the same public definitions as the producer."""
+    resolved = []
+    for entry in requests:
+        if (not isinstance(entry, dict) or not {"kind", "request"} <= entry.keys()
+                or set(entry) - {"kind", "request", "subject"}
+                or not isinstance(entry["request"], dict)):
+            raise ValueError("Each required answer needs a kind and its public request")
+        kind, request = entry["kind"], entry["request"]
+        subject = entry.get("subject", "fit" if purpose == "parameter_interpretation" else "source")
+        if (subject not in ("source", "fit", "family") or subject != "source" and purpose != "parameter_interpretation"
+                or subject == "family" and kind != "rational_interval"):
+            raise ValueError("Required answers use the source, or for coefficient interpretation the fit or a rational coefficient family")
+        if kind == "rational_interval":
+            request = _interval_definition(_rational_request({kind: request}, context))
+        elif kind == "path_execution":
+            _paths({}, {"paths": [request]}, context)
+        else:
+            raise ValueError("Required answer kind is rational_interval or path_execution")
+        entry = {"kind": kind, "request": deepcopy(request), **({"subject": subject} if subject != "source" else {})}
+        if entry in resolved:
+            raise ValueError("Duplicate required answer")
+        resolved.append(entry)
+    return resolved
+
+
+def fit_requirement_requests(context):
+    return [entry for entry in context.get("required_answers", []) if entry.get("subject") in ("fit", "family")]
+
+
+def _family_requirements(request):
+    column = request["column"]
+    scope = {"domain": {column: request["interval"]}, "at": request["at"], "coefficients": "family"}
+    claims = [{**scope, "kind": "defined"}]
+    if direction := request.get("monotonicity"):
+        claims.append({**scope, "kind": "monotonicity", "variable": column, "direction": direction})
+    return claims
+
+
+def fit_requirement_evidence(record, context):
+    """Compute the same required path and rational evidence on the named fit."""
+    schema = prediction_schema(record)
+    evidence = []
+    for entry in fit_requirement_requests(context):
+        request = entry["request"]
+        try:
+            if entry["subject"] == "family":
+                from ...formula import _property
+
+                declaration = study_formula(record, context)
+                item = {"properties": [_property(declaration, claim) for claim in _family_requirements(request)]}
+            elif entry["kind"] == "path_execution":
+                [(spec, points)] = _paths(context, {"paths": [request]}, schema)
+                item = {"paths": [_evaluated_path(record, schema, spec, points)]}
+            else:
+                proof = _rational_interval(record["equation"], schema, schema, request)
+                item = {"rational_interval": [{**proof, "equation_index": 0, "subject": record["subject"]}]}
+        except (ValueError, TypeError, KeyError, ArithmeticError, NotImplementedError) as error:
+            item = {"reason": str(error) or type(error).__name__}
+        evidence.append({"id": record["id"], "subject": record["subject"], **item})
+    return evidence
+
+
+def fitted_answers(result, requests):
+    """Index fit-bound evidence with the same answer and evidence-reference model."""
+    from ...question_results import saved_answer
+
+    answers = []
+    for index, owner in enumerate(result.get("results", [])):
+        record = owner.get("prediction_record")
+        if record is None:
+            if owner.get("fit_requirements"):
+                raise ValueError("Fit answers have no named fitted subject")
+            continue
+        for j, (item, requirement) in enumerate(zip(owner.get("fit_requirements", []), requests, strict=True)):
+            if item.get("id") != record["id"] or item.get("subject") != record["subject"]:
+                raise ValueError("Required answer evidence refers to a different fitted subject")
+            identifier = f"required_fit_answers/{j}"
+            prefix = ["results", index, "fit_requirements", j]
+            if requirement["subject"] == "family":
+                request = requirement["request"]
+                claims = item.get("properties", [])
+                if claims and [claim.get("request") for claim in claims] != _family_requirements(request):
+                    raise ValueError("Saved required family proof differs from its frozen request")
+                resolved = None
+                if claims:
+                    statuses = {claim["status"] for claim in claims}
+                    status = "established" if statuses == {"proved"} else "refuted" if "refuted" in statuses else "undetermined"
+                    resolved = {"status": status, "reason": ("Exact proof covers the declared coefficient family"
+                        if status == "established" else "The required coefficient family claim was not established")}
+                answer = saved_answer(requirement["kind"], identifier, request, record["id"], record["subject"],
+                    prefix + ["properties"] if claims else None, resolved, item.get("reason"))
+                answer["evidence_kind"] = "exact_real_coefficient_family"
+            else:
+                [answer] = saved_answers({"results": [item]}, [{**requirement, "request_item": identifier}], [record])
+                if reference := answer["evidence_ref"]:
+                    answer["evidence_ref"] = [*prefix, *reference[2:]]
+                answer["id"] = value_digest({key: answer[key] for key in ("kind", "request", "subject", "subject_id", "request_item")})
+            answers.append(answer)
+    return answers
+
+
+def saved_answers(result, requests, targets):
+    """Bind the answer states to the frozen subjects and archived evidence paths."""
+    from ...question_results import saved_answer
+
+    owners = {item["id"]: (index, item) for index, item in enumerate(result["results"])}
+    answers = []
+    for record in targets:
+        subject = record.get("subject")
+        owner_index, owner = owners.get(record["id"], (None, {}))
+        for plan in requests:
+            request = plan["request"]
+            status, reason = "unavailable", (owner.get("reason") or owner.get("numerical_reason")
+                                               or result.get("reason") or "The requested result was not produced")
+            reference = None
+            if plan["kind"] == "formula_question":
+                if "math_artifacts" not in owner:
+                    math_reason = (owner.get("math") or {}).get("reason") or reason
+                    answers.append(saved_answer(plan["kind"], plan["request_item"], request, record["id"],
+                                                subject, None, None, math_reason))
+                continue
+            if plan["kind"] == "path_execution":
+                evidence_kind = "finite_saved_prediction_points"
+                for index, path in enumerate(owner.get("paths", [])):
+                    if path["id"] != request.get("id"):
+                        continue
+                    reference = ["results", owner_index, "paths", index]
+                    if path.get("outcome") == "unavailable":
+                        reason = path["reason"]
+                    else:
+                        if any(path.get(key) != value for key, value in request.items()):
+                            raise ValueError("Saved path points differ from the declared request")
+                        valid = path["valid"]
+                        columns = path["source_columns"]
+                        if (set(columns) != set(request["at"]) or len(set(columns)) != len(columns)
+                                or path["source_points"] != np.asarray(path_readings(request, columns), dtype=float).tolist()
+                                or not valid or len(valid) != len(request["steps"])
+                                or len(valid) != len(path["prediction"])):
+                            raise ValueError("Saved path validity differs from its requested points or predictions")
+                        for ok, value in zip(valid, path["prediction"], strict=True):
+                            valid_value = type(value) in (int, float) and np.isfinite(value)
+                            if type(ok) is not bool or ok != valid_value or not ok and value is not None:
+                                raise ValueError("Path prediction and validity disagree")
+                        status, reason = (("established", "Every specified path point has a valid prediction") if all(valid)
+                                          else ("refuted", "At least one specified path point has no valid prediction"))
+                    break
+            else:
+                evidence_kind = "exact_real_rational_slice"
+                proofs = owner.get("rational_interval", [])
+                equations = prediction_equations(record)
+                if len(proofs) == len(equations) == 1:
+                    proof = proofs[0]
+                    if (proof["equation_index"] != 0 or proof["subject"] != subject
+                            or proof["working_equation_sha256"] != value_digest(equations[0])
+                            or _interval_definition(proof["request"]) != request):
+                        raise ValueError("Saved rational interval evidence differs from its frozen subject or request")
+                    reference = ["results", owner_index, "rational_interval", 0]
+                    outcome = proof["status"]
+                    status = "refuted" if outcome == "unsafe" else "undetermined"
+                    reason = f"Required rational interval safety was not established: {outcome}"
+                    if outcome == "safe" and proof.get("source_slice_equation_sha256"):
+                        direction = request.get("monotonicity")
+                        monotonicity = proof.get("monotonicity", {})
+                        if direction is None or (monotonicity.get("direction") == direction and monotonicity.get("status") == "proven"):
+                            status, reason = "established", "Required exact rational interval evidence established"
+                        else:
+                            status = "refuted" if monotonicity.get("status") == "refuted" else "undetermined"
+                            reason = f"Required rational interval monotonicity was not established: {monotonicity.get('status')}"
+                elif proofs:
+                    reason = "Rational interval support requires one frozen prediction equation"
+            identity = {"kind": plan["kind"], "request": request, "subject": subject, "subject_id": record["id"]}
+            answers.append({**identity, "id": value_digest(identity), "request_item": plan["request_item"],
+                            "status": status, "reason": reason, "evidence_kind": evidence_kind, "evidence_ref": reference})
+    return answers
+
+
+def answer_targets(records, options):
+    ids = options.get("ids")
+    return [record for record in records if ids is None or record["id"] in ids]
+
+
 def _rational_input_scope(request, schema, applicable):
     """Check the whole exact 1D slice in the applicable axis-aligned input domain."""
+    from ...formula import _axis_regions, _independent_execution_regions
+
     geometry = applicable.get("input_geometry") or schema.get("input_geometry") or {}
+    applicable = {**schema, **applicable, "input_geometry": geometry}
     variables = input_variables(schema)
     columns = [v["column"] for v in variables]
-    unit_map = (schema.get("unit_coordinates") or {}).get("columns", {})
+    unit_maps = [public_to_working_coefficients(schema, variable, require_exact=True) for variable in variables]
+    if any(not isinstance(value, int | float | Fraction) for unit_map in unit_maps for value in unit_map):
+        raise NotImplementedError("Rational interval needs rational source-coordinate conversions")
     points = []
     for endpoint in request["interval"]:
         values = {**request.get("at", {}), request["column"]: endpoint}
         points.append([
-            Fraction(unit_map.get(c, {}).get("scale", 1)) * Fraction(values[c])
-            + Fraction(unit_map.get(c, {}).get("offset", 0)) for c in columns
+            Fraction(scale) * Fraction(str(values[c])) + Fraction(offset)
+            for c, (scale, offset) in zip(columns, unit_maps, strict=True)
         ])
 
     def contains(points, bounds):
         for values, limits in zip(zip(*points, strict=True), bounds, strict=True):
             if limits is not None:
                 low, high = limits
-                if ((low is not None and min(values) < Fraction(low))
-                        or (high is not None and max(values) > Fraction(high))):
+                if ((low is not None and min(values) < low)
+                        or (high is not None and max(values) > high)):
                     return False
         return True
 
-    def region_contains(region):
-        if region["kind"] == "intersection":
-            return all(region_contains(child) for child in region["regions"])
-        if (region["kind"] not in {"box", "observed"} or region["columns"] != columns
-                or region.get("equalities") or region.get("inequalities")):
-            raise NotImplementedError("Interval membership requires observed or box input bounds")
-        return contains(points, region.get("bounds", [None] * len(columns)))
-
-    if not contains(points, [v.get("domain") for v in variables]) or (
-        geometry.get("domain") and not region_contains(geometry["domain"])
-    ):
+    if _axis_regions(geometry.get("domain")) is None:
+        raise NotImplementedError("Interval membership requires observed or box input bounds")
+    if not contains(points, source_axis_bounds(applicable)):
         return False
     mapping = geometry.get("map")
     if mapping is not None:
-        forward = mapping["forward"]
+        forward = exact_chart(applicable, "forward")
+        if any(not isinstance(value, Fraction) for row in [*forward["matrix"], forward["offset"]] for value in row):
+            raise NotImplementedError("Rational interval needs a rational original chart")
         points = [
-            [sum(a * Fraction(b) for a, b in zip(point, row, strict=True)) + Fraction(offset)
+            [sum(a * b for a, b in zip(point, row, strict=True)) + offset
              for row, offset in zip(forward["matrix"], forward["offset"], strict=True)]
             for point in points
         ]
-    return contains(points, [v.get("domain") for v in applicable.get("variables", schema["variables"])])
+    if mapping is not None and not contains(points, [
+        [None if value is None else Fraction(str(value)) for value in variable.get("domain") or [None, None]]
+        for variable in applicable["variables"]
+    ]):
+        return False
+    for region in _independent_execution_regions(applicable):
+        if _axis_regions(region) is None:
+            raise NotImplementedError("Interval membership requires independent execution bounds")
+        bounds = [None if limits is None else [None if value is None else Fraction(str(value)) for value in limits]
+                  for limits in region.get("bounds", [None] * len(points[0]))]
+        if not contains(points, bounds):
+            return False
+    return True
 
 
 def _rational_interval(equation, schema, applicable, request):
@@ -384,24 +629,11 @@ def _rational_interval(equation, schema, applicable, request):
     try:
         if not _rational_input_scope(request, schema, applicable):
             return dict(evidence, status="out_of_scope", reason="outside_applicable_input_bounds")
-        source, variables = source_equation(equation, schema)
-        column, = [v for v in variables if v["column"] == request["column"]]
-        fixed = {v["id"]: request.get("at", {})[v["column"]] for v in variables if v != column}
-
-        def substitute(node):
-            if node.get("var") in fixed:
-                return {"const": fixed[node["var"]]}
-            args = node.get("args")
-            return {**node, "args": [substitute(child) for child in args]} if args else node
-
-        source["ast"] = substitute(source["ast"])
-        if "definitions" in source:
-            source["definitions"] = {name: substitute(node) for name, node in source["definitions"].items()}
-        proof = rational_domain_check(
-            source, [{**column, "domain": request["interval"]}], monotonicity=request.get("monotonicity"),
-        )
+        proof = check_source(equation, schema, column=request["column"], interval=request["interval"],
+                             at=request.get("at"), monotonicity=request.get("monotonicity"))
+        source_hash = proof.pop("source_equation_sha256", None)
         return {
-            **evidence, **proof, "source_slice_equation_sha256": value_digest(source),
+            **evidence, **proof, **({"source_slice_equation_sha256": source_hash} if source_hash else {}),
             "scope": evidence["scope"],
         }
     except NotImplementedError as error:
@@ -412,6 +644,27 @@ def _rational_interval(equation, schema, applicable, request):
 
 def _finite_values(values, valid):
     return [float(v) if ok and np.isfinite(v) else None for v, ok in zip(values, valid, strict=True)]
+
+
+def _evaluated_path(record, schema, spec, X):
+    public, valid, working, input_valid, whole_valid = public_prediction(
+        record, X, schema, source_points=path_readings(spec, spec["source_columns"]),
+    )
+    unit = public_unit(schema, schema["target"])
+    return {
+        **spec, "input_valid": input_valid.tolist(), "whole_prediction_valid": whole_valid.tolist(),
+        "prediction": _finite_values(public, valid), "valid": valid.tolist(), "coverage": float(valid.mean()), "unit": unit,
+        "working_prediction": _finite_values(working, whole_valid), "working_valid": whole_valid.tolist(),
+        "working_unit": schema["target"].get("unit"), "working_coordinate_role": schema["target"].get("coordinate_role"),
+        "output_schema_sha256": value_digest({key: schema.get(key) for key in ("target", "unit_coordinates", "public_units")}),
+        "output_conversion": "Working values use the frozen target affine map once; contrasts use its signed scale without the origin",
+        "invalid_reason": [None if ok else spec["input_invalid_reason"][i] or (
+            "Outside candidate input domain" if not input_valid[i] else
+            "Prediction cannot be represented in public unit" if whole_valid[i] else "Undefined or outside target domain")
+            for i, ok in enumerate(valid)],
+        "secants": path_secants(working, valid, spec["steps"], schema=schema, unit=
+                                f"{unit}/{spec['path_unit']}" if unit is not None and spec["path_unit"] is not None else None),
+    }
 
 
 def _structure(equation, variables):
@@ -470,11 +723,14 @@ def _public_structure(record, equations, patterns=()):
                if patterns else {})}
 
 
-def _term_values(equation, record, context, arrays, schema, reference=None):
-    return sample_parts(equation, record, context, arrays["selection_X"], arrays["selection_ids"], schema, reference)
+def _term_values(equation, record, context, arrays, schema, reference=None, *, observed_admitted=None,
+                 reference_admitted=None):
+    return sample_parts(equation, record, context, arrays["selection_X"], arrays["selection_ids"], schema, reference,
+                        observed_admitted=observed_admitted, reference_admitted=reference_admitted)
 
 
-def sample_parts(equation, record, context, observed_X, sample_ids, schema, reference=None, *, partition="selection"):
+def sample_parts(equation, record, context, observed_X, sample_ids, schema, reference=None, *, partition="selection",
+                 observed_admitted=None, reference_admitted=None):
     """Evaluate query/observation parts with separate operand and whole masks."""
     expanded = expanded_equation(equation)
     descriptors = describe_parts(equation, context["variables"], context["target"])
@@ -488,8 +744,13 @@ def sample_parts(equation, record, context, observed_X, sample_ids, schema, refe
         scope = "Syntactic additive terms in working coordinates" if additive else "Whole nested expression; no additive decomposition"
     X = np.vstack([reference, observed_X]) if reference is not None else observed_X
     offset = int(reference is not None)
-    whole_values, whole_valid = evaluate_prediction(record, X)
-    input_valid = input_membership(X, prediction_schema(record))
+    applicable = prediction_schema(record)
+    admitted = input_membership(observed_X, applicable) if observed_admitted is None else observed_admitted
+    if reference is not None:
+        reference_mask = input_membership(reference, applicable) if reference_admitted is None else [reference_admitted]
+        admitted = np.concatenate([reference_mask, admitted])
+    whole_values, input_valid, expression_valid, target_valid = _prediction_evaluation(record, X, input_admitted=admitted)
+    whole_valid = input_valid & expression_valid & target_valid
     terms, raw = [], []
     for descriptor, name, node in zip(descriptors, names, nodes, strict=True):
         part = {key: value for key, value in expanded.items() if key != "guards"} | {"ast": node}
@@ -591,20 +852,22 @@ def run(context, records, rows, arrays, directory, options):
     from ..comparative import comparative_evidence
     from ..sensitivity import sobol_indices
 
-    schema = {key: context[key] for key in ("variables", "target", "unit_coordinates", "input_geometry", "public_units") if key in context}
+    schema = interpretation_schema(context)
     interval = _rational_request(options, schema)
     paths = _paths(context, options, schema)
     surface_specs = _surface_inputs(schema, options.get("surfaces", []))
     columns = [v["column"] for v in input_variables(schema)]
     if paths:
-        train_public = source_public(arrays["train_X"], schema, source=arrays.get("train_source_X"))
+        train_public = source_public(arrays["train_X"], schema, source=arrays["train_source_X"])
         for spec, _ in paths:
             spec["reference_geometry"] = input_reference_geometry(train_public, spec["source_points"], columns)
-    reference_public, reference = options.get("reference"), None
+    reference_public, reference, reference_points = options.get("reference"), None, None
     if reference_public is not None:
         if not isinstance(reference_public, dict) or set(reference_public) != set(columns):
             raise ValueError("Reference must explicitly fix every original column")
-        reference, _ = public_points([[reference_public[c] for c in columns]], schema)
+        reference_points = [[reference_public[c] for c in columns]]
+        reference, _ = public_points(reference_points, schema)
+    input_units = observation_columns(context)["input_units"]
     results = []
     for index, (record, row) in enumerate(zip(records, rows, strict=True)):
         if options.get("ids") and record["id"] not in options["ids"]:
@@ -635,11 +898,23 @@ def run(context, records, rows, arrays, directory, options):
             item["rational_interval"] = [dict(_rational_interval(eq, schema, row.get("applicable_schema", {}), interval),
                                               equation_index=i, subject=record.get("subject")) for i, eq in enumerate(equations)]
         failure = prerequisite_failure(record, row)
+        reference_admitted = None
         if record["kind"] == "explicit":
             item["mathematics"] = _mathematics(expanded_equation(equations[0]))
             if not failure:
+                admitted = observed_input_valid(
+                    prediction_schema(record), arrays["selection_X"], arrays["selection_source_X"],
+                    arrays["selection_input_text"], units=input_units,
+                )
+                if "selection_input_observation_valid" in arrays:
+                    admitted &= arrays["selection_input_observation_valid"]
+                if reference is not None:
+                    _, _, _, reference_valid, _ = public_prediction(record, reference, schema, source_points=reference_points)
+                    reference_admitted = bool(reference_valid[0])
                 item["terms"], item["decomposition_scope"], item["term_sum_check"] = _term_values(
-                    equations[0], record, context, arrays, schema, reference)
+                    equations[0], record, context, arrays, schema, reference,
+                    observed_admitted=admitted, reference_admitted=reference_admitted,
+                )
         elif record["kind"] == "ensemble":
             item["mathematics"] = ["Frozen ensemble execution view; members, weights and duplicate identities retained",
                                    "Structural quantiles are not observation intervals or mechanism probabilities"]
@@ -648,10 +923,14 @@ def run(context, records, rows, arrays, directory, options):
             item["mathematics"] = ["Implicit R(X,y)=0; arbitrary residual scale is not a cross-relation target loss"]
         formal = None
         if record["kind"] in {"explicit", "native_result"}:
-            from ...formula import mathematical_declaration, analyze_formula, read_formula_analysis
+            from ...formula import (
+                _COMPARISON_SETTINGS,
+                analyze_formula,
+                read_formula_analysis,
+            )
 
             try:
-                formal = mathematical_declaration(record, context)
+                formal = study_formula(record, context)
             except ValueError as error:
                 if "math" in options:
                     item["math"] = {"outcome": "unavailable", "reason": str(error)}
@@ -667,8 +946,8 @@ def run(context, records, rows, arrays, directory, options):
                     mathematical_options = deepcopy(options["math"])
                     known = {candidate["id"]: candidate for candidate in records}
                     mathematical_options["compare"] = [
-                        {"source": mathematical_declaration(known[reference["subject"]], context),
-                         **{key: deepcopy(reference[key]) for key in ("tolerance", "domain") if key in reference}}
+                        {"source": study_formula(known[reference["subject"]], context),
+                         **{key: deepcopy(reference[key]) for key in _COMPARISON_SETTINGS if key in reference}}
                         for reference in mathematical_options.get("compare", [])]
                     analyze_formula({"source": formal, "options": mathematical_options}, run_dir=math_directory)
                     _, item["math"] = read_formula_analysis(math_directory)
@@ -692,31 +971,14 @@ def run(context, records, rows, arrays, directory, options):
             if surface_specs:
                 item["surfaces"] = _sample_surfaces(record, schema, surface_specs)
             for spec, X in paths:
-                public, valid, working, input_valid, whole_valid = public_prediction(record, X, schema)
-                unit = public_unit(schema, context["target"])
-                path = {
-                    **spec, "input_valid": input_valid.tolist(), "whole_prediction_valid": whole_valid.tolist(),
-                    "prediction": _finite_values(public, valid), "valid": valid.tolist(), "coverage": float(valid.mean()), "unit": unit,
-                    "working_prediction": _finite_values(working, whole_valid), "working_valid": whole_valid.tolist(),
-                    "working_unit": schema["target"].get("unit"),
-                    "working_coordinate_role": schema["target"].get("coordinate_role"),
-                    "output_schema_sha256": value_digest({key: schema.get(key) for key in ("target", "unit_coordinates", "public_units")}),
-                    "output_conversion": "Working values use the frozen target affine map once; contrasts use its signed scale without the origin",
-                    "invalid_reason": [None if ok else spec["input_invalid_reason"][i] or (
-                        "Outside candidate input domain" if not input_valid[i] else
-                        "Prediction cannot be represented in public unit" if whole_valid[i] else "Undefined or outside target domain")
-                        for i, ok in enumerate(valid)],
-                    "secants": path_secants(working, valid, spec["steps"], schema=schema, unit=
-                                            f"{unit}/{spec['path_unit']}" if unit is not None and spec["path_unit"] is not None else None),
-                }
+                path = _evaluated_path(record, schema, spec, X)
                 add_path_rates(record, X, spec, schema, path)
                 if record["kind"] == "explicit":
-                    path_arrays = {"selection_X": X, "selection_ids": np.asarray(
-                        [f"{spec['id']}:{i}" for i in range(len(X))], dtype=str)}
-                    path["terms"], path["decomposition_scope"], path["term_sum_check"] = _term_values(
-                        equations[0], record, context, path_arrays, schema, reference)
-                    for term in path["terms"]:
-                        term["partition"] = "explicit_path"
+                    path["terms"], path["decomposition_scope"], path["term_sum_check"] = sample_parts(
+                        equations[0], record, context, X, [f"{spec['id']}:{i}" for i in range(len(X))],
+                        schema, reference, partition="explicit_path", observed_admitted=np.asarray(path["input_valid"], dtype=bool),
+                        reference_admitted=reference_admitted,
+                    )
                 item["paths"].append(path)
         results.append(item)
     result = {
@@ -736,7 +998,11 @@ def run(context, records, rows, arrays, directory, options):
             "role": "Selection", "columns": columns,
             "input_units": {variable["column"]: public_unit(schema, variable) for variable in input_variables(schema)},
             "source_points": source_public(arrays["selection_X"], schema,
-                                            source=arrays.get("selection_source_X")).tolist(),
+                                            source=arrays["selection_source_X"]).tolist(),
             "sample_ids": arrays["selection_ids"].tolist(),
         }
+    requests = answer_requests(context, options)
+    if "answer_requests" in context and context["answer_requests"] != requests:
+        raise ValueError("Worker interpretation questions differ from the frozen request")
+    result["answers"] = saved_answers(result, requests, answer_targets(records, options))
     return result

@@ -89,6 +89,29 @@ def test_shared_function_quantity_signature_and_body_meanings_are_preserved(unit
         assert check["status"] == expected and check["required"]
 
 
+def test_shared_slot_kind_is_checked_even_with_the_same_unit():
+    inputs = [{"id": name, "column": name, "unit": "J", "quantity_kind": "energy"} for name in ("x", "z")]
+    quantity = {"unit": "J", "quantity_kind": "energy"}
+    declared = {
+        "coordinate_space": "working",
+        "knowledge": {"kind": "hypothesis", "statement": "A shared response to two energy observations"},
+        "ast": op("add", *({"slot": "h", "args": [{"var": name}]} for name in ("x", "z"))),
+        "slots": {"h": {**quantity, "arguments": [{"name": "u", **quantity}],
+                        "allowed_operators": ["mul"], "max_nodes": 3}},
+    }
+    operators = ["add", "mul"]
+    template = validate_template(declared, inputs, quantity, operators, {})
+    body = {"schema_version": 3, "ast": op("mul", {"param": "gain"}, {"var": "u"}),
+            "parameters": {"gain": {"value": 2., "trainable": True, "unit": "1"}}}
+    equation, _ = instantiate_template(template, {"h": body}, variables=inputs, target=quantity)
+    assert all(check["status"] == "pass" for check in template_checks(equation, inputs, quantity, template))
+    np.testing.assert_allclose(evaluate(equation, np.array([[2., 3.]]), inputs), [10.])
+    with pytest.raises(ValueError, match="Quantity kinds differ"):
+        validate_template(declared, [inputs[0], {**inputs[1], "quantity_kind": "torque"}], quantity, operators, {})
+    with pytest.raises(ValueError, match="cannot be established"):
+        validate_template(declared, [inputs[0], {"id": "z", "column": "z", "unit": "J"}], quantity, operators, {})
+
+
 @pytest.mark.parametrize("change", ["cycle", "arity", "unused", "noncanonical", "soft", "forbidden_argument_operator"])
 def test_invalid_declarations_are_rejected(change):
     template, _ = fixture()
@@ -240,11 +263,24 @@ def test_complete_template_guards_keep_the_original_family_and_saved_binding(tmp
         validate_template(invalid, variables, target, OPS, {"calibration": {"value": 2., "unit": "1"}})
 
 
-def test_unknown_function_templates_do_not_claim_native_root_guard_support():
-    template, _ = fixture()
-    template["guards"] = [{"expression": {"param": "a"}, "relation": "nonzero", "lower": 0.}]
-    with pytest.raises(NotImplementedError, match="unknown slots.*no native-search fallback"):
-        validate_template(template, VARS, {"unit": "1"}, OPS, {})
+def test_template_guards_bind_formal_arguments_and_outputs_at_each_call():
+    slot = {"arguments": [{"name": "u", "unit": "1"}], "unit": "1", "max_nodes": 1,
+            "allowed_operators": [], "guards": [
+                {"expression": {"var": "u"}, "relation": "closed", "lower": 0.},
+                {"expression": {"output": True}, "relation": "closed", "upper": 3.},
+            ]}
+    declaration = {"coordinate_space": "working", "knowledge": {"kind": "requirement", "statement": "Shared response"},
+                   "ast": op("add", {"slot": "h", "args": [{"var": "x"}]},
+                             {"slot": "h", "args": [{"var": "z"}]}), "slots": {"h": slot},
+                   "guards": [{"expression": {"var": "x"}, "relation": "closed", "lower": 1.}]}
+    template = validate_template(declaration, VARS, {"unit": "1"}, OPS, {})
+    equation, _ = instantiate_template(template, {"h": {"schema_version": 3, "ast": {"var": "u"}, "parameters": {}}},
+                                       variables=VARS, target={"unit": "1"})
+    values = evaluate(equation, np.array([[1., 2.], [1., 4.], [1., -.1], [.5, 1.]]), VARS)
+    np.testing.assert_array_equal(values, [3., np.nan, np.nan, np.nan])
+    declaration["slots"]["h"]["guards"].append({"expression": {"output": True}, "relation": "open", "lower": 3.})
+    with pytest.raises(ValueError, match="empty intersection"):
+        validate_template(declaration, VARS, {"unit": "1"}, OPS, {})
 
 
 def test_unused_composed_argument_cannot_drop_domain_and_local_names_do_not_share():

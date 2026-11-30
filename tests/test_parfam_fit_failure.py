@@ -149,15 +149,33 @@ def test_failed_pruning_preserves_completed_coefficients(monkeypatch):
     assert all(np.isfinite(float(v)) for v in r[:3])
 
 
-def test_all_failed_families_raise_specific_error(monkeypatch):
+@pytest.mark.parametrize("validation_loss", [np.inf, .01])
+def test_all_failed_families_raise_specific_error(monkeypatch, validation_loss):
     torch, train, _ = runtime()
     e = evaluator()
-    failed = (np.inf, np.inf, np.inf, .01, torch.full((2,), np.nan), 1)
+    failed = (np.inf, validation_loss, np.inf, .01, torch.zeros(2), 1)
     monkeypatch.setattr(train, 'hyperparameter_training', lambda *a, **kw: failed)
     with pytest.raises(train.NoFiniteFamilyError, match='no finite completed family'):
         train.run_jobs_sequentially(e.x, e.y, '', [{}, {}], 17,
                                     dict(time_limit=100, evaluations_limit=100), .001,
                                     custom_loss=e.custom_loss)
+
+
+def test_native_stop_distinguishes_returned_from_winner_considered_family(monkeypatch):
+    torch, train, _ = runtime()
+    raw = (torch.tensor([1.]), torch.tensor([2.]))
+    rows = iter([(1., .4, 0., 1., raw[0], 5), (1., .2, 0., 2., raw[1], 7)])
+    ticks = iter([0., 1., 1., 3.])
+    monkeypatch.setattr(train, "hyperparameter_training", lambda *a, **kw: next(rows))
+    monkeypatch.setattr(train, "time", lambda: next(ticks))
+    evidence = {}
+    study = evaluator()
+    result = train.run_jobs_sequentially(study.x, study.y, "", [{"degree": 1}, {"degree": 2}, {"degree": 3}],
+                                         17, {"time_limit": 2.5, "evaluations_limit": 100, "max_n_active_parameters": 12}, .001,
+                                         evidence=evidence)
+    assert evidence == {"scheduled_family_fits": 3, "started_family_fits": 2, "returned_family_fits": 2,
+                        "winner_considered_family_fits": 1, "termination_reason": "native_time_limit"}
+    assert result[4] is raw[0]
 
 
 def test_runtime_patch_is_idempotent_and_rejects_unknown_source(tmp_path):

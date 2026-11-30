@@ -306,7 +306,7 @@ def test_secants_keep_signed_working_increments_when_public_origin_hides_endpoin
 
     variables = [{"id": "x0", "column": "x", "unit": "1"}]
     schema = {"variables": variables, "target": {"column": "y", "unit": "1"},
-              "unit_coordinates": {"columns": {"y": {
+              "unit_coordinates": {"columns": {"y": {"origin": "calibration",
                   "source_unit": "1", "problem_unit": "1", "scale": 1., "offset": -1e16,
               }}}}
     prediction = Prediction.bind({"id": "affine_output", "kind": "explicit",
@@ -322,7 +322,7 @@ def test_secants_keep_signed_working_increments_when_public_origin_hides_endpoin
     assert path["prediction"] == [1e16, 1e16] and path["valid"] == [True, True]
     assert path["secants"]["values"] == [1.] and path["secants"]["valid"] == [True]
     assert "without origin" in path["secants"]["calculation"]
-    reversed_schema = {"target": {"column": "y", "unit": "1"}, "unit_coordinates": {"columns": {"y": {
+    reversed_schema = {"target": {"column": "y", "unit": "1"}, "unit_coordinates": {"columns": {"y": {"origin": "calibration",
         "source_unit": "1", "problem_unit": "1", "scale": -2., "offset": -1e16,
     }}}}
     signed = path_secants([0., 1.], [True, True], [0., 1.], schema=reversed_schema, unit="1")
@@ -336,7 +336,7 @@ def test_derivative_rejects_a_matching_but_misrepresented_source_stencil():
 
     variables = [{"id": "x0", "column": "x", "unit": "1"}]
     schema = {"variables": variables, "target": {"column": "y", "unit": "1"},
-              "unit_coordinates": {"columns": {"x": {
+              "unit_coordinates": {"columns": {"x": {"origin": "calibration",
                   "source_unit": "1", "problem_unit": "1", "scale": 1., "offset": -1e16,
               }}}}
     prediction = Prediction.bind({"id": "centered_input", "kind": "explicit",
@@ -386,7 +386,7 @@ def test_saved_path_comparison_uses_working_contrast_when_public_values_round_to
 
     variables = [{"id": "x0", "column": "x", "unit": "1"}]
     schema = {"variables": variables, "target": {"column": "y", "unit": "1"},
-              "unit_coordinates": {"columns": {"y": {
+              "unit_coordinates": {"columns": {"y": {"origin": "calibration",
                   "source_unit": "1", "problem_unit": "1", "scale": 1., "offset": -1e16,
               }}}}
     predictors = [Prediction.bind({"id": name, "kind": "explicit",
@@ -407,13 +407,13 @@ def test_saved_path_comparison_uses_working_contrast_when_public_values_round_to
     analysis = {"result": read_json(path), "path": str(path), "sha256": digest(path)}
     monkeypatch.setattr("ml_platform_symbolic.hypotheses.evaluate_prediction",
                         lambda *args, **kwargs: pytest.fail("Comparing saved paths executed a prediction"))
-    pair, = _path_comparisons([analysis], {"one", "zero"}, context)
+    pair, = _path_comparisons([analysis], [("one", "zero")], context)
     assert pair["difference"] == [1., 1.] and pair["valid"] == [True, True]
     assert "without affine origin" in pair["difference_definition"]
     altered = deepcopy(analysis)
     altered["result"]["results"][0]["paths"][0]["working_coordinate_role"] = "difference"
     with pytest.raises(ValueError, match="target units, quantity role or frozen output coordinates"):
-        _path_comparisons([altered], {"one", "zero"}, context)
+        _path_comparisons([altered], [("one", "zero")], context)
 
 
 def test_csv_and_text_keep_reference_structure_reconstruction_and_all_masks(synthetic_problem, tmp_path):
@@ -557,7 +557,6 @@ def test_observed_agreement_and_saved_mathematical_difference_keep_the_same_pair
         write_json(directory / "manifest.json", manifest)
     with pytest.raises(ValueError, match="binding.*(state|declaration)"):
         compare_equations(study, pair_ids=["line@manual", "cubic@manual"], evaluations=[changed], run_dir=tmp_path / "rejected")
-    assert not list(tmp_path.rglob("final_access.json"))
 
 
 def test_formula_questions_and_relative_parts_keep_public_names_units_and_reference(tmp_path):
@@ -717,7 +716,9 @@ def test_boundary_domain_and_sides_use_exact_signed_public_coordinates(tmp_path,
 
     schema = {"variables": [{"id": "x0", "column": "x", "unit": "Pa", "domain": [0, 2000]}],
               "target": {"column": "y", "unit": "Pa"}, "public_units": {"x": input_unit, "y": "Pa"},
-              "unit_coordinates": {"columns": {"x": {"source_unit": input_unit, "problem_unit": "Pa", "scale": scale, "offset": offset}}}}
+              "unit_coordinates": {"columns": {"x": {"source_unit": input_unit, "problem_unit": "Pa",
+                                                       "scale": scale, "offset": offset,
+                                                       "origin": "calibration" if input_unit == "Pa" else "unit"}}}}
     run = analyze_formula({"id": "signed-pressure", "schema": schema, "expression": "x-c",
         "parameters": {"c": {"role": "fixed", "value": 1000., "unit": "Pa"}},
         "options": {"boundaries": [{"kind": "roots", "variable": "x0", "interval": [0, 2]},
@@ -919,7 +920,7 @@ def test_classical_derivative_join_uses_shifted_negative_public_coordinates(tmp_
     run = analyze_formula({"id": "calibrated-corner", "schema": {
         "variables": [{"id": "x0", "column": "pressure", "unit": "Pa", "domain": [-2, 2]}],
         "target": {"column": "response", "unit": "Pa"}, "unit_coordinates": {"columns": {
-            "pressure": {"source_unit": "Pa", "problem_unit": "Pa", "scale": -2., "offset": 2.}}}},
+            "pressure": {"origin": "calibration", "source_unit": "Pa", "problem_unit": "Pa", "scale": -2., "offset": 2.}}}},
         "expression": "abs(pressure)", "parameters": {}, "options": {"boundaries": [{"kind": "derivative", "variable": "x0"}]}},
         run_dir=tmp_path / "calibrated")
     [saved] = read_json(run / "result.json")["boundaries"]

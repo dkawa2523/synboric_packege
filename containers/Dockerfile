@@ -73,6 +73,7 @@ RUN CMAKE_BUILD_PARALLEL_LEVEL=2 uv pip install --python /opt/venv/bin/python \
 FROM posterior-dependencies AS posterior
 COPY --from=render-runtime /opt/node /opt/node
 ENV PATH="/opt/node/bin:${PATH}"
+ENV PYTHONPATH="/work/pkgs/spdml_layer/src"
 COPY pkgs/symbolic /opt/symbolic
 RUN uv pip install --python /opt/venv/bin/python -e /opt/symbolic
 
@@ -84,6 +85,7 @@ RUN uv pip install --python /opt/venv/bin/python -c /opt/requirements/core.txt \
 FROM gpu-dependencies AS gpu
 COPY --from=render-runtime /opt/node /opt/node
 ENV PATH="/opt/node/bin:${PATH}"
+ENV PYTHONPATH="/work/pkgs/spdml_layer/src"
 COPY pkgs/symbolic/src/ml_platform_symbolic/engines/pse_runtime.py /tmp/pse_runtime.py
 RUN python /tmp/pse_runtime.py --package-dir /opt/venv/lib/python3.11/site-packages/psrn
 COPY pkgs/symbolic /opt/symbolic
@@ -99,7 +101,7 @@ COPY pkgs/symbolic/src/ml_platform_symbolic/engines/e2e_runtime.py /tmp/e2e_runt
 RUN python /tmp/e2e_runtime.py --package-dir /opt/e2e/symbolicregression
 COPY pkgs/symbolic/src/ml_platform_symbolic/engines/decoder_runtime.py /tmp/decoder_runtime.py
 RUN python /tmp/decoder_runtime.py --engine e2e --source /opt/e2e/symbolicregression/model/transformer.py
-ENV PYTHONPATH="/work/pkgs/symbolic/src:/work/pkgs/spdml_layer/src:/opt/e2e"
+ENV PYTHONPATH="/opt/e2e"
 RUN python -c "from symbolicregression.model import SymbolicTransformerRegressor; import numexpr, sympytorch"
 
 FROM e2e-dependencies AS e2e
@@ -107,4 +109,3 @@ COPY --from=render-runtime /opt/node /opt/node
 ENV PATH="/opt/node/bin:${PATH}"
 COPY pkgs/symbolic /opt/symbolic
 RUN uv pip install --python /opt/venv/bin/python -e /opt/symbolic
-ENV PYTHONPATH="/opt/e2e"

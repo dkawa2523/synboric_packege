@@ -69,8 +69,10 @@ def test_supplied_dimensional_family_fits_only_free_parameters(synthetic_problem
         "origin": "requirements.fixed_constants",
     }
     assert 0 <= model.equation["parameters"]["scale"]["value"] <= 1
-    assert model.metadata["origin"]["summary"]["method_kind"] == "user_supplied_family_reference"
-    diagnostic = model.metadata["origin"]["summary"]["coefficient_fit"]
+    origin = records[selected]["origin"]
+    assert model.record["origin"]["attempt_id"] == origin["attempt_id"]
+    assert origin["summary"]["method_kind"] == "user_supplied_family_reference"
+    diagnostic = origin["summary"]["coefficient_fit"]
     assert diagnostic["success"] and diagnostic["nfev"] > 0
     assert "g" not in diagnostic["free_parameters"]
     assert all(check["status"] == "pass" for check in rows[selected]["checks"] if check["required"])

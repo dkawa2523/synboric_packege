@@ -23,6 +23,6 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "ml_platform_symbolic.equation_evaluation.backends" = ["*.jl"]
-"ml_platform_symbolic.engines" = ["pysr_template_bounds.jl"]
+"ml_platform_symbolic.engines" = ["pysr_template_bounds.jl", "pysr_response.jl"]
 
 "ml_platform_symbolic" = ["report_template.html", "figure_detail.js", "figure_render.js", "figure_render.mjs", "math_render/*.mjs", "math_render/*.json", "math_render/*.txt", "math_render/vendor/*"]

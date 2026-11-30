@@ -6,7 +6,6 @@ import xml.etree.ElementTree as ET
 from ml_platform_symbolic import compare_equations, export_outputs
 from ml_platform_symbolic.data import read_json
 from ml_platform_symbolic.equation_comparison import _cross_method_pareto
-from ml_platform_symbolic.figure_output import build_plot_data
 from ml_platform_symbolic.reporting import load_report_view
 
 from current_flow import study_flow
@@ -22,9 +21,12 @@ def test_cross_front_uses_exact_conditions_and_preserves_failed_discovery_rows()
         ("failed", "physo", 4, "common", None, False, None, None),
         ("other_seed", "torchsisso", 5, "common", "schema", True, 1, 0.0),
         ("other_plan", "torchsisso", 4, "other", "schema", True, 1, 0.0),
+        ("missing_attempt", "pysr", 4, "common", "schema", True, 1, 0.0),
         ("unbound", "manual", None, None, "schema", True, 1, 0.0),
     ]
-    records = [{"id": name, "origin": {"engine": method, "seed": seed, "summary": {
+    records = [{"id": name, "origin": {"engine": method, "seed": seed,
+        "attempt_id": None if name == "missing_attempt" else f"{method}-{seed}-{plan}",
+        "summary": {
         "prepared_sha256": plan, "status": "failed" if name == "failed" else "ok", "job_sha256": method,
     }}} for name, method, seed, plan, *_ in cases]
     candidates = [{"id": name, "index": index, "eligible": eligible, "rmse": rmse, "n_nodes": nodes,
@@ -38,7 +40,9 @@ def test_cross_front_uses_exact_conditions_and_preserves_failed_discovery_rows()
     assert {item["method"]: item["status"] for item in front["attempts"]} == {
         "pysr": "ok", "parfam": "ok", "physo": "failed",
     }
-    assert {item["candidate_id"] for item in saved["excluded"]} == {"other_seed", "other_plan", "unbound"}
+    assert {item["candidate_id"] for item in saved["excluded"]} == {
+        "other_seed", "other_plan", "missing_attempt", "unbound",
+    }
 
 
 def test_cli_cross_front_preserves_saved_pair_scope_and_publishes_exact_candidates(synthetic_problem, tmp_path):
@@ -59,7 +63,7 @@ def test_cli_cross_front_preserves_saved_pair_scope_and_publishes_exact_candidat
 
     output = export_outputs(cross, output_dir=tmp_path / "output")
     restored = load_report_view(output)
-    plots = build_plot_data(restored)
+    plots = restored["plots"]
     explorer = plots["comparison"]["cross_method_pareto"]
     [group] = explorer["groups"]
     figure = next(figure for figure in plots["figures"] if figure["id"] == group["figure_id"])

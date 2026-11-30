@@ -6,7 +6,7 @@
 
 | 目的 | 使う入口 |
 | --- | --- |
-| 観測から探索し、固定分割で比較する | `prepare_problem` → `run_discovery` → `compare_discoveries` |
+| 観測から探索し、固定分割で比較する | `prepare_problem` → `run_discovery` → 探索要約を `create_study` の `sources` に指定 → `compare_equations` |
 | 持込み式を観測上で比較する | `create_study` → 必要に応じて明示fitや評価 → `compare_equations` |
 | 係数族の数学的な意味を調べる | `analyze_formula`。数値が必要な場合は明示的に係数を指定する |
 | 固定した式と観測から別の問いを調べる | `evaluate_equations(study, request, run_dir=...)`。数量・区間・測定に必要な条件を要求に記録する |
@@ -16,9 +16,9 @@
 
 ## 保存後の利用
 
-`export_result(source, subjects={"receiving_name": "subject_id"}, run_dir=...)` は、明示した名前付きの対象を自己完結HTMLと全精度の根拠に添えて保存します。単独の数値予測器は `Prediction.bind`、`save_prediction`、`load_prediction` を使います。陰関係は `ImplicitRelation.bind`、`.save`、`load_relation` を使い、残差と明示された予測枝の意味を保ちます。
+`export_result(source, subjects={"receiving_name": "subject_id"}, run_dir=...)` は、明示した名前付きの対象を自己完結HTMLと全精度の根拠に添えて保存します。単独の数値予測器は `Prediction.bind`、`ml_platform_symbolic.hypotheses.save_prediction`、`load_prediction` を使います。陰関係は `ImplicitRelation.bind`、`.save`、`load_relation` を使い、残差と明示された予測枝の意味を保ちます。
 
-新しい入力には、保存された公開列と実際の入力単位を対応させます。 `Prediction.evaluate_rows` の有効フラグは固定された式の有限実行を表します。観測上の支持や用途適合の判断は、適用した条件と別の根拠から確認します。 `run_task` は連携先から同じ `predict_csv` の入力表・予測表・記録を利用する接続です。[保存と再利用](../../docs/user_manual.md#7-採用解釈保存)
+新しい入力には、保存された公開列と実際の入力単位を対応させます。 `Prediction.evaluate_rows` の有効フラグは固定された式の有限実行を表します。観測上の支持や用途適合の判断は、適用した条件と別の根拠から確認します。 `predict_csv` が返す出力ディレクトリから入力表、予測表、計算記録を参照できます。[保存と再利用](../../docs/user_manual.md#7-採用解釈保存)
 
 ## 導入と依存
 

@@ -327,8 +327,29 @@ def _surface_plot(kind, rows, target):
     x, y = axes
     if not x.get("column") or not y.get("column"):
         return None
-    x_name, y_name = x["column"], y["column"]
-    x_unit, y_unit = x.get("unit"), y.get("unit")
+    reading_units = condition.get("input_reading_units") or {}
+
+    def coordinate(axis):
+        from .units import _decimal_fraction
+
+        name = axis["column"]
+        symbol = latex_name(name)
+        if name not in reading_units:
+            return [_named_coordinates(row).get(name) for row in rows], _axis(name, axis.get("unit")), _tex(symbol, axis.get("unit"))
+        unit = reading_units[name]
+        raw = [row["input_reading"][name] for row in rows]
+        readings = [_decimal_fraction(value) for value in raw]
+        values = [float(value) for value in raw]
+        if len(set(readings)) != len(set(values)):
+            origin = min(readings)
+            label = str(raw[readings.index(origin)])
+            values = [float(value - origin) for value in readings]
+            name += f" − ({label})"
+            symbol += r"-\left(" + label + r"\right)"
+        return values, _axis(name, unit), _tex(symbol, unit)
+
+    x_values, x_label, x_tex = coordinate(x)
+    y_values, y_label, y_tex = coordinate(y)
     field, mask, unit_key, title, label = {
         "surface": ("prediction", "valid", "unit", "Conditional response surface", f"Predicted {target}"),
         "surface_difference": ("difference", "valid", "unit", "Conditional difference surface", f"Δ{target} (left − right)"),
@@ -341,8 +362,9 @@ def _surface_plot(kind, rows, target):
     if field not in first:
         return None
     series = "Left − right" if kind == "surface_difference" else None
-    points = [_point(row, _named_coordinates(row).get(x_name), _named_coordinates(row).get(y_name), row.get(mask),
-                     series=series, z=row.get(field), source_prediction_valid=row.get("valid")) for row in rows]
+    points = [_point(row, x_value, y_value, row.get(mask), series=series, z=row.get(field),
+                     source_prediction_valid=row.get("valid"))
+              for row, x_value, y_value in zip(rows, x_values, y_values, strict=True)]
     surface = first.get("surface_id")
     columns = first.get("derivative_columns")
     if columns:
@@ -355,10 +377,10 @@ def _surface_plot(kind, rows, target):
     context = ({"title_subject_ids": [first["left"], first["right"]]} if kind == "surface_difference" else
                {"title_subject_ids": [first["subject_id"]], "series_order": first.get("surface_subject_order", [])}
                if first.get("subject_id") else {})
-    return (title + (f" · {surface}" if surface else ""), _axis(x_name, x_unit), _axis(y_name, y_unit), points,
+    return (title + (f" · {surface}" if surface else ""), x_label, y_label, points,
             {"geometry": "grid", "value_label": _axis(label, first.get(unit_key)),
              **context,
-             "axis_latex": {"x": _tex(latex_name(x_name), x_unit), "y": _tex(latex_name(y_name), y_unit)},
+             "axis_latex": {"x": x_tex, "y": y_tex},
              **({"value_latex": _tex(quantity, first.get(unit_key)), "zero_guide": True} if columns else {}),
              **({"color_center": 0} if kind in {"surface_difference", "surface_partial", "finite_contrast"} else {})})
 
@@ -545,6 +567,8 @@ def project_detail_plots(view, cards, add, unavailable):
                         continue
                     emit(table, serial, name, indexed, spec)
             elif kind in {"path", "path_difference"}:
+                if kind == "path" and rows[0].get("point_index") is None:
+                    continue
                 if kind != "path" or not shared_path:
                     emit(table, serial, kind, indexed, _path_plot(kind, rows, target))
                 if kind != "path" or not rows[0].get("analysis_sha256"):

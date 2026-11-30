@@ -34,7 +34,7 @@ def test_study_uses_public_units_for_slice_region_and_derivative(synthetic_probl
         "derivative_steps": {"x": 0.01},
     }, run_dir=tmp_path / "study")
     context, records, rows, arrays = load_study(study)
-    source = arrays.get("selection_source_X", arrays["selection_X"])[:, 0]
+    source = arrays["selection_source_X"][:, 0]
     expected_rows = ((source >= 0.023) & (source <= 0.026)).sum()
     assert expected_rows > 0 and rows[0]["regions"]["band"]["n_rows"] == expected_rows
     assert context["slices"]["axis"]["input_units"] == {"x": "cm"}
@@ -99,10 +99,10 @@ def test_original_simplex_membership_precedes_two_coordinate_execution(tmp_path)
 
     schema = {"variables": execution, "target": {"column": "response", "unit": "1"},
               "input_geometry": geometry, "execution_domain": region}
-    # The transport must preserve all three original inputs and the original
+    # Inference must preserve all three original inputs and the original
     # simplex guard; checking only the two working columns accepts the last row.
     import pandas as pd
-    from ml_platform_symbolic import predict_csv, run_task
+    from ml_platform_symbolic import predict_csv
     from ml_platform_symbolic.data import read_json
     from ml_platform_symbolic.expressions import parse_expression
 
@@ -112,16 +112,13 @@ def test_original_simplex_membership_precedes_two_coordinate_execution(tmp_path)
     frame = pd.DataFrame(np.vstack((X, [.6, .6, .6])), columns=["a", "b", "c"])
     frame.insert(0, "specimen", ["0001", "0002", "0003"])
     frame.to_csv(data, index=False)
-    direct = predict_csv(artifact, data, run_dir=tmp_path / "direct", id_columns=["specimen"])
-    transported = run_task({"task": "symbolic_infer", "data": {"local_path": str(data), "id_columns": ["specimen"]},
-                            "model": {"local_model_path": str(artifact)}}, run_dir=tmp_path / "transport")
-    direct_rows = pd.read_csv(direct / "predictions.csv", dtype={"specimen": str})
-    pd.testing.assert_frame_equal(pd.read_csv(transported.tables["predictions"], dtype={"specimen": str}), direct_rows)
-    np.testing.assert_allclose(direct_rows.prediction, [.5, .875, np.nan], equal_nan=True)
-    assert direct_rows.valid.tolist() == [True, True, False]
-    assert direct_rows.invalid_reason.iloc[2] == "input_outside_frozen_domain_or_coordinate_mapping_unavailable"
-    pd.testing.assert_frame_equal(pd.read_csv(transported.tables["inputs"], dtype={"specimen": str}), frame)
-    info = read_json(transported.artifacts["prediction_info"])
+    output = predict_csv(artifact, data, run_dir=tmp_path / "predicted", id_columns=["specimen"])
+    rows = pd.read_csv(output / "predictions.csv", dtype={"specimen": str})
+    np.testing.assert_allclose(rows.prediction, [.5, .875, np.nan], equal_nan=True)
+    assert rows.valid.tolist() == [True, True, False]
+    assert rows.invalid_reason.iloc[2] == "outside_declared_input_domain"
+    pd.testing.assert_frame_equal(pd.read_csv(output / "inputs.csv", dtype={"specimen": str}), frame)
+    info = read_json(output / "prediction_info.json")
     assert info["consumed_inputs"]["feature_columns"] == ["a", "b", "c"]
     assert info["consumed_inputs"]["input_units"] == {"a": "1", "b": "1", "c": "1"}
     assert info["schema"]["input_geometry"]["domain"] == geometry["domain"]
@@ -221,6 +218,208 @@ def test_source_chart_actual_fit_and_saved_public_inference(tmp_path):
     assert "original-coordinate" in result["outside_original_domain_rejected"]
 
 
+@pytest.mark.parametrize(("axis", "unit", "boundary", "outside"), [
+    ("x", "degC", "0", "-1e-15"),
+    ("y", "degC", "0", "-1e-15"),
+    ("x", "degF", "32", "31.999999999999999"),
+])
+def test_reading_side_is_decided_before_unit_rounding(tmp_path, axis, unit, boundary, outside):
+    from ml_platform_symbolic import prepare_problem
+
+    table, split = tmp_path / "readings.csv", tmp_path / "split.csv"
+    split.write_text("sample_id,partition\na,train\nb,train\nc,selection\nd,final\n", encoding="utf-8")
+    values = [outside, boundary, boundary, boundary]
+    table.write_text("sample_id,x,y\n" + "".join(
+        f"{row},{reading},1\n" if axis == "x" else f"{row},1,{reading}\n"
+        for row, reading in zip("abcd", values, strict=True)
+    ), encoding="utf-8")
+    config = {
+        "data": {"local_path": str(table), "feature_columns": ["x"], "target_column": "y",
+                 "units": {axis: unit, ("y" if axis == "x" else "x"): "1"}, "coordinate_roles": {axis: "value"},
+                 "domain": {axis: [int(boundary), None]}},
+        "split": {"file": str(split)},
+        "search": {"engines": ["linear"]},
+    }
+    with pytest.raises(ValueError, match=r"outside declared domain.*Sample IDs: \['a'\]"):
+        prepare_problem(config, run_dir=tmp_path / "rejected")
+
+
+def test_nominal_unit_reference_cannot_settle_a_frozen_input_boundary():
+    import pandas as pd
+    from ml_platform_symbolic.expressions import parse_expression
+    from ml_platform_symbolic.units import unit_spec
+
+    boundary = unit_spec("Torr").scale
+    variables = [{"id": "x0", "column": "x", "unit": "Pa", "domain": [boundary, None]}]
+    model = Prediction.bind(
+        {"id": "pressure", "kind": "explicit", "equation": parse_expression("x0", variables, trainable=False)},
+        {"variables": variables, "target": {"column": "y", "unit": "Pa"}},
+    )
+    rows = model.evaluate_rows(pd.DataFrame({"x": ["0.75", "1", "1.25"]}), units={"x": "Torr"})
+    assert rows.valid.tolist() == [False, False, True]
+    assert rows.invalid_reason.tolist() == ["outside_declared_input_domain", "input_domain_membership_unresolved", None]
+
+
+def test_temperature_chart_rounds_after_composition_in_prepare_and_replay(tmp_path):
+    import pandas as pd
+    from ml_platform_symbolic import create_study, predict_csv, prepare_problem
+    from ml_platform_symbolic.data import load_partition
+    from ml_platform_symbolic.equation_evaluation.api import load_study
+
+    table, split = tmp_path / "readings.csv", tmp_path / "split.csv"
+    split.write_text("sample_id,partition\na,train\nb,train\nc,train\nd,selection\ne,final\n", encoding="utf-8")
+    table.write_text("sample_id,x,y\na,-1e-15,-1e-15\nb,0,0\nc,1e-15,1e-15\nd,1,1\ne,2,2\n", encoding="utf-8")
+    config = {
+        "data": {"local_path": str(table), "feature_columns": ["x"], "target_column": "y",
+                 "units": {"x": "degC", "y": "K"}, "coordinate_roles": {"x": "value", "y": "difference"}},
+        "split": {"file": str(split)},
+        "search": {"engines": ["linear"]},
+        "input_map": {"kind": "affine_chart", "source_units": {"x": "K"}, "target_columns": ["u"],
+                      "target_units": {"u": "K"}, "target_roles": {"u": "difference"},
+                      "forward": {"matrix": [[1]], "offset": [-273.15]},
+                      "inverse": {"matrix": [[1]], "offset": [273.15]}},
+    }
+    refs = prepare_problem(config, run_dir=tmp_path / "prepared")
+    working, _, ids, source = load_partition(refs["train"], include_source=True)
+    assert ids.tolist() == ["a", "b", "c"]
+    np.testing.assert_array_equal(source[:, 0], [273.15] * 3)
+    np.testing.assert_array_equal(working[:, 0], [-1e-15, 0, 1e-15])
+    study = create_study({"prepared_run": refs["run"], "sources": [{"manual": {"id": "difference", "expression": "u"}}]},
+                         run_dir=tmp_path / "study")
+    _, [record], _, _ = load_study(study)
+    saved = save_prediction(tmp_path / "difference.json", Prediction(record, {}))
+    output = predict_csv(saved, table, run_dir=tmp_path / "replayed")
+    rows = pd.read_csv(output / "predictions.csv", float_precision="round_trip")
+    assert rows.valid.tolist() == [True] * 5
+    np.testing.assert_array_equal(rows.prediction, [-1e-15, 0, 1e-15, 1., 2.])
+    config["data"]["domain"] = {"x": [0, None]}
+    valid_table = tmp_path / "valid.csv"
+    valid_table.write_text(table.read_text(encoding="utf-8").replace("a,-1e-15,-1e-15", "a,0,0"), encoding="utf-8")
+    config["data"]["local_path"] = str(valid_table)
+    bounded = create_study({"problem": config, "sources": [{"manual": {"id": "bounded", "expression": "u"}}]},
+                           run_dir=tmp_path / "bounded")
+    _, [record], _, _ = load_study(bounded)
+    saved = save_prediction(tmp_path / "bounded.json", Prediction(record, {}))
+    output = predict_csv(saved, table, run_dir=tmp_path / "bounded-replay")
+    rows = pd.read_csv(output / "predictions.csv")
+    assert rows.valid.tolist() == [False, True, True, True, True]
+    assert rows.invalid_reason.iloc[0] == "outside_declared_input_domain"
+
+
+def test_named_region_uses_the_same_declared_boundary_in_selection_final_and_external(tmp_path):
+    import json
+
+    from ml_platform_symbolic import audit_hypotheses, choose_hypothesis, compare_equations, create_study
+    from ml_platform_symbolic.data import write_json
+    from ml_platform_symbolic.equation_evaluation.api import load_study
+    from ml_platform_symbolic.selection import load_audit
+
+    low, high = "1.000000000000000000", "1.000000000000000002"
+    table, split = tmp_path / "readings.csv", tmp_path / "split.csv"
+    table.write_text(f"sample_id,x,y\na,0,1\nb,2,1\nc,{low},1\nd,{high},1\ne,{low},1\nf,{high},1\n",
+                     encoding="utf-8")
+    split.write_text("sample_id,partition\na,train\nb,train\nc,selection\nd,selection\ne,final\nf,final\n",
+                     encoding="utf-8")
+    config = {
+        "data": {"local_path": str(table), "feature_columns": ["x"], "target_column": "y",
+                 "units": {"x": "degC", "y": "1"}, "coordinate_roles": {"x": "value"}},
+        "split": {"file": str(split)}, "search": {"engines": ["linear"]},
+    }
+    plan = tmp_path / "study.json"
+    plan.write_text(json.dumps({
+        "problem": config, "regions": {"upper": {"x": ["authored_boundary", None]}},
+        "sources": [{"manual": {"id": "constant", "expression": "1"}}],
+    }).replace('"authored_boundary"', "1.000000000000000001"), encoding="utf-8")
+    study = create_study(plan, run_dir=tmp_path / "study")
+    _, _, [row], arrays = load_study(study)
+    assert arrays["selection_source_X"][0, 0] == arrays["selection_source_X"][1, 0]
+    assert row["regions"]["upper"]["n_rows"] == 1
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=[])
+    decision = choose_hypothesis(comparison, run_dir=tmp_path / "decision", audit_ids=["constant@manual"],
+                                 reason="Test the same published region after fixing the equation")
+    final = audit_hypotheses(study, decision, run_dir=tmp_path / "final")
+    external_csv = tmp_path / "external.csv"
+    external_csv.write_text("sample_id,x,y\ng,33.8,1\nh,33.8000000000000000036,1\n", encoding="utf-8")
+    request = write_json(tmp_path / "external.json", {"table": external_csv.name, "source": "Independent batch",
+                                                     "units": {"x": "degF", "y": "1"}})
+    external = audit_hypotheses(study, decision, run_dir=tmp_path / "audit", external=request)
+    for audit in (final, external):
+        payload, _ = load_audit(audit)
+        with np.load(audit / "predictions.npz") as evidence:
+            assert evidence[payload["region_masks"]["upper"]].tolist() == [False, True]
+
+
+def test_original_bound_survives_study_and_audit_with_a_rounded_pullback(tmp_path):
+    from ml_platform_symbolic import (
+        audit_hypotheses, choose_hypothesis, compare_equations, create_study, evaluate_equations, fit_hypotheses, prepare_problem,
+    )
+    from ml_platform_symbolic.data import load_prepared_run
+    from ml_platform_symbolic.equation_evaluation.api import load_study, read_evaluation_result
+    from ml_platform_symbolic.expressions import parse_expression
+    from ml_platform_symbolic.implicit import ImplicitRelation
+    from ml_platform_symbolic.selection import load_audit
+
+    table, split = tmp_path / "readings.csv", tmp_path / "split.csv"
+    table.write_text("sample_id,x,y\na,0,102185.2\nb,2,102201.2\nc,0,102185.2\nd,3,102209.2\ne,0,102185.2\nf,0,102185.2\n",
+                     encoding="utf-8")
+    split.write_text("sample_id,partition\na,train\nb,train\nc,selection\nd,selection\ne,final\nf,final\n",
+                     encoding="utf-8")
+    config = {
+        "data": {"local_path": str(table), "feature_columns": ["x"], "target_column": "y",
+                 "units": {"x": "degC", "y": "K"}, "coordinate_roles": {"x": "value", "y": "difference"},
+                 "domain": {"x": [0, None], "y": [0, None]}},
+        "split": {"file": str(split)}, "search": {"engines": ["linear"]},
+        "input_map": {"kind": "affine_chart", "source_units": {"x": "K"}, "target_columns": ["u"],
+                      "target_units": {"u": "K"}, "target_roles": {"u": "difference"},
+                      "forward": {"matrix": [[8]], "offset": [100000]},
+                      "inverse": {"matrix": [[0.125]], "offset": [-12500]}},
+    }
+    prepared = prepare_problem(config, run_dir=tmp_path / "prepared")
+    _, source = load_prepared_run(prepared["run"])
+    schema = {key: source[key] for key in ("variables", "target", "input_geometry", "unit_coordinates")}
+    residual = parse_expression("target-x0", [*schema["variables"], {"id": "target", **schema["target"]}], trainable=False)
+    relation = ImplicitRelation.bind({"id": "relation", "kind": "implicit", "residual": residual,
+                                     "predictor": None, "prediction_unavailable_reason": "Residual only"}, schema)
+    relation_path = relation.save(tmp_path / "relation.json")
+    study = create_study({
+        "prepared_run": prepared["run"],
+        "engineering_tolerance": {"value": 1, "unit": "K"},
+        "slices": {"thermal": {"feature": "x", "grid": [-1., 0., 1.]}},
+        "sources": [{"manual": {"id": "moved", "expression": "a*u",
+                     "parameters": {"a": {"value": 1, "bounds": [.5, 1.5], "trainable": True, "unit": "1"}}}},
+                    {"relation": str(relation_path), "candidate_id": "relation"}],
+    }, run_dir=tmp_path / "study")
+    _, records, rows, arrays = load_study(study)
+    assert 0.125 * arrays["selection_X"][0, 0] - 12500 < 273.15
+    assert arrays["c0_selection_valid"].tolist() == [True, True] and rows[0]["metrics"]["selection"]["rmse"] == 0
+    assert arrays["c1_selection_native_residual_valid"].tolist() == [True, True]
+    assert arrays["c0_slice_thermal_valid"].tolist() == [False, True, True]
+    analysis = evaluate_equations(study, {"kind": "interpretation", "ids": ["moved@manual"], "paths": [
+        {"id": "explicit", "at": {"x": 0.}, "direction": {"x": 1.}, "steps": [-1., 0., 1.],
+         "path_unit": "K", "scope": "Source temperature axis"},
+    ]}, run_dir=tmp_path / "path")
+    [item] = read_evaluation_result(analysis)["results"]
+    assert {path["id"] for path in item["paths"]} == {"thermal", "explicit"}
+    for path in item["paths"]:
+        assert path["valid"] == [False, True, True]
+        assert path["prediction"][0] is None and path["prediction"][1:] == pytest.approx([102185.2, 102193.2])
+    fitted = fit_hypotheses(study, run_dir=tmp_path / "fit", estimator="least_squares", ids=["moved@manual"])
+    assert (fitted / "fit_0.json").is_file()
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=[])
+    decision = choose_hypothesis(comparison, run_dir=tmp_path / "decision", audit_ids=["moved@manual"],
+                                 reason="Check boundary at fixed content")
+    final = audit_hypotheses(study, decision, run_dir=tmp_path / "final")
+    result, _ = load_audit(final)
+    assert result["results"][0]["coverage"] == 1 and result["results"][0]["target_metrics"]["rmse"] == 0
+    residual_decision = choose_hypothesis(comparison, run_dir=tmp_path / "residual-decision", audit_ids=[records[1]["id"]],
+                                          reason="Inspect the residual on the original boundary")
+    residual_final = audit_hypotheses(study, residual_decision, run_dir=tmp_path / "residual-final")
+    result, _ = load_audit(residual_final)
+    [item] = result["results"]
+    assert "target_metrics" not in item and item["native_residual_evidence"]["n_finite"] == 2
+    assert item["native_residual_evidence"]["residual_rms"] == 0
+
+
 def test_composition_response_uses_declared_feasible_replacement_path():
     from ml_platform_symbolic.constraints import response_check
     from ml_platform_symbolic.coordinates import execution_constraints
@@ -245,12 +444,13 @@ def test_composition_response_uses_declared_feasible_replacement_path():
         "sign": -1,
         "tolerance": 1e-10,
     }
-    compiled = execution_constraints({"response_checks": [check]}, geometry, execution)["response_checks"][0]
+    schema = {"input_geometry": geometry, "variables": execution, "target": {"unit": "1"}}
+    compiled = execution_constraints({"response_checks": [check]}, schema)["response_checks"][0]
     equation = parse_expression("3*x0+5*x1", execution, trainable=False)
     evidence = response_check(equation, execution, {"unit": "1"}, compiled)
     assert evidence["status"] == "pass" and evidence["worst_response"] == pytest.approx(-2.0)
     assert evidence["direction"] == check["direction"]
     with pytest.raises(ValueError, match="original-coordinate"):
         execution_constraints(
-            {"response_checks": [{**check, "direction": {"a": 1.0, "b": 0.0, "c": 0.0}}]}, geometry, execution
+            {"response_checks": [{**check, "direction": {"a": 1.0, "b": 0.0, "c": 0.0}}]}, schema
         )

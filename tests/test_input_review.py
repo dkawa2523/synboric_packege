@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
-from ml_platform_symbolic.config import _resolve_config as resolve_config
+from ml_platform_symbolic.config import resolve_config
 from ml_platform_symbolic.config import load_config
 from ml_platform_symbolic.data import digest, read_observations
 from ml_platform_symbolic.input_review import engine_catalog, review_inputs
@@ -28,19 +28,23 @@ from ml_platform_symbolic.input_review import engine_catalog, review_inputs
         ("data", "feature_columns", "x", "feature_columns"),
         ("data", "feature_columns", ["x", "y"], "exclude target"),
         ("data", "target_column", "sample_id", "identity"),
-        ("constraints", "allowed_variables", "x", "allowed_variables"),
-        ("constraints", "probes", [{"misspelled_x": 1}], "original input columns"),
-        ("constraints", "probes", [{"x": None}], "finite"),
-        ("constraints", "require_units", "false", "require_units"),
+        ("requirements", "allowed_variables", "x", "allowed_variables"),
+        ("required_responses", "points", [{"misspelled_x": 1}], "original input columns"),
+        ("required_responses", "points", [{"x": None}], "finite"),
+        ("requirements", "require_units", "false", "require_units"),
         ("evaluation", "mode", "typo", "evaluation mode"),
         ("split", "seed", -1, "split.seed"),
-        ("split", "valid_size", "0.2", "valid_size"),
+        ("split", "valid_size", 0.2, "valid_size.*group split"),
+        ("split", "selection_size", 0.2, "selection_size.*group split"),
     ],
 )
-def test_invalid_input_is_rejected_before_preparation(synthetic_config, section, key, value, match):
-    synthetic_config.setdefault(section, {})[key] = value
+def test_invalid_input_is_rejected_before_preparation(synthetic_problem, section, key, value, match):
+    if section == "required_responses":
+        synthetic_problem["requirements"]["required_responses"][key] = value
+    else:
+        synthetic_problem[section][key] = value
     with pytest.raises(ValueError, match=match):
-        resolve_config(synthetic_config)
+        resolve_config(synthetic_problem)
 
 
 @pytest.mark.parametrize(
@@ -86,6 +90,22 @@ def test_review_reuses_units_and_partitions_without_mutating_or_running_models(s
     assert "not_checked" in review
 
 
+def test_group_percentages_control_generated_partitions(synthetic_problem):
+    synthetic_problem["split"] = {
+        "method": "group", "group_column": "group", "valid_size": 0.30, "selection_size": 0.25,
+    }
+    assert review_inputs(synthetic_problem)["partitions"] == {
+        "train": {"n_rows": 30, "n_groups": 10},
+        "selection": {"n_rows": 12, "n_groups": 4},
+        "final": {"n_rows": 18, "n_groups": 6},
+    }
+    synthetic_problem["evaluation"] = {"mode": "exploratory"}
+    with pytest.raises(ValueError, match="valid_size.*group split"):
+        review_inputs(synthetic_problem)
+    del synthetic_problem["split"]["valid_size"]
+    assert "final" not in review_inputs(synthetic_problem)["partitions"]
+
+
 def test_review_detects_group_leakage_using_real_preparation(synthetic_problem):
     path = synthetic_problem["split"]["file"]
     split = pd.read_csv(path)
@@ -121,7 +141,7 @@ def test_validate_cli_is_readable_and_fails_closed(synthetic_problem, tmp_path):
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     assert "x0=x" in result.stdout and "36 rows / 12 groups" in result.stdout
-    assert "No search" in result.stdout and "Final metrics" in result.stdout
+    assert "No search" in result.stdout and "Final labels are interpreted only in an explicit audit" in result.stdout
     synthetic_problem["search"]["engines"] = ["e2e"]
     path.write_text(json.dumps(deepcopy(synthetic_problem)), encoding="utf-8")
     blocked = subprocess.run([*command, "--json"], capture_output=True, text=True, check=False)

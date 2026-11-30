@@ -1,63 +1,55 @@
 """External-adapter workflow and actionable worker initialization failures."""
+import csv
 import json
 import os
 import subprocess
 import sys
-from copy import deepcopy
 from pathlib import Path
 
 import pytest
+from ml_platform_symbolic import export_outputs
 from ml_platform_symbolic.data import read_json, write_json
 
 
-def test_question_extensions_preserve_bound_masks_and_full_output(synthetic_problem, tmp_path):
-    """Real example backends exercise the existing worker, comparison and output."""
-    import csv
+def test_initializer_failure_never_advertises_partially_registered_hooks(tmp_path, monkeypatch):
+    from ml_platform_symbolic import domains
+    from ml_platform_symbolic.engines.registry import engine_modules
+    from ml_platform_symbolic.equation_evaluation.api import evaluation_method
 
-    import numpy as np
-    from ml_platform_symbolic import compare_equations, create_study, evaluate_equations, export_outputs
-    from ml_platform_symbolic.equation_evaluation.api import load_study, register_evaluator
+    module = "partially_initialized_fixture"
+    (tmp_path / f"{module}.py").write_text(
+        "import os\n"
+        "__version__ = '1'\n"
+        "def discover(request): pass\n"
+        "def capabilities(): pass\n"
+        "def initialize():\n"
+        "    from ml_platform_symbolic.domains import register_region\n"
+        "    from ml_platform_symbolic.engines.registry import register_engine\n"
+        "    from ml_platform_symbolic.equation_evaluation.api import register_evaluator\n"
+        "    register_region('atomic-fixture', '1', contains=lambda *_: True)\n"
+        "    register_engine('atomic_fixture', __name__)\n"
+        "    register_evaluator('atomic_fixture', module=__name__, axis='analysis', options=[])\n"
+        "    if os.getenv('FAIL_INITIALIZER'): raise RuntimeError('initializer failed')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(domains, "_INSTALLED_EXTENSIONS", domains._INSTALLED_EXTENSIONS)
+    monkeypatch.setenv("FAIL_INITIALIZER", "1")
+    region = {"kind": "extension", "name": "atomic-fixture", "version": "1"}
+    with pytest.raises(RuntimeError, match="initializer failed"):
+        domains.register_runtime_extension(module, "1")
+    assert "atomic_fixture" not in engine_modules()
+    with pytest.raises(ValueError, match="not registered"):
+        evaluation_method("atomic_fixture")
+    with pytest.raises(ValueError, match="unavailable"):
+        domains.freeze_region(region)
+    assert module not in {value["module"] for value in domains.runtime_extensions()}
 
-
-    config = deepcopy(synthetic_problem)
-    config["data"] = {**config["data"], "units": {"x": "m", "y": "m"}}
-    config["requirements"] = {"allowed_operators": ["add", "mul"], "require_units": True}
-    config["domain"] = {"kind": "box", "bounds": [[0, 4]]}
-    study = create_study({"problem": config, "sources": [{"manual": {"id": "identity", "expression": "x"}}],
-                          "final_history": "known_exposed"}, run_dir=tmp_path / "study")
-    register_evaluator("finite_path_fixture", axis="finite_path", module="examples.extensions.feasible_response_evaluator",
-                       options={"direction", "points", "step", "path_unit", "output_unit"})
-    register_evaluator("empirical_fixture", axis="residual", module="examples.extensions.residual_quantiles_evaluator",
-                       options=set())
-    finite = evaluate_equations(study, {'kind': 'finite_path_fixture', 'direction': {"x": 1}, 'points': [{"x": .1}, {"x": 2}, {"x": 3.9}], 'step': .2, 'path_unit': "m", 'output_unit': "m"}, run_dir=tmp_path / "finite")
-    finite_question = read_json(finite / "result.json")["results"][0]["questions"][0]
-    assert finite_question["status"] == "undetermined"
-    assert finite_question["n_points"] == 3 and finite_question["n_valid"] == 1
-    assert finite_question["values"][0] is None and finite_question["values"][2] is None
-    assert finite_question["values"][1] == pytest.approx(1.)
-    empirical = evaluate_equations(study, {'kind': 'empirical_fixture'}, run_dir=tmp_path / "empirical")
-    question = read_json(empirical / "result.json")["results"][0]["questions"][0]
-    _, _, _, arrays = load_study(study)
-    np.testing.assert_allclose([question["values"][key] for key in ("q25", "median", "q75")],
-                               np.quantile(arrays["c0_selection_residual"], [.25, .5, .75]))
-    comparison = compare_equations(study, run_dir=tmp_path / "comparison", evaluations=[finite, empirical])
-    output = export_outputs(comparison, output_dir=tmp_path / "output", figures=False)
-    replay = export_outputs(output, output_dir=tmp_path / "replay", figures=False)
-    inventory = read_json(replay / "metadata/tables.json")
-    answers = [entry for entry in inventory if {"kind", "values", "data_role", "n_rows"} <= set(entry["columns"])]
-    assert answers
-    rows = []
-    for entry in answers:
-        with (replay / "tables" / (entry["id"]+".csv")).open(encoding="utf-8", newline="") as stream:
-            rows.extend(csv.DictReader(stream))
-    row = next(r for r in rows if r["kind"] == "empirical_residual_quantiles")
-    assert json.loads(row["values"]) == question["values"]
-    assert row["data_role"] == "selection" and int(row["n_rows"]) == question["n_rows"]
-    assert row["status"] == question["status"]
-    text = "\n".join((replay / "metadata" / (entry["id"]+".txt")).read_text(encoding="utf-8") for entry in answers)
-    assert "empirical_residual_quantiles" in text and "q25" in text
-    assert "endpoints=None" not in text and "quantity intervals" not in text
-    assert not list(tmp_path.rglob("final_access.json"))
+    monkeypatch.delenv("FAIL_INITIALIZER")
+    installed = domains.register_runtime_extension(module, "1")
+    assert engine_modules()["atomic_fixture"] == module
+    assert evaluation_method("atomic_fixture")[-1] == installed
+    assert domains.freeze_region(region)["implementation"] == installed
 
 
 def test_external_adapter_runs_discovery_analysis_and_portable_reload(tmp_path):
@@ -84,45 +76,77 @@ def test_external_adapter_runs_discovery_analysis_and_portable_reload(tmp_path):
     assert verified["max_absolute_error"] < 1e-10
     assert read_json(output / "study/resolved.json")["final_history"] == "known_exposed"
     assert read_json(output / "discovery/job.json")["runtime_extensions"] == [verified["runtime"]]
+    assert read_json(output / "analysis/job.json")["runtime_extensions"] == [verified["runtime"]]
+    assert verified["evaluation"]["backend_source_sha256"] == verified["runtime"]["sha256"]
     assert read_json(output / "prepared/run.json")["input_geometry"]["domain"]["implementation"] == verified["runtime"]
 
+    question, = verified["evaluation"]["results"][0]["questions"]
+    assert question["status"] == "undetermined"
+    assert question["valid"] == [True, False, True]
+    assert question["values"][1] is None
+    assert [question["values"][i] for i in (0, 2)] == pytest.approx([2.1, 4.9])
+    replay = export_outputs(output / "output", output_dir=tmp_path / "replay", figures=False)
+    tables = read_json(replay / "metadata/tables.json")
+    answers = []
+    for table in tables:
+        if {"kind", "points", "values", "valid"} <= set(table["columns"]):
+            with (replay / "tables" / f"{table['id']}.csv").open(encoding="utf-8", newline="") as stream:
+                answers.extend((table["id"], row) for row in csv.DictReader(stream)
+                               if row["kind"] == "extension_sampled_response")
+    (table_id, answer), = answers
+    assert answer["status"] == question["status"] and answer["unit"] == "1"
+    for field in ("points", "values", "valid"):
+        assert json.loads(answer[field]) == question[field]
+    text = (replay / "metadata" / f"{table_id}.txt").read_text(encoding="utf-8")
+    assert "extension_sampled_response" in text and "undetermined" in text and "null" in text
 
-@pytest.mark.parametrize("next_stage", ["same", "not_declared", "changed_source", "different_declaration"])
-def test_container_stage_binds_explicit_extensions_before_work(tmp_path, next_stage):
+
+@pytest.mark.parametrize("next_stage", ["same", "not_declared", "changed_source", "different_declaration", "null_frozen"])
+def test_container_stage_binds_explicit_extensions_before_work(synthetic_problem, tmp_path, next_stage):
     module = "task_extension_fixture"
     source = tmp_path / f"{module}.py"
     source.write_text("__version__ = '1'\ndef initialize():\n    pass\n", encoding="utf-8")
     declaration = write_json(tmp_path / "extensions.json", [{"module": module, "version": "1"}])
     environment = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), *sys.path])}
-    script = (
-        "import json,sys; from scripts.container_stage import initialize_extensions; "
-        "from ml_platform_symbolic.data import read_json; "
-        "print(json.dumps(initialize_extensions(sys.argv[1] or None, "
-        "frozen=read_json(sys.argv[2]) if len(sys.argv)>2 else None)))"
+    root = Path(__file__).resolve().parents[1]
+    stage = [sys.executable, str(root / "scripts/container_stage.py")]
+    extension_option = ["--runtime-extensions", str(declaration)]
+    problem = write_json(tmp_path / "problem.json", synthetic_problem)
+    prepared = tmp_path / "prepared"
+    result = subprocess.run(
+        [*stage, "prepare", "--config", str(problem), "--run-dir", str(prepared), *extension_option],
+        env=environment, capture_output=True, text=True, timeout=45,
     )
-    initial = subprocess.run([sys.executable, "-c", script, str(declaration)], env=environment,
-                             capture_output=True, text=True, check=True, timeout=30)
-    frozen = write_json(tmp_path / "frozen.json", json.loads(initial.stdout))
+    assert result.returncode == 0, result.stdout + result.stderr
+    state = read_json(prepared / "state.json")
+    frozen = state["runtime_extensions"]
+    if next_stage == "null_frozen":
+        state["runtime_extensions"] = None
+        write_json(prepared / "state.json", state)
     if next_stage == "changed_source":
         source.write_text("__version__ = '1'\ndef initialize():\n    raise RuntimeError('must not execute')\n", encoding="utf-8")
     if next_stage == "different_declaration":
         write_json(declaration, [{"module": "not_authorized", "version": "1"}])
+    flags = [] if next_stage == "not_declared" else extension_option
     result = subprocess.run(
-        [sys.executable, "-c", script, "" if next_stage == "not_declared" else str(declaration), str(frozen)],
-        env=environment, capture_output=True, text=True, check=False, timeout=30,
+        [*stage, "discover", "--run-dir", str(prepared), "--engine", "dictionary", "--seed", "42", *flags],
+        env=environment, capture_output=True, text=True, timeout=45,
     )
+    discovery = prepared / "discover/dictionary/42"
     if next_stage == "same":
-        assert result.returncode == 0, result.stderr
-        assert json.loads(result.stdout) == read_json(frozen)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert read_json(discovery / "job.json")["runtime_extensions"] == frozen
+        assert read_json(discovery / "engine_summary.json")["native_execution_status"] == "completed"
     else:
         assert result.returncode != 0
         assert any(message in result.stderr for message in (
             "differ from this prepared task", "differs from its trusted initialization", "implementation files changed"
         ))
         assert "RuntimeError: must not execute" not in result.stderr
+        assert not discovery.exists()
 
 
-@pytest.mark.parametrize("failure", ["missing_module", "changed_helper"])
+@pytest.mark.parametrize("failure", ["missing_module", "changed_helper", "missing_declarations"])
 def test_worker_preserves_extension_initialization_error(tmp_path, failure):
     module = "third_party_audit_extension"
     extension = tmp_path / f"{module}.py"
@@ -152,10 +176,10 @@ def test_worker_preserves_extension_initialization_error(tmp_path, failure):
         declaration = json.loads(initialized.stdout)
         # Keep entrypoint and version unchanged: helper drift alone must fail.
         helper.write_text("VALUE = 2\n", encoding="utf-8")
-    job = write_json(
-        tmp_path / "job.json",
-        {"engine": "dictionary", "seed": 0, "runtime_extensions": [declaration]},
-    )
+    options = {"engine": "dictionary", "seed": 0}
+    if failure != "missing_declarations":
+        options["runtime_extensions"] = [declaration]
+    job = write_json(tmp_path / "job.json", options)
     result = subprocess.run(
         [sys.executable, "-m", "ml_platform_symbolic.engines.worker", str(job)],
         env=environment,
@@ -167,7 +191,8 @@ def test_worker_preserves_extension_initialization_error(tmp_path, failure):
     assert result.returncode == 0, result.stdout + result.stderr
     summary = read_json(tmp_path / "engine_summary.json")
     assert summary["status"] == "failed"
-    expected = module if failure == "missing_module" else "implementation files changed"
+    expected = {"missing_module": module, "changed_helper": "implementation files changed",
+                "missing_declarations": "runtime_extensions"}[failure]
     assert expected in summary["reason"]
     assert not (tmp_path / "candidates.jsonl").exists()
 
@@ -364,8 +389,9 @@ for name, checksum in saved["files"].items():
         assert model.predict(pd.DataFrame({"x": [.25, .75]})).tolist() == [.25, .75]
         rows = model.evaluate_rows(pd.DataFrame({"x": [.25, 1.5]}))
         assert rows.valid.tolist() == [True, False]
-        assert rows.invalid_reason.iloc[1] == "input_outside_frozen_domain_or_coordinate_mapping_unavailable"
-        expected = ("outside the declared original-coordinate domain" if domain_location == "geometry" else
+        assert rows.invalid_reason.iloc[1] == ("outside_declared_input_domain" if domain_location == "geometry"
+                                               else "outside_declared_execution_input_domain")
+        expected = ("original-coordinate" if domain_location == "geometry" else
                     "Prediction is undefined/outside domain")
     try:
         model.predict(pd.DataFrame({"x": [1.5]}))

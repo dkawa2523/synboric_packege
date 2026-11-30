@@ -3,6 +3,7 @@ from copy import deepcopy
 
 import numpy as np
 import pytest
+from scipy.stats import chi2
 from ml_platform_symbolic.equation_evaluation.backends.likelihood import affine_intervals, profile_likelihood
 from ml_platform_symbolic.question_results import conditional_request, question_signature, resolve_questions
 from test_constrained_likelihood import job, quantity
@@ -24,10 +25,11 @@ def test_nonlinear_input_bases_have_analytic_full_domain_intervals():
     request["quantities"] = [quantity(request, "sum", {"op": "add", "args": [{"param": "a"}, {"param": "b"}]}, (-10, 10))]
     native = projected(request)
     profile = native["quantities"][0]
-    assert profile["numerical_scope"]["extent"] == "full_parameter_domain", profile
     matrix = np.c_[x*x, np.exp(-x)]/.2
-    expected = np.sqrt(2*request["threshold_increment"]*np.ones(2)@np.linalg.inv(matrix.T@matrix)@np.ones(2))
-    endpoints = profile["affine_interval"]["native_endpoints"]
+    expected = np.sqrt(chi2.ppf(.95, 2)*np.ones(2)@np.linalg.inv(matrix.T@matrix)@np.ones(2))
+    certificate = profile["affine_interval"]
+    assert certificate["rounding_enclosure"]["confidence_degrees_of_freedom"] == 2
+    endpoints = certificate["certified_endpoints"]
     np.testing.assert_allclose([endpoints["left"], endpoints["right"]], [3-expected, 3+expected], atol=1e-7)
     assert max(c["gap_upper_bound"] for c in profile["affine_interval"]["certificates"].values()) <= 1e-6
 
@@ -77,9 +79,13 @@ def test_box_truncation_has_tight_dual_and_preserves_the_exact_quantity_bound(ce
 def test_full_interval_for_identified_sum_with_ambiguous_individual_coefficients(bounds):
     parameters = {n: {"value": 1., "unit": "1", "trainable": True, "bounds": bounds} for n in ("a", "b")}
     request = job("(a+b)*x0", parameters)
-    request["quantities"] = [quantity(request, "sum", {"op": "add", "args": [{"param": "a"}, {"param": "b"}]}, (-10, 10))]
+    request["quantities"] = [quantity(request, "sum", {"op": "add", "args": [{"param": "a"}, {"param": "b"}]}, (-10, 10)),
+                             quantity(request, "a", limits=(-10, 10))]
     native = projected(request)
     profile = native["quantities"][0]
+    individual = native["quantities"][1]
+    assert "affine_interval" not in individual
+    assert "not identified by the observed design" in individual["affine_interval_unavailable"]
     expected = np.sqrt(2*request["threshold_increment"]*.2**2/np.sum(np.asarray(request["X"])**2))
     endpoints = profile["affine_interval"]["native_endpoints"]
     np.testing.assert_allclose([endpoints["left"], endpoints["right"]], [2-expected, 2+expected], atol=1e-7)
@@ -131,7 +137,7 @@ def test_partial_quantity_scaling_underflow_does_not_erase_one_parameter():
               "profiles": [], "quantities": [{"name": "mixed"}]}
     affine_intervals(request, native)
     assert "affine_interval" not in native["quantities"][0]
-    assert "conditioning is not exactly representable" in native["quantities"][0]["affine_interval_unavailable"]
+    assert "no identifiable affine coefficient direction" in native["affine_interval_unavailable"]
 
 
 def test_cancellation_keeps_exact_dependence_and_encloses_original_float_variation():
@@ -181,7 +187,7 @@ def test_original_response_units_and_quantity_conversion_have_the_same_outer_int
     request["parameter_scales"] = [10*factor]
     request["likelihood"]["sigma"] = .2*factor
     definition = quantity(request, "normalized", {"param": "a"}, (-5, 5))
-    definition["coordinate_conversion"] = {"scale": 1/factor, "offset": 0.}
+    definition["coordinate_conversion"] = {"scale": 1/factor, "offset": 0., "basis": "exact"}
     request["quantities"] = [definition]
     native = projected(request)
     interval = native["quantities"][0]["affine_interval"]
@@ -193,14 +199,17 @@ def test_original_response_units_and_quantity_conversion_have_the_same_outer_int
 
 def test_tiny_unit_conversion_retains_a_useful_finite_box_enclosure():
     parameters = {"a": {"value": 0., "unit": "1", "trainable": True, "bounds": [-1e200, 1e200]}}
-    request = job("a*x0", parameters, x=np.zeros(24), y=np.zeros(24))
+    inputs = np.linspace(.5, 2., 24)
+    request = job("a*x0", parameters, x=inputs, y=np.zeros(len(inputs)))
+    request["likelihood"]["sigma"] = .8e200
     request["parameter_scales"] = [2e200]
     definition = quantity(request, "scaled", {"param": "a"}, (-2, 2))
-    definition["coordinate_conversion"] = {"scale": 1e-200, "offset": 0.}
+    definition["coordinate_conversion"] = {"scale": 1e-200, "offset": 0., "basis": "exact"}
     request["quantities"] = [definition]
     native = projected(request)
     interval = native["quantities"][0]["affine_interval"]
-    np.testing.assert_allclose([interval["certified_endpoints"][s] for s in ("left", "right")], [-1, 1], atol=1e-10)
+    width = .8 * np.sqrt(chi2.ppf(.95, 1) / (inputs @ inputs))
+    np.testing.assert_allclose([interval["certified_endpoints"][s] for s in ("left", "right")], [-width, width], atol=1e-10)
     assert interval["rounding_enclosure"]["quantity_error"] > 0
 
 

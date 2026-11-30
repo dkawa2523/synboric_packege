@@ -20,14 +20,14 @@ def problem(tmp_path, *, identity_columns=False, engines=("linear",)):
     table, split = tmp_path / "data.csv", tmp_path / "split.csv"
     frame.to_csv(table, index=False)
     frame[["sample_id"]].assign(partition=["train"]*6+["selection"]*4+["final"]*2).to_csv(split, index=False)
-    write_json(tmp_path / "metadata.json", {"title": "Constructed deterministic linear observations for stability",
-                                            "observation_kind": "synthetic"})
+    metadata = write_json(tmp_path / "metadata.json", {"title": "Constructed deterministic linear observations for stability",
+                                                       "observation_kind": "synthetic", "table_sha256": digest(table)})
     cfg = {"data": {"local_path": str(table), "feature_columns": ["x"], "target_column": "y",
-                     "units": {"x": "1", "y": "1"}},
+                     "source_metadata": str(metadata), "units": {"x": "1", "y": "1"}},
            "split": {"file": str(split), "group_column": "group"},
            "search": {"engines": list(engines), "seeds": [7]}, "requirements": {"max_nodes": 20}}
     if identity_columns:
-        cfg["data"]["id_columns"] = ["sample_id", "group"]
+        cfg["data"]["id_columns"] = ["sample_id", "group", "condition"]
     return prepare_problem(cfg, run_dir=tmp_path / "prepared")
 
 
@@ -48,21 +48,25 @@ def test_draws_keep_exact_selection_and_never_copy_final(tmp_path):
     assert snapshot["available_rows"]["selection"]["sample_ids"] == [f"s{i}" for i in range(6, 10)]
     _, original = load_prepared_run(refs)
     original_selection = load_prepared(refs, original, "selection", include_source=True)
-    observed = []
+    observed, train_files = [], {}
     for run in manifest["runs"]:
         child_refs, child = load_prepared_run(directory / run["prepared"])
         assert "final" not in child_refs
+        assert child_refs["selection"] == refs["selection"]
         assert not (Path(child_refs["run"]).parent / "final.npz").exists()
         for actual, expected in zip(load_prepared(child_refs, child, "selection", include_source=True), original_selection, strict=True):
             assert np.array_equal(actual, expected)
         parent = child["stability_parent"]
-        observed.append(parent["source_ids"])
-        assert run["train_draw"]["source_sample_ids"] == parent["source_ids"]
-        assert run["train_draw"]["occurrences"] == parent["occurrences"]
-        assert run["train_draw"]["sample_ids"] == load_prepared(child_refs, child, "train")[2].tolist()
-        assert len(parent["source_ids"]) == 6
+        draw = manifest["draws"][str(run["resample_seed"])]
+        observed.append(draw["source_sample_ids"])
+        train_files.setdefault(run["resample_seed"], set()).add(child_refs["train"])
+        assert value_digest(draw) == parent["draw_sha256"]
+        assert draw["sample_ids"] == load_prepared(child_refs, child, "train")[2].tolist()
+        assert len(draw["source_sample_ids"]) == 6
         assert len(set(load_prepared(child_refs, child, "train")[2])) == 6
     assert observed[0] == observed[1]  # Same draw, independent search seed.
+    assert all(len(files) == 1 for files in train_files.values())
+    assert len(set().union(*train_files.values())) == 2
     # Different random seeds may legitimately draw the same finite multiset.
     assert {r["resample_seed"] for r in manifest["runs"]} == {2, 3}
     empty = compare_stability(directory, run_dir=tmp_path / "not-run")
@@ -74,10 +78,14 @@ def test_draws_keep_exact_selection_and_never_copy_final(tmp_path):
     from ml_platform_symbolic import export_outputs
     from ml_platform_symbolic.reporting import load_report_view
 
-    Path(refs["run"]).parent.rename(tmp_path / "parent-hidden")
-    directory.rename(tmp_path / "experiment-hidden")
+    moved = tmp_path / "moved"
+    moved.mkdir()
+    Path(refs["run"]).parent.rename(moved / "prepared")
+    directory = directory.rename(moved / "experiment")
     for name in ("data.csv", "split.csv", "metadata.json"):
         (tmp_path / name).rename(tmp_path / ("hidden-" + name))
+    moved_result = compare_stability(directory, run_dir=tmp_path / "moved-result")
+    assert read_stability_result(moved_result)["counts"] == result["counts"]
     assert read_stability_result(empty)["observation_context"] == snapshot
     view = load_report_view(empty)
     assert view["data_kind"] == snapshot["data_kind"] and view["observation_context"] == snapshot
@@ -119,7 +127,27 @@ def test_fixed_structure_refit_retains_training_binding(tmp_path):
     original.rename(source)
     for run in manifest["runs"]:
         run_stability_fit(experiment, run["run_id"])
-    result_dir = compare_stability(experiment, run_dir=tmp_path / "result")
+
+    first = manifest["runs"][0]
+    task = experiment / first["task"]
+    study = task / "study"
+    authentic = task / "authentic-study"
+    study.rename(authentic)
+    create_study({"prepared_run": str(experiment / first["prepared"]),
+                  "sources": [{"manual": {"id": "unfitted", "expression": "x*x"}}]}, run_dir=study)
+    rejected = read_stability_result(compare_stability(experiment, run_dir=tmp_path / "wrong-child"))
+    assert rejected["counts"] == {"scheduled": 2, "completed": 1, "valid": 1, "failed": 1}
+    failed = rejected["runs"][0]
+    assert failed["status"] == "failed" and not failed["subjects"]
+    assert "differs from its saved fitted subjects" in failed["reason"]
+    study.rename(task / "wrong-study")
+    authentic.rename(study)
+
+    relocated = tmp_path / "relocated"
+    relocated.mkdir()
+    for name in ("prepared", "source", "experiment"):
+        (tmp_path / name).rename(relocated / name)
+    result_dir = compare_stability(relocated / "experiment", run_dir=tmp_path / "result")
     result = read_json(result_dir / "result.json")
     assert result["counts"]["completed"] == 2, result["runs"]
     assert all(s["selection"]["rmse"] < 1e-6 for r in result["runs"] for s in r["subjects"])
@@ -136,15 +164,15 @@ def test_fixed_structure_refit_retains_training_binding(tmp_path):
     for run in result["runs"]:
         actual = run["data_use"]
         assert actual["prepared_sha256"] == run["prepared_sha256"] != snapshot["prepared_sha256"]
-        assert actual["train_sample_ids"] == run["train_draw"]["sample_ids"]
-        assert actual["selection_sample_ids"] == snapshot["available_rows"]["selection"]["sample_ids"]
+        assert actual["train_draw_sha256"] == value_digest(result["draws"][str(run["resample_seed"])])
+        assert actual["selection_sha256"] == result["source"]["selection_sha256"]
         assert actual["data_kind"] == "Constructed fixed-structure fit experiment" and actual["final_history"] == "known_exposed"
     import shutil
 
     changed = tmp_path / "changed-draw"
     shutil.copytree(result_dir, changed)
     payload = read_json(changed / "result.json")
-    payload["runs"][0]["train_draw"]["source_sample_ids"][0] = "outside-parent-Train"
+    payload["draws"][str(payload["runs"][0]["resample_seed"])]["source_sample_ids"][0] = "outside-parent-Train"
     write_json(changed / "result.json", payload)
     inventory = read_json(changed / "manifest.json")
     inventory["files"]["result.json"] = digest(changed / "result.json")
@@ -161,21 +189,50 @@ def test_declared_groups_cannot_silently_become_independent_rows(tmp_path):
         prepare_stability(problem(tmp_path), plan(unit="row"), run_dir=tmp_path / "bad")
 
 
+def test_generated_draw_labels_do_not_collide_with_parent_observations(tmp_path):
+    from ml_platform_symbolic.data import observation_index
+
+    x = np.arange(1., 8.)
+    frame = pd.DataFrame(dict(sample_id=["a", "b", "c", "draw0:c", "probe", "p", "q"], x=x, y=2*x,
+                              group=["demo"]*3 + ["draw0:demo"]*2 + ["future"]*2))
+    table, split = tmp_path / "observations.csv", tmp_path / "split.csv"
+    frame.to_csv(table, index=False)
+    frame[["sample_id"]].assign(partition=["train"]*3 + ["selection"]*2 + ["final"]*2).to_csv(split, index=False)
+    refs = prepare_problem({"data": {"local_path": str(table), "feature_columns": ["x"], "target_column": "y",
+                                    "units": {"x": "1", "y": "1"}},
+                            "split": {"file": str(split), "group_column": "group"},
+                            "search": {"engines": ["linear"], "seeds": [7]}}, run_dir=tmp_path / "prepared")
+    experiment = prepare_stability(refs, plan(mode="resample", resample_seeds=[0], search_seeds=[7]),
+                                   run_dir=tmp_path / "experiment")
+    saved = read_json(experiment / "experiment.json")
+    [run] = saved["runs"]
+    _, child = load_prepared_run(experiment / run["prepared"])
+    index = observation_index(child)
+    assert len(set(index["sample_id"])) == len(index["sample_id"]) == 5
+    assert index["source_sample_id"].tolist() == frame.sample_id.iloc[:5].tolist()
+    assert index["group"][-2:].tolist() == ["draw0:demo"]*2
+    assert len(set(index["group"][:3])) == 1 and index["group"][0] != index["group"][-1]
+    result = read_stability_result(compare_stability(experiment, run_dir=tmp_path / "result"))
+    assert result["draws"]["0"]["sample_ids"] == index["sample_id"][:3].tolist()
+
+
 def test_independent_risk_metadata_and_generated_draw_identities_reach_the_child_study(tmp_path):
-    from ml_platform_symbolic.data import frozen_labels
+    from ml_platform_symbolic.data import frozen_labels, observation_index
     from ml_platform_symbolic.equation_evaluation.api import load_study
 
     experiment = prepare_stability(problem(tmp_path, identity_columns=True),
         plan(mode="resample", resample_seeds=[2], search_seeds=[7],
              study_plan={"comparison_risk": {"aggregation": "equal_groups", "group_column": "condition"}}),
         run_dir=tmp_path / "experiment")
-    [run] = read_json(experiment / "experiment.json")["runs"]
+    manifest = read_json(experiment / "experiment.json")
+    [run] = manifest["runs"]
+    draw = manifest["draws"][str(run["resample_seed"])]
     prepared = experiment / run["prepared"]
     refs, child = load_prepared_run(prepared)
-    table = pd.read_csv(prepared.parent / "observations.csv", dtype=str)
+    index = observation_index(child)
     train_ids = load_prepared(refs, child, "train")[2].tolist()
-    assert table["sample_id"][:len(train_ids)].tolist() == train_ids == run["train_draw"]["sample_ids"]
-    assert table["group"][:len(train_ids)].tolist() == run["train_draw"]["groups"]
+    assert index["sample_id"][:len(train_ids)].tolist() == train_ids == draw["sample_ids"]
+    assert index["group"][:len(train_ids)].tolist() == draw["groups"]
     assert len(set(train_ids)) == len(train_ids) and all(identifier.startswith("draw") for identifier in train_ids)
     assert set(frozen_labels(child, "condition")["label"]) == {"edge", "routine"}
     child_plan = read_json(prepared.parent / "study_plan.json")
@@ -247,7 +304,7 @@ def calibrated_problem(tmp_path, unit, *, target_role=None):
 def completed_manual_stability(refs, tmp_path, manual):
     experiment = prepare_stability(refs, plan(mode="search", resample_seeds=[0], search_seeds=[7]),
                                    run_dir=tmp_path / "experiment")
-    run = read_json(experiment / "experiment.json")["runs"][0]
+    [run] = read_json(experiment / "experiment.json")["runs"]
     create_study({"prepared_run": str(experiment / run["prepared"]), "sources": [{"manual": manual}]},
                  run_dir=experiment / run["task"] / "study")
     return experiment
@@ -257,7 +314,7 @@ def test_public_stability_aggregation_keeps_representable_subnormal_maps(tmp_pat
     from ml_platform_symbolic.units import ATOMS, ZERO, Unit
 
     scale = 1e-320
-    monkeypatch.setitem(ATOMS, "stability_tiny", Unit(ZERO, scale=scale))
+    monkeypatch.setitem(ATOMS, "stability_tiny", Unit(ZERO, scale_exact=scale))
     refs = calibrated_problem(tmp_path, "stability_tiny")
     experiment = completed_manual_stability(refs, tmp_path, {"id": "twice", "expression": "2*x"})
     # The analysis must use the saved unit definition, without a live registry.
@@ -281,7 +338,7 @@ def test_public_stability_aggregation_keeps_representable_subnormal_maps(tmp_pat
 def test_reversed_affine_target_keeps_signed_residuals_and_positive_widths(tmp_path, monkeypatch):
     from ml_platform_symbolic.units import ATOMS, ZERO, Unit
 
-    monkeypatch.setitem(ATOMS, "stability_reversed", Unit(ZERO, scale=-2., offset=100.))
+    monkeypatch.setitem(ATOMS, "stability_reversed", Unit(ZERO, scale_exact=-2., offset_exact=100.))
     refs = calibrated_problem(tmp_path, "stability_reversed", target_role="value")
     # Public y=2*x maps to working y=100-4*x.  The observed public y is2*x+1.
     manual = {"id": "twice", "expression": "a*x+b", "parameters": {
@@ -322,7 +379,7 @@ def known_site_problem(tmp_path, *, grouped):
 
 def test_known_covariance_site_cannot_be_split_into_independent_bootstrap_rows(tmp_path):
     refs = known_site_problem(tmp_path, grouped=False)
-    with pytest.raises(ValueError, match="complete declared replicate sites"):
+    with pytest.raises(ValueError, match="independent groups must be resampled together"):
         prepare_stability(refs, plan(mode="resample", unit="row", resample_seeds=[0], search_seeds=[7]),
                           run_dir=tmp_path / "bad")
     assert not (tmp_path / "bad").exists()
@@ -335,38 +392,44 @@ def test_known_covariance_site_cannot_be_split_into_independent_bootstrap_rows(t
 
 
 def test_known_by_sample_covariance_remaps_draw_ids_and_preserves_whole_sites(tmp_path):
-    from ml_platform_symbolic.data import frozen_labels, observation_index
-    from ml_platform_symbolic.problem import problem_config
+    from ml_platform_symbolic.data import frozen_labels, observation_cohort, observation_index
 
     refs = known_site_problem(tmp_path, grouped=True)
     _, parent = load_prepared_run(refs)
-    parent_covariance = problem_config(parent)["observation_model"]["errors"]["covariance"]["by_sample"]
+    parent_covariance = parent["config"]["observation_model"]["errors"]["covariance"]["by_sample"]
     parent_selection = load_prepared(refs, parent, "selection", include_source=True)
     experiment = prepare_stability(refs, plan(mode="resample", resample_seeds=[0], search_seeds=[7]),
                                    run_dir=tmp_path / "experiment")
-    run = read_json(experiment / "experiment.json")["runs"][0]
+    manifest = read_json(experiment / "experiment.json")
+    [run] = manifest["runs"]
+    draw = manifest["draws"][str(run["resample_seed"])]
     child_refs, child = load_prepared_run(experiment / run["prepared"])
     child_train = load_prepared(child_refs, child, "train")
-    originals = child["stability_parent"]["source_ids"]
-    occurrences = child["stability_parent"]["occurrences"]
+    originals = draw["source_sample_ids"]
+    occurrences = draw["occurrences"]
     assert len(child_train[2]) == 6 and len(set(child_train[2])) == 6
     assert len(set(originals)) == 3  # Seed0draws the same whole Train site twice.
+    source_use = observation_cohort(child, "train")
+    assert source_use["sample_ids"] == ["r3", "r4", "r5"] and source_use["groups"] == ["site1"]
     labels = frozen_labels(child, "site")
     sites = dict(zip(labels["sample_id"], labels["label"], strict=True))
     groups = observation_index(child)
     groups = dict(zip(groups["sample_id"], groups["group"], strict=True))
-    child_covariance = problem_config(child)["observation_model"]["errors"]["covariance"]["by_sample"]
+    child_covariance = child["config"]["observation_model"]["errors"]["covariance"]["by_sample"]
     expected_ids = set(child_train[2]) | set(parent_selection[2])
     assert set(child_covariance) == expected_ids
-    for actual, original, occurrence in zip(child_train[2], originals, occurrences, strict=True):
-        assert actual == f"draw{occurrence}:{original}"
+    for actual, original in zip(child_train[2], originals, strict=True):
         assert child_covariance[actual] == parent_covariance[original]
-        assert sites[actual] == groups[actual] == f"draw{occurrence}:site1"
+        assert sites[actual] == groups[actual]
+    generated_groups = set()
     for occurrence in set(occurrences):
         source_ids = [original for original, draw in zip(originals, occurrences, strict=True) if draw == occurrence]
         assert set(source_ids) == {"r3", "r4", "r5"}
+        [group] = {groups[actual] for actual, draw in zip(child_train[2], occurrences, strict=True) if draw == occurrence}
+        generated_groups.add(group)
+    assert len(generated_groups) == len(set(occurrences)) and not {"site1", "site2"} & generated_groups
     for actual, expected in zip(load_prepared(child_refs, child, "selection", include_source=True), parent_selection, strict=True):
         np.testing.assert_array_equal(actual, expected)
     for sample_id in parent_selection[2]:
         assert sites[sample_id] == "site2" and child_covariance[sample_id] == parent_covariance[sample_id]
-    assert parent_covariance == problem_config(load_prepared_run(refs)[1])["observation_model"]["errors"]["covariance"]["by_sample"]
+    assert parent_covariance == load_prepared_run(refs)[1]["config"]["observation_model"]["errors"]["covariance"]["by_sample"]

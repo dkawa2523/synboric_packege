@@ -24,6 +24,7 @@ from .base import (
     native_output,
     rejected_export,
     validate_options,
+    validated_request,
 )
 from .torch_runtime import thread_count, torch_thread_scope
 
@@ -104,6 +105,32 @@ def _native_tree_record(node):
             "children": [_native_tree_record(child) for child in node.children]}
 
 
+def identity_normalization(variable, mean, scale):
+    """Preserve arithmetic, dimensions and the distinction between value and difference."""
+    return (variable.get("unit") == "1" and variable.get("coordinate_role") is None
+            and mean == 0 and not np.signbit(mean) and scale == 1)
+
+
+def normalization_scope(request, indices, mean, scale):
+    """Separate the inputs visible to the encoder from legal expression leaves."""
+    if not np.isfinite(mean).all() or not np.isfinite(scale).all() or np.any(np.asarray(scale) <= 0):
+        raise ValueError("E2E fixed Train normalization must be finite with positive scales")
+    costs, allowed_leaves = [], []
+    allow_normalization = {"sub", "div"} <= set(request.operators)
+    for index, center, width in zip(indices, mean, scale, strict=True):
+        variable = request.variables[index]
+        identity = identity_normalization(variable, center, width)
+        if identity or allow_normalization:
+            allowed_leaves.append(variable["id"])
+        costs.append(0 if identity else 4)
+    if not allowed_leaves:
+        raise NotImplementedError(
+            "E2E fixed Train normalization leaves no admissible input token; "
+            "nonidentity input leaves need sub and div in the common full-expression operator restriction"
+        )
+    return costs, allowed_leaves
+
+
 def export_candidate(prefix, variables, mean, scale):
     """Keep integer/operator literals fixed; decimal native coefficient slots may refit."""
     tokens = prefix.split(",") if isinstance(prefix, str) else list(prefix)
@@ -118,6 +145,8 @@ def export_candidate(prefix, variables, mean, scale):
         if not 0 <= index < len(variables):
             raise ValueError("E2E native variable is outside supplied feature width")
         definition = variables[index]
+        if identity_normalization(definition, mean[index], scale[index]):
+            return {"var": definition["id"]}
         for suffix, value in (("mean", mean[index]), ("scale", scale[index])):
             parameters[f"x{index}_{suffix}"] = {
                 "value": float(value),
@@ -183,15 +212,15 @@ def export_candidate(prefix, variables, mean, scale):
 
 def validate_request(request, context):
     """Check prepared Train input without importing or running the native engine."""
-    return _prepare_request(request, context)[:3]
+    if request.equation_template is None:
+        return _prepare_request(request, context), None
+    from .e2e_template import prepare_known_affine
+
+    proposed, plan = prepare_known_affine(request, context)
+    return _prepare_request(proposed, context, slot_max_nodes=plan["slot_working_node_budget"]), (proposed, plan)
 
 
 def _prepare_request(request, context, *, slot_max_nodes=None):
-    # Direct adapter callers get the same explicit unsupported result as the runner.
-    if request.equation_template is not None:
-        from .e2e_template import prepare_known_affine
-        proposed, plan = prepare_known_affine(request, context)
-        return _prepare_request(proposed, context, slot_max_nodes=plan["slot_working_node_budget"])
     if request.fixed_constants:
         raise NotImplementedError("E2E does not support named fixed physical constants; none are silently ignored")
     validate_options(
@@ -242,12 +271,6 @@ def _prepare_request(request, context, *, slot_max_nodes=None):
     budget = request.options.get("response_max_nfev", 1000)
     if type(budget) is not int or budget < 1:
         raise ValueError("E2E response_max_nfev must be a positive integer")
-    if not {"sub", "div"} <= set(request.operators):
-        raise NotImplementedError(
-            "E2E nonconstant saved expressions require sub and div for fixed Train normalization; "
-            "the common full-expression operator restriction forbids them. Include both operators "
-            "in the common operator set."
-        )
     from .e2e_response import prepare_response_fit
     compiled = prepare_response_fit(request)
     from .e2e_domain import prepare_admission
@@ -263,7 +286,25 @@ def _prepare_request(request, context, *, slot_max_nodes=None):
     max_nodes = request.limits.get("max_nodes")
     if max_nodes is not None and (type(max_nodes) is not int or max_nodes < output_cost + 1):
         raise ValueError("E2E max_nodes cannot fit the source-coordinate output expression")
-    return options, seconds, feature_indices, compiled, (coordinate_context, source_costs, output_cost, slot_max_nodes)
+    checked_leaves = None
+    if not {"sub", "div"} <= set(request.operators):
+        # The dense finite, unweighted StandardScaler starts with a Float64
+        # sum. At mean +0 its centering and variance correction are identities.
+        # This bounded check keeps public preflight independent of sklearn.
+        X = np.asarray(request.X[:, feature_indices], dtype=np.float64)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            mean = np.sum(X, axis=0) / len(X)
+            variance = np.sum(np.square(X), axis=0) / len(X)
+            scale = np.sqrt(np.where(variance == 0, 1., variance))
+        _, checked_leaves = normalization_scope(request, feature_indices, mean, scale)
+    plan = getattr(context, "constraint_plan", None)
+    if plan is not None:
+        permitted = set(checked_leaves) if checked_leaves is not None else {request.variables[i]["id"] for i in feature_indices}
+        plan["encoder_input_columns"] = [request.variables[i]["column"] for i in feature_indices]
+        plan["decoder_input_columns"] = [request.variables[i]["column"] for i in feature_indices if request.variables[i]["id"] in permitted]
+        plan["operator_mask"] = request.options.get("operator_mask", True)
+    budget = coordinate_context, source_costs, output_cost, slot_max_nodes, checked_leaves
+    return options, seconds, feature_indices, compiled, budget
 
 
 class VariableTokenMask:
@@ -408,14 +449,15 @@ def save_e2e_checkpoint(context, result):
 
 
 def discover(request, context):
-    if request.equation_template is not None:
+    prepared, template = validated_request(request, context, validate_request)
+    if template is not None:
         from .e2e_template import discover_known_affine
-        return discover_known_affine(request, context)
-    return _run(request, context)
+        proposed, plan = template
+        return discover_known_affine(request, context, proposed, plan, prepared)
+    return _run(request, context, prepared)
 
 
-def _run(request, context, *, slot_max_nodes=None):
-    prepared = _prepare_request(request, context, slot_max_nodes=slot_max_nodes)
+def _run(request, context, prepared):
     if context.assets_dir is None:
         raise ValueError("E2E requires verified local assets; run explicit asset setup first")
     with torch_thread_scope(request.options):
@@ -424,13 +466,19 @@ def _run(request, context, *, slot_max_nodes=None):
 
 def _discover(request, context, prepared):
     options, seconds, feature_indices, compiled, budget = prepared
-    coordinate_context, source_costs, output_cost, slot_max_nodes = budget
+    coordinate_context, source_costs, output_cost, slot_max_nodes, checked_leaves = budget
+    from sklearn.preprocessing import StandardScaler
+
+    native_X = request.X[:, feature_indices]
+    scaler = StandardScaler().fit(native_X)
+    normalization_nodes, allowed_leaves = normalization_scope(request, feature_indices, scaler.mean_, scaler.scale_)
+    if checked_leaves is not None and checked_leaves != allowed_leaves:
+        raise ValueError("E2E native scaler disagrees with preflight about admissible normalized input leaves")
     checkpoint = context.assets_dir / "model1.pt"
     if digest(checkpoint) != MODEL_SHA256:
         raise ValueError("E2E requires the exact reviewed official model1.pt checkpoint")
 
     import torch
-    from sklearn.preprocessing import StandardScaler
     from symbolicregression.model import SymbolicTransformerRegressor
     from symbolicregression.model import utils_wrapper as refinement_module
     BFGSRefinement = refinement_module.BFGSRefinement
@@ -455,15 +503,18 @@ def _discover(request, context, prepared):
     from .operator_mask import metadata as mask_metadata
 
     native_variables = [request.variables[i] for i in feature_indices]
-    variable_mask = VariableTokenMask(model.env.equation_word2id, native_variables)
+    variable_mask = VariableTokenMask(model.env.equation_word2id, native_variables, allowed_leaves)
     if not getattr(model.decoder, "symbolic_operator_mask_supported", False):
         raise ValueError("E2E runtime lacks the reviewed decoder-mask hook; rebuild the pinned profile")
     if getattr(model.decoder, "symbolic_prefix_mask_version", None) != 2:
         raise ValueError("E2E requires pinned decoder prefix hook v2; rebuild the e2e runtime image")
     max_nodes = request.limits.get("max_nodes")
-    native_variable_costs = {f"x_{i}": source_costs[v["id"]] + 4 for i, v in enumerate(native_variables)}
+    native_variable_costs = {f"x_{i}": source_costs[v["id"]] + cost
+                             for i, (v, cost) in enumerate(zip(native_variables, normalization_nodes, strict=True))}
+    local_variable_costs = {f"x_{i}": 1 + cost for i, cost in enumerate(normalization_nodes)}
     prefix_mask = PrefixMask(model.env, max_nodes, local_max_nodes=slot_max_nodes, variable_costs=native_variable_costs,
-                             output_cost=output_cost, supported_operators=BINARY | set(UNARY) | {"inv", "pow2", "pow3"})
+                             local_variable_costs=local_variable_costs, output_cost=output_cost,
+                             supported_operators=BINARY | set(UNARY) | {"inv", "pow2", "pow3"})
     operator_mask = None
     if request.options.get("operator_mask", True):
         mapping = {**{op: op for op in BINARY}, **UNARY, "inv": "div", "pow2": "pow_int", "pow3": "pow_int"}
@@ -483,8 +534,6 @@ def _discover(request, context, prepared):
     model.decoder.symbolic_operator_mask = decoder_mask
 
     load_seconds = time.monotonic() - start
-    native_X = request.X[:, feature_indices]
-    scaler = StandardScaler().fit(native_X)
     scaled = scaler.transform(native_X)
     generation_calls, refinement_calls, generation_batches, optimizer_calls = [], [], [], []
 
@@ -540,6 +589,17 @@ def _discover(request, context, prepared):
 
     checkpoint_error = None
 
+    def measured_work():
+        rows = [call["optimizer_rows"] for call in optimizer_calls if call["optimizer_rows"] is not None]
+        return {
+            "generated_bags": sum(call["bags"] for call in generation_batches),
+            "generation_batches": len(generation_batches),
+            "optimizer_calls": len(optimizer_calls),
+            "optimizer_observed_rows_min": min(rows, default=None),
+            "optimizer_observed_rows_max": max(rows, default=None),
+            "scope": "Completed native generation batches and observed BFGS calls, excluding the separate response fit",
+        }
+
     def save_checkpoint(candidates, summary):
         nonlocal checkpoint_error
         saved, error = save_e2e_checkpoint(context, DiscoveryResult(candidates, "partial", {
@@ -547,6 +607,7 @@ def _discover(request, context, prepared):
                 normalization={"X_mean": scaler.mean_.tolist(), "X_scale": scaler.scale_.tolist(), "fit_role": "Train only"}),
             "native_probe_tables": getattr(request, "_native_probe_tables", {}),
             "source_revision": SOURCE_REVISION, "native_execution_status": "running",
+            "input_rows": len(request.X), "native_work": measured_work(),
             "constraint_support": capabilities()["constraints"], **summary,
         }))
         if error:
@@ -693,15 +754,19 @@ def _discover(request, context, prepared):
         originals = [] if request.options.get("rational_domain_admission") is not None else candidates
         last_snapshot, saved_variant = -math.inf, False
 
-        def checkpoint_response(accepted):
+        def checkpoint_response(accepted, evaluations):
             nonlocal last_snapshot, saved_variant
             now = time.monotonic()
             if not (originals or accepted) or (now - last_snapshot < 5 and (saved_variant or not accepted)):
                 return
+            execution = {"evaluated": True if evaluations else None, "count": evaluations,
+                         "unit": "coefficient constraint callback evaluations through this checkpoint"}
             summary = {
                 "native_candidates": len(records), "native_outputs": native_outputs,
                 "checkpoint_stage": "response_fit" if accepted else "native_export",
-                "response_fit": {"supplied": len(candidates), "accepted": len(accepted), "complete": False},
+                "response_fit": {"supplied": len(candidates), "accepted": len(accepted), "complete": False,
+                    "execution": execution},
+                "constraint_activity": {"required_responses": execution},
             }
             saved = save_checkpoint([*originals, *accepted], summary)
             if saved is not None:
@@ -710,7 +775,7 @@ def _discover(request, context, prepared):
 
         on_accepted = checkpoint_response if context.checkpoint is not None else None
         if on_accepted is not None:
-            on_accepted([])
+            on_accepted([], 0)
         derived, response = fit_responses(candidates, request, context, compiled, on_accepted=on_accepted)
         candidates = originals + derived
     executable_ids = {candidate.candidate_id for candidate in candidates}
@@ -733,6 +798,8 @@ def _discover(request, context, prepared):
         {
             "source_revision": SOURCE_REVISION,
             "response_fit": response,
+            "constraint_activity": {"required_responses": response["execution"]} if response is not None else {},
+            "native_work": measured_work(),
             **({"checkpoint_error": checkpoint_error} if checkpoint_error else {}),
             "native_best_tracking": {
                 "implementation": "pinned TimedFun finite-best correction; independent worker scope",

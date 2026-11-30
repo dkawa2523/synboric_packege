@@ -4,10 +4,11 @@ from copy import deepcopy
 import numpy as np
 import pytest
 from ml_platform_symbolic import create_study, evaluate_equations
-from ml_platform_symbolic.data import read_json
+from ml_platform_symbolic.data import digest, read_json, write_json
 from ml_platform_symbolic.equation_evaluation import load_study
-from ml_platform_symbolic.question_results import conditional_request, inference_request, read_quantity_result
+from ml_platform_symbolic.question_results import answer_evidence, conditional_request, inference_request, read_quantity_result
 from ml_platform_symbolic.report_data import resolve_report_view
+from ml_platform_symbolic.report_storage import read_report_document
 from scipy.stats import chi2
 
 
@@ -25,25 +26,39 @@ def test_point_values_need_no_inference_request_and_preserve_frozen_coefficients
     import shutil
 
     from ml_platform_symbolic import export_outputs
+    from ml_platform_symbolic.question_results import quantity_correspondence, quantity_signature
 
     plan, declarations = quantity_plan(synthetic_problem)
+    plan["problem"]["data"]["quantity_kinds"] = {"y": "normalized response"}
+    plan["sources"][0]["manual"]["parameters"]["a"]["quantity_kind"] = "curve scale"
     declarations["sum"]["label"] = "Coefficient sum"
+    declarations["sum"]["quantity_kind"] = "coefficient sum"
+    declarations["direct"] = {"definition": {"expression": "a"}, "unit": "1"}
+    declarations["wrong_kind"] = {**deepcopy(declarations["at_two"]), "quantity_kind": "normalized input"}
     study = create_study(plan, run_dir=tmp_path / "study")
     context, records, _, _ = load_study(study)
     assert "questions" not in context and "quantities" not in context
     before = records[0]["equation"]
     analysis = evaluate_equations(study, {"kind": "quantity", "quantities": declarations}, run_dir=tmp_path / "values")
     result = read_quantity_result(analysis)
-    assert result["outcome"] == "ok", result
+    assert result["outcome"] == "unavailable"
     quantities = {q["quantity_id"]: q for q in result["results"][0]["quantities"]}
     assert quantities["sum"]["value"] == 5.
     assert quantities["sum"]["label"] == quantities["sum"]["compiled_definition"]["label"] == "Coefficient sum"
+    assert quantities["sum"]["quantity_kind"] == "coefficient sum"
     assert quantities["at_two"]["value"] == 7.
-    assert all(q["valid"] and q["quantity_binding"]["sha256"] for q in quantities.values())
-    assert all("request" not in q["compiled_definition"] for q in quantities.values())
+    point = quantities["at_two"]
+    assert point["quantity_kind"] == point["compiled_definition"]["quantity_kind"] == "normalized response"
+    assert quantities["direct"]["value"] == 2. and quantities["direct"]["quantity_kind"] == "curve scale"
+    assert quantities["wrong_kind"]["value"] is None and "kind conflicts" in quantities["wrong_kind"]["reason"]
+    assert quantity_signature(declarations["wrong_kind"]) != quantity_signature(declarations["at_two"])
+    assert quantity_correspondence(point, {**point, "quantity_kind": "normalized input"}) == (None, "Declared quantity kinds differ")
+    answer = next(answer for answer in result["answers"] if answer["request_item"] == "quantities/sum")
+    assert answer_evidence(result, answer) == quantities["sum"]
+    assert all(quantities[key]["valid"] and quantities[key]["quantity_binding"]["sha256"] for key in ("sum", "at_two"))
+    assert all("request" not in quantities[key]["compiled_definition"] for key in ("sum", "at_two"))
     assert load_study(study)[1][0]["equation"] == before
     assert not list(tmp_path.rglob("fit_*.json"))
-    assert not list(tmp_path.rglob("final_access.json"))
     assert read_quantity_result(analysis / "result.json") == result
     detached = tmp_path / "detached-values"
     shutil.copytree(analysis, detached)
@@ -54,13 +69,23 @@ def test_point_values_need_no_inference_request_and_preserve_frozen_coefficients
     for table in (output / "tables").glob("*.csv"):
         with table.open(encoding="utf-8-sig", newline="") as stream:
             saved_rows.extend(csv.DictReader(stream))
-    assert any(row.get("quantity_id") == "sum" and row.get("value") and float(row["value"]) == 5. for row in saved_rows)
+    assert any(row.get("saved_answer_id") == answer["id"] and row.get("quantity_id") == "sum"
+               and row.get("quantity_kind") == "coefficient sum" and float(row["value"]) == 5. for row in saved_rows)
     assert (output / "report.html").is_file() and (output / "equations.txt").is_file()
     assert read_quantity_result(detached) == result
     original = (analysis / "result.json").read_bytes()
     (analysis / "result.json").write_bytes(original.replace(b'5.0', b'9.0', 1))
     with pytest.raises(ValueError, match="changed"):
         read_quantity_result(analysis)
+    changed = read_json(detached / "result.json")
+    indexed = next(row for row in changed["answers"] if row["id"] == answer["id"])
+    indexed["evidence_ref"][-1] = next(row["evidence_ref"][-1] for row in changed["answers"] if row["id"] != answer["id"])
+    write_json(detached / "result.json", changed)
+    manifest = read_json(detached / "manifest.json")
+    manifest["files"]["result.json"] = digest(detached / "result.json")
+    write_json(detached / "manifest.json", manifest)
+    with pytest.raises(ValueError, match="Saved answers differ"):
+        read_quantity_result(detached)
 
 
 def test_quantity_invalid_value_is_retained_without_an_inference_model(synthetic_problem, tmp_path):
@@ -255,6 +280,8 @@ def test_explicit_subject_quantities_connect_different_structures_without_coeffi
         assert [row["residual"] for row in points] == diagnostic["residual"]
         assert [row["prediction"] for row in points] == diagnostic["prediction"]
         assert [row["working_input"] for row in points] == diagnostic["X"]
+        assert [row["original_input"] for row in points] == [{"x": row[0]} for row in result["fit_observations"]["input_text"]]
+        assert [row["original_target"] for row in points] == result["fit_observations"]["target_text"]
         [question] = item["questions"]
         assert all(row["fit_subject_id"] == fit_id and row["subject_id"] == item["id"] and row["data_role"] == "train"
                    and row["inference_conditions"] == {"observation_model": question["request"]["observation_model"]}
@@ -375,7 +402,7 @@ def test_saved_coefficient_point_response_is_separate_from_undefined_family(tmp_
     compiled = row["compiled_definition"]
     assert quantity_function(compiled)(model.record) == 0.
     with pytest.raises(ValueError, match="saved-point"):
-        require_inference_quantity(compiled)
+        require_inference_quantity(compiled, model.record["equation"])
     trial = deepcopy(model.record)
     trial["equation"] = with_parameters(trial["equation"], ["a"], [1.])
     with pytest.raises(ValueError, match="different coefficient or input state"):
@@ -465,7 +492,7 @@ def test_saturation_response_quantities_keep_free_coefficients_and_saved_meaning
     assert compiled["response_quantity"]["display_expression"] == "a/b"
     assert compiled["response_quantity"]["display_latex"] == r"\frac{a}{b}"
     assert compiled["response_quantity"]["family_defined"]["status"] == "proved"
-    require_inference_quantity(compiled)
+    require_inference_quantity(compiled, declaration["equation"])
     trial = {"id": "law", "equation": with_parameters(declaration["equation"], ["a", "b"], [6., 3.])}
     assert quantity_function(compiled)(trial) == 2.  # No substitution of fitted free values during compile.
     assert compiled["response_quantity"]["source_equation_sha256"]
@@ -516,14 +543,16 @@ def test_response_quantity_partial_parameter_domain_is_not_silently_used_for_inf
     assert compiled["response_quantity"]["family_defined"]["status"] == "unknown"
     assert declaration["equation"]["parameters"]["b"]["bounds"] == [-1, 1]
     with pytest.raises(ValueError, match="complete coefficient family"):
-        require_inference_quantity(compiled)
+        require_inference_quantity(compiled, declaration["equation"])
     bad = {"equation": with_parameters(declaration["equation"], ["a", "b"], [2., 0.])}
     with pytest.raises(ValueError, match="undefined|unrepresentable"):
         quantity_function(compiled)(bad)
 
 
 def test_public_response_quantity_units_offsets_and_negative_input_side(tmp_path):
-    from ml_platform_symbolic import analyze_formula
+    import pandas as pd
+
+    from ml_platform_symbolic import analyze_formula, load_prediction
     from ml_platform_symbolic.formula import read_formula_analysis
 
     schema = {"variables": [{"id": "x0", "column": "x", "unit": "m", "domain": [0, 3]}],
@@ -542,12 +571,63 @@ def test_public_response_quantity_units_offsets_and_negative_input_side(tmp_path
     assert values["slope"]["value"] == pytest.approx(2.)
     assert values["temperature"]["value"] == pytest.approx(282.)
     assert values["slope"]["coordinate_role"] == "difference"
+
+    # Water's 273.15 K reference becomes exactly 32 °F through the same
+    # publication map for the prediction, named point and coefficient quantity.
+    constant = response_plan("b", {
+        "freezing_point": {"unit": "degF", "definition": {"prediction_at": {"x": 100.}}},
+        "coefficient": {"unit": "degF", "definition": {"expression": "b"}},
+        "limit": response_quantity("limit_at", 100., unit="degF", role="value"),
+    }, {"b": {"role": "fixed", "value": 273.15, "unit": "K", "coordinate_role": "value"}}, schema)
+    run = analyze_formula(constant, run_dir=tmp_path / "freezing-point")
+    _, result = read_formula_analysis(run)
+    saved = load_prediction(run / result["prediction"])
+    published = saved.predict(pd.DataFrame({"x": [100.]}), output_unit="degF")
+    assert published[0] == 32.0
+    assert {row["quantity_id"]: row["value"] for row in result["quantities"]} == {
+        "freezing_point": 32.0, "coefficient": 32.0, "limit": 32.0,
+    }
+
+    calibrated = response_plan("x", {
+        "point": {"unit": "cm", "definition": {"prediction_at": {"x": 3.}}},
+        "limit": response_quantity("limit_at", 3., unit="cm"),
+    }, schema={"variables": [{"id": "x0", "column": "x", "unit": "m", "domain": [0, 20]}],
+        "target": {"column": "y", "unit": "m"}, "unit_coordinates": {"columns": {
+            "x": {"origin": "calibration", "source_unit": "m", "problem_unit": "m", "scale": 2., "offset": 10.},
+            "y": {"origin": "calibration", "source_unit": "m", "problem_unit": "m", "scale": 4., "offset": 20.},
+        }}})
+    run = analyze_formula(calibrated, run_dir=tmp_path / "calibrated-point")
+    _, result = read_formula_analysis(run)
+    saved = load_prediction(run / result["prediction"])
+    assert saved.predict(pd.DataFrame({"x": [300.]}), units={"x": "cm"}, output_unit="cm")[0] == -100.0
+    assert {row["quantity_id"]: row["value"] for row in result["quantities"]} == {"point": -100.0, "limit": -100.0}
+
+    # -459.6699 °F = 1/18000 K. Passing through the default Celsius
+    # representation before converting to K rounds across this upper bound.
+    upper = 1. / 18000
+    declared = -459.6699
+    boundary = response_plan("x", {
+        "point": {"unit": "K", "definition": {"prediction_at": {"x": declared}, "input_units": {"x": "degF"}}},
+        "left": {"unit": "K", "definition": {"limit_at": {"column": "x", "point": {"x": declared}, "side": "left"},
+                                               "input_units": {"x": "degF"}}},
+    }, schema={"variables": [{"id": "x0", "column": "x", "unit": "K", "domain": [0., upper], "coordinate_role": "value"}],
+               "target": {"column": "y", "unit": "K", "coordinate_role": "value"}, "public_units": {"x": "degC"},
+               "unit_coordinates": {"columns": {"x": {"source_unit": "degC", "problem_unit": "K", "scale": 1., "offset": 273.15}}}})
+    run = analyze_formula(boundary, run_dir=tmp_path / "temperature-boundary")
+    _, result = read_formula_analysis(run)
+    saved = load_prediction(run / result["prediction"])
+    rows = saved.evaluate_rows(pd.DataFrame({"x": [declared, np.nextafter(declared, np.inf)]}),
+                               units={"x": "degF"}, output_unit="K")
+    assert rows["valid"].tolist() == [True, False]
+    assert rows.iloc[0]["prediction"] == upper
+    assert {row["quantity_id"]: row["value"] for row in result["quantities"]} == {"point": upper, "left": upper}
+
     negative = response_plan("sqrt(x)", {
         "left": response_quantity("limit_at", side="left"),
         "right": response_quantity("limit_at", side="right")})
     negative["schema"]["unit_coordinates"] = {"columns": {
-        "x": {"source_unit": "1", "problem_unit": "1", "scale": -2., "offset": 0.},
-        "y": {"source_unit": "1", "problem_unit": "1", "scale": -4., "offset": 8.}}}
+        "x": {"origin": "calibration", "source_unit": "1", "problem_unit": "1", "scale": -2., "offset": 0.},
+        "y": {"origin": "calibration", "source_unit": "1", "problem_unit": "1", "scale": -4., "offset": 8.}}}
     _, result = read_formula_analysis(analyze_formula(negative, run_dir=tmp_path / "negative"))
     rows = {row["quantity_id"]: row for row in result["quantities"]}
     assert rows["left"]["valid"] and rows["left"]["value"] == 2.
@@ -608,7 +688,7 @@ def test_response_derivative_quantity_reuses_ordinary_profile_and_request_bindin
     assert saved["results"][0]["questions"][0] == question
     assert set(saved["request_subjects"]) == {"line@manual"}
     output = export_outputs(analysis, output_dir=tmp_path / "profile-output", figures=False)
-    view = resolve_report_view(read_json(output / "metadata/report.json"))
+    view = resolve_report_view(read_report_document(output))
     assert view["artifact_kind"] == "equation_evaluation" and view["purpose"] == "interval"
     fit_record = saved["results"][0]["prediction_record"]
     assert fit_record["id"] == "line@manual/fit/" + question["fit_sha256"][:12]
@@ -698,7 +778,6 @@ def test_response_derivative_quantity_reuses_ordinary_profile_and_request_bindin
     original_again = load_result(tmp_path / "received-result")
     assert set(original_again["records"]) == {"original_curve"}
     assert original_again["view"]["sections"] == received["view"]["sections"]
-    assert not list(tmp_path.rglob("final_access.json"))
     changed = tmp_path / "changed-profile"
     shutil.copytree(tmp_path / "profile-hidden", changed)
     assert read_evaluation_result(changed) == saved
@@ -921,7 +1000,7 @@ def test_coefficient_box_nonempty_is_not_a_model_input_existence_certificate(tmp
     assert "feasible_witness" not in family
 
 
-def test_response_quantity_respects_narrowed_execution_axis_and_does_not_assert_chart_proofs(tmp_path):
+def test_response_quantity_respects_narrowed_execution_axis_and_keeps_chart_point_evidence(tmp_path):
     from ml_platform_symbolic import analyze_formula
     from ml_platform_symbolic.coordinates import freeze_input_geometry
     from ml_platform_symbolic.formula import read_formula_analysis
@@ -947,4 +1026,48 @@ def test_response_quantity_respects_narrowed_execution_axis_and_does_not_assert_
     rows = {row["quantity_id"]: row for row in result["quantities"]}
     assert not rows["inside"]["valid"] and "chart" in rows["inside"]["reason"]
     assert rows["point"]["valid"] and rows["point"]["value"] == 1.
-    assert rows["point"]["coefficient_family"]["status"] == "unknown"
+    assert rows["point"]["coefficient_family"]["status"] == "proved"
+    assert rows["point"]["coefficient_family"]["model_real_input_existence"]["point_working_exact"] == {"x": "1"}
+
+
+def test_public_prediction_quantity_preserves_rounded_chart_boundary_and_separate_guards(tmp_path):
+    from ml_platform_symbolic import analyze_formula
+    from ml_platform_symbolic.coordinates import freeze_input_geometry
+    from ml_platform_symbolic.formula import read_formula_analysis
+
+    geometry, variables = freeze_input_geometry({
+        "data": {"units": {"x": "K"}, "source_units": {"x": "degC"},
+                 "source_domain": {"x": [0, None]}, "coordinate_roles": {"x": "value"}},
+        "input_map": {
+            "kind": "affine_chart", "source_units": {"x": "K"},
+            "target_columns": ["u"], "target_units": {"u": "K"}, "target_roles": {"u": "difference"},
+            "forward": {"matrix": [[8]], "offset": [100000]},
+            "inverse": {"matrix": [[0.125]], "offset": [-12500]},
+        },
+    }, [{"id": "x0", "column": "x", "unit": "K", "coordinate_role": "value", "domain": [273.15, None]}])
+
+    def point(reading, unit=None):
+        definition = {"prediction_at": {"x": reading}}
+        if unit is not None:
+            definition["input_units"] = {"x": unit}
+        return {"definition": definition, "unit": "K", "coordinate_role": "difference"}
+
+    source = response_plan("u", {
+        "boundary": point(0), "same_in_fahrenheit": point(32, "degF"), "source_outside": point(-1e-15),
+        "working_outside": point(2), "target_outside": point(1.5),
+    }, schema={
+        "variables": variables, "input_geometry": geometry, "public_units": {"x": "degC"},
+        "execution_domain": {"kind": "box", "columns": ["u"], "bounds": [[None, 102200]]},
+        "target": {"column": "y", "unit": "K", "coordinate_role": "difference", "domain": [None, 102194]},
+    })
+    _, result = read_formula_analysis(analyze_formula(source, run_dir=tmp_path / "chart-point"))
+    rows = {row["quantity_id"]: row for row in result["quantities"]}
+    assert 0.125 * 102185.2 - 12500 < 273.15
+    assert rows["boundary"]["valid"] and rows["boundary"]["value"] == 102185.2
+    assert rows["same_in_fahrenheit"]["valid"] and rows["same_in_fahrenheit"]["value"] == 102185.2
+    assert rows["boundary"]["quantity_binding"] == rows["same_in_fahrenheit"]["quantity_binding"]
+    for name in ("source_outside", "working_outside", "target_outside"):
+        assert not rows[name]["valid"] and rows[name]["value"] is None and rows[name]["reason"]
+    assert "compiled_definition" not in rows["source_outside"]
+    assert "compiled_definition" not in rows["working_outside"]
+    assert rows["target_outside"]["compiled_definition"]["X"] == [102197.2]

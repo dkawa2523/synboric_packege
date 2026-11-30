@@ -46,8 +46,6 @@
     "url": "https://huggingface.co/datasets/yoshitomo-matsubara/srsd-feynman_easy/resolve/78a2026e61eaa000fb7ed5e30f0639329e912f9d/supp_info.json",
     "sha256": "ef28244fecc862ff193d815decc0598e129351dd23b85f4c15dd3b7bf8f6c502"
   },
-  "derived_sha256": {
-    "table.csv": "6a58aed08e924af3eb5f4af864a7e2d23bce8cd2f91afcac13852984d7713b4f",
-    "split.csv": "92724d3687546541d503cd33167c858256d63b1184446b4857b3cccc00dfa10d"
-  }
+  "table_sha256": "6a58aed08e924af3eb5f4af864a7e2d23bce8cd2f91afcac13852984d7713b4f",
+  "split_sha256": "92724d3687546541d503cd33167c858256d63b1184446b4857b3cccc00dfa10d"
 }

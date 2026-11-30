@@ -11,12 +11,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-from ml_platform_symbolic.config import _resolve_config as resolve_config
-from ml_platform_symbolic.config import resolve_config as resolve_public_config
+from ml_platform_symbolic import freeze_discovery_comparison, publish_discovery_comparison
+from ml_platform_symbolic.config import resolve_config
 from ml_platform_symbolic.data import digest, prepare, read_json, write_json
 from ml_platform_symbolic.engines.base import DiscoveryRequest, checked_candidate
 from ml_platform_symbolic.engines.runner import _finalize_discovery, discovery_job, summarize_discoveries
-from ml_platform_symbolic.equation_comparison import compare_discoveries
+from ml_platform_symbolic.report_storage import read_report_document
 
 
 @pytest.mark.parametrize("facts,expected", [
@@ -53,7 +53,7 @@ def test_nested_reciprocal_boundary_is_not_accepted_from_train_only_check():
 
 @pytest.mark.parametrize("status", ["timeout", "ok"])
 def test_all_failed_and_successful_ineligible_have_distinct_saved_status(synthetic_problem, tmp_path, status):
-    cfg = resolve_public_config(synthetic_problem)
+    cfg = resolve_config(synthetic_problem)
     cfg["search"]["allow_partial_engines"] = True
     cfg["constraints"]["allowed_variables"] = []
     root = tmp_path / "case"
@@ -134,11 +134,11 @@ def test_all_failed_and_successful_ineligible_have_distinct_saved_status(synthet
     ],
 )
 def test_discovery_stop_uses_exit_and_local_oom_evidence(
-    synthetic_config, tmp_path, monkeypatch, counters, killed, timed_out, termination
+    synthetic_problem, tmp_path, monkeypatch, counters, killed, timed_out, termination
 ):
     from ml_platform_symbolic.engines import runner
 
-    cfg = resolve_config(synthetic_config)
+    cfg = resolve_config(synthetic_problem)
     cfg["search"]["allow_partial_engines"] = True
     refs = prepare(cfg, tmp_path / "prepare")
     readings = iter(counters)
@@ -183,7 +183,7 @@ def test_container_recovery_verifies_frozen_attempt_before_publication(
     from ml_platform_symbolic.engines.progress import save_progress
     from ml_platform_symbolic.equation_evaluation import load_study
 
-    cfg = resolve_public_config(synthetic_problem)
+    cfg = resolve_config(synthetic_problem)
     refs = prepare(cfg, tmp_path / "prepare")
     provenance = read_json(refs["run"])
     directory = tmp_path / "discover/dictionary/42"
@@ -273,7 +273,6 @@ def test_container_recovery_verifies_frozen_attempt_before_publication(
     study = create_study({"prepared_run": refs["run"], "sources": [{"discovery": result["summary"]}]}, run_dir=tmp_path / "study")
     _, [record], rows, _ = load_study(study)
     assert record["candidate_id"] == candidate.candidate_id and rows[0]["metrics"]["selection"]["rmse"] is not None
-    assert not (tmp_path / "final_access.json").exists()
 
 
 
@@ -409,16 +408,15 @@ def test_container_prepares_and_checks_study_before_discovery(synthetic_problem,
     with pytest.raises(ValueError, match=message):
         container_stage.main()
     assert not (root / "state.json").exists() and not (root / "discover").exists()
-    assert not (tmp_path / "final_access.json").exists()
 
 
-def test_prepared_selection_comparison_exports_without_final(synthetic_config, tmp_path, monkeypatch):
+def test_prepared_selection_comparison_exports_without_final(synthetic_problem, tmp_path, monkeypatch):
     import csv
     import xml.etree.ElementTree as ET
 
     from ml_platform_symbolic.engines.runner import run_discovery
 
-    cfg = resolve_config(synthetic_config)
+    cfg = resolve_config(synthetic_problem)
     root = tmp_path / 'analysis'
     refs = prepare(cfg, root / 'prepare')
     for engine in cfg['search']['engines']:
@@ -439,7 +437,8 @@ def test_prepared_selection_comparison_exports_without_final(synthetic_config, t
         'response_validation': {'pairs': [['r36', 'r37']], 'scope': 'one observed pair',
                                 'tolerance': {'value': 1., 'unit': '1'}},
     }
-    output = compare_discoveries(refs, root, study_plan=plan)
+    freeze_discovery_comparison(refs, root, study_plan=plan)
+    output = publish_discovery_comparison(root)
     summary = read_json(root / 'comparison_summary.json')
     assert summary['final_accessed'] is False
     assert summary['adoption_performed'] is False
@@ -453,7 +452,7 @@ def test_prepared_selection_comparison_exports_without_final(synthetic_config, t
     table = pd.read_csv(output / 'tables' / 'subjects.csv')
     assert len(table) == len(records) > len(summary['display_ids'])
     from ml_platform_symbolic.report_data import resolve_report_view
-    view = resolve_report_view(read_json(output / 'metadata' / 'report.json'))
+    view = resolve_report_view(read_report_document(output))
     assert view['display_ids'] == summary['display_ids']
     groups = view['plots']['method_groups']
     assert {key for group in groups for key in group['candidate_ids']} == {record['id'] for record in records}
@@ -501,22 +500,22 @@ def test_prepared_selection_comparison_exports_without_final(synthetic_config, t
     assert list(output.rglob('*.png'))
     assert not list(root.rglob('final_metrics.json'))
     with pytest.raises(ValueError):
-        compare_discoveries(refs, root)
+        freeze_discovery_comparison(refs, root)
 
 
-def test_container_comparison_refuses_unrun_methods(synthetic_config, tmp_path):
-    cfg = resolve_config(synthetic_config)
+def test_container_comparison_refuses_unrun_methods(synthetic_problem, tmp_path):
+    cfg = resolve_config(synthetic_problem)
     root = tmp_path / 'result' / 'calculation'
     refs = prepare(cfg, root / 'prepare')
     with pytest.raises(ValueError, match='uses this prepared problem'):
-        compare_discoveries(refs, root, study_plan={'prepared_run': str(tmp_path / 'another/run.json')})
+        freeze_discovery_comparison(refs, root, study_plan={'prepared_run': str(tmp_path / 'another/run.json')})
     with pytest.raises(ValueError, match='missing discoveries'):
-        compare_discoveries(refs, root)
+        freeze_discovery_comparison(refs, root)
 
 
 @pytest.mark.parametrize("late_collision", [False, True])
-def test_container_comparison_keeps_failed_method(synthetic_config, tmp_path, monkeypatch, late_collision):
-    cfg = resolve_config(synthetic_config)
+def test_container_comparison_keeps_failed_method(synthetic_problem, tmp_path, monkeypatch, late_collision):
+    cfg = resolve_config(synthetic_problem)
     root = tmp_path / 'result' / 'calculation'
     refs = prepare(cfg, root / 'prepare')
     host_failure = {
@@ -543,6 +542,23 @@ def test_container_comparison_keeps_failed_method(synthetic_config, tmp_path, mo
             assert summary["container_returncode"] == 125
             assert summary["job_sha256"] == digest(path / "job.json")
     if late_collision:
+        from errno import ENOSPC
+        from ml_platform_symbolic import equation_comparison
+
+        def comparison_write_failed(*args, **kwargs):
+            raise OSError(ENOSPC, "Insufficient space for the comparison")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(equation_comparison, "compare_equations", comparison_write_failed)
+            with pytest.raises(OSError, match="Insufficient space"):
+                freeze_discovery_comparison(refs, root)
+        study_hash = digest(root / "study/study.json")
+        assert not (root / "comparison").exists()
+        freeze_discovery_comparison(refs, root)
+        assert digest(root / "study/study.json") == study_hash
+    else:
+        freeze_discovery_comparison(refs, root)
+    if late_collision:
         import ml_platform_symbolic
         original = ml_platform_symbolic.export_outputs
         sentinel = root / 'outputs' / 'report.html'
@@ -552,14 +568,20 @@ def test_container_comparison_keeps_failed_method(synthetic_config, tmp_path, mo
             return original(*args, **kwargs)
         monkeypatch.setattr(ml_platform_symbolic, 'export_outputs', collide)
         with pytest.raises(ValueError, match='already exists'):
-            compare_discoveries(refs, root)
+            publish_discovery_comparison(root)
         assert sentinel.read_text() == 'concurrent result'
         assert (root / 'study').is_dir()
         assert (root / 'comparison').is_dir()
-        assert not (root / 'comparison_summary.json').exists()
+        summary = read_json(root / 'comparison_summary.json')
+        assert summary['output'] is None
+        assert summary['comparison_sha256'] == digest(root / 'comparison' / 'comparison.json')
         assert not (root / 'outputs' / 'tables').exists()
+        monkeypatch.setattr(ml_platform_symbolic, 'export_outputs', original)
+        recovered = publish_discovery_comparison(root, output_dir=root / 'recovered')
+        assert (recovered / 'report.html').is_file()
+        assert read_json(root / 'comparison_summary.json')['output'] == str(recovered)
         return
-    output = compare_discoveries(refs, root)
+    output = publish_discovery_comparison(root)
     rows = pd.read_csv(output / 'tables/subjects.csv')
     assert set(rows['run_status']) == {'failed'}
     for equation in read_json(output / "metadata/equations.json"):
@@ -573,3 +595,45 @@ def test_container_comparison_keeps_failed_method(synthetic_config, tmp_path, mo
     summary = read_json(root / 'comparison_summary.json')
     assert summary['discovery_complete'] is False
     assert summary['display_ids'] == []
+
+
+def test_container_resume_uses_the_moved_preparation_and_keeps_completed_comparison(
+    synthetic_problem, tmp_path, monkeypatch,
+):
+    import sys
+
+    from ml_platform_symbolic import evaluate_equations
+    from scripts import container_stage
+
+    def stage(name, root, *options):
+        monkeypatch.setattr(sys, "argv", ["container_stage", name, "--run-dir", str(root), *options])
+        container_stage.main()
+
+    initial = tmp_path / "initial"
+    synthetic_problem["search"].update(engines=["linear"], seeds=[42])
+    config = write_json(tmp_path / "problem.json", synthetic_problem)
+    stage("prepare", initial, "--config", str(config))
+    state = read_json(initial / "state.json")
+    assert state["prepare"] == "prepare/run.json"
+    assert state["prepared_sha256"] == digest(initial / state["prepare"])
+    stage("discover", initial, "--engine", "linear", "--seed", "42")
+    monkeypatch.setattr("ml_platform_symbolic.evaluate_equations", lambda study, request, **options:
+        evaluate_equations(study, {**request, "max_wall_seconds": .001}, **options))
+    stage("compare", initial, "--interpretation")
+    comparison = digest(initial / "comparison/comparison.json")
+    analysis = read_json(initial / "comparison_summary.json")["interpretation"]
+    assert analysis["outcome"] == "failed" and analysis["reason"] == "worker timeout"
+    assert analysis["worker_exit_code"] != 0
+
+    moved = initial.rename(tmp_path / "moved")
+    stage("resume", moved, "--interpretation")
+    assert digest(moved / "comparison/comparison.json") == comparison
+    assert (moved / "outputs/report.html").is_file()
+    assert read_json(moved / "comparison_summary.json")["interpretation"] == analysis
+    assert not initial.exists()
+
+    run = moved / "prepare/run.json"
+    run.write_bytes(run.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="Task preparation changed"):
+        stage("resume", moved, "--interpretation", "--output", str(moved / "elsewhere"))
+    assert not (moved / "elsewhere").exists()

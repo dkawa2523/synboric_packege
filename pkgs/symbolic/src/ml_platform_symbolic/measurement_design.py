@@ -5,8 +5,9 @@ from pathlib import Path
 
 import numpy as np
 
-from .data import digest, read_json, value_digest, verify_inventory, write_json
+from .data import column_to_working, digest, new_directory, read_json, value_digest, verify_inventory, write_json
 from .eiv import (
+    BASELINE_IMPROVEMENT,
     _latent_constraints,
     covariance_factor,
     latent_coordinates,
@@ -15,9 +16,10 @@ from .eiv import (
     solve_eiv,
     trial_record,
     validate_saved_fit,
+    working_covariance,
 )
+from .numerical_fidelity import local_difference
 from .parameters import free_parameter_bounds, free_parameter_names, parameter_tangent
-from .units import apply_coordinate, quantity_conversion
 
 
 def validate_measurement_requests(requests):
@@ -68,8 +70,7 @@ def _protocol(request, point, model):
     X = []
     for column in model["columns"]:
         definition = definitions[column]
-        scale, offset = quantity_conversion(request["input_units"][column], definition.get("unit"), definition.get("coordinate_role"))
-        X.append(float(apply_coordinate(point["at"][column], scale, offset)))
+        X.append(column_to_working(point["at"][column], model["schema"], definition, request["input_units"][column]))
     protocol = request["protocol"]
     columns = protocol["columns"]
     if (not isinstance(columns, list) or not columns or len(set(columns)) != len(columns)
@@ -83,26 +84,10 @@ def _protocol(request, point, model):
         matrix = np.asarray(covariance["by_sample"][point["id"]], float)
     else:
         raise ValueError("Fixed virtual covariance must cover each declared measurement point")
-    scales = np.asarray([quantity_conversion(protocol["units"][c], definitions[c].get("unit"), "difference")[0]
-                         for c in protocol["columns"]])
-    if matrix.shape != (len(scales), len(scales)):
+    if matrix.shape != (len(columns), len(columns)):
         raise ValueError("Virtual covariance shape differs from the measurement vector")
-    matrix = matrix * np.outer(scales, scales)
+    matrix = working_covariance(matrix, model["schema"], definitions, columns, protocol["units"])
     return np.asarray([X]), covariance_factor(matrix), matrix
-
-
-def _column(function, value, scale, bounds):
-    h = np.cbrt(np.finfo(float).eps) * scale
-    lo, hi = bounds
-    minus, plus = max(value - h, lo) if lo is not None else value - h, min(value + h, hi) if hi is not None else value + h
-    if not minus < plus:
-        raise ValueError("No representable local measurement-information probe")
-    coarse = (function(plus) - function(minus)) / (plus - minus)
-    half_minus, half_plus = value + (minus - value) / 2, value + (plus - value) / 2
-    fine = (function(half_plus) - function(half_minus)) / (half_plus - half_minus)
-    if not np.isfinite([coarse, fine]).all() or abs(coarse - fine) > 1e-3 * max(abs(coarse), abs(fine), np.finfo(float).tiny):
-        raise ValueError("Local information is unresolved at the declared numerical probe")
-    return fine
 
 
 def _effective_information(record, X, factors, row_sites, model, names, scales):
@@ -116,13 +101,15 @@ def _effective_information(record, X, factors, row_sites, model, names, scales):
     width = basis.shape[1]
     design = np.zeros((len(X), q, len(names)))
     latent = np.zeros((len(X), q, width))
+    design_error = np.zeros_like(design)
+    latent_error = np.zeros_like(latent)
     for row, source in enumerate(X):
         for j, (scale, limit) in enumerate(zip(scales, bounds, strict=True)):
             def prediction(value, j=j, source=source):
                 values = theta.copy()
                 values[j] = value
                 return predict_source(trial_record(record, names, values), source[None, :], model)[0]
-            design[row, y_index, j] = _column(prediction, theta[j], scale, limit) * scale
+            design[row, y_index, j], design_error[row, y_index, j] = local_difference(prediction, theta[j], scale, limit)
         local_support = {**support, "origin": source[None, :]}
         limits = _latent_constraints(model, local_support, latent_scales)
         for j in range(width):
@@ -139,32 +126,56 @@ def _effective_information(record, X, factors, row_sites, model, names, scales):
             for feature in model["measured_inputs"]:
                 position = model["measurement_columns"].index(model["columns"][feature])
                 latent[row, position, j] = direction[feature]
-            latent[row, y_index, j] = _column(prediction, 0., 1., [lower, upper])
+            latent[row, y_index, j], latent_error[row, y_index, j] = local_difference(prediction, 0., 1., [lower, upper])
         design[row] = np.linalg.solve(factors[row], design[row])
         latent[row] = np.linalg.solve(factors[row], latent[row])
-    information = np.zeros((len(names), len(names)))
-    for site in dict.fromkeys(np.asarray(row_sites).tolist()):
-        A = design[np.asarray(row_sites) == site].reshape(-1, len(names))
-        B = latent[np.asarray(row_sites) == site].reshape(-1, width) if width else np.empty((len(A), 0))
+        multiplier = abs(np.linalg.solve(factors[row], np.eye(q)))
+        design_error[row] = multiplier @ design_error[row]
+        latent_error[row] = multiplier @ latent_error[row]
+    error = float(np.hypot.reduce(design_error.ravel(), initial=0.))
+    row_sites = np.asarray(row_sites)
+    counts = np.unique(row_sites, return_counts=True)[1]
+    reduced = []
+    for site in np.split(np.argsort(row_sites, kind="stable"), np.cumsum(counts)[:-1]):
+        A = design[site].reshape(len(site) * q, len(names))
+        B = latent[site].reshape(len(A), width)
         if B.shape[1]:
             U, singular, _ = np.linalg.svd(B, full_matrices=False)
-            rank = int(np.sum(singular > (singular[0] * 1e-7 if len(singular) else 0)))
-            A = A - U[:, :rank] @ (U[:, :rank].T @ A)
-        information += A.T @ A
-    return information
+            uncertainty = float(np.hypot.reduce(latent_error[site].ravel(), initial=0.))
+            if singular[-1] <= max(uncertainty, singular[0] * 1e-12):
+                raise ValueError("Latent measurement sensitivity is numerically unresolved")
+            error += 2 * uncertainty / singular[-1] * float(np.linalg.norm(A))
+            A = A - U @ (U.T @ A)
+        reduced.append(A)
+    return np.vstack(reduced), error
 
 
-def _summary(matrix, *, threshold=None):
-    singular = np.linalg.svd(matrix, compute_uv=False)
-    if threshold is None:
-        threshold = float(singular[0] * 1e-7) if len(singular) else 0.0
+def _spectrum(factor, resolution):
+    _, singular, directions = np.linalg.svd(factor, full_matrices=False)
+    if len(directions) < factor.shape[1]:
+        basis, _ = np.linalg.qr(directions.T, mode="complete")
+        directions = np.vstack((directions, basis[:, len(directions):].T))
+        singular = np.pad(singular, (0, len(directions) - len(singular)))
+    threshold = max(resolution, float(singular[0]) * np.finfo(float).eps * max(factor.shape)) if len(singular) else 0.
+    if not np.isfinite(threshold):
+        raise ValueError("Measurement sensitivity is numerically unresolved")
+    return singular, directions, threshold
+
+
+def _summary(factor, spectrum):
+    singular, _, threshold = spectrum
     rank = int(np.sum(singular > threshold))
-    sign, logdet = np.linalg.slogdet(matrix)
-    return dict(matrix=matrix.tolist(), singular_values=singular.tolist(), rank=rank, rank_threshold=threshold,
-                log_determinant=float(logdet) if len(matrix) and rank == len(matrix) and sign > 0 else None)
+    with np.errstate(over="ignore", invalid="ignore"):
+        matrix, information_singular = factor.T @ factor, singular**2
+        information_threshold = threshold * threshold
+    if (not np.isfinite(matrix).all() or not np.isfinite(information_singular).all()
+            or not np.isfinite(information_threshold) or np.any((singular > threshold) & (information_singular == 0))):
+        raise ValueError("Measurement information is unrepresentable")
+    return dict(matrix=matrix.tolist(), singular_values=information_singular.tolist(), rank=rank, rank_threshold=information_threshold,
+                log_determinant=float(2 * np.sum(np.log(singular))) if len(matrix) and rank == len(matrix) else None)
 
 
-def _feasible_information(record, names, scales, before, after, *, extra_constraints=False):
+def _feasible_information(record, names, scales, before, addition, thresholds, *, extra_constraints=False):
     """Restrict the nuisance-projected information to regular coefficient directions."""
     geometry = parameter_tangent(record["equation"], names, scales)
     result = {**geometry, "scope": (
@@ -178,25 +189,25 @@ def _feasible_information(record, names, scales, before, after, *, extra_constra
             "Hard response, target support or latent-input inequalities may restrict joint coefficient and latent directions; "
             "their tangent or active cone has not been established")}
     basis = np.asarray(geometry["basis"]).reshape(len(names), geometry["dimension"])
-    before_threshold = _summary(before)["rank_threshold"]
-    after_threshold = _summary(after)["rank_threshold"]
-    projected_before = basis.T @ before @ basis
-    projected_after = basis.T @ after @ basis
-    return {**result, "before": _summary(projected_before, threshold=before_threshold),
-            "after": _summary(projected_after, threshold=after_threshold),
-            "increment": (projected_after - projected_before).tolist(),
+    projected_before = before @ basis
+    projected_addition = addition @ basis
+    projected_after = np.vstack((projected_before, projected_addition))
+    before_summary = _summary(projected_before, _spectrum(projected_before, thresholds[0]))
+    after_summary = _summary(projected_after, _spectrum(projected_after, thresholds[1]))
+    if after_summary["rank"] < before_summary["rank"]:
+        return {**result, "status": "unavailable", "reason": "Joint sensitivity after the measurement is numerically unresolved"}
+    return {**result, "before": before_summary, "after": after_summary,
+            "increment": (projected_addition.T @ projected_addition).tolist(),
             "rank_threshold_rule": "Same absolute information threshold as the ambient matrix; tiny projection residuals do not create an identified direction",
             "direction_coordinates": "Columns of basis in delta(parameter)/parameter_scale coordinates"}
 
 
-def _quantity_variance(matrix, gradient, *, threshold=None):
+def _quantity_variance(spectrum, gradient):
     """Solve only on an explicitly estimable rowspace, without ridge repair."""
-    _, singular, directions = np.linalg.svd(matrix)
-    if threshold is None:
-        threshold = singular[0] * 1e-7 if len(singular) else 0.0
+    singular, directions, threshold = spectrum
     active = singular > threshold
-    norm = np.linalg.norm(gradient)
-    unresolved = np.linalg.norm(directions[~active] @ gradient)
+    norm = np.hypot.reduce(gradient, initial=0.)
+    unresolved = np.hypot.reduce(directions[~active] @ gradient, initial=0.)
     common = dict(gradient_norm=float(norm), unresolved_component=float(unresolved),
                   rowspace_tolerance=float(norm * 1e-7), information_rank=int(active.sum()))
     if not np.isfinite(norm) or norm == 0:
@@ -205,46 +216,63 @@ def _quantity_variance(matrix, gradient, *, threshold=None):
     if unresolved > norm * 1e-7:
         return {**common, "status": "unavailable", "variance_proxy": None,
                 "reason": "Quantity gradient has a component outside the information rowspace"}
-    variance = float(np.sum((directions[active] @ gradient) ** 2 / singular[active]))
+    with np.errstate(over="ignore", invalid="ignore"):
+        variance = float(np.sum(((directions[active] @ gradient) / singular[active]) ** 2))
+    if not np.isfinite(variance):
+        return {**common, "status": "unavailable", "variance_proxy": None,
+                "reason": "Local quantity variance is unrepresentable"}
     return {**common, "status": "ok", "variance_proxy": variance,
             "reason": None}
 
 
-def _quantities(request, record, context, names, scales, before, after, feasible):
+def _quantities(request, record, context, names, scales, before, after, spectra, feasible):
     from .question_results import compile_quantity, get_quantity, quantity_function, require_inference_quantity
 
-    result = []
+    result, unresolved = [], []
     bounds = free_parameter_bounds(record["equation"], names)
     theta = np.asarray([record["equation"]["parameters"][n]["value"] for n in names])
+    scope = ("First-order local variance proxy in the ambient coefficient family for the reused definition and unit. "
+             "The regular coefficient family is evaluated separately. No inference request or confidence is used.")
+    if feasible["status"] == "computed":
+        basis = np.asarray(feasible["basis"]).reshape(len(names), feasible["dimension"])
+        projected_spectra = (_spectrum(before @ basis, spectra[0][2]), _spectrum(after @ basis, spectra[1][2]))
     for name in request.get("quantity_ids", []):
         selected = get_quantity(context, name)
-        definition = compile_quantity(record, context, selected)
-        require_inference_quantity(definition)
-        function = quantity_function(definition, context)
-        gradient = []
-        for i, (scale, bound) in enumerate(zip(scales, bounds, strict=True)):
-            def at(value, i=i, function=function):
-                values = theta.copy()
-                values[i] = value
-                return function(trial_record(record, names, values))
-            gradient.append(_column(at, theta[i], scale, bound) * scale)
-        gradient = np.asarray(gradient)
-        restricted = {"status": feasible["status"], "reason": feasible["reason"],
-                      "scope": "First-order quantity variance proxy on the saved regular coefficient directions; not a CI or a constant-quantity proof"}
-        if feasible["status"] == "computed":
-            basis = np.asarray(feasible["basis"]).reshape(len(names), feasible["dimension"])
-            projected = gradient @ basis
-            restricted.update(gradient_scaled=projected.tolist(),
-                              before=_quantity_variance(np.asarray(feasible["before"]["matrix"]).reshape(basis.shape[1], basis.shape[1]),
-                                                        projected, threshold=feasible["before"]["rank_threshold"]),
-                              after=_quantity_variance(np.asarray(feasible["after"]["matrix"]).reshape(basis.shape[1], basis.shape[1]),
-                                                       projected, threshold=feasible["after"]["rank_threshold"]))
-        result.append(dict(quantity_id=name, definition=definition, value=function(record),
-                           unit=definition["unit"], gradient_scaled=gradient.tolist(),
-                           before=_quantity_variance(before, gradient), after=_quantity_variance(after, gradient),
-                           feasible=restricted,
-                           scope="First-order local variance proxy in the ambient coefficient family for the reused definition and unit; not the variance of the native normalization-constrained family. No inference request or confidence is used; not a CI, coverage or precision approval"))
-    return result
+        detail = dict(quantity_id=name, definition=selected.get("definition") or selected.get("definitions"),
+                      unit=selected["unit"], scope=scope)
+        try:
+            definition = compile_quantity(record, context, selected)
+            detail["definition"] = definition
+            require_inference_quantity(definition, record["equation"])
+            function = quantity_function(definition, context)
+            detail["value"] = function(record)
+            gradient, errors = [], []
+            for i, (scale, bound) in enumerate(zip(scales, bounds, strict=True)):
+                def at(value, i=i):
+                    values = theta.copy()
+                    values[i] = value
+                    return function(trial_record(record, names, values))
+                column, error = local_difference(at, theta[i], scale, bound)
+                gradient.append(column)
+                errors.append(error)
+            gradient = np.asarray(gradient)
+            if np.hypot.reduce(errors, initial=0.) > 1e-7 * np.hypot.reduce(gradient, initial=0.):
+                raise ValueError("First-order sensitivity of the quantity is numerically unresolved")
+            restricted = {"status": feasible["status"], "reason": feasible["reason"],
+                          "scope": "First-order quantity variance proxy on the saved regular coefficient directions"}
+            if feasible["status"] == "computed":
+                projected = gradient @ basis
+                restricted.update(gradient_scaled=projected.tolist(),
+                                  before=_quantity_variance(projected_spectra[0], projected),
+                                  after=_quantity_variance(projected_spectra[1], projected))
+            detail.update(gradient_scaled=gradient.tolist(), before=_quantity_variance(spectra[0], gradient),
+                          after=_quantity_variance(spectra[1], gradient), feasible=restricted)
+        except (ValueError, TypeError, KeyError, ArithmeticError, np.linalg.LinAlgError) as error:
+            failure = {"status": "unavailable", "variance_proxy": None, "reason": str(error)}
+            detail.update(before=failure, after=deepcopy(failure))
+            unresolved.append(name)
+        result.append(detail)
+    return result, unresolved
 
 
 def scheduled_result(context, records, options):
@@ -266,15 +294,31 @@ def scheduled_result(context, records, options):
                 results.append(dict(id=candidate, candidate_id=candidate, measurement_id=name + ":" + point["id"],
                                     request_id=name, kind=request["kind"], point=point, input_units=request["input_units"],
                                     protocol=request["protocol"], outcome="unavailable", status="not_started", reason="Criterion not started"))
-    return dict(result_kind="measurement.design/v1", results=results, outcome="unavailable",
-                requests={name: requests[name] for name in selected}, subjects={},
+    return dict(result_kind="measurement.design/v2", results=results, outcome="unavailable",
+                requests={name: requests[name] for name in selected}, subjects={}, real_fits={},
                 scope="Finite candidate evaluation only; no observation fabricated, experiment executed, candidate adopted or source fit modified")
+
+
+def _baseline_information(base, fit):
+    names, model = fit["parameter_names"], fit["model"]
+    if not names:
+        raise ValueError("This fixed structure has no independent coefficients for parameter information")
+    scales = np.asarray([abs(fit["equation"]["parameters"][n]["value"]) or 1.0 for n in names])
+    centers = np.asarray(fit["latent_X"])
+    before, resolution = _effective_information(base, centers, model["factors"], model["row_sites"], model, names, scales)
+    problem = fit["real_problem"]
+    compiled, enforcement = problem["response"], problem["response_enforcement"]
+    restricted = problem["target_bounds"] != [None, None] or bool(compiled and enforcement == "hard" and compiled["terms"])
+    nuisance = latent_coordinates(model, centers)
+    restricted |= _latent_constraints(model, nuisance, nuisance["coordinate_scales"]) is not None
+    return names, scales, before, _spectrum(before, resolution), restricted
 
 
 def run(context, records, rows, arrays, directory, options):
     result = scheduled_result(context, records, options)
     requests, results = result["requests"], result["results"]
     known, fits = {record["id"]: record for record in records}, {}
+    bases, information = {}, {}
     entries = {(row["request_id"], row["point"]["id"], row["id"]): row for row in results}
     directory = Path(directory)
     write_json(directory / "progress.json", result)
@@ -283,15 +327,15 @@ def run(context, records, rows, arrays, directory, options):
         for candidate in request["ids"]:
             if candidate not in fits:
                 try:
-                    fits[candidate] = solve_eiv(known[candidate], context, arrays, options=budget)
-                    if fits[candidate]["response_enforcement"] == "soft":
-                        raise ValueError("Measurement NLL criteria do not treat soft penalties as an observation likelihood")
-                    if not fits[candidate]["response_feasible"]:
-                        raise ValueError("Real Train fit failed the saved response checks")
+                    fits[candidate] = solve_eiv(known[candidate], context, arrays, options=budget, likelihood_only=True)
                 except (ValueError, TypeError, np.linalg.LinAlgError) as error:
                     fits[candidate] = str(error)
                 if isinstance(fits[candidate], dict):
-                    result["subjects"][candidate] = fits[candidate]["prediction_record"]
+                    fit = fits[candidate]
+                    result["subjects"][candidate] = fit["prediction_record"]
+                    result["real_fits"][candidate] = saved_fit(fit)
+                    names = fit["parameter_names"]
+                    bases[candidate] = trial_record(known[candidate], names, [fit["equation"]["parameters"][n]["value"] for n in names])
                 write_json(directory / "progress.json", result)
         for point in request["points"]:
             for candidate in request["ids"]:
@@ -304,31 +348,35 @@ def run(context, records, rows, arrays, directory, options):
                         raise ValueError(fit)
                     model = fit["model"]
                     X, factor, covariance = _protocol(request, point, model)
-                    base = trial_record(known[candidate], fit["parameter_names"], [fit["equation"]["parameters"][n]["value"] for n in fit["parameter_names"]])
+                    base = bases[candidate]
                     prediction = predict_source(base, X, model)[0]
-                    entry.update(real_fit=saved_fit(fit), covariance=covariance.tolist(), source_X=X.tolist(), prediction=float(prediction))
+                    entry.update(covariance=covariance.tolist(), source_X=X.tolist(), prediction=float(prediction))
                     if request["kind"] == "parameter_information":
-                        names = fit["parameter_names"]
-                        if not names:
-                            raise ValueError("This fixed structure has no independent coefficients for parameter information")
-                        scales = np.asarray([abs(fit["equation"]["parameters"][n]["value"]) or 1.0 for n in names])
-                        before = _effective_information(base, np.asarray(fit["latent_X"]), model["factors"], model["row_sites"], model, names, scales)
+                        if candidate not in information:
+                            information[candidate] = _baseline_information(base, fit)
+                        names, scales, before, baseline_spectrum, restricted = information[candidate]
                         prospective = {**model, "measurement_columns": request["protocol"]["columns"],
                                        "measured_inputs": [i for i, c in enumerate(model["columns"]) if c in request["protocol"]["columns"]],
                                        "covariance": np.asarray([covariance]), "centers": X}
-                        addition = _effective_information(base, X, np.asarray([factor]), np.asarray([0]), prospective, names, scales)
-                        from .estimation import compile_fit_response
-
-                        compiled, enforcement = compile_fit_response(base, context, arrays, model["schema"]["variables"], model["schema"]["target"])
-                        restricted = bool(compiled and (compiled.get("target_support") or enforcement == "hard" and compiled["terms"]))
-                        for nuisance_model, centers in ((model, np.asarray(fit["latent_X"])), (prospective, X)):
-                            nuisance = latent_coordinates(nuisance_model, centers)
-                            restricted |= _latent_constraints(nuisance_model, nuisance, nuisance["coordinate_scales"]) is not None
-                        feasible = _feasible_information(base, names, scales, before, before + addition, extra_constraints=restricted)
-                        entry.update(outcome="ok", parameter_names=names, parameter_scales=scales.tolist(),
-                                     before=_summary(before), after=_summary(before + addition), increment=addition.tolist(),
+                        addition, resolution = _effective_information(base, X, np.asarray([factor]), np.asarray([0]),
+                                                                      prospective, names, scales)
+                        after = np.vstack((before, addition))
+                        after_spectrum = _spectrum(after, np.hypot(baseline_spectrum[2], resolution))
+                        spectra = (baseline_spectrum, after_spectrum)
+                        prior, updated = _summary(before, baseline_spectrum), _summary(after, after_spectrum)
+                        entry.update(parameter_names=names, parameter_scales=scales.tolist(), before=prior)
+                        if updated["rank"] < prior["rank"]:
+                            raise ValueError("Joint sensitivity after the measurement is numerically unresolved")
+                        nuisance = latent_coordinates(prospective, X)
+                        restricted |= _latent_constraints(prospective, nuisance, nuisance["coordinate_scales"]) is not None
+                        feasible = _feasible_information(base, names, scales, before, addition,
+                                                         (baseline_spectrum[2], after_spectrum[2]), extra_constraints=restricted)
+                        quantities, unresolved = _quantities(request, base, context, names, scales, before, after, spectra, feasible)
+                        entry.update(outcome="unavailable" if unresolved else "ok",
+                                     reason="Unresolved quantities: " + ", ".join(unresolved) if unresolved else None,
+                                     after=updated, increment=(addition.T @ addition).tolist(),
                                      feasible_directions=feasible,
-                                     quantities=_quantities(request, base, context, names, scales, before, before + addition, feasible),
+                                     quantities=quantities,
                                      scope="Local scaled ambient coefficient information with latent inputs projected out; covariance fixed at real-Train estimate. Active bounds/normalization restrict feasible directions; no CI or global identification claim")
                     else:
                         rivals = []
@@ -343,18 +391,21 @@ def run(context, records, rows, arrays, directory, options):
                                 rival_fit = fits[rival]
                                 if isinstance(rival_fit, str):
                                     raise ValueError(rival_fit)
-                                rival_record = trial_record(known[rival], rival_fit["parameter_names"], [rival_fit["equation"]["parameters"][n]["value"] for n in rival_fit["parameter_names"]])
-                                augmented = solve_eiv(rival_record, context, arrays, model=rival_fit["model"],
+                                rival_record = bases[rival]
+                                augmented = solve_eiv(rival_record, context, arrays, reference=rival_fit, likelihood_only=True,
                                                       options={**budget, "initial_latent": rival_fit["latent_sites"]},
                                                       virtual={"X": X, "mean": mean, "factors": [factor],
                                                                "measurement_columns": request["protocol"]["columns"]})
-                                change = augmented["objective"] - rival_fit["measurement_nll"]
-                                if change < -1e-6:
-                                    raise ValueError("Rival refit improved its named real-Train baseline; comparison unavailable")
-                                value.update(outcome="ok", minimum_objective_increment=float(change), refit=saved_fit(augmented),
-                                             real_train_objective_increment=augmented["measurement_nll"] - rival_fit["measurement_nll"],
+                                real_increment = augmented["measurement_nll_increment"]
+                                change = real_increment + augmented["virtual"]["mahalanobis_objective"]
+                                value.update(minimum_objective_increment=float(change), refit=saved_fit(augmented),
+                                             real_train_objective_increment=real_increment,
                                              virtual_mahalanobis_objective=augmented["virtual"]["mahalanobis_objective"],
                                              equation=augmented["equation"], scope="Real Train NLL deterioration plus virtual-mean Mahalanobis discrepancy after coefficient and all real/virtual latent-site refitting; fixed covariance, no Gaussian normalizers, no power/expected-utility claim")
+                                if real_increment < -BASELINE_IMPROVEMENT:
+                                    value["reason"] = "A feasible rival refit improves the named real-Train baseline"
+                                else:
+                                    value["outcome"] = "ok"
                             except (ValueError, TypeError, np.linalg.LinAlgError) as error:
                                 value["reason"] = str(error)
                         entry.update(rivals=rivals, outcome="ok" if all(r["outcome"] == "ok" for r in rivals) else "unavailable")
@@ -374,7 +425,7 @@ def save_measurement_plan(result, ids, *, reason, run_dir):
     source = source / "result.json" if source.is_dir() else source
     data = read_measurement_result(source)
     job = read_json(source.parent / "job.json")
-    if data.get("result_kind") != "measurement.design/v1" or not isinstance(reason, str) or not reason.strip():
+    if data.get("result_kind") != "measurement.design/v2" or not isinstance(reason, str) or not reason.strip():
         raise ValueError("A measurement plan needs a saved measurement result and explicit reason")
     known = {row["measurement_id"] for row in data["results"]}
     if not isinstance(ids, (list, tuple)) or not ids or len(set(ids)) != len(ids) or not set(ids) <= known:
@@ -382,22 +433,20 @@ def save_measurement_plan(result, ids, *, reason, run_dir):
     selected = [row for row in data["results"] if row["measurement_id"] in ids]
     if any(row["outcome"] != "ok" for row in selected):
         raise ValueError("Selected measurement has unavailable criteria; no plan published")
-    directory = Path(run_dir)
-    if directory.exists() and any(directory.iterdir()):
-        raise ValueError("Measurement-plan output must be new/empty")
-    directory.mkdir(parents=True, exist_ok=True)
     plan = dict(
-        schema_version=2, kind="finite_measurement_plan", analysis_path=str(source.resolve()),
+        schema_version=3, kind="finite_measurement_plan", analysis_path=str(source.resolve()),
         analysis_sha256=digest(source), study_sha256=data.get("study_sha256"), ids=list(ids), reason=reason,
         selected=deepcopy(selected), request=deepcopy(data["request"]), request_sha256=data["request_sha256"],
         requests=deepcopy(data["requests"]), declarations=deepcopy(job["declarations"]),
         observation_context=deepcopy(data["observation_context"]),
         **{name: data["observation_context"][name] for name in ("data_sha256", "split_sha256", "prepared_sha256")},
         subjects=deepcopy(data["subjects"]), request_subjects=deepcopy(data["request_subjects"]),
+        real_fits=deepcopy(data["real_fits"]),
         constraint_application=deepcopy(data["constraint_application"]),
         selection_scope="Only selected measurement IDs and their declared model rows form this plan; the complete original request is retained as context, not as additional answered or selected conditions",
         scope="Explicit user choice of saved finite candidate conditions; no experiment, adoption or observations")
     _validate_measurement_plan(plan)
+    directory = new_directory(run_dir)
     write_json(directory / "measurement_plan.json", _pack_evaluation(plan, list(plan["request_subjects"].values())))
     write_json(directory / "manifest.json", dict(schema_version=1, kind="finite_measurement_plan",
         files={"measurement_plan.json": digest(directory / "measurement_plan.json")}))
@@ -409,7 +458,7 @@ def read_measurement_result(path):
     from .equation_evaluation.api import read_evaluation_result
 
     result = read_evaluation_result(path)
-    if result.get("result_kind") != "measurement.design/v1":
+    if result.get("result_kind") != "measurement.design/v2":
         raise ValueError("Unexpected saved evaluation kind")
     return result
 
@@ -418,23 +467,23 @@ def _validate_measurement_result(result):
     """Keep the analysis owner's saved scientific evidence checks."""
     from .execution_views import verify_subject
 
-    if result.get("result_kind") != "measurement.design/v1":
+    if result.get("result_kind") != "measurement.design/v2":
         raise ValueError("Expected a saved finite measurement-candidate result")
     validate_measurement_requests(result["requests"])
-    subjects = result.get("subjects")
-    if not isinstance(subjects, dict):
+    subjects, fits = result.get("subjects"), result.get("real_fits")
+    if not isinstance(subjects, dict) or not isinstance(fits, dict) or subjects.keys() != fits.keys():
         raise ValueError("Measurement readout requires its frozen fitted subjects")
-    for record in subjects.values():
+    for identifier, record in subjects.items():
         if record.get("kind") != "explicit":
             raise ValueError("Measurement criteria require explicit frozen subjects")
         verify_subject(record)
+        validate_saved_fit(record, fits[identifier])
     for row in result["results"]:
         if row["measurement_id"] != row["request_id"] + ":" + row["point"]["id"]:
             raise ValueError("Measurement row identity differs from its frozen conditions")
         if row["outcome"] == "ok":
             if row["candidate_id"] not in subjects:
                 raise ValueError("Measurement row lost its fitted subject")
-            validate_saved_fit(subjects[row["candidate_id"]], row["real_fit"])
             covariance_factor(row["covariance"])
             if row["kind"] == "parameter_information":
                 n = len(row["parameter_names"])
@@ -451,7 +500,7 @@ def _validate_measurement_result(result):
             else:
                 for rival in row["rivals"]:
                     if rival["outcome"] == "ok" and (not np.isfinite(rival["minimum_objective_increment"])
-                                                     or rival["minimum_objective_increment"] < -1e-6):
+                                                     or rival["minimum_objective_increment"] < -BASELINE_IMPROVEMENT):
                         raise ValueError("Invalid saved rival objective increment")
                     if rival["outcome"] == "ok":
                         record = subjects[rival["rival"]]
@@ -460,6 +509,8 @@ def _validate_measurement_result(result):
                         if fitted["equation"] != rival["equation"]:
                             raise ValueError("Rival refit changed its frozen equation structure or coefficient meanings")
                         validate_saved_fit(fitted, rival["refit"])
+                        if rival["refit"]["real_problem_sha256"] != fits[rival["rival"]]["real_problem_sha256"]:
+                            raise ValueError("Rival refit changed the real measurement problem")
     return result
 
 
@@ -480,7 +531,7 @@ def _validate_measurement_plan(result):
     from .question_results import declared_quantities
     from .units import unit_policy
 
-    if (result.get("kind") != "finite_measurement_plan" or result.get("schema_version") != 2
+    if (result.get("kind") != "finite_measurement_plan" or result.get("schema_version") != 3
             or not isinstance(result.get("reason"), str) or not result["reason"].strip()
             or not isinstance(result.get("ids"), list) or not result["ids"] or len(set(result["ids"])) != len(result["ids"])
             or not isinstance(result.get("selected"), list)
@@ -530,8 +581,9 @@ def _validate_measurement_plan(result):
         if (row["outcome"] != "ok" or row["id"] != row["candidate_id"] or row["point"] != point
                 or row["kind"] != entry["kind"] or row["protocol"] != entry["protocol"] or row["input_units"] != entry["input_units"]):
             raise ValueError("Measurement plan criterion differs from its declared condition/protocol")
-        if row["real_fit"].get("sample_ids") != result["observation_context"]["available_rows"]["train"]["sample_ids"]:
-            raise ValueError("Measurement plan real fit differs from its frozen Train observation context")
-    _validate_measurement_result({"result_kind": "measurement.design/v1", "requests": requests,
-                                  "subjects": fitted, "results": result["selected"]})
+    _validate_measurement_result({"result_kind": "measurement.design/v2", "requests": requests,
+                                  "subjects": fitted, "results": result["selected"], "real_fits": result.get("real_fits")})
+    train = result["observation_context"]["available_rows"]["train"]["sample_ids"]
+    if any(fit.get("sample_ids") != train for fit in result["real_fits"].values()):
+        raise ValueError("Measurement plan real fit differs from its frozen Train observation context")
     return result

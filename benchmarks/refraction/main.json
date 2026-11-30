@@ -1,6 +1,7 @@
 {
   "data": {
     "local_path": "data/refraction/table.csv",
+    "source_metadata": "data/refraction/metadata.json",
     "feature_columns": [
       "theta1",
       "theta2"

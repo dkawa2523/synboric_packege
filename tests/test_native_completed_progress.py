@@ -92,7 +92,6 @@ def test_real_completed_native_work_survives_process_interruption(tmp_path, monk
     _, records, rows, _ = load_study(study)
     assert any(v["kind"] == "explicit" for v in records)
     assert all(v["origin"]["summary"]["status"] == "partial" for v in records)
-    assert not (tmp_path / "final_access.json").exists()
     write_json(
         tmp_path / "native_progress_control.json",
         {

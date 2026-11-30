@@ -36,6 +36,7 @@ def test_physo_response_changes_constants_before_native_reward():
     from ml_platform_symbolic.response_search import response_bounds
     assert c.examples[0]['response_values'][0]>=response_bounds(c.compiled)[0][0]
     assert c.summary()['native_reward_equal_duplicate_elimination'] is False
+    assert c.summary()['execution']['evaluated'] and c.summary()['execution']['count'] > 0
 
 
 def test_physo_response_distinct_equal_data_rewards_not_duplicate_filtered():

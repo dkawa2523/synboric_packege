@@ -62,6 +62,7 @@ def test_launcher_separates_readonly_inputs_from_writable_results(
         f"type=bind,source={project},target=/work,readonly",
         f"type=bind,source={project / 'results'},target=/work/results",
     ]
+    assert "SYMBOLIC_OBSERVATION_HISTORY=/work/results/.observation-history/observations.sqlite3" in args
     assert args[args.index("--network") + 1] == "none"
     assert args[args.index("--memory") + 1] == memory
     assert "--rm" not in args
@@ -218,6 +219,7 @@ def test_asset_setup_writes_only_requested_root(
         f"type=bind,source={launcher_project / directory},target=/work/{directory}",
     ]
     assert args[args.index("--network") + 1] == "bridge"
+    assert not any(value.startswith("SYMBOLIC_OBSERVATION_HISTORY=") for value in args)
 
 
 @pytest.mark.parametrize("directory", ["results"])
@@ -235,7 +237,7 @@ def test_launcher_rejects_symlink_escape(
         run_linux.main()
 
 
-def test_data_preparation_writes_only_explicit_data_root_without_network(
+def test_data_command_mounts_explicit_data_root_and_shared_observation_history_without_network(
     launcher_project, monkeypatch
 ):
     commands = []
@@ -248,8 +250,10 @@ def test_data_preparation_writes_only_explicit_data_root_without_network(
     mounts = [args[i + 1] for i, value in enumerate(args) if value == "--mount"]
     assert mounts == [
         f"type=bind,source={launcher_project},target=/work,readonly",
+        f"type=bind,source={launcher_project / 'results/.observation-history'},target=/observation-history",
         f"type=bind,source={launcher_project / 'data'},target=/work/data",
     ]
+    assert "SYMBOLIC_OBSERVATION_HISTORY=/observation-history/observations.sqlite3" in args
     assert args[args.index("--network") + 1] == "none"
 
 
@@ -269,30 +273,49 @@ def test_memory_cap_cannot_be_disabled_by_zero(launcher_project, monkeypatch):
         ("results/check", "results/check/output"),
     ],
 )
-@pytest.mark.parametrize("source_flag", ["--config", "--prepared"])
+@pytest.mark.parametrize(("source_flag", "external"), [
+    ("--config", False), ("--prepared", False), ("--prepared", True),
+])
 def test_compare_launcher_stops_before_final(
-    launcher_project, monkeypatch, output_root, run_dir, source_flag
+    launcher_project, monkeypatch, output_root, run_dir, source_flag, external
 ):
     project = launcher_project
     (project / "containers/profiles.json").write_text(
         json.dumps({"core": {"image": "fixture", "gpu": False, "engines": ["linear"]}})
     )
     (project / "input.json").write_text("{}")
+    source, expected_source = "input.json", "/work/input.json"
+    if external:
+        mount = project.parent / "external"
+        prepared = mount / "prepared"
+        prepared.mkdir(parents=True)
+        (prepared / "run.json").write_text("{}")
+        source, expected_source = str(prepared), "/run-output/prepared/run.json"
+        output_root, run_dir = str(mount), "task"
     stages = []
     images_used = []
-    root = project / run_dir
+    root = (mount if external else project) / run_dir
 
     def checked(command, **_):
         index = command.index("scripts/container_stage.py")
         stage = command[index + 1]
         stages.append(stage)
         images_used.append(command[command.index("python") - 1])
+        if stage == "publish":
+            checkpoint = json.loads((root / "container_execution.json").read_text())
+            assert checkpoint["comparison_complete"] and checkpoint["phase"] == "publish"
         if stage in {"prepare", "prepared"}:
             assert ("--prepared" in command) == (source_flag == "--prepared")
+            assert command[command.index(source_flag) + 1] == expected_source
             root.mkdir(parents=True, exist_ok=True)
             (root / "state.json").write_text(
                 json.dumps({"search": {"engines": ["linear"], "seeds": [42]}})
             )
+        if stage == "compare" and external:
+            assert "--interpretation" in command
+            (root / "comparison_summary.json").write_text(json.dumps({
+                "interpretation": {"outcome": "failed", "worker_exit_code": -9, "reason": "worker timeout"},
+            }))
 
     monkeypatch.setattr(run_linux, "checked", checked)
     monkeypatch.setattr(
@@ -301,21 +324,25 @@ def test_compare_launcher_stops_before_final(
         [
             "run_linux.py",
             source_flag,
-            "input.json",
+            source,
             "--output-root",
             output_root,
             "--run-dir",
             run_dir,
             "--compare",
+            *(["--interpretation"] if external else []),
         ],
     )
-    run_linux.main()
-    assert stages == ["prepared" if source_flag == "--prepared" else "prepare", "discover", "summarize", "compare"]
+    assert run_linux.main() == (1 if external else 0)
+    assert stages == ["prepared" if source_flag == "--prepared" else "prepare", "discover", "summarize", "compare", "publish"]
     assert len(set(images_used)) == 1 and images_used[0].startswith(
         "symbolic-handoff:run-"
     )
     execution = json.loads((root / "container_execution.json").read_text())
-    assert execution["status"] == "comparison_finished"
+    assert execution["comparison_complete"] and execution["phase"] == "published"
+    assert execution["status"] == ("comparison_finished_with_analysis_failure" if external else "comparison_finished")
+    if external:
+        assert execution["interpretation"]["reason"] == "worker timeout"
 
 
 @pytest.mark.parametrize("allow_partial", [True, False])
@@ -379,7 +406,7 @@ def test_task_preflights_all_requested_images_and_preserves_engine_local_failure
     )
     if allow_partial:
         run_linux.main()
-        assert calls == ["prepare", "check classic", "discover", "summarize", "compare"]
+        assert calls == ["prepare", "check classic", "discover", "summarize", "compare", "publish"]
     else:
         with pytest.raises(RuntimeError, match="preflight blocked"):
             run_linux.main()
@@ -424,7 +451,7 @@ def test_task_forwards_explicit_extensions_and_profile_without_importing_them_on
         assert stages == ["prepare"]
     else:
         run_linux.main()
-        assert stages == ["prepare", "discover", "summarize", "compare"]
+        assert stages == ["prepare", "discover", "summarize", "compare", "publish"]
     execution = json.loads((root / "container_execution.json").read_text())
     assert execution["status"] == ("failed" if declaration_drift else "comparison_finished")
     assert execution["runtime_extensions"]["declaration_file"] == str(declarations)
@@ -645,8 +672,10 @@ def test_external_output_keeps_source_readonly_and_maps_all_stages(
         ]
         assert mounts == [
             f"type=bind,source={project},target=/work,readonly",
+            f"type=bind,source={project / 'results/.observation-history'},target=/observation-history",
             f"type=bind,source={output},target=/run-output",
         ]
+        assert "SYMBOLIC_OBSERVATION_HISTORY=/observation-history/observations.sqlite3" in command
         assert (
             command[command.index("--run-dir") + 1] == "/run-output/example/calculation"
         )
@@ -682,7 +711,7 @@ def test_external_output_keeps_source_readonly_and_maps_all_stages(
         ],
     )
     run_linux.main()
-    assert stages == ["prepare", "discover", "summarize", "compare"]
+    assert stages == ["prepare", "discover", "summarize", "compare", "publish"]
     execution = json.loads((root / "container_execution.json").read_text())
     assert execution["output_mount"] == {
         "host": str(output),
@@ -696,6 +725,7 @@ def test_external_output_keeps_source_readonly_and_maps_all_stages(
         "discover:linear/42",
         "summarize",
         "compare",
+        "publish",
     ]
     assert all(
         item["unknown_growth"] and item["known_incremental_bytes"] > 0

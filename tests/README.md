@@ -6,7 +6,7 @@ Default `python -m pytest` excludes `native`. Fast tests need the already instal
 
 Source tests propagate the checkout's two source roots to Python workers through `conftest.py`. Installed acceptance removes `PYTHONPATH`/`PYTHONHOME`, starts an isolated child and checks installed payload hashes. These are separate forms of evidence.
 
-Numerical fixtures use the private numerical validator when exercising resolved coordinates directly. Public workflows declare the current problem and Study input directly. `synthetic_problem` declares public requirements over the same observations and split as the internal numerical fixture; neither input is translated into the other. Quantity helpers construct explicit current definitions and inference requests. Rejected public input reaches the strict public validator directly.
+`synthetic_problem` declares the public Problem, observations and fixed split. Tests of resolved numerical coordinates derive the resolved settings through `resolve_config`. Quantity helpers construct explicit definitions and inference requests. Public workflows pass their input directly to the same validators used by the CLI and SDK.
 
 ## One owner for each independent risk
 
@@ -45,7 +45,7 @@ Each primary adapter needs an actual native → portable → saved/reloaded nume
 
 `test_native_si7_units` exercises actual PySR/TorchSISSO search and PhySO Program transport; a Program check does not establish RNN training. Real PhySO search/catalog acceptance is in `test_unit_coordinates_native`. The search and Program checks retain distinct roles.
 
-The maintained official CICO driver is `cico_acceptance.py`, called by `test_equation_evaluators_native.py::test_official_installed_cico_scope_and_saved_fit_roundtrip`, using the standard `equation-evidence --build` profile. It checks installed source/Julia worker identity, independent interval references, local/full scope, zero initial coefficients, physical-bound endpoints, curve/endpoint consistency, insufficient scan/budget, raw integrity, adoption and saved replay without Final. Obsolete result drivers are deleted; the maintained driver produces new evidence. Runtime-domain fingerprints and decision-time Final exposure belong to the existing extension/persistence and workflow owners; they do not need new test frameworks.
+The maintained official CICO driver is `cico_acceptance.py`, called by `test_equation_evaluators_native.py::test_official_installed_cico_scope_and_saved_fit_roundtrip`, using the standard `equation-evidence --build` profile. It checks installed source/Julia worker identity, independent interval references, local/full scope, zero initial coefficients, physical-bound endpoints, curve/endpoint consistency, insufficient scan/budget, raw integrity, adoption and saved replay without Final. When two questions share a likelihood, an out-of-bounds scan must leave the valid question's numeric answer and adoption intact. The normal CSV must retain the reason for the unanswered request. Runtime-domain fingerprints and decision-time Final exposure belong to the existing extension/persistence and workflow owners.
 
 Performance remains a separate [benchmark responsibility](../benchmarks/README.md). Run affected representative uses rather than expanding a full cross-product of models, datasets, seeds, unit spellings and workflows.
 

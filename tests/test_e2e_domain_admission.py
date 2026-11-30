@@ -377,10 +377,10 @@ def test_last_fixed_candidate_shrunken_proof_budget_is_discovery_incomplete(tmp_
     assert meta["attempts"][0]["rational_domain_admission"]["reason"] == "arithmetic_operation_budget"
 
 
-def test_user_config_preserves_policy_without_an_automatic_refit_control(synthetic_config):
-    from ml_platform_symbolic.config import _resolve_config as resolve_config
+def test_user_config_preserves_policy_without_an_automatic_refit_control(synthetic_problem):
+    from ml_platform_symbolic.config import resolve_config
 
-    config = deepcopy(synthetic_config)
+    config = deepcopy(synthetic_problem)
     config["search"]["engines"] = ["e2e"]
     policy = request().options["rational_domain_admission"]
     config["search"]["engine_options"] = {"e2e": {"rational_domain_admission": policy}}

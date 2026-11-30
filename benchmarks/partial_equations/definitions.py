@@ -56,7 +56,7 @@ def template(case):
                 "arguments": [{"name": f"u{i}", "unit": "1"} for i in range(arity)],
                 "unit": "1",
                 "allowed_operators": OPERATORS,
-                "max_nodes": 18,
+                "max_nodes": 7,
                 "description": "Unknown function; arguments enforce dependency scope",
             }
             for name, arity in arities.items()

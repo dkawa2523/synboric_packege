@@ -10,6 +10,7 @@ from ml_platform_symbolic import (
     compare_equations,
     create_study,
     evaluate_equations,
+    export_outputs,
     finalize_hypothesis,
     load_prediction,
     prepare_problem,
@@ -68,10 +69,13 @@ def main():
         ),
         run_dir=root / "study",
     )
-    evaluation = evaluate_equations(study, {'kind': 'region_membership_demo'}, run_dir=root / "analysis")
+    evaluation = evaluate_equations(
+        study, {"kind": "region_membership_demo", "points": [0.5, 1.1, 1.5]}, run_dir=root / "analysis",
+    )
     result = read_json(evaluation / "result.json")
     assert result["outcome"] == "ok" and all(r["all_feasible"] for r in result["results"]), result
     comparison = compare_equations(study, run_dir=root / "comparison", evaluations=[evaluation], by_method=True)
+    output = export_outputs(comparison, output_dir=root / "output", figures=False)
     candidate = read_json(comparison / "comparison.json")["candidates"][0]["id"]
     choice = choose_hypothesis(
         comparison,
@@ -91,6 +95,7 @@ def main():
             native_status=summary["native_execution_status"],
             native_check="See candidate archive",
             evaluation=result,
+            output=str(output),
             model=str(final.artifacts["model_bundle"]),
             model_sha256=digest(final.artifacts["model_bundle"]),
             max_absolute_error=float(max(abs(prediction - frame.y))),

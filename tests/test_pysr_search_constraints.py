@@ -55,7 +55,7 @@ def test_julia_objective_changes_search_score_for_constraint_violation(order):
     source, evidence = native_response_objective(req)
     assert evidence["search_response_constraints"]
     jl.seval("using SymbolicRegression")
-    jl.seval(source["loss_function"])
+    jl.constrained_loss = jl.seval(source["loss_function"])
     values = jl.seval("""begin
         opts = Options(binary_operators=[+, *], unary_operators=[-])
         data = Dataset(reshape([-1.0, 0.0, 1.0], 1, :), [1.0, 0.0, -1.0])
@@ -72,6 +72,83 @@ def test_julia_objective_changes_search_score_for_constraint_violation(order):
     np.testing.assert_allclose(values, [expected_decreasing, expected_zero])
     assert values[0] > 0  # Perfect data fit still pays the requested response penalty.
     assert np.isfinite(values).all()
+
+
+@pytest.mark.native
+def test_julia_support_is_hard_while_a_disjoint_response_remains_soft(synthetic_problem, tmp_path):
+    import pandas as pd
+    import pysr
+    from juliacall import Main as jl
+    from ml_platform_symbolic.data import read_json
+    from ml_platform_symbolic.engines.runner import discovery_job, discovery_request
+    from ml_platform_symbolic.stage import prepare_problem
+
+    assert pysr.__version__ == "2.7.2"
+    table = synthetic_problem["data"]["local_path"]
+    frame = pd.read_csv(table)
+    frame["y"] = np.linspace(.15, .85, len(frame))
+    frame.to_csv(table, index=False)
+    synthetic_problem["data"]["domain"] = {"x": [0., 3.], "y": [0., 1.]}
+    synthetic_problem["search"]["engines"] = ["pysr"]
+    synthetic_problem["requirements"]["search_target_domain"] = True
+    standalone = prepare_problem(synthetic_problem, run_dir=tmp_path / "standalone")
+    base_request = discovery_request(discovery_job(standalone, read_json(standalone["run"]), "pysr", 17))
+    _, base_evidence = native_response_objective(base_request)
+    assert base_evidence["terms"] and set(term["role"] for term in base_evidence["terms"]) == {"target_support"}
+    synthetic_problem["requirements"]["required_responses"] = {
+        "points": [{"x": 0.}], "bounds": [1.5, 2.], "enforcement": "soft",
+    }
+    refs = prepare_problem(synthetic_problem, run_dir=tmp_path / "prepare")
+    req = discovery_request(discovery_job(refs, read_json(refs["run"]), "pysr", 17))
+    source, evidence = native_response_objective(req)
+    assert sum(term["role"] == "response" for term in evidence["terms"]) == 1
+    assert sum(term["role"] == "target_support" for term in evidence["terms"]) > 1
+    def standalone_points(item):
+        return [item["points"][term["indices"][0]] for term in item["terms"] if term["name"] == "target_domain_validity"]
+
+    assert standalone_points(evidence) == standalone_points(base_evidence)
+    jl.seval("using SymbolicRegression")
+    jl.constrained_loss = jl.seval(source["loss_function"])
+    jl.response_test_x, jl.response_test_y = req.X.T, req.y
+    within_support, outside_support = jl.seval("""let
+        opts = Options(binary_operators=[+, *], unary_operators=[-])
+        data = Dataset(response_test_x, response_test_y)
+        within_support = Node{Float64}(val=0.5)
+        outside_support = Node{Float64}(val=1.5)
+        (constrained_loss(within_support, data, opts), constrained_loss(outside_support, data, opts))
+    end""")
+    scale = evidence["data_scale"]
+    assert within_support == pytest.approx(np.mean(((.5 - req.y) / scale) ** 2) + (1 / scale) ** 2)
+    assert np.isinf(outside_support)
+    req.limits["response_enforcement"] = "hard"
+    with pytest.raises(ValueError, match="Contradictory response constraint bounds"):
+        native_response_objective(req)
+
+
+@pytest.mark.native
+def test_julia_group_weighted_objective_uses_declared_mass():
+    import pysr
+    from juliacall import Main as jl
+
+    assert pysr.__version__ == "2.7.2"
+    req = request()
+    req.X = np.arange(101., dtype=float)[:, None]
+    req.y = np.r_[np.zeros(100), 10.]
+    req.weights = np.r_[np.full(100, .01), 1.]
+    req.limits["probes"], req.limits["response_bounds"] = [], [None, None]
+    source, evidence = native_response_objective(req)
+    assert evidence["objective"] == "train_equal_group_scaled_mse"
+    jl.seval("using SymbolicRegression")
+    jl.constrained_loss = jl.seval(source["loss_function"])
+    losses = jl.seval("""let
+        opts = Options(binary_operators=[+, *], unary_operators=[-])
+        data = Dataset(reshape(collect(0.0:100.0), 1, :), [zeros(100); 10.0]; weights=[fill(0.01,100); 1.0])
+        (constrained_loss(Node{Float64}(val=5.0), data, opts),
+         constrained_loss(Node{Float64}(val=(10.0/101)), data, opts))
+    end""")
+    expected = [(value**2 + (10-value)**2) / 2 / evidence["data_scale"]**2 for value in (5., 10/101)]
+    np.testing.assert_allclose(losses, expected)
+    assert losses[0] < losses[1]
 
 
 @pytest.mark.native
@@ -124,6 +201,9 @@ def test_pysr_native_fit_uses_response_objective_and_exports_same_prediction(tmp
     assert all(candidate.native_check["passed"] for candidate in result.candidates)
     returned = result.summary["native_outputs"]
     assert len(returned) == result.summary["native_candidates"]
+    work = result.summary["response_search"]["execution"]
+    assert work["evaluated"] is True
+    assert work["count"] == sum(np.isfinite(float(item["native"]["loss"])) for item in returned)
     assert {output["candidate_id"] for output in returned if output["admission"]["status"] == "accepted"} == {
         candidate.candidate_id for candidate in result.candidates}
     assert all("capture_unavailable_reason" not in output["native"] for output in returned), [
@@ -152,7 +232,7 @@ def test_pysr_explicit_mse_preserves_scale_in_control_conditions(mode):
     assert evidence["objective"] == "train_scaled_mse"
     assert not evidence["search_response_constraints"]
     jl.seval("using SymbolicRegression")
-    jl.seval(options["loss_function"])
+    jl.constrained_loss = jl.seval(options["loss_function"])
     value = jl.seval("""begin
         opts = Options(binary_operators=[+, *], unary_operators=[-])
         data = Dataset(reshape([-1.0, 0.0, 1.0], 1, :), [1.0, 0.0, -1.0])
@@ -195,7 +275,7 @@ def test_native_template_slot_gate_counts_power_literal_and_preserves_default_ms
     assert evidence["objective"] == "native_mse"
     assert not evidence["search_response_constraints"]
     jl.seval("using SymbolicRegression")
-    jl.seval(options["loss_function_expression"])
+    jl.constrained_loss = jl.seval(options["loss_function_expression"])
     losses = jl.seval("""begin
         opts = Options(binary_operators=[+], unary_operators=[square])
         structure = TemplateStructure{(:slot0,)}(((; slot0), (x,)) -> slot0(x) + 1.0;
@@ -217,6 +297,52 @@ def test_native_template_slot_gate_counts_power_literal_and_preserves_default_ms
 
 
 @pytest.mark.native
+def test_native_template_guard_rejects_one_shared_call_on_a_required_probe():
+    import pysr
+    from juliacall import Main as jl
+    from ml_platform_symbolic.equation_templates import validate_template
+
+    assert pysr.__version__ == "2.7.2"
+    req = request()
+    req.X = np.array([[1.25], [1.5]])
+    req.y = np.zeros(2)
+    req.operators = ["add", "sub"]
+    req.limits["probes"] = [{"x": .75}]
+    x = {"var": "x0"}
+    calls = [{"slot": "h", "args": [argument]} for argument in (
+        x, {"op": "sub", "args": [x, {"const": 1.}]},
+    )]
+    declaration = {"coordinate_space": "working", "ast": {"op": "add", "args": calls},
+                   "knowledge": {"kind": "requirement", "statement": "Shared response on two arguments"},
+                   "slots": {"h": {"arguments": [{"name": "u", "unit": "1"}], "unit": "1",
+                                   "allowed_operators": [], "max_nodes": 1}}}
+    probe_native = """begin
+        opts = Options(binary_operators=[+, -])
+        structure = TemplateStructure{(:slot0,)}(((; slot0), (x,)) -> slot0(x) + slot0(x - 1.0);
+                                                num_features=(slot0=1,))
+        expressions = map((Node{Float64}(feature=1), Node{Float64}(val=1.0))) do node
+            inner = ComposableExpression(node; operators=opts.operators, variable_names=["u"])
+            TemplateExpression((slot0=inner,); structure, operators=opts.operators, variable_names=["x"])
+        end
+        data = Dataset(reshape([1.25, 1.5], 1, :), [0.0, 0.0])
+        map(ex -> constrained_loss(ex, data, opts), expressions)
+    end"""
+    jl.seval("using SymbolicRegression")
+    req.equation_template = validate_template(declaration, req.variables, req.target, req.operators, {})
+    baseline, _ = native_response_objective(req)
+    jl.constrained_loss = jl.seval(baseline["loss_function_expression"])
+    assert np.isfinite(jl.seval(probe_native)).all()
+
+    declaration["slots"]["h"]["guards"] = [{"expression": {"output": True}, "relation": "closed", "lower": 0.}]
+    req.equation_template = validate_template(declaration, req.variables, req.target, req.operators, {})
+    native, support = native_response_objective(req)
+    assert support["template_guards"]["probe_points"] == 1
+    jl.constrained_loss = jl.seval(native["loss_function_expression"])
+    bad, feasible = jl.seval(probe_native)
+    assert np.isinf(bad) and np.isfinite(feasible)
+
+
+@pytest.mark.native
 def test_pysr_native_template_slot_grammars_affect_fitness_before_prediction():
     import pysr
     from juliacall import Main as jl
@@ -234,7 +360,7 @@ def test_pysr_native_template_slot_grammars_affect_fitness_before_prediction():
     options, evidence = native_response_objective(req)
     assert evidence["slot_allowed_operators"] == {"power": ["pow_int"], "wave": ["cos"], "leaf": []}
     jl.seval("using SymbolicRegression")
-    jl.seval(options["loss_function_expression"])
+    jl.constrained_loss = jl.seval(options["loss_function_expression"])
     losses = jl.seval("""begin
         opts = Options(binary_operators=[+, *], unary_operators=[cos, square, cube])
         structure = TemplateStructure{(:slot0, :slot1, :slot2)}(
@@ -370,7 +496,7 @@ def test_subset_response_rejects_full_space_coupled_domain_violation():
         "columns": ["unused", "kept"],
         "equalities": {"matrix": [[1.0, 1.0]], "rhs": [20.0]},
     }
-    with pytest.raises(ValueError, match="original declared input domain"):
+    with pytest.raises(ValueError, match="declared input domain"):
         native_response_objective(req)
     req.limits["probes"][0]["unused"] = 0.0
     _, evidence = native_response_objective(req)
@@ -461,7 +587,7 @@ def test_hard_response_uses_same_terms_without_hidden_tolerance():
 
 def test_common_enforcement_config_roundtrip_and_filter_conflict():
     from ml_platform_symbolic.config import resolve_config
-    from ml_platform_symbolic.problem import problem_config, problem_document
+    from ml_platform_symbolic.problem import problem_document
 
     cfg = {
         "data": {"feature_columns": ["x"], "target_column": "y"},
@@ -470,7 +596,6 @@ def test_common_enforcement_config_roundtrip_and_filter_conflict():
         "requirements": {"required_responses": {"enforcement": "hard"}},
     }
     resolved = resolve_config(cfg)
-    assert problem_config(problem_document(resolved))["constraints"]["response_enforcement"] == "hard"
     assert problem_document(resolved)["requirements"]["required_responses"]["enforcement"] == "hard"
     cfg["search"]["response_mode"] = "filter"
     with pytest.raises(ValueError, match="requires response_mode"):
@@ -488,7 +613,7 @@ def test_julia_hard_gate_vs_soft_and_explicit_interval_tolerance():
     for mode in ("soft", "hard"):
         req.limits["response_enforcement"] = mode
         source, evidence = native_response_objective(req)
-        jl.seval(source["loss_function"])
+        jl.constrained_loss = jl.seval(source["loss_function"])
         values[mode] = jl.seval("""let
             opts = Options(binary_operators=[+, *], unary_operators=[-])
             data = Dataset(reshape([-1., 0., 1.], 1, :), [1., 0., -1.])
@@ -502,7 +627,7 @@ def test_julia_hard_gate_vs_soft_and_explicit_interval_tolerance():
     for bounds, allowed in [([1.0, 1.0], False), ([0.999999, 1.000001], True)]:
         req.limits.update(probes=[{"x": 0.0}], response_bounds=bounds)
         source, _ = native_response_objective(req)
-        jl.seval(source["loss_function"])
+        jl.constrained_loss = jl.seval(source["loss_function"])
         value = jl.seval("""let
             opts = Options(binary_operators=[+, *], unary_operators=[-])
             data = Dataset(reshape([-1., 0., 1.], 1, :), [1., 0., -1.])
@@ -570,7 +695,7 @@ def test_nonfinite_native_hall_rows_are_recorded_without_losing_valid_candidate(
 def test_enforcement_has_one_complete_stored_authority():
 
     from ml_platform_symbolic.config import resolve_config
-    from ml_platform_symbolic.problem import problem_config, problem_document, requirement_identity
+    from ml_platform_symbolic.problem import problem_document, problem_requirements, requirement_identity
 
     cfg = {
         "data": {"feature_columns": ["x"], "target_column": "y"},
@@ -580,20 +705,30 @@ def test_enforcement_has_one_complete_stored_authority():
     }
     duplicated = deepcopy(cfg)
     duplicated["constraints"] = {"response_enforcement": "hard"}
-    with pytest.raises(ValueError, match="legacy constraints"):
+    with pytest.raises(ValueError, match="under requirements only"):
         resolve_config(duplicated)
     misplaced = deepcopy(cfg)
     misplaced["search"]["response_enforcement"] = "hard"
     with pytest.raises(ValueError, match="Unknown search"):
         resolve_config(misplaced)
     document = problem_document(resolve_config(cfg))
-    assert problem_config(document)["constraints"]["response_enforcement"] == "hard"
+    assert document["requirements"]["required_responses"]["enforcement"] == "hard"
+    assert document["requirements"]["required_responses"]["mode"] == "search"
+    assert "response_mode" not in document["config"]["search"]
+    altered = deepcopy(document)
+    altered["requirements"]["required_responses"]["mode"] = "filter"
+    with pytest.raises(ValueError, match="changed after problem preparation"):
+        problem_requirements(altered)
+    altered = deepcopy(document)
+    altered["config"]["search"]["response_mode"] = "filter"
+    with pytest.raises(ValueError, match="belongs to the common requirements"):
+        problem_requirements(altered)
     document["requirements"]["required_responses"].pop("enforcement")
     checksum = requirement_identity(document["requirements"])
     document["requirements_sha256"] = checksum
     document["config"]["_prepared_requirements_ref"] = checksum
     with pytest.raises(ValueError, match="complete current declaration"):
-        problem_config(document)
+        problem_requirements(document)
 
 
 def test_native_unit_profile_is_explicit_and_preserves_column_mapping():
@@ -638,7 +773,7 @@ def test_native_unit_profile_rejects_ambiguous_options(options):
         unit_profile(req)
 
 
-def test_native_unit_template_preserves_legacy_but_rejects_empty_search():
+def test_native_unit_search_requires_unknown_slots():
     from ml_platform_symbolic.engines.pysr import unit_profile
 
     req = request(template={"slots": {}})
@@ -688,7 +823,7 @@ def test_native_unit_loss_dispatch_rejects_or_penalizes_same_numeric_bad_dimensi
     penalty = "Inf" if unit_mode == "hard" else "7.0"
     options = f"dimensional_constraint_penalty={penalty}, dimensionless_constants_only=true"
     if custom:
-        jl.seval(compiled["loss_function"])
+        jl.constrained_loss = jl.seval(compiled["loss_function"])
         options += ", loss_function=constrained_loss"
     else:
         assert compiled == {}
@@ -708,7 +843,7 @@ def test_new_common_responses_freeze_one_enforcement_for_all_main_engines():
 
     from ml_platform_symbolic.config import resolve_config
     from ml_platform_symbolic.engines.registry import get_engine
-    from ml_platform_symbolic.problem import problem_config, problem_document
+    from ml_platform_symbolic.problem import problem_document
     from ml_platform_symbolic.response_search import response_enforcement
 
     cfg = {
@@ -719,7 +854,9 @@ def test_new_common_responses_freeze_one_enforcement_for_all_main_engines():
     }
     original = deepcopy(cfg)
     doc = problem_document(resolve_config(cfg))
-    limits = {**problem_config(doc)["constraints"], "response_mode": "search"}
+    from ml_platform_symbolic.problem import constraint_limits
+
+    limits = {**constraint_limits(doc["requirements"]), "response_mode": "search"}
     assert cfg == original
     assert doc["requirements"]["required_responses"]["enforcement"] == "hard"
     for name in ("pysr", "parfam", "torchsisso", "e2e", "physo"):

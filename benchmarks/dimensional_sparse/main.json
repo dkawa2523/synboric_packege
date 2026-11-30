@@ -1,6 +1,7 @@
 {
   "data": {
     "local_path": "data/dimensional_sparse/table.csv",
+    "source_metadata": "data/dimensional_sparse/metadata.json",
     "target_column": "response",
     "feature_columns": [
       "speed",
@@ -22,7 +23,6 @@
       "nuisance_length": "m",
       "response": "m"
     },
-    "display_units": {},
     "coordinate_roles": {
       "speed": null,
       "duration": null,
@@ -67,9 +67,7 @@
     "method": "fixed",
     "file": "data/dimensional_sparse/split.csv",
     "group_column": null,
-    "seed": 42,
-    "valid_size": 0.2,
-    "selection_size": 0.2
+    "seed": 42
   },
   "search": {
     "engines": [

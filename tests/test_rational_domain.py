@@ -88,6 +88,31 @@ def test_singleton():
     assert check(op("div", c(1), minus(2)), 1.0, 1.0)["status"] == "safe"
 
 
+def test_public_rational_proof_preserves_exact_affine_unit_origin():
+    from ml_platform_symbolic.coordinates import source_equation, source_complexity
+    from ml_platform_symbolic.rational_domain import check_source
+    from ml_platform_symbolic.units import quantity_conversion
+
+    scale, offset = quantity_conversion("degF", "K", "value")
+    inputs = [{**variables()[0], "unit": "K", "coordinate_role": "value"}]
+    context = {"variables": inputs, "target": {"column": "y", "unit": "1"}, "unit_coordinates": {
+        "columns": {"x": {"source_unit": "degF", "problem_unit": "K", "origin": "unit",
+                          "coordinate_role": "value", "scale": scale, "offset": offset}}
+    }}
+    equation = eq(op("div", c(1), op("sub", op("mul", c(20), x()), c(5463))))
+    source, public = source_equation(equation, context)
+    public[0]["domain"] = [32, 32]
+    assert source_complexity(equation, context) == 11
+    assert rational_domain_check(source, public)["status"] == "safe"
+
+    exact = check_source(equation, context, column="x", interval=[32, 32])
+    assert exact["status"] == "unsafe"
+    assert exact["reason"] == "proved_intermediate_divisor_zero"
+    assert len(exact["source_equation_sha256"]) == 64
+    away = check_source(equation, context, column="x", interval=[33, 36])
+    assert away["status"] == "safe"
+
+
 @pytest.mark.parametrize("bounds", [(None, 4.0), (0.0, None)])
 def test_open_ended_scope(bounds):
     assert check(x(), *bounds)["status"] == "out_of_scope"
@@ -208,6 +233,9 @@ def test_interval_sign_is_in_public_not_chart_coordinates():
         "domain": {"kind": "box", "columns": ["x"], "bounds": [[0, 4]]},
         "map": {"kind": "affine_chart", "source_columns": ["x"], "target_columns": ["u"],
                 "forward": {"matrix": [[-2]], "offset": [1]}},
+        "declared_map": {"source_units": {"x": "m"}, "target_units": {"u": "m"},
+                         "forward": {"matrix": [[-2]], "offset": [1]},
+                         "inverse": {"matrix": [[-0.5]], "offset": [0.5]}},
     }
     schema = {"variables": [working], "target": {"column": "y", "unit": "m"}, "input_geometry": geometry}
     request = {"column": "x", "unit": "m", "interval": [1, 3], "monotonicity": "nonincreasing"}
@@ -224,6 +252,19 @@ def test_integer_literals_are_exact_math_not_silently_rounded():
     assert check(ast, value, value)["status"] == "unsafe"
     assert check(ast, float(value), float(value))["status"] == "safe"
     assert not np.isfinite(evaluate(eq(ast), np.array([[float(value)]]), variables(float(value), float(value)))).all()
+
+
+def test_interval_substitutes_fixed_public_inputs_in_original_guards():
+    from ml_platform_symbolic.equation_evaluation.backends.interpretation import _rational_interval
+
+    schema = {"variables": [*variables(0, 4), {"id": "z", "column": "z", "unit": "1", "domain": [0, 4]}],
+              "target": {"column": "y", "unit": "1"}}
+    equation = eq(x(), guards=[{"expression": op("sub", x(), {"var": "z"}), "relation": "nonzero", "lower": 0, "upper": None}])
+    request = {"column": "x", "unit": "1", "interval": [1, 2]}
+    safe = _rational_interval(equation, schema, schema, {**request, "at": {"z": 3}})
+    unsafe = _rational_interval(equation, schema, schema, {**request, "at": {"z": 2}})
+    assert safe["status"] == "safe" and safe["additional_guards_checked"] == 1
+    assert unsafe["status"] == "unsafe" and unsafe["witness"]["path"] == ["guard", 0]
 
 
 def test_irrational_and_repeated_irrational_roots():

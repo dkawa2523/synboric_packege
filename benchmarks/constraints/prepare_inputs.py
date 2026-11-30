@@ -7,6 +7,9 @@ import numpy as np
 import pandas as pd
 from ml_platform_symbolic.data import digest, read_json, write_json
 
+SETTINGS = Path(__file__).with_name("settings-main.json")
+ARMS = {"none", "filter", "search"}
+
 
 def response_conditions(points):
     return {"probes": [{"x": float(x)} for x in points], "response_bounds": [1.0, 3.0],
@@ -16,7 +19,16 @@ def response_conditions(points):
                                  "knowledge": "User-supplied increasing bounded response assumption"}]}
 
 
-def prepare_inputs(root, engines, seeds, seconds, *, test_seed=17001, known_relation=False, settings=None):
+def prepare_inputs(root, settings, *, engines=None, known_relation=False):
+    methods = settings["methods"]
+    engines = list(methods) if engines is None else engines
+    if not engines or len(set(engines)) != len(engines) or set(engines) - methods.keys():
+        raise ValueError("Select distinct engines configured in the response settings")
+    arms = settings["arms"]
+    if not arms or len(set(arms)) != len(arms) or set(arms) - ARMS:
+        raise ValueError("Response settings require distinct none, filter or search arms")
+    test_seed = settings["test_seed"]
+
     root = Path(root)
     root.mkdir(parents=True, exist_ok=False)
     rng = np.random.default_rng(20261113)
@@ -34,34 +46,28 @@ def prepare_inputs(root, engines, seeds, seconds, *, test_seed=17001, known_rela
     frame[["sample_id"]].assign(partition=["train"]*16+["selection"]*24+["final"]*142).to_csv(
         root / "split.csv", index=False)
     search_conditions = response_conditions(np.linspace(0.01, 3.99, 17))
-    checks = write_json(root / "response-checks.json", response_conditions(final_rng.uniform(0.015, 3.985, 103)))
+    table_hash, split_hash = digest(root / "data.csv"), digest(root / "split.csv")
+    write_json(root / "response-checks.json", {
+        "source_table_sha256": table_hash, "source_split_sha256": split_hash,
+        "conditions": response_conditions(final_rng.uniform(0.015, 3.985, 103)),
+    })
     write_json(root / "metadata.json", {
         "source": "fixed disclosed synthetic response family; not independent law discovery",
         "generator_sha256": digest(__file__), "test_seed": test_seed, "final_history": "known_exposed",
-        "table_sha256": digest(root / "data.csv"), "split_sha256": digest(root / "split.csv"),
-        "response_checks_sha256": digest(checks), "counts": {"train": 16, "selection": 24, "final": 142},
+        "table_sha256": table_hash, "split_sha256": split_hash,
+        "counts": {"train": 16, "selection": 24, "final": 142},
         "truth_use": "The generator is scorer-only; discovery sees only the explicitly declared template, if enabled",
     })
-    options = {
-        "template_enumeration": {"objective": "mse", "max_structures": 256, "max_slot_nodes": 7,
-                                 "max_nfev": 100, "starts": [1.0, -1.0]},
-        "pysr": {"objective": "mse", "niterations": 20, "populations": 3, "population_size": 30,
-                 "ncycles_per_iteration": 100, "seconds": seconds*0.7},
-        "parfam": {"objective": "mse", "family": "rational", "functions": [], "degree": 2, "input_degree": 2,
-                   "denominator_degree": 1, "maxiter": 40, "repetitions": 1,
-                   "seconds": seconds*0.7, "candidate_scope": "completed_families"},
-    } if settings is None else settings["methods"]
     base = {
-        "data": {"local_path": str(root / "data.csv"), "feature_columns": ["x"], "target_column": "y",
+        "data": {"local_path": str(root / "data.csv"), "source_metadata": str(root / "metadata.json"),
+                 "feature_columns": ["x"], "target_column": "y",
                  "units": {"x": "1", "y": "1"}, "domain": {"x": [0, 4]}},
         "split": {"file": str(root / "split.csv")},
-        "search": {"engines": engines, "seeds": seeds, "max_wall_seconds": seconds, "allow_partial_engines": True,
-                   "engine_options": {engine: options[engine] for engine in engines if engine in options}},
-        "requirements": {"max_nodes": 100, "allowed_operators": ["add", "sub", "mul", "div", "pow_int"]},
+        "search": {"engines": engines, "seeds": [settings["seed"]], "max_wall_seconds": settings["max_wall_seconds"],
+                   "allow_partial_engines": True, "engine_options": {engine: methods[engine] for engine in engines}},
+        "requirements": {"max_nodes": settings["max_nodes"], "allowed_operators": settings["operators"]},
         "evaluation": {"mode": "holdout"},
     }
-    if settings is not None:
-        base["requirements"].update(allowed_operators=settings["operators"], max_nodes=settings["max_nodes"])
     if "e2e" in engines:
         base["model_assets"] = {"e2e": {"manifest_file": "pretrained/e2e/manifest.json"}}
     if known_relation:
@@ -74,16 +80,15 @@ def prepare_inputs(root, engines, seeds, seconds, *, test_seed=17001, known_rela
             "knowledge": {"kind": "hypothesis", "statement": "Declared offset 1 plus unknown h(x); conditions act on the full output"},
         }
     configurations = {}
-    for arm in (settings["arms"] if settings is not None else ("none", "filter", "search")):
+    for arm in arms:
         cfg = deepcopy(base)
-        cfg["search"]["response_mode"] = "search" if arm == "search" else "filter"
         if arm != "none":
+            cfg["search"]["response_mode"] = arm
             cfg["requirements"]["required_responses"] = {
                 {"probes": "points", "response_bounds": "bounds", "response_checks": "checks"}[key]: value
                 for key, value in search_conditions.items()}
             if arm == "search":
-                cfg["requirements"]["required_responses"]["enforcement"] = (
-                    settings["response_enforcement"] if settings is not None else "soft")
+                cfg["requirements"]["required_responses"]["enforcement"] = settings["response_enforcement"]
         configurations[arm] = write_json(root / arm / "problem.json", cfg)
     write_json(root / "study-plan.json", {"purpose": "local_prediction", "final_history": "known_exposed",
         "strata_column": "region", "question": "Compare declared finite-response enforcement on a disclosed synthetic family"})
@@ -93,18 +98,11 @@ def prepare_inputs(root, engines, seeds, seconds, *, test_seed=17001, known_rela
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--engines", nargs="+", help="Methods to pass unchanged to the common input validator")
-    parser.add_argument("--seeds", nargs="+", type=int, default=[17])
-    parser.add_argument("--seconds", type=float)
-    parser.add_argument("--settings", type=Path, help="Explicit model options and paired response intent")
-    parser.add_argument("--test-seed", type=int, default=17001)
+    parser.add_argument("--engines", nargs="+", help="Select a subset of the methods in the settings")
+    parser.add_argument("--settings", type=Path, default=SETTINGS, help="Model options and paired response intent")
     parser.add_argument("--known-relation", action="store_true")
     args = parser.parse_args()
-    settings = read_json(args.settings) if args.settings else None
-    engines = args.engines if args.engines is not None else list(settings["methods"]) if settings else ["pysr", "parfam"]
-    seconds = args.seconds if args.seconds is not None else settings["max_wall_seconds"] if settings else 120
-    prepare_inputs(args.output, engines, args.seeds, seconds, test_seed=args.test_seed,
-                   known_relation=args.known_relation, settings=settings)
+    prepare_inputs(args.output, read_json(args.settings), engines=args.engines, known_relation=args.known_relation)
 
 
 if __name__ == "__main__":

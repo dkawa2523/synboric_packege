@@ -35,9 +35,9 @@ def run_example(directory):
         "forward": {"matrix": [[1, 0, 0], [0, 1, 0]], "offset": [0, 0]},
         "inverse": {"matrix": [[1, 0], [0, 1], [-1, -1]], "offset": [0, 0, 1]},
     }
-    independent = np.random.default_rng(9011).dirichlet([2.0, 2.0, 2.0], size=90)[:, :2]
-    # Generate the synthetic source from its declared inverse. Real observations
-    # are never projected onto an exact composition plane by preparation.
+    fractions = np.random.default_rng(9011).dirichlet([2.0, 2.0, 2.0], size=90)[:, :2]
+    # A dyadic grid makes the synthetic equality exact in the exported decimals.
+    independent = np.floor(fractions * 4096) / 4096
     X = independent @ np.asarray(mapping["inverse"]["matrix"]).T + mapping["inverse"]["offset"]
     frame = pd.DataFrame(X, columns=["a", "b", "c"])
     frame["response"] = 2 + 3 * X[:, 0] + 5 * X[:, 1]  # Synthetic MPa, not equipment observations.
@@ -119,7 +119,7 @@ def run_example(directory):
         "meaning": "Actual baseline fit and saved geometry; not physical-law discovery or all-method acceptance",
     }
     write_json(directory / "geometry_result.json", summary)
-    export_outputs(comparison, output_dir=output, decision_dir=decision, audit_dir=directory / "final")
+    export_outputs(comparison, output_dir=output / "outputs", decision_dir=decision, audit_dir=directory / "final")
     return summary
 
 

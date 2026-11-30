@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from .constraints import equation_unit
-from .data import column_to_working, model_matrix, public_unit, read_json, value_digest
+from .data import model_matrix, observed_target, public_unit, read_json, value_digest
 from .expressions import inspect_equation
 from .model import _bound_schema, _frozen_units
 from .units import _unit_record, coherent_unit_label, declared_unit_labels, unit_policy, unit_spec
@@ -17,6 +17,33 @@ MAX_RELATION_BYTES = 20_000_000
 
 def relation_variables(schema):
     return [*schema["variables"], {"id": "target", **schema["target"]}]
+
+
+def residual_quantity(equation, schema):
+    """Describe the original residual's scale in the frozen working coordinates."""
+    with unit_policy(schema):
+        quantity, errors = equation_unit(equation, relation_variables(schema))
+        known = quantity is not None and quantity.kind_known and not errors
+        label = coherent_unit_label(quantity) if known else None
+        if known and label is None:
+            for candidate in sorted(set(declared_unit_labels({"schema": schema, "equation": equation}))):
+                declared = unit_spec(candidate)
+                if declared is not None and declared.kind_known and all(
+                        getattr(declared, field) == getattr(quantity, field)
+                        for field in ("dimensions", "scale", "offset", "angle", "cycle")):
+                    label = candidate
+                    break
+        reason = (". ".join(errors) if errors else
+                  "The residual quantity's unit or physical quantity kind is not established" if not known else
+                  "Known numerical unit definition retained without a lossless short unit label" if label is None else None)
+        definition = _unit_record(quantity) if quantity is not None and not errors else None
+    return {
+        "unit": label, "unit_status": "known" if known else "unknown", "unit_reason": reason,
+        "coordinate_role": quantity.role if known else None, "unit_definition": definition,
+        "equation_sha256": value_digest(equation), "schema_sha256": value_digest(schema),
+        "coordinates": "Frozen working inputs and observed-target coordinates in the original residual AST",
+        "scale_meaning": "Raw R(X,y) is preserved without normalization or output conversion. Equivalent relations such as R=0 and 2R=0 can have different residual values. Read the RMS in the residual's own working unit and relate any interpretation to the specified expression.",
+    }
 
 
 @dataclass(frozen=True)
@@ -91,55 +118,67 @@ class ImplicitRelation:
         verify_subject(self.record)
 
     def residual(self, frame, target_values=None, *, units=None, target_unit=None):
-        """Evaluate R(X,y), preserving original scales and every supplied row."""
-        self._verify()
-        X = model_matrix(frame, self.schema, units)
-        if target_values is None:
-            target_values = frame[self.schema["target"]["column"]]
-        target = self.schema["target"]
-        source = target_unit if target_unit is not None else public_unit(self.schema, target)
-        y = column_to_working(np.asarray(target_values, dtype=float), self.schema, target, source)
-        if y.ndim != 1 or len(y) != len(X) or not np.isfinite(y).all():
-            raise ValueError("Residual evaluation needs one finite observed target per row")
-        from .hypotheses import residual_evidence
-
-        _, values, valid = residual_evidence(self.record, X, y, self.schema["variables"], target)
-        if not valid.all():
+        """Return finite R(X,y) in its original scale or reject the batch."""
+        _, values, input_valid, target_finite, target_valid, view_valid, _, _ = self._evaluate_residual(
+            frame, target_values, units=units, target_unit=target_unit,
+        )
+        if not (input_valid & target_finite & target_valid & view_valid).all():
             raise ValueError("Implicit relation undefined/outside declared domain; no rows were dropped")
         return values
 
+    def _evaluate_residual(self, frame, target_values, *, units, target_unit):
+        import pandas as pd
+
+        from .hypotheses import _residual_evaluation
+
+        self._verify()
+        schema = self.schema
+        X, input_reasons = model_matrix(
+            frame, schema, units, allow_invalid=True, allow_invalid_numeric=True, include_reasons=True,
+        )
+        target = schema["target"]
+        if target_values is None:
+            if target["column"] not in frame:
+                raise ValueError("Relation residuals require the observed target column")
+            target_values = frame[target["column"]].to_numpy(copy=False)
+        source = target_unit if target_unit is not None else public_unit(schema, target)
+        y, admitted, target_reasons = observed_target(
+            pd.DataFrame({target["column"]: target_values}), schema, target, source,
+            allow_invalid=True, include_reasons=True,
+        )
+        values, input_valid, target_finite, _, view_valid = _residual_evaluation(
+            self.record, X, y, schema["variables"], target, original_domain_checked=True,
+        )
+        return X, values, input_valid, target_finite, admitted, view_valid, input_reasons, target_reasons
+
+    def residual_rows(self, frame, *, units=None, target_unit=None):
+        """Return R(X,y), retaining unexecutable rows and their first failing stage."""
+        import pandas as pd
+
+        from .hypotheses import _training_range_status
+
+        X, values, input_valid, target_finite, target_valid, view_valid, input_reasons, target_reasons = self._evaluate_residual(
+            frame, None, units=units, target_unit=target_unit,
+        )
+        operands_valid = input_valid & target_finite & target_valid
+        valid = operands_valid & view_valid
+        reasons = np.select([~input_valid, ~target_finite, ~target_valid, ~view_valid], [
+            np.where(np.equal(input_reasons, None), "outside_declared_execution_input_domain", input_reasons),
+            target_reasons,
+            target_reasons,
+            "frozen_residual_undefined_or_unrepresentable",
+        ], default=None)
+        return pd.DataFrame({"residual": np.where(valid, values, np.nan), "valid": valid, "invalid_reason": reasons,
+            "input_valid": input_valid, "observed_target_coordinate_valid": target_finite,
+            "target_domain_valid": pd.array(np.where(input_valid & target_finite, target_valid, None), dtype="boolean"),
+            "residual_view_valid": pd.array(np.where(operands_valid, view_valid, None), dtype="boolean"),
+            "training_range_status": _training_range_status(X, self.schema, input_valid)})
+
     @property
     def residual_quantity(self):
-        """Describe the original residual's quantity without changing its values.
-
-        The target declaration is one operand of R(X,y), never its output-unit
-        authority. A known noncoherent compound unit keeps its numerical unit
-        definition even when no lossless short label is available.
-        """
+        """Describe the quantity of the saved relation's original residual."""
         self._verify()
-        with unit_policy(self.schema):
-            quantity, errors = equation_unit(self.equation, relation_variables(self.schema))
-            known = quantity is not None and quantity.kind_known and not errors
-            label = coherent_unit_label(quantity) if known else None
-            if known and label is None:
-                for candidate in sorted(set(declared_unit_labels({"schema": self.schema, "equation": self.equation}))):
-                    declared = unit_spec(candidate)
-                    if declared is not None and declared.kind_known and all(
-                            getattr(declared, field) == getattr(quantity, field)
-                            for field in ("dimensions", "scale", "offset", "angle", "cycle")):
-                        label = candidate
-                        break
-            reason = ("; ".join(errors) if errors else
-                      "The residual quantity's unit or physical quantity kind is not established" if not known else
-                      "Known numerical unit definition retained; no lossless short unit label is available" if label is None else None)
-            definition = _unit_record(quantity) if quantity is not None and not errors else None
-        return {
-            "unit": label, "unit_status": "known" if known else "unknown", "unit_reason": reason,
-            "coordinate_role": quantity.role if known else None, "unit_definition": definition,
-            "equation_sha256": value_digest(self.equation), "schema_sha256": value_digest(self.schema),
-            "coordinates": "Frozen working inputs and observed-target coordinates in the original residual AST",
-            "scale_meaning": "Raw R(X,y) scale is retained without normalization or output conversion; R=0 and 2R=0 can describe the same relation with different residual values. Target units are not residual units, and residual RMS is not a cross-relation prediction-error score",
-        }
+        return residual_quantity(self.record["residual"], self.schema)
 
     def _projection(self):
         self._verify()
@@ -187,9 +226,12 @@ def read_relation_evidence(path, candidate_id=None):
     verify_subject(record)
     schema = prediction_schema(record)
     _validate_relation(record, schema)
-    metadata = {**record.get("metadata", {}), **metadata, "candidate_id": record["id"],
-                "source_subject": deepcopy(record["subject"]), "origin": deepcopy(record.get("origin", {}))}
-    return record, schema, metadata
+    return record, schema, _relation_metadata(record, metadata)
+
+
+def _relation_metadata(record, metadata):
+    return {**record.get("metadata", {}), **metadata, "candidate_id": record["id"],
+            "source_subject": deepcopy(record["subject"]), "origin": deepcopy(record.get("origin", {}))}
 
 
 def _validate_relation(record, schema):

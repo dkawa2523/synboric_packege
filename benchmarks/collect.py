@@ -5,72 +5,23 @@ import csv
 from pathlib import Path
 
 from ml_platform_symbolic.config import load_config
-from ml_platform_symbolic.data import digest, input_variables, public_unit, read_json, value_digest, write_json
-from ml_platform_symbolic.engines.runner import published_discovery
+from ml_platform_symbolic.data import digest, input_variables, public_unit, read_json, relative_reference, value_digest, write_json
 from ml_platform_symbolic.equation_evaluation.api import open_study_evidence
-from ml_platform_symbolic.problem import problem_config
+from ml_platform_symbolic.problem import load_problem
 from ml_platform_symbolic.selection import (
     SELECTION_REPRESENTATIVE_RULE,
-    frozen_prediction_comparison,
-    select_representatives,
+    fixed_comparison_subjects,
+    load_comparison_audit,
+    read_comparison,
 )
-from score import _subset_metrics, attempt_rows, read_saved_audit
+from score import _subset_metrics, attempt_rows, read_discovery, read_reference_metrics, read_scored_formula
 
 
-def _read_discovery(run, prepared, search, context, records):
-    expected = {(engine, seed) for engine in search["engines"] for seed in search["seeds"]}
-    dispatch = run / "discovery_results.json"
-    dispatch_rows = read_json(dispatch)["results"] if dispatch.is_file() else []
-    results = {}
-    for row in dispatch_rows:
-        key = row["engine"], row["seed"]
-        if type(row["seed"]) is not int or key not in expected or key in results:
-            raise ValueError(f"Invalid or duplicated dispatch attempt {key}: {run}")
-        results[key] = row
-
-    source_hashes = context.get("source_bindings", {})
-    frozen = {}
-    for record in records:
-        origin = record["origin"]
-        summary = origin.get("summary") or {}
-        key = origin.get("engine"), origin.get("seed")
-        if summary.get("prepared_sha256") == prepared and key in expected:
-            if key in frozen and frozen[key] != summary:
-                raise ValueError(f"Conflicting frozen discovery summaries for {key}: {run}")
-            frozen[key] = summary
-    published = []
-    for engine, seed in sorted(expected):
-        key = engine, seed
-        path = run / "discover" / engine / str(seed) / "engine_summary.json"
-        dispatch_row = results.get(key)
-        if path.is_file():
-            if not published_discovery(path, prepared, engine, seed):
-                raise ValueError(f"Discovery evidence fails its publication checks: {path}")
-            summary = read_json(path)
-            bound = source_hashes.get(str(path.resolve()))
-            if (bound is not None and digest(path) != bound) or (key in frozen and frozen[key] != summary):
-                raise ValueError(f"Discovery summary differs from the frozen study: {path}")
-        elif key in frozen:
-            summary = frozen[key]
-        else:
-            if dispatch_row and dispatch_row["status"] == "not_run":
-                published.append(dispatch_row)
-            elif dispatch_row:
-                raise ValueError(f"Missing published discovery evidence: {path}")
-            continue
-        if dispatch_row and any(
-            dispatch_row.get(key) != summary.get(key)
-            for key in ("status", "native_execution_status", "exported_candidates")
-        ):
-            raise ValueError(f"Dispatch disagrees with published discovery: {path}")
-        published.append(summary)
-    return published
-
-
-def _read_case(name, spec, base):
-    if (not isinstance(spec, dict) or "run" not in spec or set(spec) - {"run", "comparison", "audit"}
+def _read_case(name, spec, base, output):
+    if (not isinstance(spec, dict) or "run" not in spec or set(spec) - {"run", "comparison", "audit", "score"}
+            or {"audit", "score"} <= spec.keys()
             or any(not isinstance(value, str) or not value.strip() for value in spec.values())):
-        raise ValueError(f"Case {name} needs a run path and optional comparison/audit paths")
+        raise ValueError(f"Case {name} needs a run path, optional comparison, and at most one audit or score path")
     run = (base / spec["run"]).resolve()
     if not run.is_dir():
         raise ValueError(f"Run directory does not exist: {run}")
@@ -80,18 +31,55 @@ def _read_case(name, spec, base):
         raise ValueError(f"Run is still writing evidence: {run}")
     meta = {"case": name, "run": spec["run"], "execution_status": execution.get("status"),
             "execution_phase": execution.get("phase"), "execution_reason": execution.get("error")}
-    prepared_path = run / "prepare/run.json"
     comparison = (base / spec["comparison"]).resolve() if "comparison" in spec else run / "comparison"
     audit_path = (base / spec["audit"]).resolve() if "audit" in spec else None
+    score_path = (base / spec["score"]).resolve() if "score" in spec else None
+    score = read_json(score_path / "summary.json") if score_path is not None else None
+    if score is not None and score.get("audit_sha256"):
+        audit_path = score_path / "test"
     comparison_file = comparison / "comparison.json"
+    state_path = run / "state.json"
+    state = read_json(state_path) if state_path.is_file() else None
+    context, records, rows, representative_ids, audit = {}, [], [], [], None
+    if comparison_file.is_file():
+        saved = read_comparison(comparison_file)
+        comparison_hash = digest(comparison_file)
+        study = Path(saved["study"])
+        if digest(study / "study.json") != saved["study_sha256"]:
+            raise ValueError(f"Comparison study differs from the saved binding: {comparison}")
+        with open_study_evidence(study) as (context, records, rows, _):
+            prepared_path = Path(context["prepared"]["run"])
+            representative_ids = fixed_comparison_subjects(saved, context, {record["id"] for record in records})
+            audit = load_comparison_audit(audit_path, saved, records, comparison_hash=comparison_hash)[0] if audit_path else None
+        meta.update(
+            comparison_sha256=comparison_hash, study_sha256=saved["study_sha256"],
+            purpose=context["purpose"], question=context["question"], data_kind=context.get("data_kind"),
+            engineering_tolerance=context.get("engineering_tolerance"),
+            prediction_comparison=saved.get("prediction_comparison"),
+        )
+    else:
+        if ({"comparison", "audit", "score"} & spec.keys() or execution.get("comparison_complete")
+                or execution.get("status") == "comparison_finished"):
+            raise ValueError(f"Requested comparison has not been published: {comparison}")
+        prepared_path = (run / state["prepare"]).resolve() if state is not None else run / "prepare/run.json"
+        if state is not None:
+            plan = state["study_plan"]
+            if state["study_plan_sha256"] != value_digest(plan):
+                raise ValueError(f"Saved study plan differs from its checksum: {state_path}")
+            meta.update(purpose=plan.get("purpose"), question=plan.get("question"), data_kind=plan.get("data_kind"))
     if not prepared_path.is_file():
-        if comparison_file.is_file() or "comparison" in spec or audit_path is not None:
+        if comparison_file.is_file() or state is not None:
             raise ValueError(f"No frozen preparation for the requested comparison: {run}")
         return {**meta, "prepared": False, "planned_attempts": None}, [], []
 
-    prepared = read_json(prepared_path)
+    prepared = load_problem(prepared_path)
     prepared_hash = digest(prepared_path)
-    cfg = problem_config(prepared)
+    if state is not None and prepared_hash != state["prepared_sha256"]:
+        raise ValueError(f"Frozen preparation differs from the launcher state: {state_path}")
+    if context and (context["prepared_sha256"] != prepared_hash
+                    or saved.get("display_rule") != SELECTION_REPRESENTATIVE_RULE):
+        raise ValueError(f"Comparison does not match the frozen preparation or method representatives: {comparison}")
+    cfg = prepared["config"]
     search = cfg["search"]
     meta.update(
         prepared=True, prepared_sha256=prepared_hash, planned_attempts=len(search["engines"]) * len(search["seeds"]),
@@ -100,42 +88,7 @@ def _read_case(name, spec, base):
         target_unit=prepared["target"].get("unit"), candidate_pool_policy=search.get("candidate_pool_policy"),
         wall_seconds_limit=search.get("max_wall_seconds"), images=execution.get("images"),
     )
-    if not comparison_file.is_file():
-        if "comparison" in spec or audit_path is not None or execution.get("status") == "comparison_finished":
-            raise ValueError(f"Requested comparison has not been published: {comparison}")
-        context, records, rows, representative_ids, audit = {"config": cfg}, [], [], [], None
-        state_path = run / "state.json"
-        if state_path.is_file():
-            state = read_json(state_path)
-            plan = state.get("study_plan", {})
-            if state.get("study_plan_sha256", value_digest(plan)) != value_digest(plan):
-                raise ValueError(f"Saved study plan differs from its checksum: {state_path}")
-            meta.update(purpose=plan.get("purpose"), question=plan.get("question"), data_kind=plan.get("data_kind"))
-    else:
-        saved = read_json(comparison_file)
-        study = next(
-            (path for path in (comparison.parent / "study", run / "study", Path(saved["study"]))
-             if (path / "study.json").is_file() and digest(path / "study.json") == saved["study_sha256"]),
-            None,
-        )
-        if study is None:
-            raise ValueError(f"Comparison study is missing or does not match its checksum: {comparison}")
-        with open_study_evidence(study) as (context, records, rows, _):
-            representatives = select_representatives(records, rows)
-            representative_ids = [record["id"] for record, _ in representatives.values()]
-            if (context["prepared_sha256"] != prepared_hash
-                    or saved.get("display_rule") != SELECTION_REPRESENTATIVE_RULE
-                    or saved.get("display_ids") != representative_ids
-                    or saved.get("prediction_comparison") != frozen_prediction_comparison(context, representatives)):
-                raise ValueError(f"Comparison does not match the frozen preparation or method representatives: {comparison}")
-            audit = read_saved_audit(study, comparison, audit_path, records, saved=saved)[0] if audit_path else None
-        meta.update(
-            comparison_sha256=digest(comparison_file), study_sha256=saved["study_sha256"],
-            purpose=context["purpose"], question=context["question"], data_kind=context.get("data_kind"),
-            engineering_tolerance=context.get("engineering_tolerance"),
-            prediction_comparison=saved.get("prediction_comparison"),
-        )
-    discovery = _read_discovery(run, prepared_hash, search, context, records)
+    discovery = read_discovery(run, prepared_hash, search, context, records)
     attempts = attempt_rows(
         {**context, "config": cfg}, records, rows, audit, discovery=discovery, representative_ids=representative_ids,
     )
@@ -149,18 +102,18 @@ def _read_case(name, spec, base):
     if audit:
         meta["audit_sha256"] = digest(audit_path / "audit.json")
         meta["external_observations"] = audit.get("external_observations")
+        if "deferred_final_labels" in audit:
+            meta["deferred_final_labels"] = audit["deferred_final_labels"]
         if audit.get("region_masks"):
             meta["audit_regions"] = list(audit["region_masks"])
             meta["audit_region_definitions"] = {
                 name: context["regions"][name] for name in meta["audit_regions"]
             }
-            public = "region_bounds" in context
             columns = {column for region in meta["audit_region_definitions"].values() for column in region}
             meta["audit_region_units"] = {
-                v["column"]: public_unit(context, v) if public else v.get("unit")
-                for v in (input_variables(context) if public else context["variables"]) if v["column"] in columns
+                v["column"]: public_unit(context, v) for v in input_variables(context) if v["column"] in columns
             }
-            meta["audit_region_coordinates"] = "public inputs" if public else "working inputs"
+            meta["audit_region_coordinates"] = "public inputs"
         for scope in ("strata", "train_range", "regions"):
             for candidate_id, groups in _subset_metrics(audit["results"], scope).items():
                 for subset, values in groups.items():
@@ -169,6 +122,30 @@ def _read_case(name, spec, base):
                         "error_unit": audit.get("error_unit"), "audit_partition": meta["audit_partition"],
                         "audit_history": meta["audit_history"], "audit_role": meta["audit_role"], **values,
                     })
+    if score is not None:
+        if (score.get("comparison_sha256") != meta["comparison_sha256"]
+                or score.get("audit_sha256") != meta.get("audit_sha256")):
+            raise ValueError(f"Saved score differs from the frozen comparison or audit: {score_path}")
+        if audit is None:
+            meta["audit_role"] = score["role"]
+            meta["audit_history"] = score["history"]
+        if (reference := score.get("independent_reference")) is not None:
+            if (reference.get("audit_sha256") != meta.get("audit_sha256")
+                    or [row["id"] for row in reference["results"]] != [row["id"] for row in (audit or {}).get("results", [])]):
+                raise ValueError(f"Independent reference differs from the scored audit subjects: {score_path}")
+            metrics = read_reference_metrics(score_path, reference, audit, audit_path)
+            results = []
+            for row in reference["results"]:
+                if row.get("metrics") != metrics.get(row["id"]):
+                    raise ValueError(f"Independent reference metrics differ from the saved observations: {score_path}")
+                if reference.get("kind") == "formula" and "analysis" in row:
+                    directory = (score_path / row["analysis"]).resolve()
+                    formula = {key: value for key, value in row.items() if key != "metrics"}
+                    if not directory.is_relative_to(score_path) or read_scored_formula(directory, score_path, row["id"]) != formula:
+                        raise ValueError(f"Independent formula analysis differs from the saved score: {score_path}")
+                    row = {**row, "analysis": relative_reference(output, directory)}
+                results.append(row)
+            meta["independent_reference"] = {**reference, "results": results}
     return meta, attempts, subsets
 
 
@@ -177,9 +154,10 @@ def collect(plan, output):
     cases = load_config(plan)
     if not isinstance(cases, dict) or not cases or any(not name.strip() for name in cases):
         raise ValueError("List at least one named case in a JSON object")
+    output = Path(output).resolve()
     metadata, attempts, subsets = [], [], []
     for name, spec in cases.items():
-        case, rows, case_subsets = _read_case(name, spec, plan.parent)
+        case, rows, case_subsets = _read_case(name, spec, plan.parent, output)
         metadata.append(case)
         subsets.extend(case_subsets)
         for row in rows:
@@ -188,7 +166,6 @@ def collect(plan, output):
                 "audit_partition": case.get("audit_partition"), "audit_history": case.get("audit_history"), **row,
             })
 
-    output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     write_json(output / "summary.json", {
         "plan_sha256": digest(plan), "cases": metadata, "attempts": attempts, "audit_subsets": subsets,

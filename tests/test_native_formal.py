@@ -32,6 +32,47 @@ def request():
                             VARIABLES, SCHEMA["target"], ["exp", "div"], {"probes": []}, 3, {})
 
 
+def test_native_fidelity_shares_only_the_same_frozen_probe_cohort(synthetic_problem, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from ml_platform_symbolic.data import load_prepared_run
+    from ml_platform_symbolic.engines import base, runner
+    from ml_platform_symbolic.stage import prepare_problem
+
+    synthetic_problem["search"]["engines"] = ["pysr"]
+    refs, provenance = load_prepared_run(prepare_problem(synthetic_problem, run_dir=tmp_path / "prepared"))
+    request = runner.discovery_request(runner.discovery_job(refs, provenance, "pysr", 3))
+    equation = {"schema_version": 3, "ast": {"var": "x0"}, "parameters": {}}
+
+    calls = []
+    original = base.region_points
+
+    def region_points(X, *args, **kwargs):
+        calls.append(X)
+        return original(X, *args, **kwargs)
+
+    monkeypatch.setattr(base, "region_points", region_points)
+    first = checked_candidate("pysr", 0, equation, request, lambda X: X[:, 0])
+    second = checked_candidate("pysr", 1, equation, request, lambda X: X[:, 0])
+    assert len(calls) == 1 and first.native_check == second.native_check
+    probe_id = first.native_check["probe_table_id"]
+    table = request._native_probe_tables[probe_id]
+    expected = np.random.default_rng(3).permutation(len(request.X))[:64]
+    assert table["train_row_ids"] == request.row_ids[expected].tolist()
+    assert table["X"][:len(expected)] == request.X[expected].tolist()
+    assert first.native_check["train_points"] == len(expected)
+
+    replaced = replace(request, X=request.X + 1)
+    different = checked_candidate("pysr", 2, equation, replaced, lambda X: X[:, 0])
+    assert len(calls) == 2 and calls[-1] is replaced.X
+    assert different.native_check["probe_table_id"] != probe_id
+
+    request.y = np.full_like(request.y, 5.)
+    changed = checked_candidate("pysr", 3, equation, request, lambda X: X[:, 0])
+    assert len(calls) == 3
+    assert changed.native_check["absolute_scale"] == 0
+
+
 def test_refused_real_formula_has_math_without_prediction_and_cannot_rebind_or_transform_around_refusal(tmp_path):
     r = request()
     equation = parse_expression("exp(a/x0)", VARIABLES, trainable=False, parameters={
@@ -44,13 +85,14 @@ def test_refused_real_formula_has_math_without_prediction_and_cannot_rebind_or_t
     assert output["admission"]["stage"] == "ieee_composition_eligibility"
     input_context = native_input_context(r, VARIABLES, SCHEMA["target"])
     output["native_context_sha256"] = value_digest(input_context)
-    declaration = native_declaration(output, SCHEMA, identifier="refused")
+    declaration = native_declaration(output, SCHEMA, identifier="refused", source_constraints=r.limits)
     native_record = {"id": "refused", "kind": "native_result", "native_output_id": output["native_output_id"],
                      "formal_declaration": declaration,
                      "origin": {"summary": {"native_outputs": [output], "native_output_context": input_context}}}
     declaration = mathematical_declaration(native_record)
     saved = analyze_formula({"source": declaration, "options": {
         "forms": ["factor"], "boundaries": [{"kind": "derivative", "variable": "x"}],
+        "compare": [declaration],
         "paths": [{"id": "p", "at": {"x": 0}, "direction": {"x": 1}, "steps": [-1, 1], "path_unit": "1"}],
         "quantities": {"coefficient": {"definition": {"expression": "a"}, "unit": "1"},
                        "response": {"definition": {"prediction_at": {"x": .5}}, "unit": "1"}},
@@ -62,6 +104,9 @@ def test_refused_real_formula_has_math_without_prediction_and_cannot_rebind_or_t
     assert result["native_admission"]["status"] == "rejected"
     assert "prediction" not in result and not (saved / "prediction.json").exists()
     assert result["paths"][0]["outcome"] == "unavailable"
+    [comparison] = result["equivalence"]
+    assert comparison["coefficient_scope"] == "fixed" and comparison["equality_status"] == "proved_equal", comparison["equality_evidence"]
+    assert "sampled_comparisons" not in comparison and comparison["sampled_comparison_unavailable_reason"]
     quantities = {item["quantity_id"]: item for item in result["quantities"]}
     assert quantities["coefficient"]["value"] == 1. and quantities["coefficient"]["valid"]
     assert quantities["coefficient"]["compiled_definition"]["ast"] == {"param": "a"}
@@ -383,7 +428,8 @@ def test_public_native_math_keeps_nonadmission_strength(synthetic_problem, tmp_p
     study = create_study({"prepared_run": refs["run"], "sources": [{"discovery": str(summary)}]}, run_dir=tmp_path / "study")
     _, [record], _, _ = load_study(study)
     assert record["native_check"]["passed"] is (None if eligibility_only else False)
-    analysis = evaluate_equations(study, {"kind": "interpretation", "ids": [record["id"]], "math": {"forms": ["factor"]}},
+    route = {"id": "requested-but-unavailable", "at": {"x": 0.}, "direction": {"x": 1.}, "steps": [0.5, 1.], "path_unit": "1"}
+    analysis = evaluate_equations(study, {"kind": "interpretation", "ids": [record["id"]], "math": {"forms": ["factor"]}, "paths": [route]},
                                   run_dir=tmp_path / "math")
     result = read_json(analysis / "result.json")
     assert result["results"], result.get("reason")
@@ -392,6 +438,21 @@ def test_public_native_math_keeps_nonadmission_strength(synthetic_problem, tmp_p
     assert "Confirmed relation prerequisite failure" not in answer["numerical_reason"]
     assert caught.value.stage in answer["numerical_reason"]
     assert answer["native_admission"]["status"] == "rejected"
+    saved_path, = result["answers"]
+    assert saved_path["status"] == "unavailable" and saved_path["request"] == route
+
+    import csv
+
+    from ml_platform_symbolic import compare_equations, export_outputs
+
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", evaluations=[analysis])
+    output = export_outputs(comparison, output_dir=tmp_path / "output", figures=False)
+    with next((output / "tables").glob("*_path_answers.csv")).open(encoding="utf-8-sig", newline="") as stream:
+        [row] = csv.DictReader(stream)
+    assert row["saved_answer_id"] == saved_path["id"] and row["analysis_sha256"] == digest(analysis / "result.json")
+    assert row["path_id"] == route["id"] and row["answer_status"] == "unavailable"
+    assert row["answer_reason"] == saved_path["reason"] and row["prediction"] == ""
+    assert route["id"] in (output / "README.txt").read_text(encoding="utf-8")
 
 
 def test_e2e_policy_archives_original_accepted_point_without_reintroducing_execution(tmp_path):

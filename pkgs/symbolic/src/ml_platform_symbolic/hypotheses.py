@@ -3,6 +3,7 @@
 No search, fitting, ranking or residual-to-target score conversion lives here.
 """
 
+import hashlib
 import warnings
 from copy import deepcopy
 from dataclasses import dataclass
@@ -10,10 +11,16 @@ from pathlib import Path
 
 import numpy as np
 
-from .coordinates import prediction_schema
-from .data import model_matrix, model_output, read_json, write_json
-from .domains import region_mask, validate_input_domain, within_bounds
-from .execution_views import verify_subject
+from .coordinates import (
+    additional_execution_region,
+    input_variables,
+    observation_input_reasons,
+    prediction_schema,
+    target_observation_membership,
+)
+from .data import decode_json, model_matrix, model_output, write_json
+from .domains import region_mask, within_bounds
+from .execution_views import execution_group, verify_subject
 from .expressions import evaluate
 from .metrics import weighted_rms
 from .parameters import validate_coefficient_values
@@ -39,14 +46,34 @@ def prediction_equations(record):
     return []
 
 
-def predict_working(record, X, variables):
+def prediction_response_view(record):
+    """The frozen composition to use when enclosing finite response arithmetic."""
+    if record["kind"] != "ensemble":
+        return {}
+    view = record.get("execution_view", {})
+    return {
+        "weights": [member["weight"] for member in record["members"]],
+        "probability": view.get("settings", {}).get("q") if view.get("name") == "weighted_quantile" else None,
+        "member_domain": prediction_schema(record).get("member_target_domain"),
+    }
+
+
+def _group_valid(group, groups, length):
+    if group is None:
+        return None
+    if groups is None or np.shape(groups) != (length,):
+        raise ValueError(f"Prediction requires aligned literal experiment labels from column {group['column']}")
+    return np.fromiter((isinstance(value, str) and value == group["value"] for value in groups), dtype=bool, count=length)
+
+
+def predict_working(record, X, variables, *, input_admitted, groups=None):
     """Return prediction and validity, never drop ensemble mass or fill domain holes."""
     verify_subject(record)
     equations = prediction_equations(record)
     if not equations:
         raise ValueError("No X-only prediction; an implicit residual is not a target predictor")
     if record["kind"] == "ensemble":
-        values, member_valid = ensemble_member_values(record, X, variables)
+        values, member_valid = ensemble_member_values(record, X, variables, input_admitted=input_admitted)
         weights = np.asarray([m["weight"] for m in record["members"]], dtype=float)
         valid = member_valid.all(axis=1)
         if record.get("execution_view", {}).get("name") == "weighted_quantile":
@@ -56,7 +83,13 @@ def predict_working(record, X, variables):
         with np.errstate(over="ignore", invalid="ignore"):
             aggregate = values @ weights
         return aggregate, valid & np.isfinite(aggregate)
-    values = evaluate(equations[0], X, variables)
+    group_valid = _group_valid(execution_group(record), groups, len(X))
+    if group_valid is None:
+        values = evaluate(equations[0], X, variables)
+    else:
+        values = np.full(len(X), np.nan)
+        if group_valid.any():
+            values[group_valid] = evaluate(equations[0], X[group_valid], variables)
     return values, np.isfinite(values)
 
 
@@ -67,7 +100,7 @@ def _input_valid(X, variables, domain=None):
     return valid & region_mask(X, domain)
 
 
-def ensemble_member_values(record, X, variables):
+def ensemble_member_values(record, X, variables, *, input_admitted):
     """Return every raw working member and mask; zero mass never hides invalidity."""
     verify_subject(record)
     _validate_ensemble_weights(record["members"])
@@ -82,29 +115,69 @@ def ensemble_member_values(record, X, variables):
     with unit_policy(execution):
         values = np.column_stack([evaluate(member["equation"], X, variables) for member in record["members"]])
     valid = np.isfinite(values) & within_bounds(values, domain)
-    valid &= _input_valid(X, variables, execution.get("execution_domain"))[:, None]
+    valid &= input_admitted[:, None]
     return values, valid
 
 
-def _prediction_evaluation(record, X):
+def _prediction_evaluation(record, X, *, groups=None, original_domain_checked=False, input_admitted=None):
     """Keep the actual execution stages separate from any scientific use decision."""
     schema = prediction_schema(record)
     X = np.asarray(X, dtype=float)
     if X.ndim != 2 or X.shape[1] != len(schema["variables"]):
         raise ValueError("Prediction matrix must match its bound input order")
-    values, view_valid = predict_working(record, X, schema["variables"])
-    input_valid = _input_valid(X, schema["variables"], schema["execution_domain"])
+    if input_admitted is None:
+        domain = additional_execution_region(schema) if original_domain_checked else schema["execution_domain"]
+        input_valid = _input_valid(X, schema["variables"], domain)
+    else:
+        input_valid = input_admitted
+    group_valid = _group_valid(execution_group(record), groups, len(X))
+    if group_valid is not None:
+        input_valid = input_valid & group_valid
+    values, view_valid = predict_working(
+        record, X, schema["variables"], input_admitted=input_valid, groups=groups,
+    )
     target_valid = within_bounds(values, schema["target"].get("domain"))
     return values, input_valid, view_valid, target_valid
 
 
-def evaluate_prediction(record, X):
+def evaluate_prediction(record, X, *, groups=None):
     """Evaluate a bound record in its frozen working coordinates, retaining every row.
 
     The returned mask includes expression, ensemble, input and target domains.
     Callers must not reduce observations to valid rows when computing a score.
     """
-    values, input_valid, view_valid, target_valid = _prediction_evaluation(record, X)
+    values, input_valid, view_valid, target_valid = _prediction_evaluation(record, X, groups=groups)
+    return values, input_valid & view_valid & target_valid
+
+
+def _observation_schema(schema, unit_definitions):
+    if unit_definitions:
+        coordinates = schema["unit_coordinates"]
+        return {**schema, "unit_coordinates": {
+            **coordinates, "unit_definitions": {**coordinates["unit_definitions"], **unit_definitions},
+        }}
+    return schema
+
+
+def observed_input_valid(schema, X, source, readings, *, units=None, unit_definitions=None):
+    """Admit saved rows in their original units and in any separately declared working region."""
+    from .units import public_unit
+
+    schema = _observation_schema(schema, unit_definitions)
+    supplied = [public_unit(schema, variable) if units is None else units[variable["column"]]
+                for variable in input_variables(schema)]
+    reasons = observation_input_reasons(readings, source, schema, supplied)
+    return np.equal(reasons, None) & _input_valid(X, schema["variables"], additional_execution_region(schema))
+
+
+def evaluate_observed_prediction(record, X, source, readings, *, units=None, unit_definitions=None, groups=None):
+    """Score saved observation rows using their original readings before chart roundoff."""
+    admitted = observed_input_valid(
+        prediction_schema(record), X, source, readings, units=units, unit_definitions=unit_definitions,
+    )
+    values, input_valid, view_valid, target_valid = _prediction_evaluation(
+        record, X, groups=groups, input_admitted=admitted,
+    )
     return values, input_valid & view_valid & target_valid
 
 
@@ -119,8 +192,8 @@ def _training_range_status(X, schema, input_valid):
     return status
 
 
-def residual_evidence(record, X, y, variables, target):
-    """Within-relation diagnostic only: arbitrary residual scale precludes ranking."""
+def _residual_evaluation(record, X, y, variables, target, *, original_domain_checked=False, input_admitted=None):
+    """Evaluate the original residual and keep the stage masks in working coordinates."""
     execution = record
     if "applicable_schema" in record:
         verify_subject(record)
@@ -135,8 +208,24 @@ def residual_evidence(record, X, y, variables, target):
 
     with unit_policy(execution):
         values = evaluate(record["residual"], matrix, schema)
-    valid = np.isfinite(values) & np.isfinite(y) & within_bounds(y, execution.get("target", target).get("domain"))
-    valid &= _input_valid(X, execution.get("variables", variables), execution.get("execution_domain"))
+    if input_admitted is None:
+        domain = additional_execution_region(execution) if original_domain_checked else execution.get("execution_domain")
+        input_valid = _input_valid(X, execution.get("variables", variables), domain)
+    else:
+        input_valid = input_admitted
+    target_finite = np.isfinite(y)
+    target_valid = within_bounds(y, execution.get("target", target).get("domain"))
+    return values, input_valid, target_finite, target_valid, np.isfinite(values)
+
+
+def residual_evidence(record, X, y, variables, target, *, input_admitted=None, target_admitted=None):
+    """Within-relation diagnostic only: arbitrary residual scale precludes ranking."""
+    values, input_valid, target_finite, target_valid, view_valid = _residual_evaluation(
+        record, X, y, variables, target, input_admitted=input_admitted,
+    )
+    if target_admitted is not None:
+        target_valid = target_admitted
+    valid = input_valid & target_finite & target_valid & view_valid
     rms, rms_reason = None, None
     if len(values) and valid.all():
         try:
@@ -147,7 +236,7 @@ def residual_evidence(record, X, y, variables, target):
         rms_reason = "Invalid residual coverage; all rows retained"
     return (
         {
-            "n_rows": len(y),
+            "n_rows": len(values),
             "n_finite": int(valid.sum()),
             "residual_rms": rms,
             "residual_rms_reason": rms_reason,
@@ -160,33 +249,23 @@ def residual_evidence(record, X, y, variables, target):
     )
 
 
-def ensemble_record(payload):
-    """Retain the current native ensemble's particles, weights and metadata."""
-    from .constraints import artifact_size_coordinate
-    from .model import _frozen_units
-
-    if (type(payload.get("schema_version")) is not int or payload["schema_version"] != 2
-            or payload.get("kind") != "structural_point_ensemble"):
-        raise ValueError("Expected a current structural_point_ensemble native artifact")
-    schema = _frozen_units(payload["schema"], payload.get("members", []), reading=True)
-    members = payload["members"]
-    _validate_ensemble_weights(members)
-    native_check = {
-        "passed": False if any(m.get("native_check", {}).get("passed") is False for m in members)
-        else True if all(m.get("native_check", {}).get("passed") is True for m in members) else None,
-        "kind": "all saved member native checks" if all(m.get("native_check", {}).get("passed") is True for m in members)
-        else "imported ensemble native parity unverified",
-    }
-    return {
-        "source_size_coordinate": artifact_size_coordinate(payload),
-        "variables": schema["variables"], "target": schema["target"], "source_schema": schema,
-        "native_metadata": payload.get("metadata", {}), "source_constraints": payload.get("constraints"),
-        "source_operators": payload.get("operators"), "native_check": native_check,
-        "kind": "ensemble", "members": deepcopy(members),
-        "prediction_view": "native-weighted mean conditional on fitted coefficients",
-        "uncertainty_scope": payload["metadata"].get(
-            "uncertainty_scope", "structural points conditional on fitted constants; not observation intervals"),
-    }
+def observed_residual_evidence(record, X, y, *, source, readings, target_readings, columns,
+                               unit_definitions=None, observation_valid=None):
+    """Evaluate an observed residual on the frozen original input and target membership."""
+    schema = _observation_schema(prediction_schema(record), unit_definitions)
+    admitted = observed_input_valid(schema, X, source, readings, units=columns["input_units"])
+    if observation_valid is not None:
+        if np.shape(observation_valid) != admitted.shape:
+            raise ValueError("Saved input observation validity differs from the residual rows")
+        admitted &= observation_valid
+    finite = np.isfinite(y)
+    target = schema["target"]
+    inside, decided = target_observation_membership(target_readings[finite], schema, target, columns["target_unit"])
+    target_valid = finite.copy()
+    target_valid[finite] = inside & decided
+    return residual_evidence(
+        record, X, y, schema["variables"], target, input_admitted=admitted, target_admitted=target_valid,
+    )
 
 
 def _validate_ensemble_weights(members):
@@ -265,13 +344,22 @@ class Prediction:
     def _verify(self):
         verify_subject(self.record)
 
-    def evaluate_working(self, X):
+    def evaluate_working(self, X, *, groups=None):
         """Return values and validity for a matrix in the saved working coordinates."""
         from .units import unit_policy
 
         self._verify()
         with unit_policy(self.schema):
-            return evaluate_prediction(self.record, X)
+            return evaluate_prediction(self.record, X, groups=groups)
+
+    def _groups(self, frame):
+        group = execution_group(self.record)
+        if group is None:
+            return None
+        column = group["column"]
+        if column not in frame:
+            raise ValueError(f"Prediction requires the literal experiment column {column}")
+        return frame[column].to_numpy(dtype=object)
 
     def evaluate(self, frame, *, units=None, output_unit=None):
         """Return public-coordinate values and a mask without dropping invalid rows.
@@ -303,8 +391,13 @@ class Prediction:
         self._verify()
         schema = self.schema
         with unit_policy(schema):
-            X = model_matrix(frame, schema, units, allow_invalid=True, allow_invalid_numeric=True)
-            values, input_valid, view_valid, target_valid = _prediction_evaluation(self.record, X)
+            X, coordinate_reasons = model_matrix(
+                frame, schema, units, allow_invalid=True, allow_invalid_numeric=True, include_reasons=True,
+            )
+            groups = self._groups(frame)
+            values, input_valid, view_valid, target_valid = _prediction_evaluation(
+                self.record, X, groups=groups, original_domain_checked=True,
+            )
             valid = input_valid & view_valid & target_valid
             # Validate the requested coordinate even if every prediction is invalid.
             model_output(np.empty(0), schema, output_unit)
@@ -323,9 +416,12 @@ class Prediction:
             if not details:
                 return {"prediction": public, "valid": final_valid}
             reasons = []
+            group_valid = _group_valid(execution_group(self.record), groups, len(X))
             for i in range(len(X)):
-                if not input_valid[i]:
-                    reason = "input_outside_frozen_domain_or_coordinate_mapping_unavailable"
+                if group_valid is not None and not group_valid[i]:
+                    reason = "outside_frozen_experiment_group"
+                elif not input_valid[i]:
+                    reason = coordinate_reasons[i] or "outside_declared_execution_input_domain"
                 elif not view_valid[i]:
                     reason = "frozen_prediction_view_undefined_or_unrepresentable"
                 elif not target_valid[i]:
@@ -351,13 +447,22 @@ class Prediction:
         self._verify()
         schema = self.schema
         X = self.input_matrix(frame, units)
-        validate_input_domain(X, schema["variables"])
         outside = _training_range_status(X, schema, _input_valid(
-            X, schema["variables"], schema["execution_domain"])) == "outside_marginal_ranges"
+            X, schema["variables"])) == "outside_marginal_ranges"
         if outside.any():
             warnings.warn(f"{outside.sum()} rows outside training ranges; extrapolation is unverified",
                           UserWarning, stacklevel=2)
-        values, valid = self.evaluate_working(X)
+        groups = self._groups(frame)
+        group_valid = _group_valid(execution_group(self.record), groups, len(X))
+        if group_valid is not None and not group_valid.all():
+            raise ValueError("Input rows must carry this prediction's frozen experiment label")
+        from .units import unit_policy
+
+        with unit_policy(schema):
+            values, input_valid, view_valid, target_valid = _prediction_evaluation(
+                self.record, X, groups=groups, original_domain_checked=True,
+            )
+        valid = input_valid & view_valid & target_valid
         if not valid.all():
             raise ValueError("Prediction is undefined/outside domain; no rows or ensemble mass were removed")
         return values
@@ -386,12 +491,15 @@ def save_prediction(path, prediction):
     return write_json(path, payload, indent=None, max_bytes=MAX_PREDICTION_BYTES)
 
 
-def read_prediction_evidence(path):
+def read_prediction_evidence(path, *, expected_sha256=None):
     """Verify saved prediction data without constructing or executing a predictor."""
-    size = Path(path).stat().st_size
-    if size > MAX_PREDICTION_BYTES:
-        raise ValueError(f"Prediction artifact {Path(path).name} has {size} bytes; reader limit is {MAX_PREDICTION_BYTES} bytes")
-    item = read_json(path)
+    with Path(path).open("rb") as stream:
+        source = stream.read(MAX_PREDICTION_BYTES + 1)
+    if len(source) > MAX_PREDICTION_BYTES:
+        raise ValueError(f"Prediction artifact {Path(path).name} exceeds the reader limit of {MAX_PREDICTION_BYTES} bytes")
+    if expected_sha256 is not None and hashlib.sha256(source).hexdigest() != expected_sha256:
+        raise ValueError("The frozen coefficient inference source changed while preparing the Study")
+    item = decode_json(source.decode("utf-8-sig"))
     if (item.get("kind") != "evaluated_prediction" or type(item.get("schema_version")) is not int
             or item["schema_version"] != 3):
         raise ValueError("Unsupported evaluated prediction format")
@@ -414,6 +522,6 @@ def read_prediction_evidence(path):
     return record, schema, item["metadata"]
 
 
-def load_prediction(path):
-    record, _, metadata = read_prediction_evidence(path)
+def load_prediction(path, *, expected_sha256=None):
+    record, _, metadata = read_prediction_evidence(path, expected_sha256=expected_sha256)
     return Prediction(record, metadata)

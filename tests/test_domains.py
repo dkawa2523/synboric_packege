@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from ml_platform_symbolic import load_prediction
-from ml_platform_symbolic.config import _resolve_config as resolve_config
+from ml_platform_symbolic.config import resolve_config
 from ml_platform_symbolic.constraints import check_constraints
 from ml_platform_symbolic.domains import domain_variables, intersect_bounds, validation_constraints
 from ml_platform_symbolic.engines.base import DiscoveryRequest, checked_candidate
@@ -57,8 +57,8 @@ def test_domain_roundtrip_and_outside_input_rejected(synthetic_problem, tmp_path
         model.predict(pd.DataFrame({"x": [0.0]}))
 
 
-def test_target_domain_is_checked_beyond_training_range(synthetic_config):
-    cfg = resolve_config(synthetic_config)
+def test_target_domain_is_checked_beyond_training_range(synthetic_problem):
+    cfg = resolve_config(synthetic_problem)
     variables = [{"id": "x0", "column": "x", "unit": "1", "domain": [0.1, 3.0]}]
     target = {"unit": "1", "domain": [0.0, 1.0]}
     task_constraints = validation_constraints(cfg, variables, target, np.array([[0.1], [0.2]]))

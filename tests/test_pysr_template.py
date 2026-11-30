@@ -108,6 +108,7 @@ def test_unsupported_template_rejects_before_dependency_access(monkeypatch, tmp_
     import builtins
 
     from ml_platform_symbolic.engines import pysr as adapter
+    from ml_platform_symbolic.engines.base import DiscoveryContext
 
     request = unsupported_request(restriction)
     original_import = builtins.__import__
@@ -120,11 +121,15 @@ def test_unsupported_template_rejects_before_dependency_access(monkeypatch, tmp_
     monkeypatch.setattr(builtins, "__import__", guarded_import)
     monkeypatch.setattr(adapter, "version", lambda name: pytest.fail("Preflight accessed native dependency metadata"))
     with pytest.raises(NotImplementedError):
-        adapter.discover(request, SimpleNamespace(work_dir=tmp_path))
+        adapter.discover(request, DiscoveryContext(tmp_path))
 
 
 def unsupported_request(restriction):
     template = specification()
+    template.update(coordinate_space="working", knowledge={"kind": "requirement", "statement": "Fixed outer form"})
+    template["slots"]["f"].update(unit="1", max_nodes=8)
+    for parameter in template["parameters"].values():
+        parameter["unit"] = "1"
     options = {"template_parameter_initialization": "native"}
     if restriction in {"bounds", "multiprocessing"}:
         template["parameters"]["a"]["bounds"] = [0, None]
@@ -134,12 +139,19 @@ def unsupported_request(restriction):
         template["parameters"]["a"]["bounds"] = [2.0, 2.0]
         options = {}
     elif restriction == "slot_operators":
-        template["slots"]["f"]["allowed_operators"] = ["mul"]
+        template["slots"]["f"]["allowed_operators"] = ["tan"]
     elif restriction == "complete_form":
         template["slots"] = {}
+        template["ast"]["args"][0] = {"var": "x0"}
+    elif restriction == "guarded_slots":
+        template["slots"]["f"]["guards"] = [{"expression": {"output": True}, "relation": "finite"}]
+    elif restriction == "fixed_guard":
+        template["slots"]["f"]["guards"] = [
+            {"expression": {"var": "u"}, "relation": "closed", "lower": 1.e9},
+        ]
     return SimpleNamespace(
         options=options,
-        operators=["add"],
+        operators=["add", "mul"],
         limits={"max_wall_seconds": 30, "max_nodes": 20},
         equation_template=template,
         variables=[{"id": "x0"}],
@@ -147,41 +159,41 @@ def unsupported_request(restriction):
 
 
 @pytest.mark.parametrize(
-    "engine,restriction",
+    "engine,restriction,reason",
     [
-        ("pysr", "bounds"),
-        ("pysr", "equal_bounds"),
-        ("pysr", "multiprocessing"),
-        ("pysr", "slot_operators"),
-        ("pysr", "complete_form"),
-        ("known_form", "slots"),
+        ("pysr", "bounds", "bounded outer parameters require declared initial values"),
+        ("pysr", "equal_bounds", "equal outer bounds specify a fixed coefficient"),
+        ("pysr", "multiprocessing", "bounded templates support serial and multithreading"),
+        ("pysr", "slot_operators", "allowed_operators must be a subset of native search operators"),
+        ("pysr", "complete_form", "PySR templates require unknown slots"),
+        ("parfam", "guarded_slots", "Explicit guards on unknown template slots require hard native objective"),
+        ("pysr", "fixed_guard", "Fixed template guard"),
+        ("known_form", "slots", "known_form fits a complete supplied template"),
     ],
 )
-def test_unsupported_template_subprocess_records_not_started(tmp_path, engine, restriction):
+def test_unsupported_template_subprocess_records_not_started(tmp_path, synthetic_problem, engine, restriction, reason):
     import os
     import subprocess
     import sys
 
-    from ml_platform_symbolic.data import read_json, write_json
+    from ml_platform_symbolic.config import resolve_config
+    from ml_platform_symbolic.data import load_prepared_run, prepare, read_json, write_json
+    from ml_platform_symbolic.engines.runner import discovery_job
 
     request = unsupported_request(restriction)
     # A native import would fail even if the optional dependency were installed.
     (tmp_path / "pysr.py").write_text("raise RuntimeError('native import reached')\n")
-    train = tmp_path / "train.npz"
-    np.savez(train, X=np.ones((2, 1)), y=np.ones(2), row_ids=np.array(["a", "b"]))
-    job = write_json(
-        tmp_path / "job.json",
-        {
-            "train": str(train),
-            "variables": request.variables,
-            "target": {"id": "y"},
-            "operators": request.operators,
-            "limits": {**request.limits, "equation_template": request.equation_template},
-            "seed": 7,
-            "options": request.options if engine == "pysr" else {},
-            "engine": engine,
-        },
+    synthetic_problem["search"].update(
+        engines=[engine], seeds=[7], max_wall_seconds=request.limits["max_wall_seconds"],
+        engine_options={engine: request.options if engine == "pysr" else {}},
     )
+    synthetic_problem["requirements"].update(
+        equation_template=request.equation_template, max_nodes=request.limits["max_nodes"],
+        allowed_operators=[*request.operators, *(["tan"] if restriction == "slot_operators" else [])],
+    )
+    refs = prepare(resolve_config(synthetic_problem), tmp_path / "prepare")
+    refs, provenance = load_prepared_run(refs)
+    job = write_json(tmp_path / "job.json", discovery_job(refs, provenance, engine, 7))
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), *sys.path])}
     result = subprocess.run(
         [sys.executable, "-m", "ml_platform_symbolic.engines.worker", str(job)],
@@ -193,10 +205,66 @@ def test_unsupported_template_subprocess_records_not_started(tmp_path, engine, r
     )
     assert result.returncode == 0, result.stderr
     summary = read_json(tmp_path / "engine_summary.json")
-    assert summary["status"] == "blocked"
+    assert summary["status"] == ("unsupported" if restriction == "guarded_slots" else "blocked")
     assert summary["native_execution_status"] == "not_started"
-    assert "native import reached" not in summary["reason"]
+    assert reason in summary["reason"]
     assert not (tmp_path / "candidates.jsonl").exists()
+
+
+@pytest.mark.native
+def test_guarded_shared_template_uses_whole_train_loss_and_replays_on_new_rows(tmp_path):
+    import pandas as pd
+    from current_flow import study_flow
+    from ml_platform_symbolic import select_representatives
+    from ml_platform_symbolic.data import read_json
+    from ml_platform_symbolic.equation_evaluation import load_study
+
+    x = np.repeat(np.linspace(1., 1.4, 14), 2)
+    z = np.repeat(np.resize([2.8, 3.2], 14), 2)
+    w = np.tile([-1., 1.], 14)
+    frame = pd.DataFrame({"sample_id": [f"r{i}" for i in range(len(x))],
+                          "x": x, "z": z, "w": w, "y": x + z + .25 * w})
+    table, split = tmp_path / "observations.csv", tmp_path / "split.csv"
+    frame.to_csv(table, index=False)
+    frame[["sample_id"]].assign(partition=["train"] * 16 + ["selection"] * 6 + ["final"] * 6).to_csv(split, index=False)
+    slot_calls = [{"slot": "h", "args": [{"var": f"x{i}"}]} for i in range(2)]
+    template = {
+        "coordinate_space": "working", "knowledge": {"kind": "requirement", "statement": "Shared bounded response"},
+        "ast": {"op": "add", "args": [{"op": "add", "args": slot_calls},
+                                       {"op": "mul", "args": [{"param": "gain"}, {"var": "x2"}]}]},
+        "parameters": {"gain": {"value": .1, "bounds": [-1., 1.], "unit": "1", "trainable": True}},
+        "guards": [{"expression": {"op": "log", "args": [{"param": "gain"}]}, "relation": "finite"}],
+        "slots": {"h": {"arguments": [{"name": "u", "unit": "1"}], "unit": "1",
+                        "allowed_operators": [], "max_nodes": 1,
+                        "guards": [{"expression": {"output": True}, "relation": "closed", "upper": 3.},
+                                   {"expression": {"var": "u"}, "relation": "closed", "lower": 0.}]}},
+    }
+    config = {
+        "data": {"local_path": str(table), "feature_columns": ["x", "z", "w"], "target_column": "y",
+                 "units": dict.fromkeys(("x", "z", "w", "y"), "1")},
+        "split": {"file": str(split)}, "search": {"engines": ["pysr"], "seeds": [17], "max_wall_seconds": 300,
+            "engine_options": {"pysr": {"seconds": 35, "niterations": 12, "populations": 2,
+                                        "population_size": 30, "ncycles_per_iteration": 30}}},
+        "requirements": {"max_nodes": 15, "allowed_operators": ["add", "mul", "log"], "equation_template": template},
+    }
+    _, discoveries, study = study_flow(config, tmp_path / "run")
+    summary = read_json(discoveries[0]["summary"])
+    application = summary["constraint_application"]["template_guards"]
+    assert application["status"] == "observed" and application["execution"]["train_rows"] == 16
+    _, records, rows, _ = load_study(study)
+    (selected, _), = select_representatives(records, rows).values()
+    equation = selected["equation"]
+    assert len(equation["guards"]) == 5
+    assert not equation["template"]["slots"]["h"]["ast"].get("var")  # The exact-fit identity violates one call.
+
+    from ml_platform_symbolic.coordinates import prediction_schema
+
+    path = save_prediction(tmp_path / "guarded.json", Prediction.bind(selected, prediction_schema(selected), {}))
+    model = load_prediction(path)
+    valid_input = pd.DataFrame({"x": [1., 1.], "z": [3.2, -.1], "w": [1., 1.]})
+    results = model.evaluate_rows(valid_input)
+    assert results["valid"].tolist() == [True, False]
+    np.testing.assert_allclose(results["prediction"].iloc[0], np.mean(x[:16] + z[:16]) + .25, atol=2e-3)
 
 
 @pytest.mark.native

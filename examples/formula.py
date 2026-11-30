@@ -41,7 +41,7 @@ def observed_comparison(root):
         {"manual": {"id": "cubic", "expression": "x*x*x"}},
         {"manual": {"id": "line", "expression": "x"}}]}, run_dir=root / "study")
     analysis = evaluate_equations(study, {"kind": "interpretation", "ids": ["line@manual"],
-        "math": {"compare": [{"subject": "cubic@manual"}]}}, run_dir=root / "mathematics")
+        "math": {"compare": [{"subject": "cubic@manual", "coefficients": "fixed"}]}}, run_dir=root / "mathematics")
     comparison = compare_equations(study, pair_ids=["line@manual", "cubic@manual"], evaluations=[analysis],
                                    run_dir=root / "comparison")
     export_outputs(comparison, output_dir=root / "output")
@@ -70,7 +70,7 @@ def main():
                     "paths": [{"id": "vary_x", "at": {"x": 0}, "direction": {"x": 1},
                                "steps": [-2, -1, 0, .5, 1, 1.5, 2], "path_unit": "1", "derivative_step": .001}],
                     "reference": {"x": 0}, "stability": {"precision": 80},
-                    "compare": [{"source": str(comparison_formula), "domain": {"x": [-2, 2]}}],
+                    "compare": [{"source": str(comparison_formula), "coefficients": "fixed", "domain": {"x": [-2, 2]}}],
                     "boundaries": [{"kind": "limit", "variable": "x0", "point": 1, "side": "+"}]}},
         run_dir=root / "formula")
     package = export_result(result, subjects={"original": "removable_singularity", "comparison": "comparison_line"},
