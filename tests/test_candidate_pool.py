@@ -44,7 +44,7 @@ def test_unbounded_pool_keeps_all_candidates_for_selection(synthetic_problem, tm
     summary = read_json(discovery["summary"])
     assert summary["candidate_pool"]["policy"] == "all"
     assert summary["selection_candidates"] == summary["exported_candidates"] > 1
-    assert Path(discovery["candidates"]) == Path(summary["portable_candidates"])
+    assert Path(discovery["candidates"]) == Path(discovery["summary"]).parent / summary["portable_candidates"]
     assert len(Path(discovery["candidates"]).read_text().splitlines()) == summary["exported_candidates"]
 
 
@@ -91,8 +91,8 @@ def test_candidate_cap_does_not_discard_every_constraint_valid_formula(synthetic
 
 
 @pytest.mark.parametrize("mode, kept", [("search", "response-fit"), ("filter", "original")])
-def test_candidate_cap_uses_the_required_fit_lineage(tmp_path, mode, kept):
-    from ml_platform_symbolic.engines.base import Candidate, DiscoveryContext, DiscoveryRequest, DiscoveryResult
+def test_candidate_cap_uses_the_required_fit_lineage(tmp_path, mode, kept, bounded_pool_job):
+    from ml_platform_symbolic.engines.base import DiscoveryRequest, DiscoveryResult, checked_candidate, constraint_activity
     from ml_platform_symbolic.engines.runner import _persist_result
 
     variables = [{"id": "x0", "column": "x0", "unit": "1"}]
@@ -104,17 +104,114 @@ def test_candidate_cap_uses_the_required_fit_lineage(tmp_path, mode, kept):
     }
     X = np.array([[0.4], [0.7]])
     request = DiscoveryRequest(X, X[:, 0], np.arange(len(X)), variables, target, ["add"], limits, 17, {})
-    job = {"engine": "e2e", "seed": 17, "max_export_candidates": 1, "candidate_pool_policy": "pareto_diverse"}
-    candidates = [
-        Candidate("original", "e2e", 17, equation, {"passed": True, "response_fit_applied": False}),
-        Candidate("response-fit", "e2e", 17, equation, {"passed": True, "response_fit_applied": True}),
-    ]
+    job = bounded_pool_job("e2e", request)
+    original = checked_candidate("original", equation, request, lambda rows: rows[:, 0], origin="constructed")
+    child = checked_candidate("response-fit", equation, request, lambda rows: rows[:, 0],
+                              origin="derived", parent=original)
+    original.fit["response_fit_applied"] = False
+    child.fit["response_fit_applied"] = True
+    evidence = {"native_execution_status": "completed", "constraint_activity": {"required_responses": constraint_activity(
+        "direct", 1, unit="constraint callback evaluations", stage="coefficient_optimization", source="fixture counter",
+    )}} if mode == "search" else {}
     summary = _persist_result(
-        DiscoveryResult(candidates, "ok", {}), tmp_path / "job.json", job, request, DiscoveryContext(tmp_path), None, ["add"],
+        DiscoveryResult([original, child], "ok", evidence), tmp_path / "job.json", job, request, {},
     )
     assert summary["prelimit_constraint_eligible"] == (1 if mode == "search" else 2)
     assert json.loads((tmp_path / "candidates.jsonl").read_text())["candidate_id"] == kept
-    assert len(Path(summary["portable_candidates"]).read_text().splitlines()) == 2
+    assert len((tmp_path / summary["portable_candidates"]).read_text().splitlines()) == 2
+
+
+def test_finite_candidate_does_not_establish_required_target_domain_search(synthetic_problem, tmp_path, monkeypatch):
+    from ml_platform_symbolic import compare_equations, prepare_problem
+    from ml_platform_symbolic.data import write_json
+    from ml_platform_symbolic.engines import dictionary, runner
+    from ml_platform_symbolic.profile_evidence import read_discovery_publication
+
+    capabilities = dictionary.capabilities()
+    monkeypatch.setattr(dictionary, "capabilities", lambda: {**capabilities, "search_constraints": ["search_target_domain"]})
+    synthetic_problem["data"]["domain"] = {"x": [0, 3], "y": [-20, 60]}
+    synthetic_problem["search"].update(engines=["linear"], candidate_pool_policy="pareto_diverse", max_export_candidates=1)
+    synthetic_problem["requirements"]["search_target_domain"] = True
+    refs = prepare_problem(synthetic_problem, run_dir=tmp_path / "prepared")
+    job = runner.discovery_job(refs, read_json(refs["run"]), "linear", 42)
+    job_path = write_json(tmp_path / "discovery/job.json", job)
+    runner._worker(job_path)
+    worker_result = read_json(job_path.with_name("worker_result.json"))
+    assert worker_result["prelimit_constraint_eligible"] == 0
+    discovery = runner._finalize_discovery(worker_result, job_path, job)
+
+    publication = read_discovery_publication(discovery["summary"], load_candidates=True)
+    assert publication["candidates"]
+    assert publication["summary"]["constraint_application"]["search_target_domain"]["status"] == "not_established"
+    study = make_study(refs, [discovery], tmp_path / "study")
+    _, records, rows, _ = load_study(study)
+    assert len(records) == len(rows) == 2
+    [row] = [item for item in rows if item["kind"] == "explicit"]
+    assert any(item["kind"] == "native_result" for item in rows)
+    assert row["prediction_available"] and row["metrics"]["selection"]["rmse"] is not None
+    assert not row["requirements_eligible"] and not row["eligible"]
+    assert row["requirement_failures"] == ["search_target_domain_activity:not_established"]
+    assert any(check["name"] == "target_domain_validity" and check["status"] == "pass" for check in row["checks"])
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
+    assert read_json(comparison / "comparison.json")["display_ids"] == []
+
+    published = read_json(discovery["summary"])
+    write_json(discovery["summary"], {**published, "fit_risk": "fictional"})
+    with pytest.raises(ValueError, match="profile differs from its committed job"):
+        read_discovery_publication(discovery["summary"])
+    assert published["capability_declaration"]["requires_assets"] is False
+    different_type = {**published["capability_declaration"], "requires_assets": 0}
+    write_json(discovery["summary"], {**published, "capability_declaration": different_type})
+    with pytest.raises(ValueError, match="profile differs from its committed job"):
+        read_discovery_publication(discovery["summary"])
+    published["constraint_application"]["search_target_domain"]["status"] = "observed"
+    write_json(discovery["summary"], published)
+    with pytest.raises(ValueError, match="constraint claims differ"):
+        read_discovery_publication(discovery["summary"])
+
+
+def test_original_guard_evidence_is_scoped_to_the_native_search_points():
+    from ml_platform_symbolic.candidate_pool import search_activity_checks
+
+    template = {"slots": {"q": {"guards": [{"relation": "nonzero"}]}}}
+    source = {"equation_template": template, "response_mode": "search", "probes": [{"x": 0.5}]}
+    recorded = {"template_guards": {"status": "observed", "stage": "search_fitness"}}
+    assert search_activity_checks({}, source, recorded)[-1]["status"] == "pass"
+    changed = {**source, "probes": [{"x": 0.7}]}
+    assert search_activity_checks({}, changed, recorded, source_constraints=source)[-1]["status"] == "not_established"
+    changed = {**source, "response_mode": "filter"}
+    assert search_activity_checks({}, changed, recorded, source_constraints=source)[-1]["status"] == "not_established"
+
+
+def test_adapter_work_cannot_change_original_probe_or_bounded_allocation(tmp_path, bounded_pool_job):
+    from ml_platform_symbolic.engines.base import DiscoveryRequest, DiscoveryResult, checked_candidate
+    from ml_platform_symbolic.engines.runner import _adapter_request, _persist_result
+
+    variables = [{"id": "x0", "column": "x", "unit": "1"}]
+    target = {"column": "y", "unit": "1"}
+    X = np.linspace(0.5, 2, 8)[:, None]
+    request = DiscoveryRequest(X, X[:, 0].copy(), np.arange(len(X)), variables, target, ["mul"],
+                               {"max_nodes": 8, "require_units": False}, 2, {})
+    adapter = _adapter_request(request)
+    adapter.y.setflags(write=True)
+    adapter.y[:] = 0
+    adapter.X = np.zeros_like(X)
+    adapter.variables[0]["column"] = "local"
+    zero = checked_candidate("a", parse_expression("0", variables, trainable=False), adapter,
+                             lambda rows: np.zeros(len(rows)), origin="constructed")
+    observation = checked_candidate("b", parse_expression("x0", variables, trainable=False), adapter,
+                                    lambda rows: rows[:, 0], origin="constructed")
+    job = bounded_pool_job("dictionary", request)
+    unexpected_summary = {"engine": "other_method", "seed": 99, "portable_status": "unavailable"}
+    evidence = _persist_result(DiscoveryResult([zero, observation], "ok", unexpected_summary), tmp_path / "job.json", job,
+                               request, {})
+
+    table = evidence["native_probe_tables"][observation.native_check["probe_table_id"]]
+    positions = table["train_row_positions"]
+    assert table["X"][:len(positions)] == X[positions].tolist()
+    assert request.variables[0]["column"] == "x"
+    assert (evidence["engine"], evidence["seed"], evidence["portable_status"]) == ("dictionary", 2, "candidates")
+    assert json.loads((tmp_path / "candidates.jsonl").read_text())["candidate_id"] == "b"
 
 
 def test_unknown_candidate_pool_policy_is_rejected(synthetic_problem):

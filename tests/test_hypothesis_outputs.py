@@ -112,7 +112,10 @@ def test_native_outputs_prediction_comparison_and_residual_are_separate(syntheti
 
     from ml_platform_symbolic.reporting import export_outputs
 
-    export_outputs(comparison, output_dir=tmp_path / "output", figures=False)
+    output = export_outputs(comparison, output_dir=tmp_path / "output", figures=False)
+    equations = read_json(output / "metadata/equations.json")
+    availability = {equation["candidate_id"]: equation["prediction_available"] for equation in equations}
+    assert availability == {records[0]["id"]: True, ensemble_id: True, records[2]["id"]: False}
     with (tmp_path / "output/tables/response_checks.csv").open() as handle:
         response_rows = list(csv.DictReader(handle))
     unavailable = [r for r in response_rows if r["subject_id"] == records[2]["id"]]
@@ -389,6 +392,9 @@ def test_scientific_annotation_is_not_syntax_family(synthetic_problem, tmp_path)
 
 
 def test_confirmed_member_fidelity_failure_is_not_missing_evidence(synthetic_problem, tmp_path):
+    from ml_platform_symbolic import load_ensemble
+    from ml_platform_symbolic.hypotheses import Prediction
+
     ensemble, _, _ = outputs(tmp_path)
     payload = read_json(ensemble)
     payload["members"][0]["native_check"] = {"passed": False}
@@ -399,6 +405,13 @@ def test_confirmed_member_fidelity_failure_is_not_missing_evidence(synthetic_pro
     _, records, rows, _ = load_study(study)
     assert records[0]["native_check"]["passed"] is False
     assert not rows[0]["eligible"] and "fidelity failed" in rows[0]["reason"]
+    assert rows[0]["prediction_available"] is False
+    with pytest.raises(ValueError, match="Confirmed native fidelity failure"):
+        Prediction(records[0], {})
+    model = load_ensemble(ensemble)
+    for execute in (model.evaluate, model.predict_members):
+        with pytest.raises(ValueError, match="Confirmed native fidelity failure"):
+            execute(pd.DataFrame({"x": [1.]}))
 
 
 @pytest.mark.parametrize("gaussian_eiv", [False, True], ids=["observed", "eiv"])
@@ -674,8 +687,8 @@ def test_csv_scope_projection_preserves_checks_and_candidate_evidence(synthetic_
         checks = [{"name": "a", "status": "fail", "required": False, "method": "finite"},
                   {"name": "b", "status": "unknown", "required": True}, {}]
         card["checks"] = checks
-        card["native_check"] = {} if status is None else {"rational_domain_admission":
-            {"proof": {"status": status}, "stage": "final", "statuses": {"unsafe": 99}}}
+        card["domain_certificate"] = {} if status is None else {
+            "proof": {"status": status}, "stage": "final", "statuses": {"unsafe": 99}}
         view = project_report_view(view)
         original = deepcopy(view)
         out = tmp_path / f"scope-output-{number}"
@@ -692,10 +705,10 @@ def test_csv_scope_projection_preserves_checks_and_candidate_evidence(synthetic_
         assert rows[0]["required"] == "False" and rows[1]["status"] == "unknown"
         assert rows[2]["status"] == rows[2]["required"] == ""
         assert all(row["native_domain_status"] == (status if isinstance(status, str) else "") for row in rows)
-        assert all(json.loads(row["native_domain_evidence"]) == card["native_check"] for row in rows)
+        assert all(json.loads(row["native_domain_evidence"]) == card["domain_certificate"] for row in rows)
         with (out / "tables/subjects.csv").open(encoding="utf-8-sig", newline="") as f:
             candidate = next(csv.DictReader(f))
         assert candidate["id"] == card["id"]
         stored = next(subject for subject in read_report_document(out)["subjects"] if subject["id"] == card["id"])
-        assert stored["native_check"] == card["native_check"]
+        assert stored["domain_certificate"] == card["domain_certificate"]
         assert candidate["eligible"] == str(card["eligible"])

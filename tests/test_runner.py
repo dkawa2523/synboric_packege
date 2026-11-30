@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 from ml_platform_symbolic.config import resolve_config
-from ml_platform_symbolic.data import digest, prepare, read_json
+from ml_platform_symbolic.data import digest, prepare, read_json, write_json
 from ml_platform_symbolic.engines import runner
 
 
@@ -34,7 +34,7 @@ def test_initialization_failure_preserves_unstarted_native_stage(tmp_path, monke
     extensions = [{"module": "missing_runtime_fixture", "version": "1"}]
     job = write_json(tmp_path / "job.json", {"engine": "linear", "seed": 0, "runtime_extensions": extensions})
     runner._worker(job)
-    summary = read_json(tmp_path / "engine_summary.json")
+    summary = read_json(tmp_path / "worker_result.json")
     assert summary["status"] == "failed"
     assert summary["failure_stage"] == "initialization"
     assert summary["native_execution_status"] == "not_started"
@@ -56,8 +56,9 @@ def test_public_static_block_matches_launcher_without_starting_worker(synthetic_
         allow_partial_engines=allow_partial,
     )
     refs = prepare_problem(deepcopy(synthetic_problem), run_dir=tmp_path / "prepared")
-    state = runner.discovery_state(refs, root=tmp_path)
-    assert read_json(refs["review"])["engines"][engine]["adapter_validation"] == "blocked"
+    launcher_root = tmp_path / "launcher"
+    state = runner.prepare_discovery_task(refs, run_dir=launcher_root)
+    assert read_json(refs["review"])["attempts"][f"{engine}/42"]["adapter_validation"] == "blocked"
     monkeypatch.setattr(runner, "worker_process", lambda *a, **k: pytest.fail("Static blocker started a worker"))
     monkeypatch.setattr(runner, "_recover_completed", lambda *a, **k: pytest.fail("Unstarted native execution was recovered"))
     directory = tmp_path / "sdk"
@@ -71,7 +72,7 @@ def test_public_static_block_matches_launcher_without_starting_worker(synthetic_
     summary = read_json(directory / "engine_summary.json")
     assert summary["status"] == "blocked"
     assert summary["native_execution_status"] == "not_started"
-    assert summary["reason"] == state["blocked"][engine]
+    assert summary["reason"] == state["blocked"][f"{engine}/42"]
     planned = summary["resolved_native_profile"]["constraint_application"]["response_enforcement"]
     assert planned["effective"] == "hard" and planned["stage"]
     assert summary["response_enforcement"]["effective"] == "not_applied"
@@ -79,7 +80,8 @@ def test_public_static_block_matches_launcher_without_starting_worker(synthetic_
     assert summary["failure_stage"] == "initialization"
     assert "termination_reason" not in summary
     assert not (directory / "candidates.jsonl").exists()
-    runner.summarize_discoveries(refs, tmp_path / "launcher")
+    from ml_platform_symbolic.data import write_json
+    runner.summarize_discoveries(launcher_root)
     launcher_path = tmp_path / "launcher/discover" / engine / "42/engine_summary.json"
     launcher = read_json(launcher_path)
     for key in ("status", "native_execution_status", "reason", "exported_candidates"):
@@ -94,20 +96,25 @@ def test_public_static_block_matches_launcher_without_starting_worker(synthetic_
     assert record["kind"] == "native_result" and not row["prediction_available"]
     comparison = compare_equations(study, run_dir=tmp_path / "blocked-comparison", by_method=True)
     assert read_json(comparison / "comparison.json")["display_ids"] == []
+    artifacts, _ = runner.discovery_records(launcher_root)
+    assert artifacts == [{"summary": str(launcher_path), "summary_sha256": digest(launcher_path)}]
+    write_json(launcher_path, {"engine": engine, "seed": 42, "status": "blocked"})
+    with pytest.raises(ValueError, match="Unpublished or invalid discovery evidence"):
+        runner.discovery_records(launcher_root)
 
 
 def test_worker_static_validation_precedes_native_stage(synthetic_problem, tmp_path, monkeypatch):
-    from ml_platform_symbolic.data import write_json
     from ml_platform_symbolic.engines import physo
-
-    refs = prepare(resolve_config(synthetic_problem), tmp_path / "prepared")
+    cfg = resolve_config(synthetic_problem)
+    cfg["search"]["engines"] = ["physo"]
+    cfg["search"]["engine_options"]["physo"] = {"not_an_option": True}
+    refs = prepare(cfg, tmp_path / "prepared")
     provenance = read_json(refs["run"])
     job = runner.discovery_job(refs, provenance, "physo", 42)
-    job["options"] = {"not_an_option": True}
     path = write_json(tmp_path / "job.json", job)
     monkeypatch.setattr(physo, "discover", lambda *a, **k: pytest.fail("Static validation reached native discovery"))
     runner._worker(path)
-    summary = read_json(tmp_path / "engine_summary.json")
+    summary = read_json(tmp_path / "worker_result.json")
     assert summary["status"] == "blocked"
     assert summary["native_execution_status"] == "not_started"
     assert summary["failure_stage"] == "initialization"
@@ -124,10 +131,13 @@ def test_published_response_application_is_independent_of_completion_and_exports
     result = {"status": "failed", "native_execution_status": "completed", "native_candidates": 0,
               "exported_candidates": 0}
     if work is not None:
-        result["constraint_activity"] = {"required_responses": {
-            "evaluated": work > 0, "count": work, "unit": "fixture callback evaluations",
-        }}
-    summary = read_json(runner._finalize_discovery(result, tmp_path / "job.json", job)["summary"])
+        from ml_platform_symbolic.engines.base import constraint_activity
+
+        result["constraint_activity"] = {"required_responses": constraint_activity(
+            "direct", work, unit="fixture callback evaluations", stage="search_fitness", source="fixture counter",
+        )}
+    path = write_json(tmp_path / "job.json", job)
+    summary = read_json(runner._finalize_discovery(result, path, job)["summary"])
     assert summary["native_candidates"] == summary["exported_candidates"] == 0
     assert summary["resolved_native_profile"]["constraint_application"]["response_enforcement"]["effective"] == "hard"
     assert summary["response_enforcement"]["effective"] == effective
@@ -139,7 +149,10 @@ def test_response_activity_does_not_claim_standalone_target_domain_use():
     from ml_platform_symbolic.profile_evidence import observed_search_application
 
     planned = {"response_enforcement": {"effective": "hard"}, "search_target_domain": {"stage": "search"}}
-    support = {"evaluated": True, "count": 4, "unit": "finite native objectives"}
+    from ml_platform_symbolic.engines.base import constraint_activity
+
+    support = constraint_activity("finite_witness", 4, unit="finite native objectives", stage="search_fitness",
+                                  source="fixture native front with guarded objective")
     summary = {"native_execution_status": "completed", "constraint_activity": {"required_responses": support}}
     actual = observed_search_application(planned, summary)
     assert actual["response_enforcement"]["effective"] == "hard"
@@ -168,8 +181,8 @@ def test_optional_adapter_recovery_uses_common_worker_and_completed_snapshot(
     def recover(request, context):
         observed.append(context.provenance["engine"])
         candidate = checked_candidate(
-            "dictionary", 0, {"schema_version": 3, "ast": {"var": "x0"}, "parameters": {}},
-            request, lambda X: X[:, 0], native_ieee=False,
+            0, {"schema_version": 3, "ast": {"var": "x0"}, "parameters": {}},
+            request, lambda X: X[:, 0], native_ieee=False, origin="constructed",
         )
         return DiscoveryResult([candidate], "partial", {"native_execution_status": "interrupted"})
 

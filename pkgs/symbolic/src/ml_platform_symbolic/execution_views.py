@@ -5,6 +5,15 @@ from copy import deepcopy
 from .data import value_digest as _identity
 
 
+def fitted_record(parent, **state):
+    """Keep the frozen premises and give the new coefficient point its own evidence."""
+    original_evidence = {
+        "discovery_origin", "discovery_parent", "discovery_fit",
+        "discovery_details", "domain_certificate", "native_check",
+    }
+    return deepcopy({key: value for key, value in parent.items() if key not in original_evidence} | state)
+
+
 def execution_group(record):
     """Literal experiment identity required for a bound group-specific view."""
     return record.get("execution_view", {}).get("settings", {}).get("group")
@@ -50,11 +59,9 @@ def bind_view(record, specification=None):
             "members",
             "residual",
             "predictor",
-            "native_member",
             "target",
             "variables",
             "input_geometry",
-            "native_payload",
             "native_output_id",
             "formal_declaration",
             "native_admission",
@@ -62,6 +69,8 @@ def bind_view(record, specification=None):
         )
         if key in record
     }
+    if kind == "native_result" and not record.get("native_output_id"):
+        state["run_summary"] = record["origin"]["summary"]
     result["execution_view"] = specification
     result["subject"] = {
         "relation_ref": record["id"],

@@ -13,7 +13,7 @@ import numpy as np
 from ..data import write_json
 from ..expression_graph import compact_equation, polynomial_node
 from ..expressions import inspect_equation
-from .base import DiscoveryResult, ExportError, checked_candidate, native_input_context, native_input_indices, native_output, rejected_export, validate_options, validated_request
+from .base import DiscoveryResult, ExportError, archive_native_outputs, checked_candidate, constraint_activity, native_input_context, native_input_indices, native_output, rejected_export, validate_options, validated_request
 from .parfam_budget import family_parameters as _model_parameters
 from .parfam_budget import monomial_enumeration, sparse_polynomial_options, started_family
 from .torch_runtime import thread_count, torch_dtype_scope, torch_thread_scope
@@ -322,7 +322,8 @@ def _discover(request, context, validated):
             values = torch.as_tensor(X[:, feature_indices], dtype=torch.float64, device=context.device)
             return model.predict(coefficients, values).detach().cpu().numpy().reshape(-1)
 
-        candidate = checked_candidate("parfam", index, deepcopy(equation), request, predict, native_ieee=False)
+        candidate = checked_candidate(index, deepcopy(equation), request, predict, native_ieee=False,
+            reference="ParFam model.predict with frozen full-precision coefficients and selected input columns")
         candidate.native_check["division_policy"] = "strict-real pointwise native arithmetic; invalid intermediates propagate"
         return candidate
 
@@ -395,17 +396,20 @@ def _discover(request, context, validated):
                                                     stage="native_family_fit", equation=equation)
             exported = family_exports[index]
             original = _native_family(item["model"], item["coefficients"], f"completed_family_{index}", item["parameters"])
-            family_native_outputs[index] = native_output("parfam", index + 2, request, original,
+            family_native_outputs[index + 2] = native_output(index + 2, request, original,
                 error=exported if isinstance(exported, Exception) else None,
                 candidate=None if isinstance(exported, Exception) else exported, semantics=semantics)
         return family_exports[index]
 
-    def snapshot_candidate(candidate, name):
+    def snapshot_candidate(candidate, name, output):
         if response_points is not None:
             from ..expressions import evaluate
 
             if not response_feasible(evaluate(candidate.equation, response_points, request.variables), objective.compiled,
                                      equation=candidate.equation, variables=native_variables):
+                archive_native_outputs([output], {candidate.candidate_id: candidate.equation}, set(),
+                    stage="checkpoint_response_postcheck",
+                    reason="Returned native parameters failed the requested finite-point response conditions")
                 return
         snapshot_candidates.append((candidate, name))
 
@@ -425,10 +429,10 @@ def _discover(request, context, validated):
         if not response_active:
             return {}
         calls = objective.response_evaluations
-        return {"required_responses": {
-            "evaluated": calls > 0, "count": calls,
-            "unit": "response probe evaluations in native family coefficient fitting or selection",
-        }}
+        return {"required_responses": constraint_activity(
+            "direct", calls, unit="response probe evaluations", stage="search",
+            source="Counter across ParFam family coefficient optimization and native family selection",
+        )}
 
     def save_completed(*, flush=False):
         nonlocal snapshot_count, saved_candidates, saved_native_outputs, last_snapshot, snapshot_error, snapshot_capped, checkpoint_seconds
@@ -442,7 +446,6 @@ def _discover(request, context, validated):
                 {"native_fit_completed": False, "returned_scope": scope,
                   "native_outputs": list(family_native_outputs.values()),
                   "native_output_context": native_input_context(request, native_variables, request.target),
-                  "native_probe_tables": getattr(request, "_native_probe_tables", {}),
                  "source_complexity_budget": source_budget,
                  "native_completed_family_fits": len(family_fits),
                  "native_family_evaluations": sum(item["native_evaluations"] for item in family_fits),
@@ -546,7 +549,7 @@ def _discover(request, context, validated):
             index = len(family_fits) - 1
             candidate = export_family(index)
             if not isinstance(candidate, Exception):
-                snapshot_candidate(candidate, f"completed_family_{index}")
+                snapshot_candidate(candidate, f"completed_family_{index}", family_native_outputs[index + 2])
             family_parity_seconds += time.monotonic() - started
             save_completed()
         return result  # Same native optimization, budget and native family selection.
@@ -564,12 +567,15 @@ def _discover(request, context, validated):
             model = next((item["model"] for item in family_fits
                           if item["parameters"] == parameters and torch.equal(item["coefficients"], raw)), None)
             if model is not None:
+                original = _native_family(model, raw, "winner_full", parameters)
                 try:
                     candidate = export_variant(0, "winner_full", model, raw)
-                except (ValueError, TypeError):
-                    pass  # The normal export will retain its own rejection evidence.
+                except (ValueError, TypeError) as error:
+                    output = native_output(0, request, original, error=error, semantics=semantics)
                 else:
-                    snapshot_candidate(candidate, "winner_full")
+                    output = native_output(0, request, original, candidate=candidate, semantics=semantics)
+                    snapshot_candidate(candidate, "winner_full", output)
+                family_native_outputs[0] = output
             family_parity_seconds += time.monotonic() - started
         save_completed(flush=True)
         return result
@@ -669,7 +675,6 @@ def _discover(request, context, validated):
             "native_fit_completed": False, "native_execution_status": native_status,
             "native_outputs": native_outputs,
             "native_output_context": native_input_context(request, native_variables, request.target),
-            "native_probe_tables": getattr(request, "_native_probe_tables", {}),
             "native_completed_family_fits": len(family_fits),
             "native_work": measured_work(), "constraint_activity": activity,
             **({"response_search": {"execution": response_execution}} if response_execution is not None else {}),
@@ -750,12 +755,12 @@ def _discover(request, context, validated):
             except (ValueError, TypeError) as exc:
                 exported = exc
         if isinstance(exported, Exception):
-            output = native_output("parfam", index, request, original, error=exported, semantics=semantics)
+            output = native_output(index, request, original, error=exported, semantics=semantics)
             rejected.append(rejected_export(output, variant=name))
         else:
-            candidate = replace(exported, candidate_id=f"parfam/{request.seed}/{index}")
+            candidate = replace(exported, candidate_id=str(index))
             candidates.append(candidate)
-            output = native_output("parfam", index, request, original, candidate=candidate, semantics=semantics)
+            output = native_output(index, request, original, candidate=candidate, semantics=semantics)
         native_outputs.append(output)
     return DiscoveryResult(
         candidates,
@@ -794,7 +799,7 @@ def _discover(request, context, validated):
             "constraint_activity": activity,
             "max_active_functions": active_functions,
             "function_power": function_power,
-            "variants": {f"parfam/{request.seed}/{i}": name for i, (name, _, _) in enumerate(variants)},
+            "variants": {str(i): name for i, (name, _, _) in enumerate(variants)},
             "template_search": ({"slot": next(iter(request.equation_template["slots"])),
                                  "loss_target": "original observed y",
                                  "arithmetic": "strict_real",
@@ -817,7 +822,6 @@ def _discover(request, context, validated):
             "rejected_exports": rejected,
             "native_outputs": native_outputs,
             "native_output_context": native_input_context(request, native_variables, request.target),
-            "native_probe_tables": getattr(request, "_native_probe_tables", {}),
             "constraint_support": capabilities()["constraints"],
             "response_search": {
                 **({"execution": response_execution} if response_execution is not None else {}),

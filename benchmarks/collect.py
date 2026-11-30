@@ -2,44 +2,158 @@
 
 import argparse
 import csv
+import math
 from pathlib import Path
 
 from ml_platform_symbolic.config import load_config
-from ml_platform_symbolic.data import digest, input_variables, public_unit, read_json, relative_reference, value_digest, write_json
+from ml_platform_symbolic.data import (
+    digest, input_variables, load_prepared_run, public_unit, read_json, relative_reference, write_json,
+)
+from ml_platform_symbolic.engines.runner import discovery_records, read_discovery_task
 from ml_platform_symbolic.equation_evaluation.api import open_study_evidence
-from ml_platform_symbolic.problem import load_problem
 from ml_platform_symbolic.selection import (
-    SELECTION_REPRESENTATIVE_RULE,
     fixed_comparison_subjects,
     load_comparison_audit,
     read_comparison,
+    selection_groups,
 )
-from score import _subset_metrics, attempt_rows, read_discovery, read_reference_metrics, read_scored_formula
+from score import read_reference_metrics, read_scored_formula
+
+
+def attempt_rows(context, records, rows, audit, *, discovery=None, representative_ids=()):
+    """Join saved evaluations to committed attempts and explicitly supplied subjects."""
+    audit = audit or {}
+    scored = {row["id"]: row for row in audit.get("results", [])}
+    displayed = set(representative_ids) | scored.keys()
+    reported = {}
+    for entry in discovery or ():
+        key = (entry["engine"], entry["seed"], entry.get("summary_sha256"))
+        if key in reported:
+            raise ValueError("Duplicate committed attempt in the discovery inventory")
+        reported[key] = entry
+    observed, subjects = {}, {}
+    for key, indices in selection_groups(records, rows).items():
+        group = observed[key] = [(records[index], rows[index]) for index in indices]
+        for record, row in group:
+            if record["id"] in displayed:
+                if key in subjects:
+                    raise ValueError("Multiple frozen subjects for one comparison group")
+                subjects[key] = record, row
+    observed_attempts = {key[:3] for key in observed}
+    keys = [(*key, None) for key in reported if key not in observed_attempts]
+    keys.extend(observed)
+    comparison = audit.get("prediction_comparison") or {}
+    compared = {row["id"]: row for row in comparison.get("results", []) if row["id"] is not None}
+    attempts = []
+    for key in keys:
+        group = observed.get(key, ())
+        subject = subjects.get(key)
+        summary = (subject[0].get("origin", {}).get("summary") if subject else None) or next(
+            (record["origin"]["summary"] for record, _ in group if record.get("origin", {}).get("summary")), None
+        )
+        planned = reported.get(key[:3])
+        source = planned if planned is not None else (summary or {})
+        candidates = [row for record, row in group if record.get("kind") != "native_result"]
+        eligible = 0
+        for row in candidates:
+            rmse = row.get("metrics", {}).get("selection", {}).get("rmse")
+            eligible += bool(row.get("eligible") and rmse is not None and math.isfinite(rmse))
+        run_status = source.get("status")
+        exported = source.get("exported_candidates")
+        if run_status == "not_run":
+            status, candidate_status, default_reason = "not_run", "unknown", "Discovery did not complete"
+        elif not group and ((exported or 0) > 0 or (exported is None and run_status in {"ok", "partial"})):
+            status, candidate_status, default_reason = (
+                "not_evaluated", "not_evaluated", "No saved candidate evaluation for the discovery result",
+            )
+        elif not candidates:
+            status, candidate_status, default_reason = (
+                "no_eligible_candidate", "no_candidates", "No portable candidates retained",
+            )
+        elif not eligible or run_status in {"failed", "timeout", "blocked", "unsupported"}:
+            status, candidate_status, default_reason = (
+                "no_eligible_candidate", "ineligible", "No eligible finite Selection candidate",
+            )
+            failures = dict.fromkeys(row["reason"] for row in candidates if row.get("reason"))
+            if failures:
+                default_reason += ": " + "; ".join(failures)
+        else:
+            status, candidate_status, default_reason = (
+                "representative_missing", "eligible", "No representative saved for these candidates",
+            )
+        candidate_id = subject[0]["id"] if subject else None
+        observed_counts = candidate_status not in {"unknown", "not_evaluated"}
+        entry = {
+            "method": key[0], "seed": key[1], "attempt_id": key[2], "condition_sha256": key[3],
+            "planned": planned is not None, "status": status,
+            "planned_attempt_id": source.get("planned_attempt_id"),
+            "planned_job": source.get("planned_job"), "planned_job_sha256": source.get("planned_job_sha256"),
+            "run_status": run_status, "native_execution_status": source.get("native_execution_status"),
+            "termination_reason": source.get("termination_reason"), "portable_status": source.get("portable_status"),
+            "wall_seconds": source.get("wall_seconds"),
+            "native_effective_rows": source.get("native_effective_rows"),
+            "supplied_train_rows": source.get("supplied_train_rows"),
+            "worker_train_rows": source.get("worker_train_rows"),
+            "candidate_status": candidate_status, "candidate_count": len(candidates) if observed_counts else None,
+            "eligible_candidates": eligible if observed_counts else None, "exported_candidates": exported,
+            "reason": source.get("reason") or default_reason,
+        }
+        if subject:
+            entry.update(status="audit_not_supplied", candidate_id=candidate_id, candidate_status="representative",
+                         reason=source.get("reason") or "No audit supplied to this collection",
+                         selection_rmse=subject[1]["metrics"]["selection"]["rmse"])
+        if candidate_id in scored:
+            result = scored[candidate_id]
+            support = result.get("prediction_support", {})
+            tolerance_field = "external_rmse_max" if audit.get("external_observations") else "final_rmse_max"
+            metrics = dict(result.get("target_metrics") or {})
+            metric_reason = metrics.pop("reason", None)
+            entry.update(status="scored", reason=source.get("reason") or metric_reason, coverage=result.get("coverage"),
+                         metric_reason=metric_reason,
+                         prediction_support=support.get("established"),
+                         error_unit=audit.get("error_unit", context.get("target", {}).get("unit")),
+                         **{tolerance_field: context.get("engineering_tolerance")}, **metrics)
+        if evidence := compared.get(candidate_id):
+            protocol = comparison["protocol"]
+            entry.update(
+                comparison_reference_id=protocol["reference_id"], comparison_region=protocol["region"],
+                comparison_n_rows=comparison["n_rows"], minimum_rmse_improvement=protocol["minimum_rmse_improvement"]["value"],
+                **{f"comparison_{field}": value for field, value in evidence.items() if field != "id"},
+            )
+        attempts.append(entry)
+    return attempts
+
+
+def _subset_metrics(results, key):
+    support_key = f"{key}_prediction_support"
+    return {
+        row["id"]: {name: {**values, "prediction_support": row[support_key][name]}
+                    for name, values in row[key].items()}
+        for row in results if support_key in row
+    }
 
 
 def _read_case(name, spec, base, output):
-    if (not isinstance(spec, dict) or "run" not in spec or set(spec) - {"run", "comparison", "audit", "score"}
-            or {"audit", "score"} <= spec.keys()
+    if (not isinstance(spec, dict) or "run" not in spec or set(spec) - {"run", "comparison", "audit", "reference"}
+            or ("reference" in spec and "audit" not in spec)
             or any(not isinstance(value, str) or not value.strip() for value in spec.values())):
-        raise ValueError(f"Case {name} needs a run path, optional comparison, and at most one audit or score path")
+        raise ValueError(f"Case {name} needs a run path; an independent reference needs its saved audit")
     run = (base / spec["run"]).resolve()
     if not run.is_dir():
         raise ValueError(f"Run directory does not exist: {run}")
     execution_path = run / "container_execution.json"
     execution = read_json(execution_path) if execution_path.is_file() else {}
-    if execution.get("status") == "running":
+    if execution.get("status") == "running" or (execution.get("started_at") and not execution.get("finished_at")):
         raise ValueError(f"Run is still writing evidence: {run}")
     meta = {"case": name, "run": spec["run"], "execution_status": execution.get("status"),
             "execution_phase": execution.get("phase"), "execution_reason": execution.get("error")}
     comparison = (base / spec["comparison"]).resolve() if "comparison" in spec else run / "comparison"
     audit_path = (base / spec["audit"]).resolve() if "audit" in spec else None
-    score_path = (base / spec["score"]).resolve() if "score" in spec else None
-    score = read_json(score_path / "summary.json") if score_path is not None else None
-    if score is not None and score.get("audit_sha256"):
-        audit_path = score_path / "test"
+    reference_path = (base / spec["reference"]).resolve() if "reference" in spec else None
     comparison_file = comparison / "comparison.json"
     state_path = run / "state.json"
-    state = read_json(state_path) if state_path.is_file() else None
+    task = (state_path.is_file() or (run / "jobs").exists()
+            or (execution.get("invocation") == "task" and comparison_file.is_file()))
     context, records, rows, representative_ids, audit = {}, [], [], [], None
     if comparison_file.is_file():
         saved = read_comparison(comparison_file)
@@ -48,7 +162,6 @@ def _read_case(name, spec, base, output):
         if digest(study / "study.json") != saved["study_sha256"]:
             raise ValueError(f"Comparison study differs from the saved binding: {comparison}")
         with open_study_evidence(study) as (context, records, rows, _):
-            prepared_path = Path(context["prepared"]["run"])
             representative_ids = fixed_comparison_subjects(saved, context, {record["id"] for record in records})
             audit = load_comparison_audit(audit_path, saved, records, comparison_hash=comparison_hash)[0] if audit_path else None
         meta.update(
@@ -56,42 +169,43 @@ def _read_case(name, spec, base, output):
             purpose=context["purpose"], question=context["question"], data_kind=context.get("data_kind"),
             engineering_tolerance=context.get("engineering_tolerance"),
             prediction_comparison=saved.get("prediction_comparison"),
+            prediction_comparison_unavailable=saved.get("prediction_comparison_unavailable"),
         )
     else:
-        if ({"comparison", "audit", "score"} & spec.keys() or execution.get("comparison_complete")
+        if ({"comparison", "audit", "reference"} & spec.keys() or execution.get("comparison_complete")
                 or execution.get("status") == "comparison_finished"):
             raise ValueError(f"Requested comparison has not been published: {comparison}")
-        prepared_path = (run / state["prepare"]).resolve() if state is not None else run / "prepare/run.json"
-        if state is not None:
-            plan = state["study_plan"]
-            if state["study_plan_sha256"] != value_digest(plan):
-                raise ValueError(f"Saved study plan differs from its checksum: {state_path}")
-            meta.update(purpose=plan.get("purpose"), question=plan.get("question"), data_kind=plan.get("data_kind"))
-    if not prepared_path.is_file():
-        if comparison_file.is_file() or state is not None:
-            raise ValueError(f"No frozen preparation for the requested comparison: {run}")
-        return {**meta, "prepared": False, "planned_attempts": None}, [], []
+        if not task:
+            return {**meta, "prepared": False, "planned_attempts": None}, [], []
 
-    prepared = load_problem(prepared_path)
-    prepared_hash = digest(prepared_path)
-    if state is not None and prepared_hash != state["prepared_sha256"]:
-        raise ValueError(f"Frozen preparation differs from the launcher state: {state_path}")
-    if context and (context["prepared_sha256"] != prepared_hash
-                    or saved.get("display_rule") != SELECTION_REPRESENTATIVE_RULE):
-        raise ValueError(f"Comparison does not match the frozen preparation or method representatives: {comparison}")
-    cfg = prepared["config"]
-    search = cfg["search"]
+    discovery = None
+    prepared = context
+    prepared_hash = context.get("prepared_sha256")
+    if task:
+        state, prepared_path = read_discovery_task(run, expected_prepared_sha256=prepared_hash)
+        refs, prepared = load_prepared_run(prepared_path)
+        prepared_hash = state["prepared_sha256"]
+        publications, scheduled = discovery_records(run, expected_prepared_sha256=prepared_hash,
+                                                    expected_summary_hashes=context.get("source_bindings"))
+        if context:
+            bound_attempts = {name: checksum for name, checksum in context["source_bindings"].items()
+                              if Path(name).name == "engine_summary.json"}
+            published_attempts = {str(Path(item["summary"]).resolve()): item["summary_sha256"] for item in publications}
+            if bound_attempts != published_attempts:
+                raise ValueError(f"Frozen comparison Study differs from the committed task's published attempts: {comparison}")
+        discovery = [{**attempt, "engine": engine} for engine, attempts in scheduled.items() for attempt in attempts]
+        if not context and "study_plan" in refs:
+            plan = read_json(refs["study_plan"])
+            meta.update(purpose=plan.get("purpose"), question=plan.get("question"), data_kind=plan.get("data_kind"))
+    search = prepared["config"]["search"]
     meta.update(
-        prepared=True, prepared_sha256=prepared_hash, planned_attempts=len(search["engines"]) * len(search["seeds"]),
+        prepared=True, prepared_sha256=prepared_hash, planned_attempts=len(discovery) if discovery is not None else None,
         data_sha256=prepared["data_sha256"], split_sha256=prepared["split_sha256"],
         requirements_sha256=prepared.get("requirements_sha256"), partitions=prepared["partitions"],
         target_unit=prepared["target"].get("unit"), candidate_pool_policy=search.get("candidate_pool_policy"),
         wall_seconds_limit=search.get("max_wall_seconds"), images=execution.get("images"),
     )
-    discovery = read_discovery(run, prepared_hash, search, context, records)
-    attempts = attempt_rows(
-        {**context, "config": cfg}, records, rows, audit, discovery=discovery, representative_ids=representative_ids,
-    )
+    attempts = attempt_rows(context, records, rows, audit, discovery=discovery, representative_ids=representative_ids)
     meta.update(
         representatives=len(representative_ids),
         audit_partition=("External" if audit.get("external_observations") else "Final") if audit else None,
@@ -122,30 +236,25 @@ def _read_case(name, spec, base, output):
                         "error_unit": audit.get("error_unit"), "audit_partition": meta["audit_partition"],
                         "audit_history": meta["audit_history"], "audit_role": meta["audit_role"], **values,
                     })
-    if score is not None:
-        if (score.get("comparison_sha256") != meta["comparison_sha256"]
-                or score.get("audit_sha256") != meta.get("audit_sha256")):
-            raise ValueError(f"Saved score differs from the frozen comparison or audit: {score_path}")
-        if audit is None:
-            meta["audit_role"] = score["role"]
-            meta["audit_history"] = score["history"]
-        if (reference := score.get("independent_reference")) is not None:
-            if (reference.get("audit_sha256") != meta.get("audit_sha256")
-                    or [row["id"] for row in reference["results"]] != [row["id"] for row in (audit or {}).get("results", [])]):
-                raise ValueError(f"Independent reference differs from the scored audit subjects: {score_path}")
-            metrics = read_reference_metrics(score_path, reference, audit, audit_path)
-            results = []
-            for row in reference["results"]:
-                if row.get("metrics") != metrics.get(row["id"]):
-                    raise ValueError(f"Independent reference metrics differ from the saved observations: {score_path}")
-                if reference.get("kind") == "formula" and "analysis" in row:
-                    directory = (score_path / row["analysis"]).resolve()
-                    formula = {key: value for key, value in row.items() if key != "metrics"}
-                    if not directory.is_relative_to(score_path) or read_scored_formula(directory, score_path, row["id"]) != formula:
-                        raise ValueError(f"Independent formula analysis differs from the saved score: {score_path}")
-                    row = {**row, "analysis": relative_reference(output, directory)}
-                results.append(row)
-            meta["independent_reference"] = {**reference, "results": results}
+    if reference_path is not None:
+        reference = read_json(reference_path / "reference.json")
+        if (reference.get("comparison_sha256") != meta["comparison_sha256"]
+                or reference.get("audit_sha256") != meta["audit_sha256"]
+                or [row["id"] for row in reference["results"]] != [row["id"] for row in audit["results"]]):
+            raise ValueError(f"Independent reference differs from the frozen comparison or audit: {reference_path}")
+        metrics = read_reference_metrics(reference_path, reference, audit, audit_path)
+        results = []
+        for row in reference["results"]:
+            if row.get("metrics") != metrics.get(row["id"]):
+                raise ValueError(f"Independent reference metrics differ from the saved observations: {reference_path}")
+            if reference.get("kind") == "formula" and "analysis" in row:
+                directory = (reference_path / row["analysis"]).resolve()
+                formula = {key: value for key, value in row.items() if key != "metrics"}
+                if not directory.is_relative_to(reference_path) or read_scored_formula(directory, reference_path, row["id"]) != formula:
+                    raise ValueError(f"Independent formula analysis differs from the saved score: {reference_path}")
+                row = {**row, "analysis": relative_reference(output, directory)}
+            results.append(row)
+        meta["independent_reference"] = {**reference, "results": results}
     return meta, attempts, subsets
 
 
@@ -163,7 +272,8 @@ def collect(plan, output):
         for row in rows:
             attempts.append({
                 "case": name, "purpose": case.get("purpose"), "target_unit": case.get("target_unit"),
-                "audit_partition": case.get("audit_partition"), "audit_history": case.get("audit_history"), **row,
+                "audit_partition": case.get("audit_partition"), "audit_history": case.get("audit_history"),
+                "audit_role": case.get("audit_role"), **row,
             })
 
     output.mkdir(parents=True, exist_ok=False)
@@ -171,7 +281,7 @@ def collect(plan, output):
         "plan_sha256": digest(plan), "cases": metadata, "attempts": attempts, "audit_subsets": subsets,
     })
     heads = ["case", "method", "seed", "planned", "run_status", "candidate_status", "status",
-             "purpose", "target_unit", "audit_partition", "audit_history"]
+             "purpose", "target_unit", "audit_partition", "audit_history", "audit_role"]
     fields = [*heads, *sorted({key for r in attempts for key in r} - set(heads))]
     with (output / "attempts.csv").open("x", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)

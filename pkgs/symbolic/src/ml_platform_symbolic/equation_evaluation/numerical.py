@@ -6,10 +6,9 @@ from fractions import Fraction
 import numpy as np
 import pandas as pd
 
-from ..candidate_pool import response_fit_check
+from ..candidate_pool import search_activity_checks
 from ..constraints import check_constraints, equation_unit, prediction_constraints, response_evaluation
 from ..coordinates import (
-    additional_execution_region,
     authored_response_batches,
     authored_response_membership,
     displaced_readings,
@@ -28,12 +27,12 @@ from ..coordinates import (
     working_direction,
 )
 from ..data import input_variables, model_output, observation_columns, public_unit, value_digest
-from ..domains import region_mask, validation_constraints, within_bounds
+from ..domains import validation_constraints
 from ..execution_views import bind_view
 from ..expressions import equation_text, evaluate, inspect_equation
 from ..hypotheses import (
     Prediction, _prediction_evaluation, evaluate_observed_prediction, evaluate_prediction, observed_residual_evidence,
-    prediction_equations, prediction_response_view,
+    point_prediction, prediction_equations, prediction_response_view,
 )
 from ..metrics import prediction_metrics, score_prediction
 from ..parameters import (
@@ -43,24 +42,8 @@ from ..parameters import (
     parameter_tangent,
     with_parameters,
 )
-from ..profile_evidence import constraint_application
+from ..profile_evidence import observed_search_application, constraint_application
 from ..units import UnresolvedUnitConversion, _decimal_fraction, coherent_unit_label, output_difference, public_to_working_coefficients, unit_policy
-
-
-def input_membership(X, schema, *, original_domain_checked=False):
-    """Candidate-independent input membership, separate from operand/output validity."""
-    X = np.asarray(X, dtype=float)
-    valid = np.isfinite(X).all(axis=1)
-    for i, variable in enumerate(schema["variables"]):
-        valid &= within_bounds(X[:, i], variable.get("domain"))
-    if original_domain_checked:
-        return valid & region_mask(X, additional_execution_region(schema))
-    domain = schema.get("execution_domain")
-    if domain is None and schema.get("input_geometry"):
-        from ..coordinates import execution_region
-
-        domain = execution_region(schema["input_geometry"], schema["variables"])
-    return valid & region_mask(X, domain)
 
 
 def public_points(points, schema):
@@ -88,30 +71,17 @@ def public_points(points, schema):
     }
 
 
-def public_prediction(record, X, schema, *, source_points=None, source_units=None):
-    """Use the frozen executor in the coordinate where the caller supplied the points."""
-    if source_points is not None:
-        variables = input_variables(schema)
-        units = {v["column"]: public_unit(schema, v) for v in variables} if source_units is None else source_units
-        frame = pd.DataFrame(source_points, columns=list(units))
-        rows = Prediction(record, {}).evaluate_rows(frame, units=units, output_unit=public_unit(schema, schema["target"]))
-        input_valid = rows["input_valid"].to_numpy(dtype=bool)
-        view_valid = rows["prediction_view_valid"].to_numpy(dtype=bool, na_value=False)
-        target_valid = rows["target_domain_valid"].to_numpy(dtype=bool, na_value=False)
-        return (rows["prediction"].to_numpy(), rows["valid"].to_numpy(dtype=bool),
-                rows["working_prediction"].to_numpy(), input_valid, input_valid & view_valid & target_valid)
-    X = np.asarray(X, dtype=float)
-    input_valid = input_membership(X, prediction_schema(record))
-    working, valid = np.full(len(X), np.nan), np.zeros(len(X), dtype=bool)
-    if input_valid.any():
-        working[input_valid], valid[input_valid] = evaluate_prediction(record, X[input_valid])
-    public = np.full(len(X), np.nan)
-    for i in np.flatnonzero(valid):
-        try:
-            public[i] = model_output(working[i], schema)
-        except ValueError:
-            continue
-    return public, valid & np.isfinite(public), working, input_valid, valid
+def public_prediction(record, source_points, schema, *, source_units=None):
+    """Evaluate original input readings with the frozen Prediction in the requested public units."""
+    variables = input_variables(schema)
+    units = {v["column"]: public_unit(schema, v) for v in variables} if source_units is None else source_units
+    frame = pd.DataFrame(source_points, columns=list(units))
+    rows = Prediction(record, {}).evaluate_rows(frame, units=units, output_unit=public_unit(schema, schema["target"]))
+    input_valid = rows["input_valid"].to_numpy(dtype=bool)
+    view_valid = rows["prediction_view_valid"].to_numpy(dtype=bool, na_value=False)
+    target_valid = rows["target_domain_valid"].to_numpy(dtype=bool, na_value=False)
+    return (rows["prediction"].to_numpy(), rows["valid"].to_numpy(dtype=bool),
+            rows["working_prediction"].to_numpy(), input_valid, input_valid & view_valid & target_valid)
 
 
 def path_step_widths(steps):
@@ -502,9 +472,12 @@ def _public_stencil(record, readings, center, valid, units, direction, projectio
                  for batch in (authored_low, readings, authored_high)]
         exact_widths = np.broadcast_to(authored_widths, widths.shape)
         for row, index in enumerate(selected):
+            width = exact_widths[index]
+            if not isinstance(width, Fraction):
+                width = _decimal_fraction(width)
             value, _, _ = stencil_response(
                 equations, columns, tuple(batch[row] for batch in exact), 1,
-                2 * _decimal_fraction(exact_widths[index]), (None, None),
+                2 * width, (None, None),
                 domain=schema["target"].get("domain"), **view,
             )
             estimate[index] = np.nan if value is None else value
@@ -523,7 +496,7 @@ def path_derivative(record, spec, schema):
     bound_schema = prediction_schema(record)
     projection = working_direction(bound_schema, direction, units)
     center_X, _, _ = probe_coordinates(center_points, bound_schema, units)
-    _, center_valid, _, _, _ = public_prediction(record, None, schema, source_points=center_points)
+    _, center_valid, _, _, _ = public_prediction(record, center_points, schema)
     estimates, noises, samples = [], [], []
     resolution_valid = np.ones(len(center_points), dtype=bool)
     for width in (h, h / 2):
@@ -1251,7 +1224,11 @@ def _numerical(context, records, arrays):
     selection_regions = {name: study_region_mask(context, arrays, "selection", name) for name in context["regions"]}
     columns = observation_columns(context)
     parameter_evidence_ids = set(context.get("parameter_evidence_ids", []))
-    discovery_constraints = applications["discovery_constraints"]
+    discovery_constraints = {
+        **cfg["constraints"],
+        "response_mode": response_mode,
+        **({"domain_probes": constraints["domain_probes"]} if "domain_probes" in constraints else {}),
+    }
     for index, record in enumerate(records):
         row = {"id": record["id"], "kind": record["kind"], "eligible": False, "reason": None}
         row["local_parameter_identifiability"] = {
@@ -1264,7 +1241,8 @@ def _numerical(context, records, arrays):
             row["coefficient_unit_inference"] = deepcopy(record["coefficient_unit_inference"])
         elif equations:
             row["component_coefficient_units"] = deepcopy(record["component_coefficient_units"])
-        row["prediction_available"] = bool(equations)
+        _, prediction_reason = point_prediction(record)
+        row["prediction_available"] = prediction_reason is None
         row["hypothesis"] = context.get("hypothesis_groups", {}).get(record["id"])
         if record["kind"] == "implicit":
             row["residual_evidence"] = {}
@@ -1355,10 +1333,16 @@ def _numerical(context, records, arrays):
             checks.extend({**{name: value for name, value in item.items() if name != "points"}, "point_origin": origin}
                           for item in results)
         row["response_evaluation"] = response_evaluation(variables, prepared, additional)
-        fit_check = response_fit_check(record["native_check"], discovery_constraints, response_mode=response_mode)
-        if fit_check is not None:
-            checks.append(fit_check)
-        row["constraint_application"] = constraint_application(record, checks, context)
+        search_application = None
+        if record.get("discovery_origin"):
+            evidence = record["origin"].get("search_evidence", {})
+            search_application = observed_search_application(evidence.get("plan", {}), evidence)
+            checks.extend(search_activity_checks(
+                record.get("discovery_fit", {}), discovery_constraints, search_application,
+                source_constraints=evidence.get("requested_constraints", {}),
+                same_training_scope=bool(evidence) and evidence["train_sha256"] == context["train_sha256"],
+            ))
+        row["constraint_application"] = constraint_application(record, checks, context, search_application=search_application)
         row["complexity_scope"] = (
             "sum of source-coordinate AST nodes over retained members; limits checked per member"
             if record["kind"] == "ensemble"
@@ -1367,6 +1351,8 @@ def _numerical(context, records, arrays):
         failures = [c["name"] + ":" + c["status"] for c in checks if c["required"] and c["status"] != "pass"]
         if record["native_check"].get("passed") is False:
             failures.append("native fidelity failed")
+        elif prediction_reason is not None:
+            failures.append(prediction_reason)
         schema = prediction_schema(record)
         effective_variables = schema["variables"]
         for wanted, effective in zip(variables, effective_variables, strict=True):
@@ -1439,7 +1425,10 @@ def _numerical(context, records, arrays):
         arrays[f"c{index}_domain_prediction"], arrays[f"c{index}_domain_valid"] = probe_prediction, probe_valid
         for name, points in context["slices"].items():
             readings = slice_readings(points, points["source_columns"])
-            _, _, prediction, _, valid = public_prediction(record, None, context, source_points=readings)
+            if prediction_reason is None:
+                _, _, prediction, _, valid = public_prediction(record, readings, context)
+            else:
+                prediction, valid = np.full(len(readings), np.nan), np.zeros(len(readings), dtype=bool)
             arrays[f"c{index}_slice_{name}_prediction"] = prediction
             arrays[f"c{index}_slice_{name}_valid"] = valid
         regions = {}
@@ -1501,16 +1490,20 @@ def _numerical(context, records, arrays):
                         tolerance=context.get("engineering_tolerance"),
                     ),
                 }
-        row["native_fidelity"] = (
-            "not applicable: user-declared equation"
-            if record["origin"].get("engine") == "manual"
-            else "not applicable: common evaluator reference, no independent native oracle"
-            if "shared_evaluator_reference" in record["native_check"].get("kind", "")
-            else "verified within recorded native checks"
-            if record["native_check"].get("passed") is True
-            else "unverified"
-            if record["native_check"].get("passed") is None
-            else "failed"
-        )
+        discovery_origin = record.get("discovery_origin")
+        row["native_fidelity"] = {
+            "native": "verified within recorded native checks",
+            "constructed": "not applicable: equation constructed in the common representation",
+            "derived": "not applicable: derived coefficient state has its own fit evidence",
+        }.get(discovery_origin)
+        if row["native_fidelity"] is None:
+            if record["origin"].get("engine") == "manual":
+                row["native_fidelity"] = "not applicable: user-declared equation"
+            elif "derived" in record["origin"]:
+                row["native_fidelity"] = "not applicable: named fit has its own evidence"
+            else:
+                row["native_fidelity"] = {True: "verified within recorded native checks", False: "failed"}.get(
+                    record["native_check"].get("passed"), "unverified"
+                )
         rows.append(row)
     return rows

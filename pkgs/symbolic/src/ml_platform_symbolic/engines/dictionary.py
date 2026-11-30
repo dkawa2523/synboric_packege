@@ -9,7 +9,7 @@ from ..expression_graph import polynomial_node
 from ..expressions import evaluate
 from ..metrics import prediction_metrics, weighted_rms
 from ..units import coherent_unit_label, unit_spec
-from .base import DiscoveryResult, checked_candidate, native_input_context, native_output, rejected_export, validate_options
+from .base import DiscoveryResult, checked_candidate, native_input_context, native_output, rejected_export, validate_options, validated_request
 
 SUPPORTED_OPTIONS = {
     "max_degree",
@@ -117,7 +117,7 @@ def discover(request, context):
     name = context.provenance.get("engine", "dictionary") if context is not None else "dictionary"
     if name not in {"mean", "linear", "dictionary"}:
         raise ValueError("Dictionary adapter requires its declared mean, linear or dictionary execution name")
-    count, ridge = validate_request(request, context)
+    count, ridge = validated_request(request, context, validate_request)
     terms, columns = [], []
     for term in _terms(request, name):
         values = evaluate({"schema_version": 3, "ast": term, "parameters": {}}, request.X, request.variables)
@@ -177,14 +177,15 @@ def discover(request, context):
             return basis @ weights
 
         try:
-            candidate = checked_candidate(name, step, equation, request, native, native_ieee=False)
+            candidate = checked_candidate(step, equation, request, native, native_ieee=False, origin="constructed", retain_reference=True,
+                reference="Saved coefficient vector applied to the design matrix of common-evaluated basis terms")
             candidates.append(candidate)
-            output = native_output(name, step, request, {"index": step, "basis": chosen_terms, "coefficients": weights.tolist()},
+            output = native_output(step, request, {"index": step, "basis": chosen_terms, "coefficients": weights.tolist()},
                 candidate=candidate, semantics={"basis": "Saved raw-basis baseline expression and fitted coefficients"})
         except (ValueError, TypeError, OverflowError) as exc:
             # One unresolvable export does not invalidate earlier native fits.
             # Preserve the actual fitted coordinates; never loosen fidelity.
-            output = native_output(name, step, request, {"index": step, "basis": chosen_terms, "coefficients": weights.tolist()},
+            output = native_output(step, request, {"index": step, "basis": chosen_terms, "coefficients": weights.tolist()},
                 error=exc, equation=equation, semantics={"basis": "Saved raw-basis baseline expression and fitted coefficients"})
             rejected.append(rejected_export(output, index=step))
         native_outputs.append(output)
@@ -199,13 +200,12 @@ def discover(request, context):
                 "linear": "Trainでfitした一次式を、非線形な式の追加価値を測る基準にする",
                 "dictionary": "有限の記述子族からTrain誤差で項を追加する。指定した族の外は探索しない",
             }[name],
-            "train_rows": len(request.X),
+            "native_effective_rows": len(lhs),
             "input_rows": len(request.X),
             "native_candidates": len(candidates) + len(rejected),
             "rejected_exports": rejected,
             "native_outputs": native_outputs,
             "native_output_context": native_input_context(request, request.variables, request.target),
-            "native_probe_tables": getattr(request, "_native_probe_tables", {}),
             "dictionary_terms": len(terms),
             "train_selection_loss": "stable RMSE; equivalent ordering to squared error",
             "normalization": "L2 with no physical-unit floor; max magnitude if L2 is unrepresentable",

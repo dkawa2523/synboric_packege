@@ -99,7 +99,7 @@ def test_fixed_final_and_external_pairs_keep_units_observations_and_audit_scope(
     def forbidden(*args, **kwargs):
         pytest.fail("Presentation must only read the saved observations and contrasts")
 
-    monkeypatch.setattr(hypotheses, "predict_working", forbidden)
+    monkeypatch.setattr(hypotheses, "_prediction_evaluation", forbidden)
     for label, audit in (("Final", final), ("External", external)):
         output = export_outputs(comparison, output_dir=tmp_path / f"output-{label}", figures=False,
                                 decision_dir=choice, audit_dir=audit, show_ids=ids[1:])

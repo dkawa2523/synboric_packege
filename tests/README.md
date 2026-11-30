@@ -1,54 +1,28 @@
-# Test responsibilities
+# 回帰試験とnative検証
 
-Tests check that declared inputs retain their meaning through native search, common evaluation, comparison and saved reuse. The [developer specification](../docs/developer_spec.md) defines the current interfaces and artifact formats. The [verification record](../docs/validation.md) identifies which runs were executed, the payloads they exercised and the limits of their evidence.
+試験は、公開入力で指定した意味が、探索・評価・保存・受取後も保たれることを確認する。どの入力と形式が採用済みかは[開発者仕様書](../docs/developer_spec.md)、実行した範囲と版は[検証記録](../docs/validation.md)を参照する。
 
-Default `python -m pytest` excludes `native`. Fast tests need the already installed numerical/test dependencies, or the existing `core` profile; they do not download checkpoints or require optional search libraries/GPU. A deselected native test is not executed native evidence.
+## 試験を選ぶ
 
-Source tests propagate the checkout's two source roots to Python workers through `conftest.py`. Installed acceptance removes `PYTHONPATH`/`PYTHONHOME`, starts an isolated child and checks installed payload hashes. These are separate forms of evidence.
+既定の `python -m pytest` は `native` を除く。固定 `core` では既存の数値・テスト依存を使い、学習済み資産やGPUを要する試験には対応する固定profileを使う。ソースの回帰では `conftest.py` がcheckoutのソースを子workerにも渡す。インストール版の確認は、導入した版と実行ファイル指紋を分離した環境で照合する。
 
-`synthetic_problem` declares the public Problem, observations and fixed split. Tests of resolved numerical coordinates derive the resolved settings through `resolve_config`. Quantity helpers construct explicit definitions and inference requests. Public workflows pass their input directly to the same validators used by the CLI and SDK.
+合否は、対象の式・値・mask・条件・来歴など、利用者の判断に影響する結果に置く。例えば、候補数やヘルパーの呼出回数を比較する代わりに、元座標のAST、固定した代表、無効行、再読込後の予測を比較する。同じ科学的性質を検査する重複はまとめ、独立な数値反例、破損・中断、実nativeの対照は保持する。形式を切り替えたときは、公開入口から新たに保存した成果物で調べる。
 
-## One owner for each independent risk
-
-| Risk | Existing owners and required evidence |
+| 何を確かめるか | 試験の入口 |
 | --- | --- |
-| Input, units, partitions and geometry | `test_json_config`, `test_data_selection`, `test_observation_coordinates`, `test_input_geometry`, `test_general_units`: declared meaning, contradictory input, public coordinates, Train-only preparation and lossless reduction |
-| Bound execution schema | `test_frozen_input_boundaries`, `test_model_coordinate_consistency`, `test_runtime_extensions`: input/target domain, nonbox geometry, frozen unit conversion and extension identity persist from Study to Prediction; no independent schema can widen a bound record |
-| Expression and parameters | `test_expression_model`, `test_domains`, `test_equation_templates`, `test_coefficient_units`, `test_unknown_unit_relations`: independent numerical values/invalid masks, fixed/free/shared identity and ambiguous units; a fit does not establish physical identification |
-| Native conversion and requirements | Adapter export tests plus actual native oracles: source AST/full precision, applied constraint stage, unsupported intent before optional runtime access and native-to-portable replay. Capability description text is not proof of propagation |
-| Fit, questions and uncertainty | `test_estimation_and_use`, `test_affine_likelihood`, `test_question_noise`, `test_question_comparisons`, `test_likelihood_conditions`: common read_fit rejects wrong Train/coordinates/requirements/parent, while questions, local/full scope, feasible witness and scientific evidence retain their separate meanings |
-| Workflow and adoption | `test_workbench`, `test_foundation_boundaries`, `test_response_constraints`, `test_hypothesis_outputs`, `test_pipeline`: Selection before Final, unchanged sources, distinct calibration observations, explicit use and no hidden refit/reselection |
-| Persistence and frozen meaning | `test_hypothesis_storage`, `test_result_handoff`, `test_model_validation_policy`, `test_unit_policy_storage`, `test_internal_release`: portable reload, integrity/interrupted writes, frozen unit policy and current data-only fixtures |
-| Process and environment | `test_runner`, `test_input_review_coordinates`, `test_review_boundaries`, `test_native_completed_progress`, `test_runtime_identity`, `test_runtime_extensions`: review/worker Train equality, SDK/launcher static blocked/not_started, optional validator absence, owned stop/reap before recovery, failed/partial/OOM/timeout/no candidates and actual extension workers |
-| Saved evidence and presentation | Interpretation/output tests, `test_counterexample_points`, and the existing `verify_report_runtime.cjs` and `verify_figure_renderer.cjs`: preserved equations, units, bindings, answers and rendering from saved results. Review actual figures for visual acceptance. |
-| Source and release documentation | `test_internal_release`: exported figure inventory, source allowlist and lean README prerequisite/install order. Use source export to check the delivered links and figures together. |
-| Observation-free mathematics | `test_formula_analysis`, `test_formula_outputs`: unvalued coefficients, original guards/quantity meaning after executable transforms, family and pointwise equality, physical coordinates, finite numerical probes and saved reuse |
-| Measurement errors and finite measurement decisions | `test_eiv`: independent raw-covariance/latent-profile oracles, estimated contrasts and complete bootstrap schedules, real/virtual nuisance refitting, controlled future protocols, quantity information, corruption and failed criteria preventing a plan |
-| Repeated structures | `test_stability`: exact parent Selection, complete independent sites, occurrence/covariance identities, distinct prepared binding, subnormal/reversed coordinates and saved results without Final |
+| 観測、単位、境界と分割を保存後まで維持 | `test_data_selection`、`test_observation_coordinates`、`test_general_units`、`test_frozen_input_boundaries` |
+| 各手法の実入力、応答、既知外枠、元ASTと独立予測 | `test_native_input_columns`、`test_native_si7_units`、各adapterの固定native試験 |
+| 試行発行、候補集合、原返却、中断回収 | `test_review_boundaries`、`test_native_completed_progress`。移設した試行、全候補アーカイブの破損、空の部分発行、失敗に伴う数値候補を区別する。 |
+| 同一Selection、固定後の監査、観測の使用履歴 | `test_workbench`、`test_foundation_boundaries`、`test_pipeline`、`test_benchmark_collection` |
+| 観測を使わない数学、条件を持つfit、数量・区間・測定 | `test_formula_analysis`、`test_formula_outputs`、`test_estimation_and_use`、`test_eiv`、`test_likelihood_conditions` |
+| 保存回答、図表と実行物。残差・点予測・集合を区別 | `test_hypothesis_storage`、`test_hypothesis_outputs`、`test_result_handoff`、Nodeの `verify_report_runtime.cjs` と `verify_figure_renderer.cjs` |
+| 登録した拡張、配布と再読込 | `test_runtime_extensions`、`test_internal_release`。ソース発行のファイル一覧とwheelhouse用READMEの導入順を照合する。 |
+| 反復の固定観測・群・seed・結果 | `test_stability`。元のSelectionと独立site、実験ごとの条件と分母を照合する。 |
 
-These are ownership examples, not a requirement to duplicate every public workflow in every listed file. Candidate allocation belongs to `test_candidate_pool`; response-coordinate and derivative-scale counterexamples have their existing owners. Keep unique independent assertions when merging setup.
+## 固定profileでの確認
 
-## What to delete
+`python -m pytest -m native` を対象profileの中で、必要資産と確認する試験を指定して実行する。数値fixtureは、変換・判定を切り分けるために使う。手法が探索時に要求を実際に適用したことは、固定nativeライブラリからの返却、可搬式の値・mask、保存後の再計算で確認する。例えばPhySOのProgramを移送する試験と、RNNで実探索する `test_unit_coordinates_native` には別の確認範囲がある。
 
-- Delete weak success/count smokes and field/description mirrors when a stronger owner exercises the same risk.
-- When deleting an old product entry point, delete its old-input combinations and private checker tests in the **same change**. Retain the scientific invariant at the new public boundary. Do not preserve the obsolete API solely to keep its tests green.
-- Do not assert how many times a parser/helper runs when the required result is a resolved AST, coordinate conversion, fixed assumption or invalid mask. Compare that meaning with an independent expectation.
-- Delete obsolete artifact readers, converters, resave paths and their old-format fixtures. Generate fresh evidence in the current format.
-- Keep distinct numerical counterexamples, corruption/interruption tests and genuine native oracles. Avoid removing them merely to reduce counts or accommodate a failed rewrite.
+CICOは `equation-evidence` profileの `test_equation_evaluators_native.py::test_official_installed_cico_scope_and_saved_fit_roundtrip` から `cico_acceptance.py` を実行する。局所／全域の範囲、係数境界、端点と曲線、予算不足、独立値との一致、成功した別の質問と失敗理由の保存を照合する。
 
-
-## Real native acceptance
-
-Run `python -m pytest -m native` only with the pinned profiles and explicitly prepared assets. Do not substitute another engine, silently reduce search budgets or discard difficult rows. Synthetic native records exercise conversion; they do not prove a real native run or comparative scientific quality.
-
-Each primary adapter needs an actual native → portable → saved/reloaded numerical acceptance with independent predictions/masks and the relevant native requirement. Common Final order belongs to the shared workflow owner; it need not be reimplemented as a weak smoke for every adapter. Installed-wheel acceptance and source tests remain separate.
-
-`test_native_si7_units` exercises actual PySR/TorchSISSO search and PhySO Program transport; a Program check does not establish RNN training. Real PhySO search/catalog acceptance is in `test_unit_coordinates_native`. The search and Program checks retain distinct roles.
-
-The maintained official CICO driver is `cico_acceptance.py`, called by `test_equation_evaluators_native.py::test_official_installed_cico_scope_and_saved_fit_roundtrip`, using the standard `equation-evidence --build` profile. It checks installed source/Julia worker identity, independent interval references, local/full scope, zero initial coefficients, physical-bound endpoints, curve/endpoint consistency, insufficient scan/budget, raw integrity, adoption and saved replay without Final. When two questions share a likelihood, an out-of-bounds scan must leave the valid question's numeric answer and adoption intact. The normal CSV must retain the reason for the unanswered request. Runtime-domain fingerprints and decision-time Final exposure belong to the existing extension/persistence and workflow owners.
-
-Performance remains a separate [benchmark responsibility](../benchmarks/README.md). Run affected representative uses rather than expanding a full cross-product of models, datasets, seeds, unit spellings and workflows.
-
-Benchmark tests construct inputs for the current common stages. They must not mock a removed core signature to keep an obsolete runner alive. Delete old-layout collectors and their fixtures instead of maintaining a second scientific workflow.
-
-Persistence tests use fresh fixtures for the formats defined in the [developer specification](../docs/developer_spec.md). Assert independent candidate coefficients and shared immutable provenance. Extension acceptance follows one public values-and-mask execution through evaluation, comparison and full CSV/TXT export. Reuse checks compare Prediction JSON and named result-package inputs through the common CSV entry point, including literal identifiers, units, guard failures, consumed-input hashes and row correspondence in the four-file output. Named subjects remain executable before adoption when the required files are present.
+比較性能を調べる場合は、固定分割と同条件の対照について、観測から独立した参照や元表を使う。関連する代表課題と実行条件はベンチマークの手順から選ぶ。 [比較実験の実行](../benchmarks/README.md)

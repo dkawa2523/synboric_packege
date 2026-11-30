@@ -23,7 +23,7 @@ from ml_platform_symbolic.question_results import conditional_request
 from ml_platform_symbolic.units import canonical_unit
 
 
-def test_hard_response_fit_keeps_the_frozen_float_expression(tmp_path):
+def test_hard_response_fit_requires_exact_and_executable_feasibility(tmp_path):
     from ml_platform_symbolic import fit_hypotheses
 
     frame = pd.DataFrame(dict(sample_id=[f"s{i}" for i in range(8)], x=np.arange(8.), y=np.full(8, .75)))
@@ -40,15 +40,65 @@ def test_hard_response_fit_keeps_the_frozen_float_expression(tmp_path):
         "a": {"value": .75, "unit": "1", "trainable": True, "bounds": [.5, 2.]},
     }}}
     study = create_study({"problem": problem, "sources": [source]}, run_dir=tmp_path / "study")
-    fit = fit_hypotheses(study, run_dir=tmp_path / "fit", ids=["trial@manual"])
+    # The real response equals a throughout the box. Rounding to zero at
+    # the saved Float64 point cannot satisfy the original equality.
+    assert (1e16 + .75) - 1e16 == 0.
+    with pytest.raises(ValueError, match="No feasible coefficient iterate"):
+        fit_hypotheses(study, run_dir=tmp_path / "fit", ids=["trial@manual"])
+
+    source["manual"]["parameters"]["a"].update(value=0., bounds=[0., 2.])
+    feasible = create_study({"problem": problem, "sources": [source]}, run_dir=tmp_path / "feasible")
+    fit = fit_hypotheses(feasible, run_dir=tmp_path / "fit-zero", ids=["trial@manual"])
     result = read_json(fit / "fit_0.json")
-    assert result["equation"]["parameters"]["a"]["value"] == .75
-    assert (1e16 + result["equation"]["parameters"]["a"]["value"]) - 1e16 == 0.
-    assert result["fit_response"]["compiled"]["points"] == [[1e16]]
-    assert result["response_fit"]["finite_point_feasible"] is True
-    assert result["response_fit"]["source_point_feasible"] is True
-    assert result["solver"]["success"] is False
-    assert not result["fit_response"]["compiled"].get("pinned_parameters")
+    assert result["equation"]["parameters"]["a"]["value"] == 0
+    assert result["response_fit"]["finite_point_feasible"] and result["response_fit"]["source_point_feasible"]
+
+
+def test_fit_keeps_distinct_decimal_readings_across_source_and_study(synthetic_problem, tmp_path):
+    import json
+    from fractions import Fraction
+
+    from ml_platform_symbolic import export_result, load_result, prepare_problem
+    from ml_platform_symbolic.equation_evaluation.api import load_study
+    from ml_platform_symbolic.estimation import compile_fit_response, fit_response_checks
+
+    def prepared(name, literal, intent):
+        config = deepcopy(synthetic_problem)
+        config["search"]["engines"] = []
+        response = {"points": [{"x": "reading"}], "bounds": ["reading", None]}
+        if intent == "filter":
+            config["search"]["response_mode"] = intent
+        else:
+            response["enforcement"] = intent
+        config["requirements"]["required_responses"] = response
+        path = tmp_path / (name + ".json")
+        path.write_text(json.dumps(config).replace('"reading"', literal), encoding="utf-8")
+        return prepare_problem(path, run_dir=tmp_path / (name + "-prepared"))["run"]
+
+    low, high = "0.999999999999999999", "1.000000000000000001"
+    assert float(low) == float(high) == 1.
+    source = create_study({"prepared_run": prepared("source", low, "hard"),
+                           "sources": [{"manual": {"id": "line", "expression": "x"}}]}, run_dir=tmp_path / "source")
+    comparison = compare_equations(source, pair_ids=[], run_dir=tmp_path / "comparison")
+    package = export_result(comparison, run_dir=tmp_path / "package", figures=False, subjects={"line": "line@manual"})
+    for intent in ("hard", "soft", "filter"):
+        study = create_study({"prepared_run": prepared(intent, high, intent), "sources": load_result(package)["sources"]},
+                             run_dir=tmp_path / intent)
+        context, [record], _, arrays = load_study(study)
+        variables = context["variables"]
+        compiled, enforcement = compile_fit_response(record, context, arrays, variables, context["target"])
+        target = (compiled if intent == "hard" else compiled["soft_response" if intent == "soft" else "post_response"])
+        source_term = next(term for term in compiled["terms"] if "source_coefficient_premise" in term["origins"])
+        target_term = next(term for term in target["terms"] if intent != "hard" or "study_coefficient_requirement" in term["origins"])
+        for scope, term, literal in ((compiled, source_term, low), (target, target_term, high)):
+            [index] = term["indices"]
+            assert scope["points"][index] == [1.]
+            assert scope["exact_points"][index] == [str(Fraction(literal))]
+            assert term["exact_bounds"] == [str(Fraction(literal)), None]
+        assert all(fit_response_checks(record["equation"], variables, compiled, enforcement).values())
+        constant = parse_expression("1", variables, trainable=False)
+        expected = {"hard": False} if intent == "hard" else {"hard": True, intent: False}
+        assert fit_response_checks(constant, variables, compiled, enforcement) == expected
 
 
 def test_imported_hard_response_constrains_train_fits_through_a_second_handoff(tmp_path):

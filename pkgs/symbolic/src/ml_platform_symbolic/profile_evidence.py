@@ -1,11 +1,19 @@
 """Run-scoped profile evidence. A completed call is not a scientific readiness verdict."""
 
 from copy import deepcopy
+import hashlib
 from pathlib import Path
+import re
 
-from .data import digest, read_json, value_digest
+from .data import _snapshot, decode_json, digest, value_digest
 from .problem import constraint_limits, requirement_reference
 from .response_search import requested_response_constraints, response_enforcement
+
+
+def native_admission(output):
+    """Identify the returned state and the stage at which its conversion was judged."""
+    admission = output["admission"]
+    return {key: admission[key] for key in ("status", "stage", "reason", "origin") if key in admission}
 
 
 def _native_probe_table_ids(output):
@@ -53,20 +61,182 @@ def native_output_evidence(record):
     return evidence
 
 
-def profile_evidence(summary_path):
-    path = Path(summary_path)
-    summary = read_json(path)
-    job = read_json(path.with_name("job.json"))
-    if digest(path.with_name("job.json")) != summary["job_sha256"]:
-        raise ValueError("Resolved native job changed after execution")
+def validate_discovery_outcome(status, candidate_count, summary):
+    """Only an explicitly completed or partial result can publish executable candidates."""
+    if status not in {"ok", "partial", "failed", "timeout", "blocked", "unsupported"}:
+        raise ValueError(f"Unknown discovery outcome: {status!r}")
+    if candidate_count and status not in {"ok", "partial"}:
+        raise ValueError("Publishing executable candidates requires an ok or partial discovery outcome")
+    if summary.get("native_execution_status") == "not_started" and (candidate_count or summary.get("native_outputs")):
+        raise ValueError("An unstarted discovery cannot report returned outputs or candidates")
+
+
+def discovery_profile(job):
+    """Settings certified by the job and echoed for a standalone publication."""
+    decision = job["preflight"]["decision"]
+    return {
+        "capability_declaration": decision["capabilities"],
+        "requested_constraints": job["limits"], "requirements_ref": job["requirements_ref"],
+        "fit_risk": job["fit_risk"], "response_mode": job["limits"]["response_mode"],
+        "resolved_native_profile": {
+            **{key: job[key] for key in ("options", "operators", "device", "candidate_pool_policy")},
+            "constraint_application": decision["constraint_application"],
+        },
+    }
+
+
+def read_discovery_publication(summary_path, *, expected=None, expected_job_sha256=None,
+                               expected_summary_sha256=None, load_candidates=False):
+    """Verify one published attempt. Candidate equations are decoded only for import."""
+    path = Path(summary_path).resolve()
+    if path.name != "engine_summary.json":
+        raise ValueError("A published discovery must name its engine_summary.json")
+    raw = path.read_bytes()
+    identity = hashlib.sha256(raw).hexdigest()
+    if expected_summary_sha256 is not None and identity != expected_summary_sha256:
+        raise ValueError(f"Published discovery summary differs from the frozen study: {path}")
+    bindings = {str(path): identity}
+
+    def member(reference):
+        if not isinstance(reference, str) or not reference or Path(reference).is_absolute():
+            raise ValueError("Discovery files require a path relative to the attempt")
+        target = (path.parent / reference).resolve()
+        if not target.is_relative_to(path.parent) or not target.is_file():
+            raise ValueError(f"Missing or nonlocal published discovery file: {reference}")
+        return target
+
+    def verify(reference, checksum, label, *, candidates=False):
+        target = member(reference)
+        if not isinstance(checksum, str) or len(checksum) != 64:
+            raise ValueError(f"Missing {label} checksum")
+        if candidates and load_candidates:
+            from .engines.base import Candidate
+            with _snapshot(target, checksum, name=label) as (stream, _):
+                rows = [Candidate(**decode_json(line)) for line in stream]
+            count = len(rows)
+        elif candidates:
+            measured = hashlib.sha256()
+            count, last = 0, b""
+            with target.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    measured.update(chunk)
+                    count += chunk.count(b"\n")
+                    last = chunk[-1:]
+            if measured.hexdigest() != checksum:
+                raise ValueError(f"{label} checksum mismatch")
+            count += bool(last and last != b"\n")
+            rows = None
+        else:
+            if digest(target) != checksum:
+                raise ValueError(f"{label} checksum mismatch")
+            rows, count = None, None
+        bindings[str(target)] = checksum
+        return rows, count
+
+    try:
+        summary = decode_json(raw.decode("utf-8-sig"))
+        job_path = member("job.json")
+        with _snapshot(job_path, summary["job_sha256"], name="Resolved native job") as (stream, job_hash):
+            job = decode_json(stream.read().decode("utf-8-sig"))
+        if expected_job_sha256 is not None and job_hash != expected_job_sha256:
+            raise ValueError("Published discovery job differs from the scheduled attempt")
+        bindings[str(job_path)] = job_hash
+        validate_discovery_outcome(summary["status"], summary.get("exported_candidates"), summary)
+        if (not {"native_execution_status", "capability_declaration", "constraint_application",
+                        "response_enforcement"} <= summary.keys()
+                or type(summary["seed"]) is not int or type(job["seed"]) is not int
+                or any(job[key] != summary[key] for key in ("engine", "seed", "prepared_sha256"))
+                or any(job[key] != value for key, value in (expected or {}).items())):
+            raise ValueError("Discovery summary and job differ from the expected published attempt")
+        if not {"implementation", "preflight"} <= job.keys() or not job["preflight"]["review_sha256"]:
+            raise ValueError("Discovery job lacks its reviewed implementation")
+        if not isinstance(job.get("attempt_id"), str) or not re.fullmatch(r"[0-9a-f]{32}", job["attempt_id"]):
+            raise ValueError("Discovery job lacks its attempt identity")
+        profile = discovery_profile(job)
+        if value_digest({key: summary[key] for key in profile}) != value_digest(profile):
+            raise ValueError("Discovery profile differs from its committed job")
+        plan = profile["resolved_native_profile"]["constraint_application"]
+        observed = observed_search_application(plan, summary)
+        response = observed.get("response_enforcement", {"effective": "not_requested"})
+        if (value_digest(summary["constraint_application"]) != value_digest(observed)
+                or value_digest(summary["response_enforcement"]) != value_digest(response)):
+            raise ValueError("Discovery constraint claims differ from the job and its execution evidence")
+        retained = [] if load_candidates else None
+        archive = retained
+        pool = summary.get("candidate_pool")
+        if pool is None and (summary.get("exported_candidates") not in (0, None)
+                             or summary.get("selection_candidates") not in (0, None)
+                             or summary.get("portable_status") not in (None, "unavailable")):
+            raise ValueError("Discovery claims executable candidates without a published pool")
+        if summary["status"] in {"ok", "partial"} or pool is not None:
+            retained, retained_count = verify("candidates.jsonl", summary["candidates_sha256"], "Discovery candidates", candidates=True)
+            archive = retained
+            emitted = retained_count
+            if pool is not None:
+                policy = pool["policy"]
+                if policy not in {"all", "pareto_diverse"} or policy != job["candidate_pool_policy"]:
+                    raise ValueError("Published candidate pool differs from the requested policy")
+                name = "candidates.jsonl" if policy == "all" else "portable_candidates.jsonl"
+                if summary["portable_candidates"] != name:
+                    raise ValueError("Discovery portable archive path differs from the published pool")
+                if policy == "all":
+                    if summary["portable_candidates_sha256"] != summary["candidates_sha256"]:
+                        raise ValueError("Discovery portable archive checksum mismatch")
+                else:
+                    archive, emitted = verify(name, summary["portable_candidates_sha256"], "Discovery portable archive", candidates=True)
+                if (summary["selection_candidates"] != pool["retained"]
+                        or summary["exported_candidates"] != pool["emitted"]
+                        or retained_count != pool["retained"] or emitted != pool["emitted"]
+                        or len(pool["discarded_from_comparison_ids"]) != emitted - retained_count
+                        or summary["portable_status"] != ("candidates" if pool["retained"] else "unavailable")):
+                    raise ValueError("Discovery candidate counts and availability differ from the published pool")
+            elif summary.get("portable_status") != "unavailable" or retained_count:
+                raise ValueError("A nonempty discovery requires its complete candidate pool")
+        elif {"candidates_sha256", "portable_candidates", "portable_candidates_sha256"} & summary.keys():
+            raise ValueError("Unexpected candidate files without a published pool")
+        artifacts = summary.get("native_artifacts", {})
+        hashes = summary.get("native_artifact_sha256", {})
+        if artifacts.keys() != hashes.keys():
+            raise ValueError("Native artifact references differ from the published checksums")
+        for name, reference in artifacts.items():
+            verify(reference, hashes[name], f"Native artifact {name}")
+        if original := summary.get("original_execution"):
+            verify(original["artifact"], original["sha256"], "Original interrupted execution")
+        if interrupted := (original or summary).get("interrupted_worker_result"):
+            verify(interrupted["artifact"], interrupted["sha256"], "Interrupted worker result")
+        if load_candidates:
+            from .engines.base import validate_result_evidence
+            from .units import unit_policy
+            if archive is not retained:
+                states = {item.candidate_id: item for item in archive}
+                ids = {item.candidate_id for item in retained}
+                if (len(ids) != len(retained) or any(item != states.get(item.candidate_id) for item in retained)
+                        or sorted(states.keys() - ids) != pool["discarded_from_comparison_ids"]):
+                    raise ValueError("Comparison pool differs from the checked portable archive")
+            if pool is not None or summary.get("native_outputs"):
+                with unit_policy(job):
+                    validate_result_evidence(archive, summary, job["variables"])
+    except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
+        raise ValueError(f"Unpublished or invalid discovery evidence at {path}: {error}") from error
+    return {"summary_path": str(path), "summary": summary, "job": job, "job_sha256": job_hash, "summary_sha256": identity,
+            "bindings": bindings, "candidates": retained}
+
+
+def profile_evidence(publication):
+    """Project the already verified attempt into a Study's profile evidence."""
+    summary, job = publication["summary"], publication["job"]
     return {
         "runtime_image_id": summary.get("runtime_image_id"),
+        "reviewed_implementation": job["implementation"],
+        "input_review_sha256": job["preflight"]["review_sha256"],
+        "job_sha256": publication["job_sha256"],
+        "execution_id": job["attempt_id"],
         "native_effective_work": summary.get("native_work"),
         "engine": summary["engine"],
         "seed": summary["seed"],
         "fit_risk": job["fit_risk"],
-        "summary_path": str(path.resolve()),
-        "summary_sha256": digest(path),
+        "summary_path": publication["summary_path"],
+        "summary_sha256": publication["summary_sha256"],
         "profile": {**{key: job[key] for key in ("options", "operators", "limits", "device")},
                     "max_wall_seconds": job["limits"]["max_wall_seconds"],
                     "constraint_plan": (summary.get("resolved_native_profile") or {}).get("constraint_application")},
@@ -96,24 +266,42 @@ def profile_evidence(summary_path):
     }
 
 
-def constraint_application(record, checks, context):
+def portable_search_evidence(job, summary):
+    """Keep the measured search claims and their scope when exporting one equation."""
+    scoped_fields = ("probes", "exact_probes", "response_bounds", "exact_response_bounds", "response_checks",
+                     "response_enforcement", "response_mode", "equation_template", "search_target_domain",
+                     "domain_probes", "exact_target_domain")
+    planned = summary["resolved_native_profile"]["constraint_application"]
+    return {
+        "train_sha256": job["train_sha256"], "fit_risk": job.get("fit_risk", "rows"),
+        "requested_constraints": {key: job["limits"][key] for key in scoped_fields if key in job["limits"]},
+        "plan": {key: planned[key] for key in ("response_enforcement", "template_guards", "search_target_domain")
+                 if key in planned},
+        "status": summary["status"], "native_execution_status": summary["native_execution_status"],
+        "constraint_activity": summary.get("constraint_activity", {}),
+    }
+
+
+def constraint_application(record, checks, context, *, search_application=None):
     origin = record.get("origin", {})
     summary = origin.get("summary", {})
+    evidence = origin.get("search_evidence", {})
+    if search_application is None:
+        search_application = (observed_search_application(evidence["plan"], evidence) if evidence else
+                              summary.get("constraint_application"))
     native = summary.get("constraint_support") or summary.get("capability_declaration", {}).get("constraints", {})
-    actual_response = summary.get("response_enforcement")
+    actual_response = (search_application or {}).get("response_enforcement", summary.get("response_enforcement"))
     candidate_response = ({"response_enforcement": actual_response}
                           if actual_response and actual_response["effective"] != "not_requested" else {})
-    fit_applied = record.get("native_check", {}).get("response_fit_applied")
-    if fit_applied is not None:
-        planned = (summary.get("resolved_native_profile", {}).get("constraint_application", {})
-                   .get("response_enforcement") or summary.get("response_enforcement") or {})
+    fit_applied = record.get("discovery_fit", {}).get("response_fit_applied")
+    if fit_applied is False:
         candidate_response["response_enforcement"] = {
-            "requested": planned.get("requested"),
-            **({"effective": planned.get("effective"), "stage": "response evaluation in this coefficient variant",
-                "execution": {"evaluated": True, "unit": "returned response-constrained coefficient variant"}} if fit_applied else {
-                "effective": "not_applied",
-                "stage": None, "reason": "Native candidate saved before response-constrained coefficient fitting",
-            }),
+            "requested": (actual_response or {}).get("requested"), "effective": "not_applied",
+            "stage": None, "reason": "Native candidate saved before response-constrained coefficient fitting",
+        }
+    elif fit_applied is True and actual_response and actual_response.get("effective") in {"hard", "soft"}:
+        candidate_response["response_enforcement"] = {
+            **actual_response, "candidate_stage": "response-constrained coefficient fit of this equation state",
         }
     return {
         "requirements_ref": requirement_reference(context),
@@ -121,8 +309,8 @@ def constraint_application(record, checks, context):
         "search_response_mode": origin.get("search_response_mode", summary.get("response_mode")),
         "search_conditions_match": origin.get("search_conditions_match"),
         "requested": constraint_limits(context["requirements"]),
-        "search_plan": (summary.get("resolved_native_profile") or {}).get("constraint_application"),
-        "search_application": summary.get("constraint_application"),
+        "search_plan": (summary.get("resolved_native_profile") or {}).get("constraint_application", evidence.get("plan")),
+        "search_application": search_application,
         "additional_evaluation_conditions": context.get("constraint_application", {}).get("additional", {}),
         "evaluation_scope": "Selection-stage checks; additions do not establish independent final validation if used to choose candidates",
         "native_declaration": native or "not established; do not infer enforcement from a common pass",
@@ -133,11 +321,26 @@ def constraint_application(record, checks, context):
 
 
 
+def _activity_status(work, execution_status, outcome):
+    if execution_status == "not_started":
+        return "not_applied"
+    if work is not None and work["evaluated"] is True:
+        return "observed"
+    if (execution_status == "completed" and outcome not in {"partial", "timeout"}
+            and work is not None and work["evaluated"] is False):
+        return "not_applied"
+    return "not_established"
+
+
 def observed_search_application(planned, summary):
     """Describe search activity supported by the saved adapter result."""
+    from .engines.base import validate_constraint_activity
+
     status = summary.get("native_execution_status")
+    outcome = summary.get("status")
     observed = {"native_execution_status": status}
     activity = summary.get("constraint_activity", {})
+    validate_constraint_activity(activity, native_execution_status=status)
     work = activity.get("required_responses")
     response = planned.get("response_enforcement")
     if response:
@@ -147,38 +350,34 @@ def observed_search_application(planned, summary):
                 "requested": None, "effective": "not_applied", "stage": None,
                 "reason": "Postcheck requested; actual checks are recorded by Study",
             }
-        elif work is not None and work["evaluated"] is True:
+        elif effective in {"hard", "soft"} and _activity_status(work, status, outcome) == "observed":
             observed["response_enforcement"] = {
                 "requested": response.get("requested"), "effective": effective,
-                "stage": work.get("stage", work["unit"]), "execution": work,
+                "stage": work["stage"], "execution": work,
                 "scope": "Observed finite-point activity; candidate feasibility and convergence are separate",
             }
         else:
-            not_applied = status == "not_started" or (status == "completed" and work is not None and work["evaluated"] is False)
+            state = _activity_status(work, status, outcome)
             observed["response_enforcement"] = {
                 "requested": response.get("requested"),
-                "effective": "not_applied" if not_applied else "not_established",
+                "effective": "not_applied" if state == "not_applied" else "not_established",
                 "stage": None,
                 "reason": (summary.get("reason") if status == "not_started" else
-                           "No response evaluation in the reported complete attempt" if not_applied else
+                           "No response evaluation in the reported complete attempt" if state == "not_applied" else
                            "No saved evidence establishes execution of the response condition"),
                 **({"execution": work} if work is not None else {}),
             }
-    if "search_target_domain" in planned:
-        support = activity.get("search_target_domain")
-        applied = support is not None and support["evaluated"] is True
-        observed["search_target_domain"] = {
-            "stage": "finite target-support objective" if applied else None,
-            "status": "observed" if applied else "not_applied" if status == "not_started" else "not_established",
-            **({"execution": support} if support is not None else {}),
-        }
-    if "template_guards" in planned:
-        support = activity.get("template_guards")
-        observed["template_guards"] = {
-            "status": "observed" if support and support["evaluated"] is True else
-                      "not_applied" if status == "not_started" else "not_established",
-            **({"execution": support} if support is not None else {}),
-        }
+    for requirement in ("search_target_domain", "template_guards"):
+        if requirement in planned:
+            support = activity.get(requirement)
+            state = _activity_status(support, status, outcome)
+            observed[requirement] = {
+                "stage": support["stage"] if state == "observed" else None,
+                "status": state,
+                **({"reason": "The completed attempt recorded no activity in this stage"}
+                   if state == "not_applied" and status == "completed" else {}),
+                **({"execution": support} if support is not None else {}),
+            }
     return observed
 
 

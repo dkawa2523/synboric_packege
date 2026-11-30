@@ -129,29 +129,31 @@ def _rehash_result(directory):
     """Reach scientific binding checks after deliberate, fully rehashed damage."""
     index = read_json(directory / "metadata/output_index.json")
     index["files"] = {name: digest(directory / name) for name in index["files"]}
-    write_json(directory / "metadata/output_index.json", index)
+    from ml_platform_symbolic.report_storage import write_inventory
+    write_inventory(directory, index)
     manifest = read_json(directory / "result_manifest.json")
     manifest["execution_files"] = {name: index["files"][name] for name in manifest["execution_files"]}
-    manifest["output_index_sha256"] = digest(directory / "metadata/output_index.json")
+    manifest["publication_sha256"] = digest(directory / "metadata/publication.json")
     write_json(directory / "result_manifest.json", manifest)
 
 
 def _replace_result_report(directory, view):
     """Regenerate the report blocks before testing a scientific binding mutation."""
-    from ml_platform_symbolic.report_storage import EVIDENCE_DIRECTORY, INDEX_NAME, write_report_document
+    from ml_platform_symbolic.report_storage import EVIDENCE_DIRECTORY, INDEX_NAME, MEDIA_NAME, write_inventory, write_report_document
 
-    index = read_json(directory / INDEX_NAME)
+    index = read_json(directory / MEDIA_NAME)
     manifest = read_json(directory / "result_manifest.json")
-    descriptor = read_json(write_report_document(directory, view))
-    referenced = {part["sha256"] for owner in descriptor["evidence_blocks"] for part in owner["parts"]}
+    hashes = {}
+    write_report_document(directory, view, file_hashes=hashes)
+    referenced = {Path(name).stem for name in hashes if name.startswith(EVIDENCE_DIRECTORY)}
     for name in index["files"]:
         if name.startswith(EVIDENCE_DIRECTORY) and Path(name).stem not in referenced:
             (directory / name).unlink()
     names = [name for name in index["files"] if not name.startswith(EVIDENCE_DIRECTORY)]
     names.extend(EVIDENCE_DIRECTORY + sha + ".bin" for sha in sorted(referenced))
     index["files"] = {name: digest(directory / name) for name in names}
-    write_json(directory / INDEX_NAME, index)
-    manifest["output_index_sha256"] = digest(directory / INDEX_NAME)
+    write_inventory(directory, index)
+    manifest["publication_sha256"] = digest(directory / INDEX_NAME)
     manifest["execution_files"] = {name: index["files"][name] for name in manifest["execution_files"]}
     write_json(directory / "result_manifest.json", manifest)
 
@@ -901,16 +903,16 @@ def test_unvalued_family_handoff_stays_a_declaration_until_explicit_binding(tmp_
     equation = parse_expression("exp(a/x)", schema["variables"], parameters={
         "a": {"value": 2., "trainable": True, "unit": "1", "bounds": [1, 3]}}, trainable=False)
     with pytest.raises(ExportError) as caught:
-        checked_candidate("native", 0, equation, request, lambda rows: np.exp(2 / rows[:, 0]))
+        checked_candidate(0, equation, request, lambda rows: np.exp(2 / rows[:, 0]))
     assert caught.value.stage == "ieee_composition_eligibility"
-    output = native_output("native", 0, request, {"prefix": ["exp", "div", "a", "x"], "coefficients": [2.]},
+    output = native_output(0, request, {"prefix": ["exp", "div", "a", "x"], "coefficients": [2.]},
         error=caught.value, semantics={"basis": "ordinary real exponential and division"})
     context = native_input_context(request, schema["variables"], schema["target"])
     output["native_context_sha256"] = value_digest(context)
     declaration = native_declaration(output, schema, identifier="valued_native")
     record = {"id": declaration["id"], "kind": "native_result", "native_output_id": output["native_output_id"],
         "formal_declaration": declaration, "origin": {"summary": {"native_outputs": [output],
-            "native_output_context": context, "native_probe_tables": getattr(request, "_native_probe_tables", {})}}}
+            "native_output_context": context, "native_probe_tables": request._probe_tables}}}
     options = {"quantities": {"coefficient": {"unit": "1", "definition": {"expression": "a"}}}}
     native_analysis = analyze_formula({"source": record, "options": options}, run_dir=tmp_path / "native-analysis")
     native_package = export_result(native_analysis, subjects={"native": declaration["id"]}, figures=False,
@@ -1023,7 +1025,7 @@ def test_formula_comparison_replays_frozen_rhs_after_sender_files_move(tmp_path,
 def test_implicit_handoff_retains_residual_and_only_the_declared_projection(tmp_path, monkeypatch, with_projection):
     import sys
 
-    from ml_platform_symbolic import ImplicitRelation, predict_csv
+    from ml_platform_symbolic import ImplicitRelation, load_relation, predict_csv
     from ml_platform_symbolic.__main__ import main
     from ml_platform_symbolic.equation_evaluation import load_study
     from ml_platform_symbolic.expressions import parse_expression
@@ -1046,11 +1048,16 @@ def test_implicit_handoff_retains_residual_and_only_the_declared_projection(tmp_
         failed_check = {"passed": False, "kind": "Controlled saved native-fidelity rejection"}
         rejected_path = ImplicitRelation.bind({**declaration, "native_check": failed_check}, schema).save(
             tmp_path / "rejected-relation.json")
+        rejected_relation = load_relation(rejected_path)
+        with pytest.raises(ValueError, match="Confirmed native fidelity failure"):
+            rejected_relation.predict(pd.DataFrame({"x": [1.]}))
+        np.testing.assert_array_equal(rejected_relation.residual(pd.DataFrame({"x": [1.], "y": [-1.]})), [0.])
         rejected_study = create_study({"prepared_run": source_context["prepared"]["run"],
             "sources": [{"relation": str(rejected_path), "candidate_id": declaration["id"]}]},
             run_dir=tmp_path / "rejected-study")
         _, [rejected_record], [rejected_row], _ = load_study(rejected_study)
         assert rejected_record["native_check"] == failed_check
+        assert rejected_row["prediction_available"] is False
         assert not rejected_row["requirements_eligible"] and rejected_row["native_fidelity"] == "failed"
         invalid_path = ImplicitRelation.bind({**declaration, "native_check": False}, schema).save(
             tmp_path / "invalid-native-check.json")
@@ -1064,6 +1071,8 @@ def test_implicit_handoff_retains_residual_and_only_the_declared_projection(tmp_
     saved = load_result(package)
     assert set(saved["predictions"]) == ({"relation"} if with_projection else set())
     assert set(saved["relations"]) == {"relation"}
+    [card] = saved["view"]["subjects"]
+    assert card["prediction_available"] is with_projection
     [model] = saved["view"]["plots"]["models"]
     [residual_component] = model["components"]
     assert [item["column"] for item in residual_component["formula_inputs"]] == ["x", "y"]
@@ -1105,6 +1114,7 @@ def test_implicit_handoff_retains_residual_and_only_the_declared_projection(tmp_
         assert "演算guard [public]: 0.0 <= (x)" in block
         assert "((y * y) - x) = 0" not in block
     residual_operation = operations["relation_residual"]
+    assert all("invalid_reason" in residual_operation[key] for key in ("next_action", "file_next_action"))
     assert residual_operation["csv_header"] == "x,y" and not residual_operation["identifier"]["required"]
     assert [row["column"] for row in residual_operation["required_columns"]] == ["x", "y"]
     assert "0.0 <= (x)" not in residual_operation["guard_summary"]
@@ -1195,11 +1205,11 @@ def test_rehashed_predictor_cannot_change_the_equation_shown_in_a_result(tmp_pat
     elif mutation == "admissibility":
         payload["metadata"]["constraint_application"] = {"additional": {"response_bounds": [0., None]}}
     else:
-        view = read_json(package / "metadata/report.json")
+        view = read_report_document(package)
         manifest["subjects"]["line"]["operations"][0]["required_columns"] = []
         view["reuse"]["subjects"] = deepcopy(manifest["subjects"])
-        write_json(package / "metadata/report.json", view)
         write_json(package / "result_manifest.json", manifest)
+        _replace_result_report(package, view)
     if mutation != "operation":
         write_json(package / name, payload)
     _rehash_result(package)
@@ -1248,22 +1258,33 @@ def test_prediction_validates_its_selected_closure_without_claiming_the_whole_pa
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=["one@manual", "two@manual"])
     with monkeypatch.context() as insufficient_index:
         insufficient_index.setattr(report_storage, "REPORT_INDEX_BYTES", 100)
-        with pytest.raises(ValueError, match="report.json.*100 bytes"):
+        with pytest.raises(ValueError, match="(report.json.*100 bytes|index.*byte limit)"):
             export_result(comparison, run_dir=tmp_path / "incomplete", figures=False)
     assert not (tmp_path / "incomplete").exists() and not list(tmp_path.glob(".incomplete-*"))
     package = export_result(comparison, run_dir=tmp_path / "package", figures=False,
                             subjects={"one": "one@manual", "two": "two@manual"})
-    packed = read_report_document(package)
-    descriptor = read_json(package / report_storage.REPORT_NAME)
-    owner = next(item for item in descriptor["evidence_blocks"] if item["path"][0] == "sections" and len(item["parts"]) > 1)
+    opened_packs = []
+    verified_pack = report_storage.ReportDocument._verified_pack
+    def count_pack(report, checksum):
+        opened_packs.append(checksum)
+        return verified_pack(report, checksum)
+    with monkeypatch.context() as measured:
+        measured.setattr(report_storage.ReportDocument, "_verified_pack", count_pack)
+        packed = read_report_document(package)
+    assert len(opened_packs) == len(set(opened_packs)) > 1
+    report = report_storage.ReportDocument(*report_storage._report_inventory(package))
+    path, parts = next((path, parts) for path, parts in report.owners.items() if path[0] == "sections" and len(parts) > 1)
     value = packed
-    for step in owner["path"]:
+    for step in path:
         value = value[step]
-    assert read_report_document(package, path=owner["path"]) == value
-    sha256 = owner["parts"][0]["sha256"]
+    assert read_report_document(package, path=path) == value
+    part = parts[0]
+    sha256 = part["pack"]
     block = package / report_storage.EVIDENCE_DIRECTORY / (sha256 + ".bin")
     raw = block.read_bytes()
-    block.write_bytes(b"corrupt scientific evidence")
+    with block.open("r+b") as stream:
+        stream.seek(part["offset"])
+        stream.write(bytes([raw[part["offset"]] ^ 1]))
     assert read_report_document(package, path=["subjects", 0, "id"]) == "one@manual"
     with pytest.raises(ValueError, match="artifact changed"):
         load_result(package, load_predictors=False)
@@ -1586,10 +1607,9 @@ def test_detached_result_moves_with_same_prediction_interval_and_no_source(tmp_p
     assert not Path("wrong-difference").exists()
     damaged = tmp_path / "wrong-runtime-description"
     shutil.copytree(interval_only, damaged)
-    changed = read_json(damaged / "metadata/report.json")
+    changed = read_report_document(damaged)
     changed["reuse"]["interval_artifact"]["runtime"]["unit_resolver"] = "changed"
-    write_json(damaged / "metadata/report.json", changed)
-    _rehash_result(damaged)
+    _replace_result_report(damaged, changed)
     with pytest.raises(ValueError, match="Interval reuse requirements"):
         load_result(damaged, load_predictors=False)
 
@@ -1607,7 +1627,7 @@ def test_detached_result_moves_with_same_prediction_interval_and_no_source(tmp_p
 
 def test_native_only_payload_survives_detached_readout_without_becoming_predictor(tmp_path):
     from ml_platform_symbolic.data import value_digest
-    from ml_platform_symbolic.engines.runner import discovery_job
+    from ml_platform_symbolic.engines.runner import _finalize_discovery, discovery_job
     from ml_platform_symbolic.profile_evidence import native_output_evidence
 
     cfg, _ = problem(tmp_path / "input")
@@ -1623,7 +1643,7 @@ def test_native_only_payload_survives_detached_readout_without_becoming_predicto
         "inputs": [{key: variable.get(key) for key in ("id", "column", "unit", "coordinate_role")} for variable in job["variables"]],
         "target": job["target"], "coordinates": "native working inputs and target", "dimensional": False,
         "scope": "Rejected native export evidence only; cannot be used as a Prediction"}
-    output_id = "unavailable_native_fixture/0/0"
+    output_id = "0"
     input_context = {"inputs": rejected["inputs"], "target": rejected["target"],
                      "coordinates": rejected["coordinates"]}
     original = {"native_output_id": output_id, "candidate_id": output_id,
@@ -1634,8 +1654,7 @@ def test_native_only_payload_survives_detached_readout_without_becoming_predicto
     original["numerical_availability"] = {"status": "unavailable", "stage": rejected["stage"], "reason": rejected["reason"]}
     rejection_ref = {"native_output_id": output_id, "index": 0,
                      "stage": rejected["stage"], "reason": rejected["reason"]}
-    summary = write_json(
-        tmp_path / "native-summary.json",
+    summary = Path(_finalize_discovery(
         {
             "engine": "unavailable_native_fixture",
             "seed": 0,
@@ -1647,20 +1666,15 @@ def test_native_only_payload_survives_detached_readout_without_becoming_predicto
             "native_candidates": 1, "exported_candidates": 0, "selection_candidates": 0,
             "rejected_exports": [rejection_ref], "native_outputs": [original],
             "native_output_context": input_context, "native_probe_tables": {},
-            "prepared_sha256": digest(refs["run"]),
-            "job_sha256": digest(job_path),
-            "constraint_application": {},
-            "capability_declaration": {"constraints": {}},
-            "response_enforcement": None,
-        },
-    )
+        }, job_path, job,
+    )["summary"])
     study = create_study(
         {"prepared_run": refs["run"], "sources": [{"discovery": str(summary)}]}, run_dir=tmp_path / "study"
     )
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
     from ml_platform_symbolic.hypothesis_storage import discovery_subject_id
 
-    cid = discovery_subject_id(output_id, digest(summary), "native_output")
+    cid = discovery_subject_id(read_json(summary), digest(summary), "native_output", local_id=output_id)
     package = export_result(comparison, run_dir=tmp_path / "handoff", show_ids=[cid], subjects={"native_record": cid})
     result = load_result(package)
     assert result["predictions"] == {} and result["interval"] is None
@@ -1751,7 +1765,7 @@ def test_native_interpretation_quantity_action_replays_same_saved_math_after_det
     from ml_platform_symbolic import evaluate_equations
     from ml_platform_symbolic.data import value_digest
     from ml_platform_symbolic.engines.base import ExportError, checked_candidate, native_input_context, native_output
-    from ml_platform_symbolic.engines.runner import discovery_job, discovery_request
+    from ml_platform_symbolic.engines.runner import _finalize_discovery, discovery_job, discovery_request
     from ml_platform_symbolic.expressions import parse_expression
     from ml_platform_symbolic.formula import read_formula_analysis
 
@@ -1770,24 +1784,22 @@ def test_native_interpretation_quantity_action_replays_same_saved_math_after_det
                                                                           parameters=parameters, trainable=False)
     native_predict = (lambda rows: np.exp(2 / rows[:, 0])) if refusal == "eligibility" else (lambda rows: 2 * rows[:, 0] + 1)
     with pytest.raises(ExportError) as caught:
-        checked_candidate(job["engine"], 0, checked, request, native_predict)
+        checked_candidate(0, checked, request, native_predict)
     assert caught.value.stage == ("ieee_composition_eligibility" if refusal == "eligibility" else "native_portable_parity")
-    output = native_output(job["engine"], 0, request, {"expression": "exp(a/x0)" if refusal == "eligibility" else "a*x0+1",
+    output = native_output(0, request, {"expression": "exp(a/x0)" if refusal == "eligibility" else "a*x0+1",
         "coefficients": [2.]}, error=caught.value, formal_equation=formal,
         semantics={"basis": "ordinary real exponential and division" if refusal == "eligibility" else "ordinary real addition and multiplication"})
     context = native_input_context(request, request.variables, request.target)
     output["native_context_sha256"] = value_digest(context)
-    summary = write_json(sender / "native-summary.json", {
+    summary = Path(_finalize_discovery({
         "engine": job["engine"], "seed": 0, "status": "failed", "native_execution_status": "completed",
         "portable_status": "unavailable", "reason": "Native execution completed without an admitted portable candidate",
         "native_candidates": 1, "exported_candidates": 0, "selection_candidates": 0,
         "rejected_exports": [{"native_output_id": output["native_output_id"], "index": 0,
                               "stage": caught.value.stage, "reason": str(caught.value)}],
         "native_outputs": [output], "native_output_context": context,
-        "native_probe_tables": getattr(request, "_native_probe_tables", {}),
-        "prepared_sha256": digest(refs["run"]), "job_sha256": digest(job_path),
-        "constraint_application": {}, "capability_declaration": {"constraints": {}}, "response_enforcement": None,
-    })
+        "native_probe_tables": request._probe_tables,
+    }, job_path, job)["summary"])
     study_input = {"prepared_run": refs["run"], "sources": [{"discovery": str(summary)}]}
     additional = {"probes": [{"x": 1.}], "response_bounds": [3., 3.]}
     if refusal == "parity":
@@ -1795,7 +1807,7 @@ def test_native_interpretation_quantity_action_replays_same_saved_math_after_det
     study = create_study(study_input, run_dir=sender / "study")
     from ml_platform_symbolic.hypothesis_storage import discovery_subject_id
 
-    subject = discovery_subject_id(output["native_output_id"], digest(summary), "native_output")
+    subject = discovery_subject_id(read_json(summary), digest(summary), "native_output", local_id=output["native_output_id"])
     quantities = {"coefficient": {"unit": "1", "definition": {"expression": "a"}}}
     analysis = evaluate_equations(study, {"kind": "interpretation", "ids": [subject], "math": {
         "quantities": quantities, "compare": [{"subject": subject, "coefficients": "fixed"}]}},
@@ -1886,18 +1898,25 @@ def test_public_pair_comparison_preserves_unrepresentable_squared_contrast(tmp_p
     assert pair["paired_mse_difference_unit"] == "(1)^2"
 
 
-def test_implicit_residual_diagnostic_reuses_stable_common_norm():
+def test_implicit_residual_diagnostic_reuses_stable_common_norm(tmp_path):
+    from ml_platform_symbolic import ImplicitRelation
+    from ml_platform_symbolic.equation_evaluation import load_study
     from ml_platform_symbolic.expressions import parse_expression
-    from ml_platform_symbolic.hypotheses import residual_evidence
 
+    cfg, _ = problem(tmp_path / "input")
     variables = [{"id": "x0", "column": "x", "unit": "1"}]
     target = {"column": "y", "unit": "1"}
     equation = parse_expression("1e-200*target", [*variables, {"id": "target", **target}], trainable=False)
-    evidence, _, _ = residual_evidence(
-        {"kind": "implicit", "residual": equation}, np.zeros((2, 1)), np.array([1.0, 2.0]), variables, target
-    )
-    assert evidence["residual_rms"] == pytest.approx(np.sqrt(2.5) * 1e-200, rel=1e-12, abs=0)
-    assert evidence["residual_rms_reason"] is None
+    path = ImplicitRelation.bind({"id": "scaled", "kind": "implicit", "residual": equation},
+                                 {"variables": variables, "target": target}).save(tmp_path / "relation.json")
+    study = create_study({"problem": cfg, "sources": [{"relation": str(path), "candidate_id": "scaled"}]},
+                         run_dir=tmp_path / "study")
+    _, _, [row], arrays = load_study(study)
+    for partition in ("train", "selection"):
+        expected = 1e-200 * np.sqrt(np.mean(arrays[f"{partition}_y"] ** 2))
+        evidence = row["residual_evidence"][partition]
+        assert evidence["residual_rms"] == pytest.approx(expected, rel=1e-12, abs=0)
+        assert evidence["residual_rms_reason"] is None and not evidence["prediction_available"]
 
 
 def test_assessed_interval_identity_is_shared_by_display_export_and_both_readers(tmp_path):

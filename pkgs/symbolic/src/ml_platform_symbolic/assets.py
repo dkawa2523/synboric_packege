@@ -7,8 +7,9 @@ from .config import load_config
 from .data import digest
 
 
-def verify_assets(manifest_file, engine):
+def verify_assets(manifest_file, engine, *, expected_manifest_sha256=None):
     manifest_path = Path(manifest_file).resolve()
+    manifest_sha256 = expected_manifest_sha256 or digest(manifest_path)
     manifest = load_config(manifest_path)
     if not isinstance(manifest, dict):
         raise ValueError("Asset manifest must be an object")
@@ -41,4 +42,6 @@ def verify_assets(manifest_file, engine):
         seen.add(identity)
         if file.stat().st_size != size or digest(file) != checksum:
             raise ValueError(f"Asset checksum/size mismatch: {name}")
-    return directory, {**manifest, "manifest_sha256": digest(manifest_path)}
+    if digest(manifest_path) != manifest_sha256:
+        raise ValueError("Asset manifest changed during verification")
+    return directory, {**manifest, "manifest_sha256": manifest_sha256}

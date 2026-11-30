@@ -23,14 +23,20 @@ def package_identity(package=None):
     return {"version": installed, "mode": "installed", "installed_metadata_version": installed}
 
 
+def is_runtime_file(path):
+    """Recognize a package-relative executable or offline renderer asset."""
+    return (
+        not {"__pycache__", "build", "dist"} & set(path.parts)
+        and (path.suffix in {".py", ".jl", ".html", ".js", ".mjs"} or path.parts[:1] == ("math_render",))
+    )
+
+
 def runtime_files(package):
     """One payload inventory, including the bounded offline math renderer assets."""
     package = Path(package)
     return sorted(
         path for path in package.rglob("*")
-        if path.is_file()
-        and not {"__pycache__", "build", "dist"} & set(path.relative_to(package).parts)
-        and (path.suffix in {".py", ".jl", ".html", ".js", ".mjs"} or path.relative_to(package).parts[0] == "math_render")
+        if path.is_file() and is_runtime_file(path.relative_to(package))
     )
 
 

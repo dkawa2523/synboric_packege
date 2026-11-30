@@ -8,7 +8,7 @@ import numpy as np
 
 from .constraints import equation_unit
 from .data import model_matrix, observed_target, public_unit, read_json, value_digest
-from .expressions import inspect_equation
+from .expressions import evaluate, inspect_equation
 from .model import _bound_schema, _frozen_units
 from .units import _unit_record, coherent_unit_label, declared_unit_labels, unit_policy, unit_spec
 
@@ -17,6 +17,20 @@ MAX_RELATION_BYTES = 20_000_000
 
 def relation_variables(schema):
     return [*schema["variables"], {"id": "target", **schema["target"]}]
+
+
+def residual_values(record, X, y):
+    """Evaluate R(X,y) in the working coordinates of the frozen relation."""
+    from .coordinates import prediction_schema
+    from .execution_views import verify_subject
+
+    verify_subject(record)
+    schema = prediction_schema(record)
+    X, y = np.asarray(X, dtype=float), np.asarray(y, dtype=float)
+    if X.ndim != 2 or X.shape[1] != len(schema["variables"]) or y.ndim != 1 or len(y) != len(X):
+        raise ValueError("Residual matrix and observed target must match the declared rows and input order")
+    with unit_policy(schema):
+        return evaluate(record["residual"], np.column_stack([X, y]), relation_variables(schema))
 
 
 def residual_quantity(equation, schema):
@@ -129,7 +143,7 @@ class ImplicitRelation:
     def _evaluate_residual(self, frame, target_values, *, units, target_unit):
         import pandas as pd
 
-        from .hypotheses import _residual_evaluation
+        from .coordinates import input_membership
 
         self._verify()
         schema = self.schema
@@ -146,10 +160,9 @@ class ImplicitRelation:
             pd.DataFrame({target["column"]: target_values}), schema, target, source,
             allow_invalid=True, include_reasons=True,
         )
-        values, input_valid, target_finite, _, view_valid = _residual_evaluation(
-            self.record, X, y, schema["variables"], target, original_domain_checked=True,
-        )
-        return X, values, input_valid, target_finite, admitted, view_valid, input_reasons, target_reasons
+        values = residual_values(self.record, X, y)
+        input_valid = input_membership(X, schema, original_domain_checked=True)
+        return X, values, input_valid, np.isfinite(y), admitted, np.isfinite(values), input_reasons, target_reasons
 
     def residual_rows(self, frame, *, units=None, target_unit=None):
         """Return R(X,y), retaining unexecutable rows and their first failing stage."""
@@ -181,13 +194,9 @@ class ImplicitRelation:
         return residual_quantity(self.record["residual"], self.schema)
 
     def _projection(self):
-        self._verify()
-        if self.predictor is None:
-            raise ValueError(f"X-only prediction unavailable: {self.prediction_unavailable_reason}")
-        from .execution_views import bind_view
         from .hypotheses import Prediction
 
-        return Prediction(bind_view(self.record, {"name": "projection", "settings": {}}), self.metadata)
+        return Prediction(self.record, self.metadata)
 
     def predict(self, frame, *, units=None, output_unit=None):
         """Use an explicitly available X-only projection, never observed-y brackets."""

@@ -74,7 +74,7 @@ DATA_FILES = (
 MECHANISM_CASES = ("multiplicative", "positive_domain", "wrong_prior", "zero_factor")
 
 # Explicit source roots only. Never walk results, build, runtime, weights, or private data.
-ROOTS = ("docs", "examples", "benchmarks", "scripts", "pkgs/symbolic/src", "containers", "tests")
+ROOTS = ("docs", "examples", "benchmarks", "scripts", "containers", "tests")
 SUFFIXES = {".py", ".jl", ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".csv", ".html", ".js", ".mjs", ".cjs", ".sh", ".ps1"}
 
 

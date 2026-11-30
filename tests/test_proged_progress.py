@@ -66,4 +66,4 @@ def test_completed_proged_snapshot_recovery(tmp_path, monkeypatch, exit_kind):
     assert 0 < progress["fit_completed_count"] < progress["generated_count"]
     assert progress["fit_completed_count"] == progress["fit_started_count"]
     assert summary["exported_candidates"] > 0
-    assert read_json(summary["original_execution"]["artifact"])["status"] in {"failed", "timeout"}
+    assert read_json(directory / summary["original_execution"]["artifact"])["status"] in {"failed", "timeout"}

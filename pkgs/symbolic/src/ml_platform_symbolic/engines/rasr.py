@@ -9,7 +9,7 @@ import numpy as np
 from ..data import write_json
 from ..expressions import inspect_equation, lower_integer_powers
 from .torch_runtime import thread_count, torch_thread_scope
-from .base import DiscoveryResult, checked_candidate, validate_options
+from .base import DiscoveryResult, checked_candidate, native_input_context, native_output, rejected_export, validate_options, validated_request
 
 SUPPORTED_OPTIONS = {
     "threads",
@@ -52,6 +52,15 @@ def capabilities():
             "pretraining_overlap": "unknown; inference only, no fine-tuning",
         },
     }
+
+
+RASR_SEMANTICS = {"basis": "RASR native tokens and fitted constants interpreted with frozen input and output scaling"}
+
+
+def rasr_input_context(request, fitted):
+    return native_input_context(request, request.variables, request.target,
+        normalization={"X_mean": fitted.X_mean_.tolist(), "X_std": fitted.X_std_.tolist(),
+                       "y_mean": float(fitted.y_mean_), "y_scale": float(fitted.y_std_scale_)})
 
 
 def export_candidate(candidate, fitted, variables, target):
@@ -131,7 +140,7 @@ def validate_request(request, context):
     validate_options(request.options, SUPPORTED_OPTIONS)
     if "operator_mask" in request.options and type(request.options["operator_mask"]) is not bool:
         raise ValueError("operator_mask must be a boolean")
-    if request.equation_template or request.limits.get("equation_template"):
+    if request.equation_template is not None:
         raise ValueError("Native RASR does not implement equation templates; use an explicit proposal + joint template fit engine")
     if not 1 <= len(request.variables) <= 11:
         raise ValueError("RASR requires 1..11 supplied features; native truncation is forbidden")
@@ -143,13 +152,12 @@ def validate_request(request, context):
 
 
 def discover(request, context):
-    validate_request(request, context)
+    validated_request(request, context, validate_request)
     with torch_thread_scope(request.options):
         return _discover(request, context)
 
 
 def _discover(request, context):
-    validate_request(request, context)
     os.environ.update(
         XDG_CACHE_HOME=str(context.assets_dir / "cache/xdg"),
         HF_HOME=str(context.assets_dir / "cache/hf"),
@@ -192,6 +200,7 @@ def _discover(request, context):
         from .rasr_refinement import ResponseRefinement
         response_refinement = ResponseRefinement(request, fitted, context.work_dir / "rasr_refinement.json")
         fitted.coefficient_solver = response_refinement
+        progress.response_refinement = response_refinement
     if len(request.variables) > fitted.n_variables:
         raise ValueError("Configured RASR model width is smaller than supplied features")
     operator_mask = None
@@ -209,21 +218,23 @@ def _discover(request, context):
         fitted.fit(request.X, request.y, simplify_expressions=False)
         fit_seconds = time.monotonic() - start
         progress("native_fit_completed")
-        candidates, rejected = [], []
+        candidates, rejected, native_outputs = [], [], []
         for rank, native in enumerate(fitted.results_):
+            original = {"native_rank": rank, "tokens": native.tokens, "constants": native.constants}
+            equation = None
             try:
                 equation = export_candidate(native, fitted, request.variables, request.target)
-                candidates.append(
-                    checked_candidate(
-                        "rasr",
-                        rank,
-                        equation,
-                        request,
-                        lambda X, index=rank: np.asarray(fitted.predict(X, nth_best_beam=index)).reshape(-1),
-                    )
+                candidate = checked_candidate(
+                    rank, equation, request,
+                    lambda X, index=rank: np.asarray(fitted.predict(X, nth_best_beam=index)).reshape(-1),
+                    reference="RASR.predict on the original ranked beam and frozen Train normalization",
                 )
+                candidates.append(candidate)
+                output = native_output(rank, request, original, candidate=candidate, semantics=RASR_SEMANTICS)
             except (ValueError, TypeError, OverflowError) as exc:
-                rejected.append({"native_rank": rank, "reason": str(exc)})
+                output = native_output(rank, request, original, error=exc, equation=equation, semantics=RASR_SEMANTICS)
+                rejected.append(rejected_export(output, native_rank=rank))
+            native_outputs.append(output)
         path = write_json(
             context.work_dir / "rasr_native.json",
             {
@@ -252,6 +263,8 @@ def _discover(request, context):
                 "native_fit_seconds": fit_seconds,
                 "native_progress": progress.summary,
                 "native_candidates": len(fitted.results_),
+                "native_outputs": native_outputs,
+                "native_output_context": rasr_input_context(request, fitted),
                 "operator_mask": {
                     "enabled": operator_mask is not None,
                     "runtime_patch_version": 1 if operator_mask else None,
@@ -262,12 +275,14 @@ def _discover(request, context):
                     "coordinates": "generated normalized tree only; fixed normalization preserved and full portable tree checked",
                     "distribution": "restricted decoder distribution, not the original unrestricted sampling distribution",
                 },
+                "constraint_activity": {"required_responses": response_refinement.activity()} if response_refinement else {},
                 "response_search": {
                     "method": "RASR + constrained native refinement" if response_refinement else "native RASR",
                     "stage": "native candidate refinement before native ranking; independent optional operator-token mask",
                     "runtime_patch_version": 1 if response_refinement else None,
                     "solver": "common explicit constrained coefficient fit" if response_refinement else "native curve_fit",
-                    "execution": "serial; original native restart count retained",
+                    "restart_policy": "serial; original native restart count retained",
+                    **({"execution": response_refinement.activity()} if response_refinement else {}),
                     "attempts": response_refinement.records if response_refinement else [],
                     "known_template_support": "not provided by this native refinement path",
                 },

@@ -83,7 +83,7 @@ def _project_decimals(value, cast):
     return value
 
 
-def load_config(path, *, problem_path=None, literal_fields=(), exact_fields=()):
+def load_config(path, *, problem_path=None, literal_fields=(), exact_fields=(), section=()):
     """Read strict JSON or YAML, optionally retaining a Problem's authored numbers."""
     from decimal import Decimal, InvalidOperation
 
@@ -126,7 +126,13 @@ def load_config(path, *, problem_path=None, literal_fields=(), exact_fields=()):
     if problem_path is None:
         return parsed
 
-    owner = parsed
+    def selected(document):
+        for name in section:
+            document = document.get(name) if isinstance(document, dict) else None
+        return document
+
+    settings = selected(parsed)
+    owner = settings
     for key in problem_path:
         owner = owner.get(key) if isinstance(owner, dict) else None
     declared = {}
@@ -135,13 +141,14 @@ def load_config(path, *, problem_path=None, literal_fields=(), exact_fields=()):
         data = owner.get("data")
         if isinstance(data, dict):
             declared["data"] = {key: data[key] for key in ("domain", "unit_definitions") if data.get(key)}
-    if literal_fields:
-        declared.update({key: parsed[key] for key in literal_fields if key in parsed})
+    if literal_fields and isinstance(settings, dict):
+        declared.update({key: settings[key] for key in literal_fields if key in settings})
     value = _project_decimals(parsed, float)
-    if exact_fields and isinstance(parsed, dict):
+    if exact_fields and isinstance(settings, dict):
         from .formula import _decimal_data
 
-        value.update({key: _decimal_data(parsed[key], exact=True) for key in exact_fields if key in parsed})
+        projected = selected(value)
+        projected.update({key: _decimal_data(settings[key], exact=True) for key in exact_fields if key in settings})
     return value, _project_decimals(declared, str)
 
 

@@ -70,9 +70,17 @@ def test_report_binds_published_reference_and_official_starts_to_saved_observati
     assert "公式開始点 1 · agreement" in page and "公式開始点 2 · failed" in page
     assert "&lt;script&gt;" in page and "<script>alert" not in page
     assert page.count("描画 54 / 保存 54 行") == 2
+    assert "照合上限" in page and "rss_relative_error" in page
     assert "Observed vs predicted · Full-data fit" in page and "Residuals · Full-data fit" in page
     assert page.count('data-math-axis="x"') == page.count('data-math-axis="y"') == 2
     assert 'href="results.json"' in page and hashlib.sha256(raw).hexdigest() in page
     assert set(tmp_path.iterdir()) == {source, report} and source.read_bytes() == raw
     with pytest.raises(FileExistsError):
         write_report(tmp_path)
+    incomplete = tmp_path / "truncated"
+    incomplete.mkdir()
+    evidence["attempts"][0]["prediction_rows"]["observed"].pop()
+    (incomplete / "results.json").write_text(json.dumps(evidence), encoding="utf-8")
+    with pytest.raises(ValueError, match="every published observation"):
+        write_report(incomplete)
+    assert not (incomplete / "report.html").exists()

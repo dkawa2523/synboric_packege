@@ -121,17 +121,18 @@ def test_full_y_hard_response_enters_native_fit_with_negative_scale(tmp_path, de
                                        "sign": -1, "tolerance": 0., "points": [{"x": 3.}]}]
     else:
         r.limits.update(probes=[{"x": 1.}], response_bounds=[2.9, 3.1])
-    cp = prepare_response_search(r, allow_template=True)
+    cp = prepare_response_search(r)
     assert not response_feasible(np.asarray(cp["points"])[:, 0]**2-2*(.7+1.3*np.log(np.asarray(cp["points"])[:, 0])), cp)
     result = discover(r, c)
     assert result.status == "ok", result.summary
     assert result.summary["response_search"]["subset_counts"]["feasible"] > 0
     execution = result.summary["response_search"]["execution"]
+    assert execution["measurement"] == "direct" and execution["stage"] and execution["source"]
     assert execution["evaluated"] and execution["count"] > 0
     eq = result.candidates[0].equation
     assert response_feasible(evaluate(eq, np.asarray(cp["points"]), r.variables), cp)
     assert np.mean((evaluate(eq, r.X, r.variables)-r.y)**2) > .1
-    assert result.candidates[0].native_check["finite_point_feasible"]
+    assert result.candidates[0].fit["finite_point_feasible"]
 
 
 def test_multicomposed_arguments_rejected_before_singleton_pruning(tmp_path):
@@ -315,13 +316,15 @@ def test_distinct_call_native_joint_fit_and_reload(tmp_path, hard_constraint):
     r, c = distinct_request(tmp_path)
     if hard_constraint:
         r.limits.update(probes=[{"left": 2., "right": 1.}], response_bounds=[-3.5, -3.4])
-        compiled = prepare_response_search(r, allow_template=True)
+        compiled = prepare_response_search(r)
         assert not response_feasible(np.array([-3.9]), compiled)
     result = discover(r, c)
     assert result.status == "ok", result.summary
     summary = result.summary["equation_template"]
     assert summary["descriptor_call_rows"] == 2 * len(r.X)
-    assert summary["joint_observation_rows"] == len(r.X)
+    assert summary["joint_observation_rows"] == result.summary["native_effective_rows"] == len(r.X)
+    assert result.summary["native_row_evidence"] == {
+        "expanded_descriptor_rows": 2 * len(r.X), "regressor_design_rows": len(r.X), "regressor_target_rows": len(r.X)}
     candidate = result.candidates[0]
     eq = candidate.equation
     assert candidate.native_check["passed"] and len(eq["parameters"]) == 2

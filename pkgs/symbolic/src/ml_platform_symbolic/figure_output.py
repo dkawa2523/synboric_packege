@@ -9,6 +9,8 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
 
+from .publication import cached, checkpoint
+
 
 def method_color(method):
     """Stable method identity, independent of the viewed candidates."""
@@ -35,7 +37,7 @@ def _figure_csv_digest(rows):
     return checksum.hexdigest()
 
 
-def _figure_text(figure, csv_file, method_conditions, subjects, symbols):
+def _figure_metadata(figure, method_conditions, subjects, symbols):
     """Keep figure-specific conditions and refer to the single exact row table."""
     from .figure_equations import equation_output, equation_references
 
@@ -62,11 +64,64 @@ def _figure_text(figure, csv_file, method_conditions, subjects, symbols):
         references.append(reference)
     if references:
         metadata["equation_references"] = references
+    return metadata
+
+
+def _figure_text(figure, csv_file, metadata):
     return "\n".join([
         figure["title"], "", f"All saved rows are in {csv_file}.",
         "Complete equations and conditions are in equations.txt and tables/equations.csv.",
         "", json.dumps(metadata, ensure_ascii=False, indent=2, allow_nan=False), "",
     ])
+
+
+def verify_diagnostic_sources(directory, inventory, report):
+    """Check the published row bindings without expanding point or model payloads."""
+    from .data import value_digest
+
+    from .report_storage import figure_subjects
+
+    expected, by_subject = {}, {}
+    for identifier, index in report.index["figures"].items():
+        figure = report.get(("plots", "figures", index), descendants=False)
+        if figure.get("id") != identifier:
+            raise ValueError("Saved figure differs from its catalog")
+        for subject in figure_subjects(figure):
+            by_subject.setdefault(subject, []).append(identifier)
+        if "diagnostic" in figure:
+            expected[identifier] = figure
+    if by_subject != report.by_subject:
+        raise ValueError("Saved subject figure catalog differs from its figures")
+    name = "metadata/diagnostic_figures.txt"
+    if not expected and name not in report.files:
+        return 0
+    if name not in report.files:
+        raise ValueError("Missing saved diagnostic figure descriptions")
+    total = len(expected)
+    with (directory / name).open(encoding="utf-8") as stream:
+        for line in stream:
+            note = json.loads(line)
+            identifier = note["id"]
+            figure = expected.pop(identifier, None)
+            entry = inventory["figures"].get(identifier, {})
+            binding = note.pop("diagnostic_source", {})
+            if not figure or binding != entry.get("diagnostic_source"):
+                raise ValueError("Diagnostic figure inventory differs from its saved description: " + identifier)
+            definition = figure["diagnostic"]
+            candidate_path = "tables/" + figure["source_table"] + ".csv"
+            observed_path = "tables/" + definition["observations"] + ".csv"
+            sources = {**definition, "candidates_csv": candidate_path, "candidates_sha256": report.files[candidate_path],
+                       "observations_csv": observed_path, "observations_sha256": report.files[observed_path]}
+            files = entry["files"]
+            if (binding != {**sources, "sha256": value_digest({"binding": sources, "figure": note})}
+                    or entry.get("csv_sha256") != sources["candidates_sha256"]
+                    or (files.get("csv"), files.get("observations_csv"), files.get("txt")) != (candidate_path, observed_path, name)
+                    or any(note.get(key) != figure.get(key) for key in
+                           ("id", "candidate_id", "diagnostic", "source_table", "partition", "axes", "axis_ranges", "series_order"))):
+                raise ValueError("Diagnostic figure differs from its saved row range or columns: " + identifier)
+    if expected:
+        raise ValueError("Missing diagnostic figure descriptions")
+    return total
 
 
 def _file_id(value):
@@ -92,8 +147,11 @@ def _figure_directory(figure):
 
 
 def _write_asset(directory, path, content, file_hashes):
-    (directory / path).write_bytes(content)
-    file_hashes[path.as_posix()] = hashlib.sha256(content).hexdigest()
+    value = hashlib.sha256(content).hexdigest()
+    if cached(directory / path) != value:
+        (directory / path).write_bytes(content)
+        checkpoint(directory / path, value)
+    file_hashes[path.as_posix()] = value
 
 
 def _write_panels(groups, directory, axes, keys, inventory, font, file_hashes):
@@ -112,6 +170,15 @@ def _write_panels(groups, directory, axes, keys, inventory, font, file_hashes):
         width = 580 if across else 940
         x = y = row_height = 0
         entry = _figure_directory(first)
+        svg_path = entry / (_file_id(group) + "_panels.svg")
+        png_path = svg_path.with_suffix(".png")
+        for figure in panels:
+            inventory[figure["id"]]["files"].update(panel_svg=svg_path.as_posix(), panel_png=png_path.as_posix())
+        if cached(directory / svg_path):
+            if not cached(directory / png_path):
+                svg = (directory / svg_path).read_text(encoding="utf-8")
+                _write_asset(directory, png_path, svg_to_bytes(svg_string=svg, zoom=1.5, font_family="DejaVu Sans"), file_hashes)
+            continue
         combined = ET.Element(svg_ns + "svg", {"width": str(width * columns), "role": "img", "data-figure-id": group})
         ET.SubElement(combined, svg_ns + "title").text = " · ".join(figure["title"] for figure in panels)
         ET.SubElement(combined, svg_ns + "rect", {"width": "100%", "height": "100%", "fill": "white"})
@@ -136,16 +203,12 @@ def _write_panels(groups, directory, axes, keys, inventory, font, file_hashes):
                 x = row_height = 0
         combined.attrib.update(height=str(y), viewBox=f"0 0 {width * columns} {y}")
         svg = attach_equation_key(ET.tostring(combined, encoding="unicode"), list(group_keys.values()))
-        svg_path = entry / (_file_id(group) + "_panels.svg")
-        png_path = svg_path.with_suffix(".png")
         (directory / svg_path).parent.mkdir(parents=True, exist_ok=True)
         _write_asset(directory, svg_path, svg.encode("utf-8"), file_hashes)
         _write_asset(directory, png_path, svg_to_bytes(svg_string=svg, zoom=1.5, font_family="DejaVu Sans"), file_hashes)
-        for figure in panels:
-            inventory[figure["id"]]["files"].update(panel_svg=svg_path.as_posix(), panel_png=png_path.as_posix())
 
 
-def write_figures(plot_data, directory, *, display_ids, images, source_tables=None, file_hashes=None,
+def write_figures(plot_data, directory, *, display_ids, images, source_tables=None, observation_tables=None, file_hashes=None,
                   axes=None, subjects=None, font=None):
     """Write complete source rows and optional images into the owned report stage."""
     from .reporting import _write_csv
@@ -173,6 +236,7 @@ def write_figures(plot_data, directory, *, display_ids, images, source_tables=No
                                                                     "evaluation", "conditions") if key in group}
                         for group in plot_data.get("method_groups", [])}
     inventory, panel_groups = {}, defaultdict(list)
+    diagnostic_notes = []
     for figure in plot_data["figures"]:
         identifier = _file_id(figure["id"])
         if identifier in inventory:
@@ -187,45 +251,69 @@ def write_figures(plot_data, directory, *, display_ids, images, source_tables=No
             (directory / csv_file).parent.mkdir(parents=True, exist_ok=True)
             sha = _write_csv(directory / csv_file, rows, _figure_columns(rows))
             file_hashes[csv_file.as_posix()] = sha
-        text_file = Path("metadata", "figures", identifier + ".txt")
-        files = {"csv": csv_file.as_posix(), "txt": text_file.as_posix()}
-        (directory / text_file).parent.mkdir(parents=True, exist_ok=True)
         conditions = group_conditions.get(figure.get("method_group_id"))
-        description = _figure_text(figure, files["csv"], conditions, subjects, symbols)
-        _write_asset(directory, text_file, description.encode("utf-8"), file_hashes)
+        metadata = _figure_metadata(figure, conditions, subjects, symbols)
+        text_file = Path("metadata", "figures", identifier + ".txt")
+        files = {"csv": csv_file.as_posix()}
+        binding = None
+        if source and (recipe := figure.get("diagnostic")):
+            from .data import value_digest
+
+            observed_file, observed_sha = observation_tables[recipe["observations"]]
+            text_file = Path("metadata", "diagnostic_figures.txt")
+            files["observations_csv"] = observed_file.as_posix()
+            binding = {**recipe, "observations_csv": observed_file.as_posix(), "observations_sha256": observed_sha,
+                       "candidates_csv": csv_file.as_posix(), "candidates_sha256": sha}
+            binding["sha256"] = value_digest({"binding": binding, "figure": metadata})
+            metadata["diagnostic_source"] = binding
+            figure = {**figure, "diagnostic_source": binding}
+            diagnostic_notes.append(json.dumps(metadata, ensure_ascii=False, allow_nan=False))
+        else:
+            (directory / text_file).parent.mkdir(parents=True, exist_ok=True)
+            description = _figure_text(figure, files["csv"], metadata)
+            _write_asset(directory, text_file, description.encode("utf-8"), file_hashes)
+        files["txt"] = text_file.as_posix()
         subject_ids = figure.get("subject_ids") or []
         image_requested = identifier in image_ids
         plotted_count = sum(row.get("plotted") is True for row in rows)
         image_available = plotted_count > 0
         if image_requested and image_available:
+            svg_path = image_dir / (identifier + ".svg")
+            png_path = svg_path.with_suffix(".png")
+            files.update(png=png_path.as_posix(), svg=svg_path.as_posix())
+        if image_requested and image_available and not (cached(directory / svg_path) and cached(directory / png_path)):
             from resvg_py import svg_to_bytes
 
             from .figure_equations import attach_equation_key, comparison_header_height, comparison_width
             from .figure_render import render_figure
 
-            csv_link = Path(os.path.relpath(csv_file, image_dir)).as_posix()
-            key = equation_keys.get(identifier, [])
-            comparison = collection == "comparison"
-            width = comparison_width(key) if comparison else 1000
-            diagnostics = kind in {"observed_prediction", "residual", "selection_pair_difference"}
-            header = comparison_header_height(key, width) if comparison and diagnostics else 0
-            svg = render_figure(figure, csv_link, sha, width=width, axes=(axes or {}).get(identifier),
-                                equation_ids=[card.identifier for card in key], equation_header=header, font=font)
-            svg = attach_equation_key(svg, key)
-            (directory / image_dir).mkdir(parents=True, exist_ok=True)
-            svg_path = image_dir / (identifier + ".svg")
-            png_path = image_dir / (identifier + ".png")
-            _write_asset(directory, svg_path, svg.encode("utf-8"), file_hashes)
+            if cached(directory / svg_path):
+                svg = (directory / svg_path).read_text(encoding="utf-8")
+            else:
+                csv_link = Path(os.path.relpath(csv_file, image_dir)).as_posix()
+                key = equation_keys.get(identifier, [])
+                comparison = collection == "comparison"
+                width = comparison_width(key) if comparison else 1000
+                diagnostics = kind in {"observed_prediction", "residual", "selection_pair_difference"}
+                header = comparison_header_height(key, width) if comparison and diagnostics else 0
+                svg = render_figure(figure, csv_link, sha, width=width, axes=(axes or {}).get(identifier),
+                                    equation_ids=[card.identifier for card in key], equation_header=header, font=font)
+                svg = attach_equation_key(svg, key)
+                (directory / image_dir).mkdir(parents=True, exist_ok=True)
+                _write_asset(directory, svg_path, svg.encode("utf-8"), file_hashes)
             _write_asset(directory, png_path, svg_to_bytes(svg_string=svg, zoom=1.5, font_family="DejaVu Sans"), file_hashes)
-            files.update(png=png_path.as_posix(), svg=svg_path.as_posix())
         if image_requested and figure.get("panel_group"):
             panel_groups[figure["panel_group"]].append(figure)
         inventory[identifier] = {
             "kind": kind, "title": figure["title"], "collection": collection, "partition": figure.get("partition"),
             "method_group_id": figure.get("method_group_id"), "subject_ids": subject_ids, "csv_sha256": sha,
             "row_count": len(rows), "plotted_count": plotted_count,
-            "files": files,
+            "files": files, **({"diagnostic_source": binding} if binding else {}),
         }
+    if diagnostic_notes:
+        path = Path("metadata", "diagnostic_figures.txt")
+        (directory / path).parent.mkdir(parents=True, exist_ok=True)
+        _write_asset(directory, path, ("\n".join(diagnostic_notes) + "\n").encode("utf-8"), file_hashes)
     if panel_groups:
         _write_panels(panel_groups, directory, axes or {}, equation_keys, inventory, font, file_hashes)
     return inventory

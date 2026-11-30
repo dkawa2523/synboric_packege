@@ -57,7 +57,7 @@ def sobol_indices(request, prediction, schema):
     evaluations = {}
 
     def evaluate(name, points):
-        values, valid, *_ = public_prediction(prediction.record, None, schema, source_points=points)
+        values, valid, *_ = public_prediction(prediction.record, points, schema)
         evaluations[name] = {"n_valid": int(valid.sum()), "invalid_indices": np.flatnonzero(~valid).tolist()}
         return values
 

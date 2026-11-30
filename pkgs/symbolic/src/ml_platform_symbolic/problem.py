@@ -6,7 +6,8 @@ from copy import deepcopy
 
 _LIMITS = ("max_nodes", "max_free_parameters", "require_units", "allowed_variables", "equation_template", "search_target_domain")
 _RESPONSES = {"points": "probes", "bounds": "response_bounds", "checks": "response_checks", "enforcement": "response_enforcement"}
-PROBLEM_SCHEMA_VERSION = 6
+_EXACT_RESPONSES = ("exact_probes", "exact_response_bounds", "exact_target_domain")
+PROBLEM_SCHEMA_VERSION = 7
 
 
 def requirement_identity(requirements):
@@ -61,7 +62,8 @@ def requirements_from_config(config):
         **{key: deepcopy(constraints[key]) for key in _LIMITS},
         **({"unit_search": True} if constraints.get("unit_search") else {}),
         "required_responses": {"mode": config["search"]["response_mode"],
-                               **{key: deepcopy(constraints[value]) for key, value in _RESPONSES.items()}},
+                               **{key: deepcopy(constraints[value]) for key, value in _RESPONSES.items()},
+                               **{key: deepcopy(constraints[key]) for key in _EXACT_RESPONSES if key in constraints}},
     }
 
 
@@ -110,10 +112,11 @@ def problem_requirements(document):
         raise ValueError("Unsupported problem schema")
     requirements = document["requirements"]
     fields = {"allowed_operators", "fixed_constants", "required_responses", *_LIMITS}
+    response_fields = {*_RESPONSES, "mode"}
     if (not isinstance(requirements, dict)
             or not fields | {"declaration"} <= requirements.keys() <= fields | {"unit_search", "declaration"}
             or not isinstance(requirements["required_responses"], dict)
-            or set(requirements["required_responses"]) != {*_RESPONSES, "mode"}
+            or not response_fields <= requirements["required_responses"].keys() <= response_fields | set(_EXACT_RESPONSES)
             or type(requirements["search_target_domain"]) is not bool
             or ("unit_search" in requirements and requirements["unit_search"] is not True)):
         raise ValueError("Stored common requirements must contain the complete current declaration")
@@ -122,7 +125,7 @@ def problem_requirements(document):
     source = requirements["declaration"]
     if (not isinstance(source, dict) or set(source) != set(requirements) - {"declaration"}
             or not isinstance(source["required_responses"], dict)
-            or source["required_responses"].keys() != requirements["required_responses"].keys()
+            or source["required_responses"].keys() != response_fields
             or any(source["required_responses"][key] != requirements["required_responses"][key]
                    for key in ("mode", "enforcement"))):
         raise ValueError("Working constraints differ from their source declaration")
@@ -158,6 +161,8 @@ def constraint_limits(requirements):
 def working_limits(requirements, schema):
     """Use stored response projections and map structural source-axis restrictions."""
     limits = constraint_limits(requirements)
+    responses = requirements["required_responses"]
+    limits.update({key: responses[key] for key in _EXACT_RESPONSES if key in responses})
     geometry = schema.get("input_geometry") or {}
     allowed = limits["allowed_variables"]
     if geometry.get("map") and allowed is not None:

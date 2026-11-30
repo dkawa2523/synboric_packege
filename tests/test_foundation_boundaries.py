@@ -398,7 +398,8 @@ def test_external_audit_units_preserve_inclusive_bounds_and_observation_use(
         assert changed["final_evidence_role"] == EXTERNAL_HOLDOUT
         assert changed["observation_use"][0]["collection_sha256"] != first[0]["observation_use"][0]["collection_sha256"]
         assert changed["exposure"]["prior_use"] == []
-        assert (criterion, membership) == first[1:]
+        assert membership == [True, False] and criterion["n_joint_valid"] == 1
+        assert criterion["rmse_improvement"] == pytest.approx(scale * abs(limits[0] - np.mean(train)))
 
 
 def test_site_history_follows_physical_sites_when_table_columns_change(tmp_path):
@@ -544,40 +545,23 @@ def test_pending_final_claim_cannot_be_reported_as_first_exposure(tmp_path):
                for event in exposure["prior_exposure"]["evidence"])
 
 
-@pytest.mark.parametrize("mode, representative", [("search", "b-fitted@manual"), ("filter", "a-original@manual")])
-def test_response_original_keeps_numerical_evidence_but_cannot_satisfy_required_fit(
-    tmp_path, monkeypatch, mode, representative,
-):
-    from ml_platform_symbolic.equation_evaluation import api
-
+@pytest.mark.parametrize("mode", ["search", "filter"])
+def test_manual_formulas_are_compared_against_the_declared_response_without_native_fit(tmp_path, mode):
     cfg, _ = problem(tmp_path)
     cfg["search"]["response_mode"] = mode
-    cfg['requirements']['required_responses'] = {'points': [{'x': 0.4}], 'bounds': [0.35, 0.45]}
-    collect = api._collect
-
-    def annotated_sources(*args):
-        records, bindings = collect(*args)
-        for record in records:
-            record["native_check"]["response_fit_applied"] = record["id"].startswith("b-fitted")
-        return records, bindings
-
-    monkeypatch.setattr(api, "_collect", annotated_sources)
+    cfg["requirements"]["required_responses"] = {"points": [{"x": 0.4}], "bounds": [0.35, 0.45]}
     study = create_study({"problem": cfg, "sources": [
-        {"manual": {"id": "a-original", "expression": "x"}},
-        {"manual": {"id": "b-fitted", "expression": "x"}},
+        {"manual": {"id": "inside", "expression": "x"}},
+        {"manual": {"id": "outside", "expression": "x+1"}},
     ]}, run_dir=tmp_path / "study")
-    _, _, [original, fitted], saved = load_study(study)
-    np.testing.assert_array_equal(saved["c0_selection_prediction"], saved["c1_selection_prediction"])
-    assert original["metrics"] == fitted["metrics"]
-    assert original["eligible"] is (mode == "filter")
-    assert fitted["eligible"]
-    assert original["constraint_application"]["response_enforcement"]["effective"] == "not_applied"
+    _, records, rows, _ = load_study(study)
+    assert all(not record.get("discovery_origin") for record in records)
+    inside, outside = rows
+    assert inside["eligible"] and not outside["eligible"]
+    assert outside["metrics"]["selection"]["rmse"] is not None
+    assert not any(check.get("stage") == "search_evidence" for row in rows for check in row["constraint_application"]["evaluation"])
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
-    assert read_json(comparison / "comparison.json")["display_ids"] == [representative]
-    from ml_platform_symbolic.reporting import load_report_view
-
-    view = load_report_view(comparison)
-    assert view["subjects"][0]["source"]["response_enforcement"]["effective"] == "not_applied"
+    assert read_json(comparison / "comparison.json")["display_ids"] == ["inside@manual"]
 
 
 def test_bundle_sources_keep_method_seed_and_do_not_become_one_imported_run(tmp_path):
@@ -623,6 +607,7 @@ def test_bundle_sources_keep_method_seed_and_do_not_become_one_imported_run(tmp_
             "metadata": {**frozen_origin.get("metadata", {}), **received["predictions"][engine].metadata},
         }
         original_index = original_indices[subjects[engine]]
+        assert record["candidate_id"] == original_records[original_index]["candidate_id"]
         assert rows[index]["metrics"]["selection"] == original_rows[original_index]["metrics"]["selection"]
         for field in ("prediction", "valid"):
             np.testing.assert_array_equal(arrays[f"c{index}_selection_{field}"],

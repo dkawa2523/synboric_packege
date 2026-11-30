@@ -91,6 +91,37 @@ def test_missing_weight_mass_is_not_silently_reweighted(tmp_path):
         load_ensemble(save_ensemble(tmp_path, [0.2, 0.3, 0.2]))
 
 
+def test_study_and_detached_prediction_distinguish_member_and_aggregate_domains(tmp_path):
+    from ml_platform_symbolic import compare_equations, create_study, export_result, load_result
+    from ml_platform_symbolic.equation_evaluation import load_study
+
+    source = tmp_path / "source"
+    source.mkdir()
+    path = save_ensemble(source, [.2, .6, .2])
+    table, split = source / "data.csv", source / "split.csv"
+    table.write_text("sample_id,x,y\na,1,1.2\nb,1.05,1.25\nc,1,1.2\nd,2,1.2\n", encoding="utf-8")
+    split.write_text("sample_id,partition\na,train\nb,train\nc,selection\nd,selection\n", encoding="utf-8")
+    cfg = {"data": {"local_path": str(table), "feature_columns": ["x"], "target_column": "y",
+                    "units": {"x": "1", "y": "1"}, "domain": {"y": [1.1, 1.3]}},
+           "split": {"file": str(split)}, "evaluation": {"mode": "exploratory"}, "search": {"engines": ["mean"]}}
+    study = create_study({"problem": cfg, "sources": [{"ensemble": str(path)}]}, run_dir=source / "study")
+    _, [record], _, arrays = load_study(study)
+    schema = record["applicable_schema"]
+    assert schema["target"]["domain"] == [1.1, 1.3] and schema["member_target_domain"] == [0, 10]
+    frame = pd.DataFrame({"x": [1., 2.]})
+    np.testing.assert_array_equal(load_ensemble(path).predict_members(frame), [[1., 1., 2.], [2., 2., 4.]])
+    np.testing.assert_array_equal(arrays["c0_selection_valid"], [True, False])
+    assert arrays["c0_selection_prediction"][0] == pytest.approx(1.2)
+    comparison = compare_equations(study, run_dir=source / "comparison", pair_ids=[])
+    package = export_result(comparison, subjects={"mean": record["id"]}, run_dir=source / "package", figures=False)
+    moved = package.rename(tmp_path / "received")
+    source.rename(tmp_path / "detached-source")
+    predicted = load_result(moved)["predictions"]["mean"].evaluate_rows(frame)
+    assert predicted.valid.tolist() == [True, False]
+    assert predicted.prediction.iloc[0] == pytest.approx(1.2)
+    assert predicted.invalid_reason.iloc[1] == "outside_declared_target_domain"
+
+
 def test_required_invalid_member_is_not_removed_from_posterior(synthetic_problem, tmp_path):
     from ml_platform_symbolic import create_study
     from ml_platform_symbolic.equation_evaluation import load_study
@@ -203,7 +234,7 @@ def test_actual_sampling_state_mean_survives_native_point_refit(tmp_path):
     )
     summary = json.loads(Path(discoveries[0]["summary"]).read_text())
     assert summary["structural_ensemble_status"] == "available"
-    paths = summary["native_artifacts"]
+    paths = {name: Path(discoveries[0]["summary"]).parent / file for name, file in summary["native_artifacts"].items()}
     assert digest(paths["ensemble"]) == summary["native_artifact_sha256"]["ensemble"]
     raw = json.loads(open(paths["population"], encoding="utf-8").read())
     model = load_ensemble(paths["ensemble"])

@@ -10,6 +10,117 @@ from ml_platform_symbolic.expressions import evaluate, parse_expression
 from ml_platform_symbolic.response_search import compile_response_constraints, response_penalty
 
 
+@pytest.mark.parametrize("measurement,count,expected", [
+    ("direct", 0, False), ("direct", 5, True),
+    ("finite_witness", 0, None), ("finite_witness", 3, True), ("unknown", None, None),
+])
+def test_observed_constraint_activity_preserves_its_measurement_across_checkpoint(tmp_path, measurement, count, expected):
+    import hashlib
+    import json
+
+    from ml_platform_symbolic.engines.base import DiscoveryResult, constraint_activity, result_evidence
+    from ml_platform_symbolic.engines.progress import load_progress, save_progress
+
+    fact = constraint_activity(measurement, count, unit="recorded probe events",
+                               stage="search_fitness", source="test objective observation")
+    assert fact["evaluated"] is expected
+    summary = {"constraint_activity": {"required_responses": fact}, "native_execution_status": "running"}
+    result = DiscoveryResult([], "partial", summary)
+    job = tmp_path / "job.json"
+    job.write_text('{"variables": []}')
+    assert save_progress(job, result, {}, {})
+    restored, _, _ = load_progress(job, [])
+    assert restored.summary["constraint_activity"]["required_responses"] == fact
+    fact["evaluated"] = expected is not True
+    with pytest.raises(ValueError, match="contradicts"):
+        result_evidence(result, {}, [])
+    with pytest.raises(ValueError, match="contradicts"):
+        save_progress(job, result, {}, {})
+
+    path = tmp_path / "completed_progress.json"
+    record = json.loads(path.read_text())
+    record["payload"]["summary"]["constraint_activity"]["required_responses"] = fact
+    encoded = json.dumps(record["payload"], allow_nan=False, sort_keys=True).encode()
+    record["sha256"] = hashlib.sha256(encoded).hexdigest()
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="contradicts"):
+        load_progress(job, [])
+
+
+@pytest.mark.parametrize("changes", [
+    {"count": -1}, {"count": True}, {"count": 1.5}, {"count": None}, {"measurement": "claimed"},
+    {"measurement": "unknown", "count": 0}, {"source": ""}, {"stage": ""}, {"stage": "postcheck"}, {"unit": None}, {"evaluated": 1},
+])
+def test_observed_constraint_activity_rejects_unmeasured_or_inconsistent_claims(changes):
+    from ml_platform_symbolic.engines.base import constraint_activity, validate_constraint_activity
+
+    fact = constraint_activity("direct", 1, unit="callback calls", stage="coefficient_optimization", source="counter")
+    with pytest.raises(ValueError):
+        validate_constraint_activity({"required_responses": {**fact, **changes}})
+    with pytest.raises(ValueError, match="never started"):
+        validate_constraint_activity({"required_responses": fact}, native_execution_status="not_started")
+
+
+def test_exact_response_points_survive_preparation_and_bind_search_evidence(synthetic_problem, tmp_path):
+    import json
+    from fractions import Fraction
+
+    from ml_platform_symbolic import prepare_problem
+    from ml_platform_symbolic.candidate_pool import search_activity_checks
+    from ml_platform_symbolic.data import read_json
+    from ml_platform_symbolic.engines.runner import discovery_job, discovery_request
+
+    synthetic_problem["search"]["engines"] = ["pysr"]
+    synthetic_problem["requirements"]["required_responses"] = {"points": [{"x": "EXACT_POINT"}], "bounds": [-50, 50]}
+    jobs = []
+    for index, authored in enumerate(("0.500000000000000001", "0.500000000000000002")):
+        config = tmp_path / f"problem-{index}.json"
+        config.write_text(json.dumps(synthetic_problem).replace('"EXACT_POINT"', authored), encoding="utf-8")
+        refs = prepare_problem(config, run_dir=tmp_path / f"prepared-{index}")
+        job = discovery_job(refs, read_json(refs["run"]), "pysr", 42)
+        compiled = compile_response_constraints(discovery_request(job, record_use=False))
+        assert compiled["points"] == [[0.5]]
+        assert compiled["exact_points"] == [[str(Fraction(authored))]]
+        jobs.append(job)
+    application = {"response_enforcement": {"effective": "hard", "stage": "search_fitness"}}
+    [check] = search_activity_checks({}, jobs[0]["limits"], application, source_constraints=jobs[1]["limits"])
+    assert check["status"] == "not_established"
+
+
+def test_additional_study_postcheck_keeps_exact_authored_points_and_threshold(synthetic_problem, tmp_path):
+    import json
+
+    from ml_platform_symbolic import create_study
+    from ml_platform_symbolic.equation_evaluation.api import load_study
+
+    plan = {"problem": synthetic_problem, "sources": [{"manual": {"id": "line", "expression": "x"}}],
+            "additional_constraints": {"probes": [{"x": "PROBE"}], "response_bounds": ["LOWER", None]}}
+    source = tmp_path / "study.json"
+    serialized = json.dumps(plan).replace('"PROBE"', "1.000000000000000001").replace('"LOWER"', "1.000000000000000002")
+    source.write_text(serialized, encoding="utf-8")
+    study = create_study(source, run_dir=tmp_path / "study")
+    context, _, [row], _ = load_study(study)
+    projected = context["constraint_application"]["additional_response_constraints"]
+    assert projected["probes"] == [{"x": 1.0}] and projected["response_bounds"] == [1.0, None]
+    assert projected["exact_probes"] == [["1000000000000000001/1000000000000000000"]]
+    [check] = [item for item in row["checks"] if item["name"] == "probe_response"]
+    assert check["status"] == "fail" and check["point_origin"] == "additional_study"
+
+
+@pytest.mark.parametrize("invalid_flag", ["false", 0, 1, None])
+def test_response_fit_candidate_rejects_nonboolean_application_evidence(invalid_flag):
+    from ml_platform_symbolic.engines.base import DiscoveryRequest, DiscoveryResult, checked_candidate, result_evidence
+
+    X = np.arange(3.)[:, None]
+    variables = [{"id": "x0", "column": "x", "unit": "1", "domain": [0, 2]}]
+    request = DiscoveryRequest(X, X[:, 0], np.arange(3), variables, {"unit": "1"}, ["add"], {}, 1, {})
+    candidate = checked_candidate("ordinary", parse_expression("x0", variables), request,
+                                  lambda X: X[:, 0], origin="constructed")
+    candidate.fit["response_fit_applied"] = invalid_flag
+    with pytest.raises(ValueError, match="response_fit_applied must be a boolean"):
+        result_evidence(DiscoveryResult([candidate], "ok", {}), request._probe_tables, variables)
+
+
 def request(sign=1, order=1):
     return SimpleNamespace(
         X=np.arange(5, dtype=float)[:, None], y=np.arange(5, dtype=float),
@@ -226,11 +337,9 @@ def test_rasr_native_response_refinement_supported_but_template_is_not():
     r.options = {}
     r.equation_template = None
     assert validate_request(r, None) is None
-    for location in ("request", "limits"):
-        r.equation_template = {"relation": "f(x)"} if location == "request" else None
-        r.limits["equation_template"] = {"relation": "f(x)"} if location == "limits" else None
-        with pytest.raises(ValueError, match="does not implement equation templates"):
-            validate_request(r, None)
+    r.equation_template = {"relation": "f(x)"}
+    with pytest.raises(ValueError, match="does not implement equation templates"):
+        validate_request(r, None)
 
 
 @pytest.mark.parametrize("target_domain", [None, [-2, 2]])

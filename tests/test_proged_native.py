@@ -103,8 +103,6 @@ def test_completed_rejected_native_candidate_is_counted_not_exported(tmp_path):
         [{"id": "x0", "column": "x", "unit": "1"}], {"unit": "1"}, ["add", "mul", "pow_int"],
         {"max_nodes": 30}, 17, {"grammar": "S -> 'C' '*' 'x0' '**' '2' '+' 'C' [1.0]",
         "sample_size": 1, "max_attempts": 2, "max_constants": 1})
-    import sympy as sp
-    original_lambdify = sp.lambdify
     snapshots = []
     result = discover(request, DiscoveryContext(tmp_path, checkpoint=lambda value: snapshots.append(value)))
     assert not result.candidates and result.status == "failed"
@@ -113,6 +111,10 @@ def test_completed_rejected_native_candidate_is_counted_not_exported(tmp_path):
     assert result.summary["native_execution_status"] == "completed"
     assert len(result.summary["rejected_exports"]) == 1
     raw = read_json(result.native_artifacts["native_models"])
+    [output] = result.summary["native_outputs"]
+    assert snapshots[0].summary["native_outputs"] == [output]
+    assert output["native"] == raw["models"][0]
+    assert output["admission"]["status"] == "rejected" and output["numerical_availability"]["status"] == "unavailable"
     assert raw["models"][0]["valid"] is False
     assert "**2" in raw["models"][0]["expression"].replace(" ", "")
 

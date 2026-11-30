@@ -58,7 +58,8 @@ def test_template_complete_fit_and_saved_readout(synthetic_problem, tmp_path, mo
         {
             "prepared_run": str(refs["run"]),
             "sources": [{"discovery": discovery["summary"]}],
-            "parameter_evidence_ids": [discovery_subject_id(candidate["candidate_id"], digest(discovery["summary"]), "native")],
+            "parameter_evidence_ids": [discovery_subject_id(summary, digest(discovery["summary"]), candidate["origin"],
+                                                           local_id=candidate["candidate_id"])],
             "engineering_tolerance": {"value": 0.01, "unit": "1"},
             "final_history": "known_exposed",
         },
@@ -112,6 +113,6 @@ def test_unsupported_adapter_does_not_run_unconstrained(synthetic_problem, tmp_p
     with pytest.raises(RuntimeError, match="unsupported"):
         run_discovery(refs, "dictionary", 7, tmp_path / "native")
     summary = read_json(tmp_path / "native/engine_summary.json")
-    assert summary["status"] == "blocked"
+    assert summary["status"] == "unsupported"
     assert summary["native_execution_status"] == "not_started"
     assert not (tmp_path / "native/candidates.jsonl").exists()

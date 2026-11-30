@@ -14,7 +14,7 @@ from ..response_search import (
     response_enforcement,
     response_feasible,
 )
-from .base import DiscoveryResult, checked_candidate, validate_options, validated_request
+from .base import DiscoveryResult, checked_candidate, constraint_activity, validate_options, validated_request
 
 SUPPORTED_OPTIONS = set()
 
@@ -85,10 +85,19 @@ def discover(request, context):
             "points": [list(row) for row in dict.fromkeys(map(tuple, np.concatenate([request.X, points])))],
             "bounds": support,
         }
+    constraints = fit_constraints(compiled, "hard" if response is not None else "none", request.variables)
+    response_calls = 0
+    if response is not None and response["terms"] and constraints is not None:
+        evaluate_constraints, lower, upper = constraints
+        def counted_constraints(state):
+            nonlocal response_calls
+            response_calls += 1
+            return evaluate_constraints(state)
+        constraints = counted_constraints, lower, upper
     fitted = fit_coefficients(
         equation, request.X, request.y, request.variables, diagnostics=fit_evidence,
         weights=request.weights,
-        constraints=fit_constraints(compiled, "hard" if response is not None else "none", request.variables),
+        constraints=constraints,
         data_scale=compiled["data_scale"] if compiled else None,
     )
     if response is not None and not response_feasible(
@@ -100,12 +109,14 @@ def discover(request, context):
     ).all():
         raise ValueError("Known-form fit violates original target support; no clipping")
     candidate = checked_candidate(
-        "known_form", 0, fitted, request, lambda X: evaluate(fitted, X, request.variables), native_ieee=False
+        0, fitted, request, lambda X: evaluate(fitted, X, request.variables), native_ieee=False,
+        origin="constructed", reference="Common evaluation of the fitted user-supplied equation template",
     )
-    candidate.native_check["kind"] = "shared_evaluator_reference; no independent engine export oracle"
+    candidate.fit["solver_converged"] = fit_evidence.get("success")
     if response is not None:
-        candidate.native_check.update(finite_point_feasible=True, solver_converged=fit_evidence.get("success"))
-    activity = {"evaluated": True, "count": 1, "unit": "fixed-form coefficient fits accepted under the response conditions"}
+        candidate.fit["finite_point_feasible"] = True
+    activity = constraint_activity("direct", response_calls, unit="coefficient constraint callback evaluations",
+        stage="coefficient_optimization", source="Counter in the fixed-template fit constraints callback")
     return DiscoveryResult(
         [candidate],
         "ok",

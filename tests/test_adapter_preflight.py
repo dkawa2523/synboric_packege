@@ -9,6 +9,23 @@ from ml_platform_symbolic.engines.base import DiscoveryContext, DiscoveryRequest
 from ml_platform_symbolic.engines.registry import ENGINES, get_engine
 
 
+@pytest.mark.parametrize("change", [
+    {"operators": ["unknown_operator"]}, {"operators": "add"}, {"requires_assets": 0},
+    {"search_constraints": "probes"}, {"constraints": []}, {"input_projection": "false"},
+    {"equation_template": "unsupported"}, {"fixed_constants": 1}, {"unit_search": {"choices": {"unit_mode": "hard"}}},
+    {"response_enforcement": {"supported": ["soft"], "default": "hard"}},
+])
+def test_static_capabilities_are_validated_at_the_shared_boundary(change):
+    from types import SimpleNamespace
+
+    from ml_platform_symbolic.engines.registry import engine_capabilities
+
+    caps = {"operators": ["add"], "requires_assets": False, **change}
+    module = SimpleNamespace(discover=lambda *_: None, capabilities=lambda: caps)
+    with pytest.raises(ValueError, match="Adapter capabilities"):
+        engine_capabilities(module)
+
+
 @pytest.fixture
 def discovery_request():
     X = np.arange(1.0, 9.0).reshape(-1, 1)

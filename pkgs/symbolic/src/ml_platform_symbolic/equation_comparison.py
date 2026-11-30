@@ -31,46 +31,41 @@ from .selection import (
 from .units import apply_quantity_map, output_difference, public_unit
 
 
-def freeze_discovery_comparison(prepared, root, *, study_plan=None, interpretation=False):
+def freeze_discovery_comparison(root, *, interpretation=False):
     """Freeze Selection or resume from completed evidence for the same task."""
     from . import create_study, evaluate_equations
     from .data import load_prepared_run
-    from .engines.runner import discovery_records
-    from .equation_evaluation.api import read_evaluation_result, validate_study_plan
+    from .engines.runner import discovery_records, read_discovery_task
+    from .equation_evaluation.api import _study_plan_file, read_evaluation_result
     from .selection import read_comparison, select_representatives
 
-    refs, _ = load_prepared_run(prepared)
     root = Path(root)
-    saved_plan = read_json(refs["study_plan"]) if "study_plan" in refs else {}
-    if study_plan is not None and "study_plan" in refs and value_digest(study_plan) != value_digest(saved_plan):
-        raise ValueError("Study plan differs from the prepared run")
-    plan = saved_plan if study_plan is None else study_plan
-    validate_study_plan(plan)
-    if {"prepared_run", "problem", "sources"} & set(plan):
-        raise ValueError("The comparison uses this prepared problem and discovery sources")
-    discoveries, summaries = discovery_records(refs, root)
+    state, prepared = read_discovery_task(root)
+    refs, _ = load_prepared_run(prepared)
+    plan, _, declared = _study_plan_file(refs["study_plan"])
+    discoveries, summaries = discovery_records(root, expected_prepared_sha256=state["prepared_sha256"])
     missing = [f"{engine}/{row['seed']}" for engine, rows in summaries.items()
                for row in rows if row["status"] == "not_run"]
     if missing:
         raise ValueError("Cannot compare missing discoveries: " + ", ".join(missing))
     study = root / "study"
-    request = {"purpose": "local_prediction", "question": "Compare equations on fixed Selection rows.",
-               **plan, "prepared_run": refs["run"],
-               "sources": [{"discovery": ref["summary"]} for ref in discoveries]}
+    request = {**plan, "prepared_run": refs["run"], "sources": [{"discovery": ref["summary"]} for ref in discoveries]}
+    expected_sources = {str(Path(ref["summary"]).resolve()): ref["summary_sha256"] for ref in discoveries}
     if study.exists():
-        expected_sources = {str(Path(ref["summary"]).resolve()): digest(ref["summary"]) for ref in discoveries}
+        from decimal import Decimal
+
         with open_study_evidence(study, verify_sources=True) as (context, _, _, _):
-            saved_request = read_json(study / "request.json")
+            saved_request = read_json(study / "request.json", parse_float=Decimal)
             subjects = saved_request.pop("sources")
             saved_request.pop("prepared_run")
-            wanted_plan = {key: value for key, value in request.items() if key not in {"sources", "prepared_run"}}
+            wanted_plan = read_json(refs["study_plan"], parse_float=Decimal)
             if (saved_request != wanted_plan or context["prepared_sha256"] != digest(refs["run"])
                     or len(subjects) != len(expected_sources)
                     or any(set(subject) != {"discovery"} for subject in subjects)
                     or any(context["source_bindings"].get(path) != sha for path, sha in expected_sources.items())):
                 raise ValueError("Saved Study belongs to a different discovery comparison")
     else:
-        create_study(request, run_dir=study)
+        create_study(request, run_dir=study, _discovery_hashes=expected_sources, _declared_fields=declared)
     study_hash = digest(study / "study.json")
     evaluations = []
     if interpretation:
@@ -867,8 +862,9 @@ def _method_summaries(context, records, rows, representatives, groups, alternati
             "selection_n_valid": int(np.count_nonzero(selection_valid)) if selection_valid is not None else None,
             "n_nodes": chosen_row.get("n_nodes") if chosen_row else None,
             "n_free": chosen_row.get("n_parameters") if chosen_row else None,
-            "n_train_rows": native.get("native_effective_rows", native.get("train_rows", native.get("n_train_rows"))),
-            "supplied_train_rows": native.get("input_rows"),
+            "n_train_rows": native.get("native_effective_rows"),
+            "supplied_train_rows": native.get("supplied_train_rows"),
+            "worker_train_rows": native.get("worker_train_rows"),
             "study_train_rows": len(arrays["train_X"]),
             "wall_seconds": native.get("wall_seconds"), "native_work": native.get("native_work"),
             "reference_id": reference[0]["id"] if reference else None,

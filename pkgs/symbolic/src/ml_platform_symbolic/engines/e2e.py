@@ -577,12 +577,13 @@ def _discover(request, context, prepared):
                 raise RuntimeError("E2E generated expression violated its working slot search budget")
             oracle = model.env.simplifier.tree_to_numexpr_fn(tree)
             candidate = checked_candidate(
-                "e2e", 0, equation, request,
+                0, equation, request,
                 lambda X: np.asarray(oracle(scaler.transform(X[:, feature_indices])))[:, 0],
+                reference="Pinned E2E tree_to_numexpr_fn with its frozen Train scaler and input projection",
             )
-            candidate.native_check.update(refinement_type=refinement_type, source_n_nodes=public_nodes)
+            candidate.details.update(refinement_type=refinement_type, source_n_nodes=public_nodes)
             if compiled is not None:
-                candidate.native_check["response_fit_applied"] = False
+                candidate.fit["response_fit_applied"] = False
             return candidate
         except (ValueError, TypeError, OverflowError) as exc:
             return exc if isinstance(exc, ExportError) else ExportError(str(exc), stage="equation_construction", equation=equation)
@@ -600,13 +601,16 @@ def _discover(request, context, prepared):
             "scope": "Completed native generation batches and observed BFGS calls, excluding the separate response fit",
         }
 
+    from .e2e_response import fit_responses, response_fit_activity
+
     def save_checkpoint(candidates, summary):
         nonlocal checkpoint_error
         saved, error = save_e2e_checkpoint(context, DiscoveryResult(candidates, "partial", {
             "native_output_context": native_input_context(request, native_variables, request.target,
                 normalization={"X_mean": scaler.mean_.tolist(), "X_scale": scaler.scale_.tolist(), "fit_role": "Train only"}),
-            "native_probe_tables": getattr(request, "_native_probe_tables", {}),
-            "source_revision": SOURCE_REVISION, "native_execution_status": "running",
+            "source_revision": SOURCE_REVISION,
+            "native_execution_status": "running" if summary["checkpoint_stage"] == "native_refinement" else "completed",
+            "constraint_activity": {"required_responses": response_fit_activity(0)} if compiled is not None else {},
             "input_rows": len(request.X), "native_work": measured_work(),
             "constraint_support": capabilities()["constraints"], **summary,
         }))
@@ -642,11 +646,11 @@ def _discover(request, context, prepared):
             semantics = {"basis": "pinned E2E prefix operator mapping with frozen Train scaler",
                          "normalization_ref": "native_output_context.normalization"}
             if not isinstance(exported, Exception):
-                candidate = replace(exported, candidate_id=f"e2e/{request.seed}/completed/{len(progress_candidates)}")
+                candidate = replace(exported, candidate_id=f"completed/{len(progress_candidates)}")
                 progress_candidates.append(candidate)
-                output = native_output("e2e", len(progress_outputs), request, original, candidate=candidate, semantics=semantics)
+                output = native_output(len(progress_outputs), request, original, candidate=candidate, semantics=semantics)
             else:
-                output = native_output("e2e", len(progress_outputs), request, original, error=exported, semantics=semantics)
+                output = native_output(len(progress_outputs), request, original, error=exported, semantics=semantics)
             progress_outputs.append(output)
         now = time.monotonic()
         has_bfgs = kind == "BFGS" and len(progress_candidates) > saved_count
@@ -655,7 +659,7 @@ def _discover(request, context, prepared):
             return
         saved = save_checkpoint(list(progress_candidates), {
             "checkpoint_stage": "native_refinement",
-            "native_outputs": progress_outputs,
+            "native_outputs": list(progress_outputs),
             "native_candidates": sum(counts.values()),
             "native_refinement_counts": dict(counts),
             "refinement_attempts_completed": len(optimizer_calls),
@@ -736,22 +740,24 @@ def _discover(request, context, prepared):
         semantics = {"basis": "pinned E2E prefix operator mapping with frozen Train scaler",
                      "normalization_ref": "native_output_context.normalization"}
         if isinstance(exported, Exception):
-            output = native_output("e2e", rank, request, original, error=exported, semantics=semantics)
+            output = native_output(rank, request, original, error=exported, semantics=semantics)
             rejected.append(rejected_export(output, native_rank=rank))
         else:
-            candidate = replace(exported, candidate_id=f"e2e/{request.seed}/{rank}")
+            candidate = replace(exported, candidate_id=str(rank))
             candidates.append(candidate)
-            output = native_output("e2e", rank, request, original, candidate=candidate, semantics=semantics)
+            output = native_output(rank, request, original, candidate=candidate, semantics=semantics)
         native_outputs.append(output)
     native_points = {candidate.candidate_id: deepcopy(candidate.equation) for candidate in candidates}
     native_portable = None
-    from .e2e_response import fit_responses
     response = None
     if compiled is not None:
         native_portable = write_json(context.work_dir / "e2e_original_candidates.json", [asdict(c) for c in candidates])
         # Explicit admission applies to every returned candidate. Native originals
         # remain archived, never an unproved fallback around the opt-in policy.
         originals = [] if request.options.get("rational_domain_admission") is not None else candidates
+        if not originals:
+            archive_native_outputs(native_outputs, native_points, set(), stage="explicit_response_admission_policy",
+                reason="Original native point archived; explicit response/domain policy admits derived fits only")
         last_snapshot, saved_variant = -math.inf, False
 
         def checkpoint_response(accepted, evaluations):
@@ -759,8 +765,7 @@ def _discover(request, context, prepared):
             now = time.monotonic()
             if not (originals or accepted) or (now - last_snapshot < 5 and (saved_variant or not accepted)):
                 return
-            execution = {"evaluated": True if evaluations else None, "count": evaluations,
-                         "unit": "coefficient constraint callback evaluations through this checkpoint"}
+            execution = response_fit_activity(evaluations)
             summary = {
                 "native_candidates": len(records), "native_outputs": native_outputs,
                 "checkpoint_stage": "response_fit" if accepted else "native_export",
@@ -778,10 +783,6 @@ def _discover(request, context, prepared):
             on_accepted([], 0)
         derived, response = fit_responses(candidates, request, context, compiled, on_accepted=on_accepted)
         candidates = originals + derived
-    executable_ids = {candidate.candidate_id for candidate in candidates}
-    archive_native_outputs(native_outputs, native_points, executable_ids,
-        stage="explicit_response_admission_policy",
-        reason="Original native point retained as mathematical evidence; explicit response/domain policy admits derived fits only")
     ledger = write_json(
         context.work_dir / "e2e_native.json",
         {
@@ -797,6 +798,7 @@ def _discover(request, context, prepared):
         "partial" if response is not None and not response["complete"] else "ok" if candidates else "failed",
         {
             "source_revision": SOURCE_REVISION,
+            "native_execution_status": "completed",
             "response_fit": response,
             "constraint_activity": {"required_responses": response["execution"]} if response is not None else {},
             "native_work": measured_work(),
@@ -834,7 +836,6 @@ def _discover(request, context, prepared):
             "rejected_exports": rejected,
             "native_outputs": native_outputs,
             "native_output_context": native_input_context(request, native_variables, request.target, normalization={"X_mean": scaler.mean_.tolist(), "X_scale": scaler.scale_.tolist(), "fit_role": "Train only"}),
-            "native_probe_tables": getattr(request, "_native_probe_tables", {}),
             "input_rows": len(request.X),
             "native_effective_rows": len(request.X),
             "native_input_variables": [v["id"] for v in native_variables],

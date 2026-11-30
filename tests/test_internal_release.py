@@ -94,24 +94,38 @@ def test_public_unit_compatibility_is_one_boundary():
 
 def test_discovery_summary_preserves_partial_and_timeout_without_final(synthetic_problem, tmp_path):
     from ml_platform_symbolic.config import resolve_config
-    from ml_platform_symbolic.data import prepare
-    from ml_platform_symbolic.engines.runner import summarize_discoveries
+    from ml_platform_symbolic.data import prepare, write_jsonl
+    from ml_platform_symbolic.engines.runner import _finalize_discovery, prepare_discovery_task, summarize_discoveries
 
     cfg = resolve_config(synthetic_problem)
     cfg["search"].update(engines=["mean", "physo", "pysr"], seeds=[0])
     refs = prepare(cfg, tmp_path / "prepare")
     prepared = refs["run"]
     provenance = read_json(prepared)
+    state = prepare_discovery_task(refs, run_dir=tmp_path)
+    partial = tmp_path / "discover/mean/0"
+    write_json(partial / "engine_summary.json", {"engine": "mean", "status": "partial", "seed": 0})
+    with pytest.raises(ValueError, match="Unpublished or invalid discovery evidence"):
+        summarize_discoveries(tmp_path)
+    assert not (tmp_path / "discovery_results.csv").exists()
+    # Publishing a completed original without an executable candidate still ends
+    # with an empty but bound candidate file.
+    write_jsonl(partial / "candidates.jsonl", [])
     for name, status in [("mean", "partial"), ("physo", "timeout")]:
-        write_json(
-            tmp_path / "discover" / name / "0/engine_summary.json",
-            {"engine": name, "status": status, "seed": 0, "reason": status, "prepared_sha256": digest(prepared)},
+        job = read_json(tmp_path / state["jobs"][f"{name}/0"]["file"])
+        path = write_json(tmp_path / "discover" / name / "0/job.json", job)
+        _finalize_discovery(
+            {"engine": name, "status": status, "seed": 0, "reason": status,
+             "native_execution_status": "interrupted", "portable_status": "unavailable",
+             "exported_candidates": 0},
+            path, job,
         )
     before = deepcopy(provenance)
-    summarize_discoveries(refs, tmp_path)
-    result = read_json(tmp_path / "discovery_results.json")
-    assert {x["status"] for x in result["results"]} == {"partial", "timeout", "not_run"}
-    assert not result["final_accessed"] and not result["selection_performed"]
+    summarize_discoveries(tmp_path)
+    table = pd.read_csv(tmp_path / "discovery_results.csv", keep_default_na=False).set_index("status")
+    assert set(table.index) == {"partial", "timeout", "not_run"}
+    missing = table.loc["not_run"]
+    assert not missing["summary_path"] and digest(tmp_path / missing["planned_job"]) == missing["planned_job_sha256"]
     assert not (tmp_path / "finalize").exists() and before == provenance
 
 
@@ -209,7 +223,7 @@ def test_lean_release_readme_keeps_node_prerequisite_before_install_and_example(
     readme = release_readme(manual)
     assert "lean wheelはNode本体を含みません" in readme
     assert "Node 24.18.0" in readme
-    assert readme.index("Node 24.18.0") < readme.index("pip install") < readme.index("examples/basic.py")
+    assert readme.index("Node 24.18.0") < readme.index("pip install") < readme.index("native-source/examples/basic.py")
     assert "TXT/CSVのみの出力にはNodeは不要" in readme
     assert "完成HTMLの閲覧" in readme
     assert "(native-source/docs/user_manual.md#オフライン配布と権利)" in readme

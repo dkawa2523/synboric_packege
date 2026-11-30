@@ -3,16 +3,17 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from ._version import runtime_identity
 from .config import resolve_config
-from .data import load_prepared_run, prepare
-from .engines.registry import engine_modules, get_engine
-from .engines.runner import discovery_job, resolve_discovery_inputs
+from .data import digest, load_prepared_run, prepare, write_json
+from .engines.registry import engine_capabilities, engine_modules, get_engine
+from .engines.runner import planned_job, review_attempt, review_reason
 from .units import unit_policy
 
 
 def engine_catalog(name=None):
     names = [name] if name is not None else sorted(engine_modules())
-    return {engine: get_engine(engine).capabilities() for engine in names}
+    return {engine: engine_capabilities(get_engine(engine)) for engine in names}
 
 
 def review_inputs(config):
@@ -34,30 +35,28 @@ def review_prepared(prepared_ref):
         return _review_prepared(refs, prepared)
 
 
+def save_preparation_review(refs):
+    """Record a review of the completed preparation without changing its identity."""
+    path = Path(refs["run"]).with_name("input_review.json")
+    write_json(path, review_prepared(refs))
+
+
 def _review_prepared(refs, prepared):
     cfg = prepared["config"]
     data, search = cfg["data"], cfg["search"]
-    engines = {}
+    attempts = {}
+    common = runtime_identity()
+    cache = {}
     for engine in search["engines"]:
-        runtime = search["runtimes"].get(engine, {})
-        asset = cfg["model_assets"].get(engine, {})
-        job = discovery_job(refs, prepared, engine, search["seeds"][0])
-        _, _, _, resolved = resolve_discovery_inputs(job, Path(refs["run"]).parent)
-        engines[engine] = {
-            **resolved,
-            "options": search["engine_options"].get(engine, {}),
-            "resolved_options": job["options"],
-            "runtime": runtime,
-            "assets": asset,
-            "response_mode": job["limits"]["response_mode"],
-        }
+        for seed in search["seeds"]:
+            job = planned_job(refs, prepared, engine, seed, common_identity=common)
+            attempts[f"{engine}/{seed}"] = review_attempt(job, Path(refs["run"]).parent, cache=cache)
     columns = prepared["unit_coordinates"]["columns"]
     return {
-        "status": "blocked" if any(
-            item["declared_input_issues"] or item["adapter_input_issues"] or item["asset_input_issues"]
-            for item in engines.values()
-        ) else "inputs_valid",
-        "package_identity": prepared["package_identity"],
+        "prepared_sha256": digest(refs["run"]),
+        "status": "blocked" if any(review_reason(item) for item in attempts.values()) else "inputs_valid",
+        "prepared_package_identity": prepared["package_identity"],
+        "review_runtime": common,
         "path_base": str(Path.cwd()),
         "data_file": str(Path(data["local_path"]).absolute()),
         "identity_column": "sample_id",
@@ -81,7 +80,7 @@ def _review_prepared(refs, prepared):
             )
         },
         "requirements": prepared["requirements"],
-        "engines": engines,
+        "attempts": attempts,
         "not_checked": [
             "Only adapter-provided static input checks ran. An extension without validate_request is explicitly not_available.",
             "Native libraries, runtime startup, GPU availability and checkpoint deserialization were not tested; verified file hashes and input checks are not native readiness evidence.",
@@ -125,7 +124,7 @@ def format_input_review(review):
         f"Response conditions: {len(responses['points'])} probes, bounds={responses['bounds']} {review['target']['unit'] or '(unknown unit)'} (working target unit), {len(responses['checks'])} derivative checks (sampled, not global guarantees)"
     )
     lines.append("Selected engines (static input checks only; native readiness is not certified):")
-    for name, item in review["engines"].items():
+    for name, item in review["attempts"].items():
         lines.append(
             f"  {name}: declared options={item['options'] or '(adapter defaults)'}; runtime={item['runtime'] or '(current Python, cpu)'}; assets={item['assets'] or '(none)'}"
         )

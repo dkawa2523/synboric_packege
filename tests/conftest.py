@@ -21,6 +21,22 @@ def source_workers():
 
 
 @pytest.fixture
+def bounded_pool_job():
+    from ml_platform_symbolic.engines.registry import engine_capabilities, get_engine
+    from ml_platform_symbolic.profile_evidence import search_application
+
+    def job(engine, request):
+        caps = engine_capabilities(get_engine(engine))
+        values = {"engine": engine, "seed": request.seed, "split_seed": request.seed,
+                  "device": "cpu", "operators": request.operators, "limits": request.limits,
+                  "candidate_pool_policy": "pareto_diverse", "max_export_candidates": 1}
+        values["preflight"] = {"decision": {"capabilities": caps, "constraint_application": search_application(values, caps)}}
+        return values
+
+    return job
+
+
+@pytest.fixture
 def synthetic_problem(tmp_path):
     x = np.linspace(0.5, 3, 60)
     frame = pd.DataFrame(

@@ -16,7 +16,13 @@ from ..response_search import (
     response_bounds,
     response_feasible,
 )
-from .base import checked_candidate
+from .base import checked_candidate, constraint_activity
+
+
+def response_fit_activity(evaluations):
+    return constraint_activity("direct", evaluations, unit="coefficient constraint callback evaluations",
+        stage="coefficient_optimization",
+        source="Counter in the constrained coefficient callback on the original response after native proposal")
 
 
 def prepare_response_fit(request):
@@ -58,7 +64,7 @@ def fit_responses(candidates, request, context, compiled, *, on_accepted=None):
 
     for parent in candidates:
         row = {'parent_id': parent.candidate_id,
-               'parent_refinement_type': parent.native_check.get('refinement_type'),
+               'parent_refinement_type': parent.details.get('refinement_type'),
                'status': 'no_accepted_fit', 'solver': {}}
         attempts.append(row)
         if admission is not None:
@@ -90,17 +96,17 @@ def fit_responses(candidates, request, context, compiled, *, on_accepted=None):
             max_nodes = request.limits.get('max_nodes')
             if max_nodes is not None and nodes > max_nodes:
                 raise RuntimeError('E2E response fit changed source complexity beyond search budget')
-            candidate = checked_candidate('e2e', 'response-fit', fitted, request,
-                lambda X, equation=fitted: evaluate(equation, X, request.variables), native_ieee=False)
-            candidate.candidate_id = parent.candidate_id + '/response-fit'
-            candidate.native_check.update(
-                kind='portable_constrained_coefficient_fit; not native predictor parity',
-                parent_id=parent.candidate_id, parent_refinement_type=row['parent_refinement_type'],
-                refinement_type='response-fit', response_fit_applied=True, finite_point_feasible=True,
-                solver_converged=row['solver'].get('success'), source_n_nodes=nodes,
+            candidate = checked_candidate(
+                parent.candidate_id + '/response-fit', fitted, request,
+                lambda X: evaluate(fitted, X, request.variables), native_ieee=False,
+                origin='derived', parent=parent, reference='Common evaluation of the constrained full-response fit',
             )
+            candidate.details.update(refinement_type='response-fit', parent_refinement_type=row['parent_refinement_type'],
+                                     source_n_nodes=nodes)
+            candidate.fit.update(response_fit_applied=True, finite_point_feasible=True,
+                                 solver_converged=row['solver'].get('success'), solver='SLSQP')
             if admission is not None:
-                candidate.native_check['rational_domain_admission'] = admission.certificate()
+                candidate.domain_certificate = admission.certificate()
             derived.append(candidate)
             row.update(status='accepted', candidate_id=candidate.candidate_id, finite_point_feasible=True,
                        solver_converged=row['solver'].get('success'), train_mse=float(np.mean((prediction-request.y)**2)))
@@ -118,7 +124,7 @@ def fit_responses(candidates, request, context, compiled, *, on_accepted=None):
         'arithmetic': 'strict_real derived variants; native numpy_ieee equations unchanged',
         'decoder_conditioned_on_response': False, 'prefit_ranking': False, 'candidate_cap': None,
         'supplied': len(candidates), 'attempted': sum(not r['status'].startswith('not_attempted_') for r in attempts),
-        'execution': {'evaluated': evaluations > 0, 'count': evaluations, 'unit': 'coefficient constraint callback evaluations'},
+        'execution': response_fit_activity(evaluations),
         'accepted': len(derived), 'complete': all(not r['status'].startswith('not_attempted_') for r in attempts) and (admission is None or admission.budget_denials == 0),
         'train_rows': len(request.X), 'constraint_points': len(points), 'max_nfev_per_candidate': budget,
         'elapsed_seconds': time.monotonic()-start, 'attempts': attempts,

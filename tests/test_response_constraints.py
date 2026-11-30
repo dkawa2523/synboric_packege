@@ -16,6 +16,62 @@ from ml_platform_symbolic.units import canonical_unit
 VARIABLES = [{"id": "x0", "column": "temperature", "unit": "1", "domain": [1, 5]}]
 
 
+def test_discovered_prediction_reimport_checks_search_evidence_on_the_actual_train(synthetic_problem, tmp_path):
+    import pandas as pd
+    from current_flow import study_flow
+    from ml_platform_symbolic import prepare_problem
+    from ml_platform_symbolic.coordinates import prediction_schema
+    from ml_platform_symbolic.hypotheses import Prediction, save_prediction
+
+    config = deepcopy(synthetic_problem)
+    config["search"]["engines"] = ["known_form"]
+    config["requirements"]["equation_template"] = {
+        "coordinate_space": "working", "ast": {"var": "x0"}, "parameters": {}, "components": {}, "slots": {},
+        "knowledge": {"kind": "hypothesis", "statement": "Fixed identity"},
+    }
+    config["requirements"]["required_responses"].update(points=[{"x": 1}], bounds=[0, 2])
+    refs, _, study = study_flow(config, tmp_path / "source")
+    _, [record], [original], _ = load_study(study)
+    assert original["requirements_eligible"]
+    schema = prediction_schema(record)
+    path = save_prediction(tmp_path / "identity.json", Prediction.bind(record, schema))
+    imported = load_prediction(path)
+    assert "summary" not in imported.record["origin"]
+    evidence = imported.record["origin"]["search_evidence"]
+    work = evidence["constraint_activity"]["required_responses"]
+    assert work["measurement"] == "direct" and work["count"] > 0
+
+    def evaluate_bundle(preparation, bundle, name):
+        plan = {"prepared_run": preparation["run"], "sources": [{"bundle": str(bundle)}]}
+        _, _, [row], _ = load_study(create_study(plan, run_dir=tmp_path / name))
+        [check] = [item for item in row["constraint_application"]["evaluation"] if item["name"] == "search_response_activity"]
+        return row, check
+
+    same, check = evaluate_bundle(refs, path, "same-train")
+    assert check["status"] == "pass" and same["requirements_eligible"]
+    assert same["constraint_application"]["search_conditions_match"] is True
+    assert same["constraint_application"]["search_application"]["response_enforcement"]["execution"] == work
+    assert same["metrics"] == original["metrics"]
+
+    missing = deepcopy(imported.record)
+    missing["origin"].pop("search_evidence")
+    without = save_prediction(tmp_path / "no-evidence.json", Prediction.bind(missing, schema))
+    unverified, check = evaluate_bundle(refs, without, "unverified")
+    assert check["status"] == "not_established" and not unverified["requirements_eligible"]
+    assert unverified["metrics"] == same["metrics"]
+
+    observations = pd.read_csv(config["data"]["local_path"])
+    observations.loc[0, "y"] += 0.1
+    changed_data = tmp_path / "changed.csv"
+    observations.to_csv(changed_data, index=False)
+    config["data"]["local_path"] = str(changed_data)
+    other = prepare_problem(config, run_dir=tmp_path / "other-prepared")
+    new_row, check = evaluate_bundle(other, path, "other-train")
+    assert check["status"] == "not_established" and "Train cohort" in check["reason"]
+    assert new_row["constraint_application"]["search_conditions_match"] is False
+    assert not new_row["requirements_eligible"] and new_row["metrics"]["selection"]["rmse"] is not None
+
+
 def checks(text, request, parameters=None):
     equation = parse_expression(text, VARIABLES, trainable=False, parameters=parameters)
     return check_constraints(

@@ -7,9 +7,10 @@ import numpy as np
 import pandas as pd
 from ml_platform_symbolic import (
     freeze_discovery_comparison,
+    prepare_discovery_task,
     prepare_problem,
     publish_discovery_comparison,
-    run_discovery,
+    run_task_discovery,
 )
 
 
@@ -48,9 +49,10 @@ def main():
         "data_kind": "Constructed linear response with Gaussian observation noise; fixed synthetic seed 17",
         "question": "Read method candidates and any fixed representative comparison on the same Selection rows.",
     })
-    for engine in cfg["search"]["engines"]:
-        run_discovery(refs, engine, 17, root / "discover" / engine / "17")
-    freeze_discovery_comparison(refs, root, interpretation=args.interpretation)
+    prepare_discovery_task(refs, run_dir=root)
+    for engine in engines:
+        run_task_discovery(root, engine, 17)
+    freeze_discovery_comparison(root, interpretation=args.interpretation)
     output = publish_discovery_comparison(root, output_dir=args.output / "outputs")
     print(f"Report: {output / 'report.html'}")
 

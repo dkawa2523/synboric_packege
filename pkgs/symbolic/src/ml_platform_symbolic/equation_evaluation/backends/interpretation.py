@@ -11,7 +11,9 @@ from pathlib import Path
 import numpy as np
 
 from ...constraints import equation_unit
-from ...coordinates import exact_chart, in_request_coordinates, prediction_schema, source_axis_bounds, source_equation
+from ...coordinates import (
+    exact_chart, in_request_coordinates, input_membership, prediction_schema, source_axis_bounds, source_equation,
+)
 from ...data import input_variables, observation_columns, public_unit, value_digest
 from ...domains import observation_bounds
 from ...equation_output import condition_text, format_equation
@@ -24,7 +26,6 @@ from ...rational_domain import check_source
 from ...units import _decimal_fraction, coherent_unit_label, public_to_working_coefficients
 from ..numerical import (
     analytic_partials,
-    input_membership,
     input_reference_geometry,
     path_derivative,
     path_local_exponent,
@@ -426,8 +427,8 @@ def fit_requirement_evidence(record, context):
                 declaration = study_formula(record, context)
                 item = {"properties": [_property(declaration, claim) for claim in _family_requirements(request)]}
             elif entry["kind"] == "path_execution":
-                [(spec, points)] = _paths(context, {"paths": [request]}, schema)
-                item = {"paths": [_evaluated_path(record, schema, spec, points)]}
+                [(spec, _)] = _paths(context, {"paths": [request]}, schema)
+                item = {"paths": [_evaluated_path(record, schema, spec)]}
             else:
                 proof = _rational_interval(record["equation"], schema, schema, request)
                 item = {"rational_interval": [{**proof, "equation_index": 0, "subject": record["subject"]}]}
@@ -646,9 +647,9 @@ def _finite_values(values, valid):
     return [float(v) if ok and np.isfinite(v) else None for v, ok in zip(values, valid, strict=True)]
 
 
-def _evaluated_path(record, schema, spec, X):
+def _evaluated_path(record, schema, spec):
     public, valid, working, input_valid, whole_valid = public_prediction(
-        record, X, schema, source_points=path_readings(spec, spec["source_columns"]),
+        record, path_readings(spec, spec["source_columns"]), schema,
     )
     unit = public_unit(schema, schema["target"])
     return {
@@ -909,7 +910,7 @@ def run(context, records, rows, arrays, directory, options):
                 if "selection_input_observation_valid" in arrays:
                     admitted &= arrays["selection_input_observation_valid"]
                 if reference is not None:
-                    _, _, _, reference_valid, _ = public_prediction(record, reference, schema, source_points=reference_points)
+                    _, _, _, reference_valid, _ = public_prediction(record, reference_points, schema)
                     reference_admitted = bool(reference_valid[0])
                 item["terms"], item["decomposition_scope"], item["term_sum_check"] = _term_values(
                     equations[0], record, context, arrays, schema, reference,
@@ -971,7 +972,7 @@ def run(context, records, rows, arrays, directory, options):
             if surface_specs:
                 item["surfaces"] = _sample_surfaces(record, schema, surface_specs)
             for spec, X in paths:
-                path = _evaluated_path(record, schema, spec, X)
+                path = _evaluated_path(record, schema, spec)
                 add_path_rates(record, X, spec, schema, path)
                 if record["kind"] == "explicit":
                     path["terms"], path["decomposition_scope"], path["term_sum_check"] = sample_parts(

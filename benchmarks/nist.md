@@ -1,17 +1,13 @@
 # NIST Chwirut2の係数推定
 
-指定された $f(x)=exp(-b_1x)/(b_2+b_3x)$ を、公式の2開始点から全54観測に当てはめ、共通係数solverの数値結果を公開認証値と照合します。全観測をfitに使うため、判断の対象は指定式についての参照一致です。式の座標には原典の数値を使用します。
+固定式 $f(x)=\exp(-b_1x)/(b_2+b_3x)$ を二つの公式開始点から全54観測に当てはめ、各結果をNISTの認証値と照合します。全観測を係数fitに使うため、ここで判断できるのは指定式の数値解と認証値の一致です。 [同梱原文・指紋・原典の所在](../data/README.md#選択後に使う独立参照)
 
-実行前に、認証予測への相対L2誤差と認証RSSへの相対誤差を両方1e-6以内と定めます。前者は認証予測ベクトル、後者は通常の重みなしRSSを参照します。公式の両開始点をそのまま使い、全行を保持し、restart・初期値補正・別の式族への置換をしません。既定は各開始点1000関数評価です。有限結果、solver失敗、許容値との不一致を分けます。
+リポジトリ直下で固定coreを用意し、新しい出力先を指定します。既定の関数評価上限は各開始点1,000です。原文のハッシュを確認後、供給式・原座標・開始値をそのまま使用します。
 
 ```powershell
-py -3.13 scripts/run_linux.py --profile core -- python scripts/benchmark_nist.py --output results/nist-current/calculation
+py -3.13 scripts/run_linux.py --profile core --run-dir results/nist-current/command -- python scripts/benchmark_nist.py --output results/nist-current/calculation
 ```
 
-出力ディレクトリの `results.json` は原典のハッシュ、開始値、認証値、fit値、観測数、原文行番号、予算、ライブラリ版、各指標と失敗理由を保存します。同じディレクトリの `report.html` で、供給式、各開始点の係数と判定、共通描画による全観測の予測対実測・残差を読みます。各開始点の `agreement`、`disagreement`、`failed` は保存した指標と理由で確認します。入力が欠損または認証ハッシュと不一致の場合は実行を拒否します。
+`calculation/report.html` で両開始点の係数、判定、観測対予測と残差を読みます。`calculation/results.json` には原文行番号、54組の保存観測・予測、認証係数、fit値、予算、各指標が入ります。認証予測に対する相対L2誤差と認証RSSに対する相対誤差の**両方が事前許容値 `1e-6` 以下**なら `agreement`、閾値超過なら `disagreement` です。計算に失敗した開始点は `failed` と理由を記録します。欠損した予測を除いた一部の観測だけで一致とは判定しません。 [配布版の係数・全216描画点との独立照合](../docs/validation_history.md#供給式の係数推定)
 
-原典はNIST ITL StRD、ローカルの[data/nist/Chwirut2.dat](../data/nist/Chwirut2.dat)はCeres mirrorの原文です。SHA256はc37e5522a34f9a57e18d7d10f8736202eabc0c33b8e7ad0010e618db04b57411へ固定します。[NIST-PD notice](../data/nist/LICENSE-NIST-PD.txt)を保持します。このnoticeを他のコレクションへ拡張しません。
-
-ローカル原文はCeresの収録版で、同じ内容を取得し直す場合も上記のハッシュを照合します。[Ceresの収録原文](https://raw.githubusercontent.com/ceres-solver/ceres-solver/master/data/nist/Chwirut2.dat) [NISTの認証データ説明](https://www.itl.nist.gov/div898/strd/nls/data/Chwirut2.shtml)
-
-原文解析・全行保持・認証objectiveを確かめるテストと、solverを実際に動かした記録は別の根拠です。[実行と検証](../docs/validation.md)
+保存結果の `case_context.source` にはプログラムに固定された従来の大文字URLが入ります。現在の公式案内と認証値はこちらです。 [NISTのデータ説明](https://itl.nist.gov/div898/strd/nls/data/chwirut2.shtml) · [公開認証値](https://www.itl.nist.gov/div898/strd/nls/data/LINKS/v-chwirut2.shtml)

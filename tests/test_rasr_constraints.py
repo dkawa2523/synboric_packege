@@ -41,6 +41,7 @@ def test_native_rasr_response_fit_uses_original_coordinates(monkeypatch):
     coefficient=constrained._all_constants_values[0][0][0]
     assert 50.0 + 5.0 * coefficient >= 52.0 and coefficient < 0.401
     assert solver.records[0]['status']=='feasible'
+    assert solver.activity()['measurement'] == 'direct' and solver.activity()['count'] > 0
     baseline = Refiner(engine,n_variables=1)
     baseline.fit(['*','<constant>','x1'],normalized_x,normalized_y.reshape(-1,1),
         p0=np.array([-0.4]),p0_noise=None,n_restarts=1)

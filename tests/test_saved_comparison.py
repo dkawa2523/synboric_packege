@@ -1,5 +1,4 @@
 import csv
-import runpy
 from pathlib import Path
 
 import numpy as np
@@ -22,7 +21,7 @@ from ml_platform_symbolic.equation_comparison import _paired_scores, observation
 from ml_platform_symbolic.equation_evaluation import load_study
 from ml_platform_symbolic.metrics import squared_error_contrast
 from ml_platform_symbolic.report_data import _public_pair_metrics, build_report_view, resolve_report_view
-from ml_platform_symbolic.selection import EXTERNAL_EXPOSED
+from ml_platform_symbolic.selection import EXTERNAL_EXPOSED, AuditUnavailable
 
 
 def test_moved_working_evidence_reissues_and_scores_a_single_frozen_choice(synthetic_problem, tmp_path):
@@ -138,6 +137,49 @@ def test_cli_ordered_pairs_freeze_only_the_requested_observation_differences(syn
         assert [(row["left"], row["right"]) for row in csv.DictReader(stream)] == [(c, a), (b, a)]
     with pytest.raises(ValueError, match="requested once"):
         compare_equations(study, run_dir=tmp_path / "unpublished", pairs=[(a, b), (b, a)])
+
+
+@pytest.mark.parametrize(("command", "flags", "reason"), [
+    ("audit", [], "one of the arguments --decision --comparison is required"),
+    ("audit", ["--decision", "choice", "--comparison", "comparison"], "not allowed with argument --decision"),
+    ("audit", ["--comparison", "comparison", "--external", "external", "--final-labels", "labels"],
+     "not allowed with argument --external"),
+    ("finalize", ["--comparison", "comparison"], "required: --decision"),
+    ("finalize", ["--decision", "choice", "--comparison", "comparison"], "unrecognized arguments: --comparison"),
+])
+def test_audit_cli_requires_one_subject_source_and_keeps_finalize_decision_only(command, flags, reason,
+                                                                                monkeypatch, capsys):
+    import sys
+
+    from ml_platform_symbolic.__main__ import main
+
+    monkeypatch.setattr(sys, "argv", ["symbolic", command, "study", "--run-dir", "audit", *flags])
+    with pytest.raises(SystemExit) as stopped:
+        main()
+    assert stopped.value.code == 2 and reason in capsys.readouterr().err
+
+
+def test_audit_cli_explains_unavailable_representative_criterion_before_opening_observations(
+        synthetic_problem, tmp_path, monkeypatch, capsys):
+    import sys
+
+    from ml_platform_symbolic.__main__ import main
+
+    study = create_study({
+        "problem": synthetic_problem, "sources": [{"manual": {"id": "f", "expression": "x"}}],
+        "prediction_comparison": {"reference": {"engine": "mean", "seed": 43}, "region": "all",
+                                  "minimum_rmse_improvement": {"value": 0.1, "unit": "1"}},
+    }, run_dir=tmp_path / "study")
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
+    expected = read_json(comparison / "comparison.json")["prediction_comparison"]["reference_unavailable_reason"]
+    audit = tmp_path / "audit"
+    monkeypatch.setattr(sys, "argv", ["symbolic", "audit", str(study), "--comparison", str(comparison),
+                                      "--external", str(tmp_path / "missing-external.json"), "--run-dir", str(audit)])
+    with pytest.raises(SystemExit) as stopped:
+        main()
+    assert stopped.value.code == 1
+    assert capsys.readouterr().err.strip() == f"audit: {expected}. Audit labels were not opened"
+    assert not audit.exists()
 
 
 @pytest.mark.parametrize("namespace", [None, "instrument-a"])
@@ -532,12 +574,9 @@ def test_audit_compares_fixed_reference_on_named_source_region(
                   "x": [200, 300, 400], "y": [501, 701, 901]}).to_csv(observations, index=False)
     request = write_json(tmp_path / "external.json", {"table": observations.name, "source": "Synthetic new batch",
                          "units": {"x": "cm", "y": "cm"}, "history": "known_exposed"})
-    score = runpy.run_path(str(Path(__file__).resolve().parents[1] / "benchmarks/score.py"))["main"]
-    if status != "threshold_not_met":
-        monkeypatch.setitem(score.__globals__, "export_outputs", lambda *args, **kwargs: None)
     scored = tmp_path / "audit"
-    score(comparison, scored, external=request)
-    summary = read_json(scored / "summary.json")
+    score_representatives(study, run_dir=scored, comparison_dir=comparison, external=request)
+    summary = read_json(scored / "audit.json")
     evidence = summary["prediction_comparison"]
     assert evidence["protocol"] == protocol and evidence["n_rows"] == n_rows
     assert evidence["history"] == "known_exposed" and evidence["evidence_role"] == EXTERNAL_EXPOSED
@@ -549,14 +588,15 @@ def test_audit_compares_fixed_reference_on_named_source_region(
     else:
         assert alternate["rmse_improvement"] == pytest.approx(alternate["reference_rmse"] - alternate["candidate_rmse"])
         assert alternate["candidate_rmse"] == pytest.approx(0.01, abs=1e-6)
-    assert next(row for row in summary["attempts"] if row["method"] == "linear")["prediction_support"] is False
-    with np.load(scored / "test" / "predictions.npz", allow_pickle=False) as arrays:
+    result = next(row for row in summary["results"] if row["id"] == alternate["id"])
+    assert result["prediction_support"]["established"] is False
+    with np.load(scored / "predictions.npz", allow_pickle=False) as arrays:
         region = arrays["prediction_comparison_region"]
         assert region.sum() == n_rows
         np.testing.assert_array_equal(region, arrays[summary["region_masks"]["planned"]])
-        assert summary["regions"][alternate["id"]]["planned"]["rmse"] == alternate["candidate_rmse"]
+        assert result["regions"]["planned"]["rmse"] == alternate["candidate_rmse"]
         if status != "not_assessable":
-            pool = read_json(scored / "test" / "frozen_pool.json")
+            pool = read_json(scored / "frozen_pool.json")
             index = pool["ids"].index(alternate["id"])
             residuals = arrays["observed"][region] - arrays[f"c{index}_prediction"][region]
             assert alternate["candidate_rmse"] == pytest.approx(np.sqrt(np.mean(residuals ** 2)), abs=1e-14)
@@ -581,7 +621,7 @@ def test_audit_compares_fixed_reference_on_named_source_region(
         assert relative["protocol"]["reference_id"] is None
         assert relative["results"][0]["status"] == "not_assessable"
         assert "outside the frozen audit subjects" in relative["results"][0]["reason"]
-        output = scored / "output"
+        output = export_outputs(comparison, output_dir=tmp_path / "output", audit_dir=scored, figures=False)
         with (output / "tables/audit_prediction_comparison.csv").open(encoding="utf-8", newline="") as stream:
             [actual] = [row for row in csv.DictReader(stream) if row["subject_id"] == alternate["id"]]
         assert actual["reference_id"] == protocol["reference_id"] and actual["status"] == status
@@ -590,7 +630,7 @@ def test_audit_compares_fixed_reference_on_named_source_region(
         assert float(actual["minimum_rmse_improvement"]) == minimum_cm / 100
         assert status in (output / "README.txt").read_text(encoding="utf-8")
         assert status in (output / "report.html").read_text(encoding="utf-8")
-        package = export_result(comparison, run_dir=tmp_path / "result", audit_dir=scored / "test", figures=False,
+        package = export_result(comparison, run_dir=tmp_path / "result", audit_dir=scored, figures=False,
                                 subjects={"alternate": alternate["id"]}, show_ids=[alternate["id"]])
         view = load_result(package)["view"]
         section = next(s for s in view["sections"] if s["id"] == "observation_audit")
@@ -623,10 +663,14 @@ def test_declared_missing_reference_is_unanswerable_without_suppressing_independ
     final = Path(load_study(study)[0]["prepared"]["final"])
     if not also_absolute:
         final.unlink()
-        assert score_representatives(study, run_dir=tmp_path / "external", comparison_dir=comparison,
-                                     external=tmp_path / "missing-external.json") is None
-    audit = score_representatives(study, run_dir=tmp_path / "audit", comparison_dir=comparison)
-    assert (audit is not None) == also_absolute
+        with pytest.raises(AuditUnavailable, match="no supplied comparison group"):
+            score_representatives(study, run_dir=tmp_path / "external", comparison_dir=comparison,
+                                  external=tmp_path / "missing-external.json")
+        with pytest.raises(AuditUnavailable, match="no supplied comparison group"):
+            score_representatives(study, run_dir=tmp_path / "audit", comparison_dir=comparison)
+        audit = None
+    else:
+        audit = score_representatives(study, run_dir=tmp_path / "audit", comparison_dir=comparison)
     view = build_report_view(comparison, audit_dir=audit)
     section = next(s for s in view["sections"] if s["id"] == "observation_audit")
     [answer] = next(table for table in section["tables"] if table["id"] == "audit_prediction_comparison")["rows"]

@@ -12,7 +12,7 @@ from importlib.metadata import version
 import numpy as np
 
 from ..expressions import UNARY_FUNCTIONS, inspect_equation
-from .base import DiscoveryResult, checked_candidate, validate_options
+from .base import DiscoveryResult, checked_candidate, native_input_context, native_output, rejected_export, validate_options, validated_request
 
 BINARY = {"+": "add", "-": "sub", "*": "mul", "/": "div"}
 UNARY = {name: name for name in UNARY_FUNCTIONS}
@@ -166,7 +166,7 @@ def validate_request(request, context):
 
 
 def discover(request, context):
-    draws = validate_request(request, context)
+    draws = validated_request(request, context, validate_request)
     os.environ.update(
         XDG_CACHE_HOME=str(context.assets_dir / "cache/xdg"),
         HF_HOME=str(context.assets_dir / "cache/hf"),
@@ -218,17 +218,24 @@ def discover(request, context):
         ),
         encoding="utf-8",
     )
-    candidates, rejected = [], []
+    candidates, rejected, native_outputs = [], [], []
     for rank, native in enumerate(result.candidates):
+        original = asdict(native)
+        equation = None
+        semantics = {"basis": "Flash-ANSR native prefix, constant slots and frozen fitted candidate values"}
         try:
             equation = export_candidate(native, request.variables)
 
             def predict(X, index=rank):
                 return np.asarray(result.predict(X, rank=index)).reshape(-1)
 
-            candidates.append(checked_candidate("flash_ansr", rank, equation, request, predict))
+            candidate = checked_candidate(rank, equation, request, predict, reference="Flash-ANSR result.predict at native rank")
+            candidates.append(candidate)
+            output = native_output(rank, request, original, candidate=candidate, semantics=semantics)
         except (ValueError, TypeError, OverflowError) as exc:
-            rejected.append({"native_rank": rank, "reason": str(exc)})
+            output = native_output(rank, request, original, error=exc, equation=equation, semantics=semantics)
+            rejected.append(rejected_export(output, native_rank=rank))
+        native_outputs.append(output)
     return DiscoveryResult(
         candidates,
         "ok" if candidates else "failed",
@@ -262,6 +269,8 @@ def discover(request, context):
             "input_rows": len(request.X),
             "native_effective_rows": result.n_points,
             "rejected_exports": rejected,
+            "native_outputs": native_outputs,
+            "native_output_context": native_input_context(request, request.variables, request.target),
             "constraint_support": capabilities()["constraints"],
         },
         {"native_candidates": ledger},

@@ -540,10 +540,9 @@ def compile_quantity(record, context, quantity, *, evaluation_scope="family"):
     import pandas as pd
 
     from .constraints import equation_unit
-    from .coordinates import additional_execution_region, prediction_schema
+    from .coordinates import input_membership, prediction_schema
     from .data import model_matrix
     from .expressions import parse_formula_expression
-    from .hypotheses import _input_valid
     from .parameters import infer_quantity_unit
 
     if evaluation_scope not in {"family", "saved_point"}:
@@ -599,7 +598,7 @@ def compile_quantity(record, context, quantity, *, evaluation_scope="family"):
         schema = prediction_schema(record)
         locations, _ = _response_point(schema, quantity["definition"], "prediction_at")
         working = model_matrix(pd.DataFrame([locations]), schema, units=quantity["definition"].get("input_units"))
-        if not _input_valid(working, schema["variables"], additional_execution_region(schema))[0]:
+        if not input_membership(working, schema, original_domain_checked=True)[0]:
             raise ValueError("Functional prediction point is outside the common/source input domain")
         point = working[0].tolist()
         ast_node = record.get("equation", {}).get("ast")

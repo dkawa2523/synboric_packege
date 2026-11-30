@@ -1096,7 +1096,54 @@ def study_label_columns(plan):
     return tuple(column for column in columns if column is not None)
 
 
-def prepare(cfg, directory, *, label_columns=(), unit_labels=(), finish=None, record_exposure=True):
+def write_study_request(path, request, declared):
+    """Write the authored decimal tokens alongside the rest of this JSON request."""
+    from decimal import Decimal
+
+    if not declared:
+        return write_json(path, request)
+
+    def emit(stream, value, tokens):
+        if isinstance(value, dict) and isinstance(tokens, dict):
+            stream.write("{")
+            for index, (key, item) in enumerate(value.items()):
+                if index:
+                    stream.write(", ")
+                stream.write(json.dumps(key) + ": ")
+                emit(stream, item, tokens.get(key))
+            stream.write("}")
+        elif isinstance(value, list) and isinstance(tokens, list):
+            stream.write("[")
+            for index, (item, token) in enumerate(zip(value, tokens, strict=True)):
+                if index:
+                    stream.write(", ")
+                emit(stream, item, token)
+            stream.write("]")
+        elif isinstance(value, float) and isinstance(tokens, str):
+            number = Decimal(tokens)
+            if not number.is_finite() or float(number) != value:
+                raise ValueError("Authored Study number differs from its numerical projection")
+            stream.write(str(number))
+        else:
+            json.dump(value, stream, allow_nan=False)
+
+    with atomic_open(path) as stream:
+        emit(stream, request, declared)
+        stream.write("\n")
+    return Path(path)
+
+
+def save_study_plan(directory, plan, declared=None):
+    """Bind the task's effective comparison policy to its preparation."""
+    plan = {"purpose": "local_prediction", "question": "Compare equations on fixed Selection rows.", **(plan or {})}
+    preparation = {"study_plan_sha256": digest(write_study_request(Path(directory) / "study_plan.json", plan, declared))}
+    if plan.get("final_history") == "known_exposed":
+        preparation["final_history"] = "known_exposed"
+    return preparation
+
+
+def prepare(cfg, directory, *, label_columns=(), unit_labels=(), study_plan=None, declared_study_fields=None,
+            finish=None, record_exposure=True):
     """Stage the preparation and publish its run manifest only when complete."""
     directory = Path(directory).absolute()
     directory.parent.mkdir(parents=True, exist_ok=True)
@@ -1105,7 +1152,7 @@ def prepare(cfg, directory, *, label_columns=(), unit_labels=(), finish=None, re
     with tempfile.TemporaryDirectory(prefix=".prepare-", dir=directory.parent) as temporary:
         staged = Path(temporary)
         with unit_policy({"unit_coordinates": {"unit_definitions": cfg["data"].get("unit_definitions", {})}}):
-            _prepare(cfg, staged, label_columns, unit_labels)
+            _prepare(cfg, staged, label_columns, unit_labels, study_plan, declared_study_fields)
         refs, provenance = load_prepared_run(staged)
         if finish is not None:
             finish(refs, provenance)
@@ -1133,7 +1180,7 @@ def prepare(cfg, directory, *, label_columns=(), unit_labels=(), finish=None, re
     return load_prepared_run(destination)[0]
 
 
-def _prepare(cfg, directory, label_columns, unit_labels):
+def _prepare(cfg, directory, label_columns, unit_labels, study_plan, declared_study_fields):
     data = cfg["data"]
     group_column = cfg["split"].get("group_column")
     independence_column = independent_group_column(cfg)
@@ -1291,7 +1338,8 @@ def _prepare(cfg, directory, label_columns, unit_labels):
     versions["ml-platform-symbolic"] = identity["version"]
     source_scope = observation_source_scope(observation_schema)
     provenance = {
-        "prepared_schema_version": 4,
+        "prepared_schema_version": 6,
+        "preparation": save_study_plan(directory, study_plan, declared_study_fields),
         "config": cfg,
         "observation_index": {"file": identity_file.name, "sha256": digest(identity_file), "labels": stored_labels},
         "unit_coordinates": unit_coordinates,
@@ -1443,13 +1491,17 @@ def load_prepared(refs, provenance, partition, *, include_source=False, include_
     return result
 
 
-def load_prepared_run(prepared):
+def load_prepared_run(prepared, *, expected_sha256=None):
     """Read one frozen run and resolve its owned or shared evidence."""
     path = Path(prepared["run"] if isinstance(prepared, dict) else prepared).resolve()
     if path.is_dir():
         path = path / "run.json"
-    provenance = read_json(path)
-    if type(provenance.get("prepared_schema_version")) is not int or provenance["prepared_schema_version"] != 4:
+    if expected_sha256 is None:
+        provenance = read_json(path)
+    else:
+        with _snapshot(path, expected_sha256, name="Task preparation") as (stream, _):
+            provenance = decode_json(stream.read())
+    if type(provenance.get("prepared_schema_version")) is not int or provenance["prepared_schema_version"] != 6:
         raise ValueError("Unsupported prepared run format; prepare a new run from the original input")
     index = provenance["observation_index"]
     if (not isinstance(index.get("file"), str) or not index["file"] or Path(index["file"]).is_absolute()
@@ -1494,13 +1546,13 @@ def load_prepared_run(prepared):
             or any(not isinstance(name, str) or not name for name in files.values())):
         raise ValueError("Prepared run partition files differ from its frozen partition scope")
     refs = {"run": str(path), **{role: str((path.parent / name).resolve()) for role, name in files.items()}}
-    for role, filename in (("review", "input_review.json"), ("study_plan", "study_plan.json")):
-        expected = provenance.get("preparation", {}).get(role + "_sha256")
-        if expected is not None:
-            artifact = path.with_name(filename)
-            if digest(artifact) != expected:
-                raise ValueError(f"Prepared {role} checksum mismatch")
-            refs[role] = str(artifact)
+    artifact = path.with_name("study_plan.json")
+    if not artifact.is_file() or digest(artifact) != provenance.get("preparation", {}).get("study_plan_sha256"):
+        raise ValueError("Prepared study_plan checksum mismatch")
+    refs["study_plan"] = str(artifact)
+    review = path.with_name("input_review.json")
+    if review.is_file():
+        refs["review"] = str(review)
     return refs, provenance
 
 

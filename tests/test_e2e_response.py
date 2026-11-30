@@ -17,7 +17,7 @@ def request(limits,options=None):
 
 
 def candidate(r,text,name='raw',kind='NoRef'):
- return Candidate(name,'e2e',17,export_candidate(text,r.variables,[0.],[2.]),{'passed':True,'refinement_type':kind})
+ return Candidate(name,export_candidate(text,r.variables,[0.],[2.]),{'passed':True},details={'refinement_type':kind})
 
 
 def fit(r,pool,tmp_path):
@@ -34,8 +34,8 @@ def test_response_coefficient_search_changes_fit_not_native_and_saves(tmp_path):
  assert not meta['decoder_conditioned_on_response'] and pool==original
  v=variants[0]
  assert v.equation['arithmetic']=='strict_real'
- assert v.native_check['finite_point_feasible']
- assert 'not native predictor parity' in v.native_check['kind']
+ assert v.fit['finite_point_feasible']
+ assert v.origin == 'derived' and v.native_check['reference_predictions'] is None
  assert not np.allclose(evaluate(v.equation,r.X,r.variables),evaluate(pool[0].equation,r.X,r.variables))
  schema={'variables':r.variables,'target':r.target,'feature_ranges':[[-1,1]]}
  save_prediction(tmp_path/'derived.json', Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": v.equation}, schema, {}))
@@ -50,7 +50,7 @@ def test_all_supplied_structures_attempted_and_impossible_fixed_retained(tmp_pat
  pool=[candidate(r,'0','best-raw'),candidate(r,'2.0','flexible','BFGS')]
  variants,meta=fit(r,pool,tmp_path)
  assert meta['supplied']==meta['attempted']==2 and meta['accepted']==1
- assert variants[0].native_check['parent_id']=='flexible'
+ assert variants[0].parent['candidate_id']=='flexible'
  assert meta['attempts'][0]['status']=='no_accepted_fit'
  assert 'fixed-parameter' in meta['attempts'][0]['reason']
  assert pool[0].equation['ast']=={'const':0.0}
@@ -69,14 +69,14 @@ def test_feasible_best_not_reported_as_converged(tmp_path):
  r=request({'probes':[{'x':0.}],'response_bounds':[0.,2.]},{'response_max_nfev':1})
  variants,meta=fit(r,[candidate(r,'1.0')],tmp_path)
  assert len(variants)==1
- assert variants[0].native_check['finite_point_feasible'] is True
- assert variants[0].native_check['solver_converged'] is False
+ assert variants[0].fit['finite_point_feasible'] is True
+ assert variants[0].fit['solver_converged'] is False
 
 
 def test_fixed_feasible_has_no_solver_success(tmp_path):
  r=request({'probes':[{'x':0.}],'response_bounds':[0.,0.]})
  variants,meta=fit(r,[candidate(r,'0')],tmp_path)
- assert variants[0].native_check['solver_converged'] is None
+ assert variants[0].fit['solver_converged'] is None
 
 
 def test_entire_stencil_must_be_inside_joint_domain():
@@ -109,7 +109,7 @@ def test_optional_size_limit_matches_native_unbounded_semantics(tmp_path, presen
   r.limits.pop('max_nodes')
  variants,meta=fit(r,[candidate(r,'0')],tmp_path)
  assert len(variants)==1 and meta['accepted']==1
- assert variants[0].native_check['source_n_nodes']==1
+ assert variants[0].details['source_n_nodes']==1
 
 
 @pytest.mark.native
@@ -155,6 +155,7 @@ def test_e2e_checkpoints_exported_candidates_then_completed_hard_fit(tmp_path, r
         tmp_path / "split.csv", index=False,
     )
     config = {'data': {'local_path': str(tmp_path / 'table.csv'), 'target_column': 'y', 'feature_columns': ['x'], 'units': {'x': '1', 'y': '1'}, 'domain': {'x': [-2, 2]}}, 'split': {'file': str(tmp_path / 'split.csv')}, 'search': {'engines': ['e2e'], 'seeds': [r.seed], 'response_mode': 'search', 'engine_options': {'e2e': r.options}}, 'requirements': {'max_nodes': 40, 'require_units': False, 'allowed_operators': r.operators, 'required_responses': {'points': r.limits['probes'], 'bounds': r.limits['response_bounds']}}}
+    config["model_assets"] = {"e2e": {"manifest_file": str(assets / "manifest.json")}}
     cfg = resolve_config(config)
     refs = prepare(cfg, tmp_path / "prepared")
     provenance = read_json(refs["run"])
@@ -165,7 +166,7 @@ def test_e2e_checkpoints_exported_candidates_then_completed_hard_fit(tmp_path, r
 
     def checkpoint(snapshot):
         snapshots.append(snapshot)
-        return save_progress(path, snapshot, {})
+        return save_progress(path, snapshot, {}, r._probe_tables)
 
     context = DiscoveryContext(tmp_path, assets_dir=assets, checkpoint=checkpoint)
     result = discover(r, context)
@@ -173,31 +174,38 @@ def test_e2e_checkpoints_exported_candidates_then_completed_hard_fit(tmp_path, r
     assert result.candidates and "response_fit" in stages
     for evidence in [*snapshots, result]:
         for candidate in evidence.candidates:
-            assert candidate.native_check["response_fit_applied"] is (candidate.native_check["refinement_type"] == "response-fit")
+            assert candidate.fit["response_fit_applied"] is (candidate.details["refinement_type"] == "response-fit")
     if require_proof:
         assert set(stages) == {"response_fit"}
-        assert all(c.native_check["rational_domain_admission"]["proof"]["status"] == "safe"
+        assert all(c.domain_certificate["proof"]["status"] == "safe"
                    for snapshot in snapshots for c in snapshot.candidates)
     else:
         assert stages[0] == "native_refinement"
         assert stages.index("native_export") < stages.index("response_fit")
+        for snapshot in snapshots:
+            stage = snapshot.summary["checkpoint_stage"]
+            assert snapshot.summary["native_execution_status"] == ("running" if stage == "native_refinement" else "completed")
+            activity = snapshot.summary["constraint_activity"]["required_responses"]
+            assert activity["measurement"] == "direct"
+            if stage in {"native_refinement", "native_export"}:
+                assert activity["count"] == 0 and activity["evaluated"] is False
     response = snapshots[stages.index("response_fit")]
-    assert any(c.native_check.get("finite_point_feasible") for c in response.candidates)
+    assert any(c.fit.get("finite_point_feasible") for c in response.candidates)
     for snapshot in (item for item in snapshots if "response_fit" in item.summary):
         assert snapshot.status == "partial" and not snapshot.summary["response_fit"]["complete"]
         assert all(c.native_check.get("passed") for c in snapshot.candidates)
     saved, _, _ = load_progress(path, r.variables)
-    assert {c.native_check["response_fit_applied"] for c in saved.candidates} == ({True} if require_proof else {False, True})
+    assert {c.fit["response_fit_applied"] for c in saved.candidates} == ({True} if require_proof else {False, True})
 
-    summary = _persist_result(result, path, job, r, context, None, r.operators)
-    records = [json.loads(line) for line in Path(summary["portable_candidates"]).read_text().splitlines()]
-    assert {row["native_check"]["response_fit_applied"] for row in records} == ({True} if require_proof else {False, True})
+    summary = _persist_result(result, path, job, r, context.provenance)
+    records = [json.loads(line) for line in (path.parent / summary["portable_candidates"]).read_text().splitlines()]
+    assert {row["fit"]["response_fit_applied"] for row in records} == ({True} if require_proof else {False, True})
     if not require_proof:
         summary_path = _finalize_discovery(summary, path, job)["summary"]
         sources = [{"discovery": str(summary_path), "prepared_run": refs["run"]}]
         study = create_study({"prepared_run": refs["run"], "sources": sources}, run_dir=tmp_path / "study")
         _, records, rows, _ = load_study(study)
-        verified = {record["id"]: record["native_check"]["response_fit_applied"] for record in records}
+        verified = {record["id"]: record["discovery_fit"]["response_fit_applied"] for record in records}
         original = [row for row in rows if not verified[row["id"]]
                     and row["requirement_failures"] == ["native_response_fit:not_applied"]]
         assert original and all(not row["eligible"] and row["metrics"]["selection"]["rmse"] is not None for row in original)
@@ -209,7 +217,6 @@ def test_e2e_checkpoints_exported_candidates_then_completed_hard_fit(tmp_path, r
         # same frozen problem through the public preparation and real worker too.
         public_root = tmp_path / "public-worker"
         public_config = deepcopy(config)
-        public_config["model_assets"] = {"e2e": {"manifest_file": str(assets / "manifest.json")}}
         public_refs = prepare_problem(public_config, run_dir=public_root / "prepared")
         discovery = run_discovery(public_refs, "e2e", r.seed, public_root / "discover")
         worker_summary = read_json(discovery["summary"])
@@ -249,7 +256,7 @@ def test_e2e_checkpoints_exported_candidates_then_completed_hard_fit(tmp_path, r
         [key] = representatives
         assert key[:2] == ("e2e", r.seed)
         selected, _ = representatives[key]
-        assert selected["native_check"]["response_fit_applied"]
+        assert selected["discovery_fit"]["response_fit_applied"]
         public_comparison = compare_equations(public_study, run_dir=public_root / "comparison", by_method=True)
         assert read_json(public_comparison / "comparison.json")["display_ids"] == [selected["id"]]
         output = export_outputs(public_comparison, output_dir=public_root / "output", figures=False)

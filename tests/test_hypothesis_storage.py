@@ -5,7 +5,6 @@ import numpy as np
 import pytest
 from ml_platform_symbolic.data import digest, read_json, write_json
 from ml_platform_symbolic.equation_evaluation import create_study, load_study
-from ml_platform_symbolic.hypotheses import predict_working
 from ml_platform_symbolic.hypothesis_storage import (
     pack_hypotheses,
     read_hypotheses,
@@ -40,9 +39,8 @@ def test_shared_evidence_is_immutable_and_candidate_coefficients_are_independent
         {
             "id": "failed",
             "kind": "native_result",
-            "origin": {"engine": "other", "seed": 7},
+            "origin": {"engine": "other", "seed": 7, "summary": {"status": "failed", "reason": "native failure"}},
             "unavailable_reason": "native failure",
-            "native_payload": {"retained": [1, 2]},
         },
     ]
     before = deepcopy(records)
@@ -313,36 +311,66 @@ def test_scoped_quantity_rejects_inconsistent_observation_array_shape(tmp_path, 
         evaluate_equations(study, request, run_dir=tmp_path / "bad_shape")
 
 
-def test_saved_ast_origin_is_data_only_without_importing_discovery(tmp_path, monkeypatch):
-    engine = "independent_reference"
+def test_empty_partial_discovery_binds_its_candidate_file_before_study(synthetic_problem, tmp_path):
+    from ml_platform_symbolic import prepare_problem
+    from ml_platform_symbolic.engines.base import DiscoveryResult
+    from ml_platform_symbolic.engines.runner import _finalize_discovery, _persist_result, discovery_job, discovery_request
+    from ml_platform_symbolic.equation_evaluation.api import open_study_evidence
+
+    synthetic_problem["search"].update(engines=["linear"], candidate_pool_policy="all")
+    refs = prepare_problem(synthetic_problem, run_dir=tmp_path / "prepared")
+    discovery = tmp_path / "discovery"
+    discovery.mkdir()
+    provenance = read_json(refs["run"])
+    job = discovery_job(refs, provenance, "linear", 42, directory=discovery)
+    job_path = write_json(discovery / "job.json", job)
+    result = DiscoveryResult([], "partial", {"native_execution_status": "interrupted",
+                                             "reason": "Interrupted before a candidate was saved"})
+    summary = _persist_result(result, job_path, job, discovery_request(job), {})
+    publication = _finalize_discovery(summary, job_path, job)
+    candidate_path = discovery / "candidates.jsonl"
+    assert candidate_path.read_bytes() == b""
+    plan = {"prepared_run": refs["run"], "sources": [{"discovery": publication["summary"]}]}
+    study = create_study(plan, run_dir=tmp_path / "study")
+    context, [record], [row], _ = load_study(study)
+    assert context["source_bindings"][str(candidate_path)] == digest(candidate_path)
+    assert record["kind"] == "native_result" and record["unavailable_reason"] == result.summary["reason"]
+    assert row["prediction_available"] is False
+
+    candidate_path.unlink()
+    with pytest.raises(ValueError):
+        create_study(plan, run_dir=tmp_path / "missing-file-study")
+    with open_study_evidence(study) as (_, [frozen_record], _, _):
+        assert frozen_record == record
+
+
+def test_saved_ast_origin_is_data_only_without_importing_discovery(synthetic_problem, tmp_path, monkeypatch):
+    import pandas as pd
+    from ml_platform_symbolic import Prediction, load_prediction, prepare_problem, run_discovery, select_representatives
     from ml_platform_symbolic.engines import registry
+    from ml_platform_symbolic.hypotheses import save_prediction
+
+    synthetic_problem["search"].update(engines=["linear"], seeds=[7], engine_options={"linear": {"ridge": 0}})
+    refs = prepare_problem(synthetic_problem, run_dir=tmp_path / "prepare")
+    run = run_discovery(refs, "linear", 7, tmp_path / "discovery")
+    study = create_study({"prepared_run": refs["run"], "sources": [{"discovery": run["summary"]}]},
+                         run_dir=tmp_path / "study")
+    _, records, rows, arrays = load_study(study)
+    (record, _), = select_representatives(records, rows).values()
+    slope, intercept = np.polyfit(arrays["train_X"][:, 0], arrays["train_y"], 1)
+    frame = pd.DataFrame({"x": [1.0, 1.5, np.nan]})
+    path = save_prediction(tmp_path / "prediction.json", Prediction(record, {}))
+    before = path.read_bytes()
 
     def forbidden(*args, **kwargs):
         pytest.fail("Saved AST prediction must not import a discovery adapter")
 
     monkeypatch.setattr(registry, "get_engine", forbidden)
     monkeypatch.setattr(registry, "import_module", forbidden)
-    variables = [{"id": "x0", "column": "x", "unit": "1"}]
-    records = [{
-        "id": f"{engine}/7/0@native",
-        "kind": "explicit",
-        "origin": {"engine": engine, "seed": 7, "summary": {"method_kind": "external symbolic equation"}},
-        "equation": {
-            "schema_version": 3,
-            "ast": {"op": "mul", "args": [{"param": "a"}, {"var": "x0"}]},
-            "parameters": {"a": {"value": 2.3, "trainable": True, "unit": "1"}},
-        },
-    }]
-    X = np.array([[0.0], [1.0], [np.nan]])
-    admitted = np.isfinite(X).all(axis=1)
-    expected, expected_valid = predict_working(records[0], X, variables, input_admitted=admitted)
-    path = write_hypotheses(tmp_path / "saved.json", records)
-    before = path.read_bytes()
-    restored = read_hypotheses(path)
-    assert restored == records
-    actual, valid = predict_working(restored[0], X, variables, input_admitted=admitted)
-    np.testing.assert_array_equal(actual, expected)
-    np.testing.assert_array_equal(valid, expected_valid)
+    restored = load_prediction(path)
+    assert restored.record["subject"] == record["subject"]
+    actual, valid = restored.evaluate(frame)
+    np.testing.assert_allclose(actual, slope * frame["x"].to_numpy() + intercept)
     assert valid.tolist() == [True, True, False]
     assert path.read_bytes() == before
 

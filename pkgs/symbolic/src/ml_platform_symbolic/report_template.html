@@ -29,7 +29,7 @@
 <section id="supporting"><h2>回答を支える記録</h2><details><summary>条件・全保存値・補助図</summary><div id="supporting-sections"></div></details></section>
 <section id="subjects"><h2>対象の式・係数・関係</h2><p>別名は凍結された同じ式状態に固定しています。表示対象と用途への採用は別です。注目した式を含む比較は、相手の式と条件を残します。</p><div id="subject-list"></div></section>
 <section id="conditions"><h2>成立条件・入力の単位と座標</h2><div id="condition-list"></div><details><summary>完全な凍結schema・観測の由来</summary><pre id="schema"></pre></details></section>
-<section id="reuse"><h2>保存と次の利用</h2><p>表示した丸め式を転記せず、元の凍結式・単位・guardを使います。値が未指定の式、明示枝のない関係、数値実行できるPredictionを区別してください。</p><div id="reuse-state"></div><p>通常発行の主回答と条件の全列はCSVとTXTで読めます。図の点列は完全値CSV、図の条件と数式の対応は図のTXTで確認できます。図ごとの実ファイルは発行先の出力索引に記録します。</p><details><summary>すべての保存根拠・要求・未生成理由</summary><div id="evidence"></div></details></section>
+<section id="reuse"><h2>保存と次の利用</h2><p>表示した丸め式を転記せず、元の凍結式・単位・guardを使います。値が未指定の式、明示枝のない関係、数値実行できるPredictionを区別してください。</p><div id="reuse-state"></div><p>通常発行の主回答と条件の全列はCSVとTXTで読めます。診断図の候補表と観測表は元行で対応します。図の全行と式・条件を持ち出すときは、図IDを指定してCSVとTXTを書き出します。</p><details><summary>すべての保存根拠・要求・未生成理由</summary><div id="evidence"></div></details></section>
 <footer>式の数学的性質、観測で確かめた誤差、指定点の数値差、用途への採用はそれぞれの条件で読みます。</footer></main>
 <script id="report-data" type="application/json">@@DATA@@</script>
 @@CHUNKS@@
@@ -73,13 +73,19 @@ function tableValues(chunk){
 }
 function lazyRows(table,identifier=table.id){
  const storage=table.row_storage;
+ const starts=storage.starts;
+ if(starts!==undefined&&(!Array.isArray(starts)||starts.length!==storage.chunks.length||
+    (storage.row_count>0)!==(starts.length>0)||starts.some((n,i)=>!Number.isSafeInteger(n)||
+    (i===0&&n!==0)||(starts[i+1]??storage.row_count)<=n||(starts[i+1]??storage.row_count)-n>1024)))throw Error('Invalid table block ranges');
  const blocks=new Map();
  let rows;
  function rowAt(index){
   if(!Number.isInteger(index)||index<0||index>=storage.row_count)throw Error('Saved table row is outside its declared range');
-  const block=Math.floor(index/512),offset=block*512;
+  let block=Math.floor(index/512);
+  if(starts){let low=0,high=starts.length;while(low+1<high){const mid=Math.floor((low+high)/2);if(starts[mid]<=index)low=mid;else high=mid;}block=low;}
+  const offset=starts?starts[block]:block*512;
   if(!blocks.has(block)){
-   const chunk=ownerValue(storage.chunks[block]),count=Math.min(512,storage.row_count-offset);
+   const chunk=ownerValue(storage.chunks[block]),count=starts?(starts[block+1]??storage.row_count)-offset:Math.min(512,storage.row_count-offset);
    if(chunk?.table_id!==identifier||chunk?.schema_sha256!==storage.schema_sha256||chunk.offset!==offset||
       chunk.count!==count||chunk.rows?.length!==count||!Array.isArray(chunk.values))throw Error('Saved table row block differs from its owner');
    blocks.set(block,[chunk.rows,tableValues(chunk)]);
@@ -94,17 +100,8 @@ function lazyRows(table,identifier=table.id){
   if(indices.some(index=>!Number.isInteger(index)||index<0||index>=storage.row_count))throw Error('Saved table row is outside its declared range');
   if(rows)return indices.map(index=>rows[index]);
   if(storage.schema_version!==2||!Number.isInteger(storage.row_count)||storage.row_count<0||
-     !Array.isArray(storage.chunks)||storage.chunks.length!==Math.ceil(storage.row_count/512))throw Error('Saved table row count changed');
-  const decoded=indices.map(rowAt);
-  if(Object.hasOwn(table,'row_base')){
-   const base=byTable.get(table.row_base);
-   if(table.role!=='figure_rows'||base?.role!=='figure_rows'||Object.hasOwn(base,'row_base')||
-      base.row_storage.row_count!==storage.row_count||decoded.some(row=>['candidate_id','partition','sample_id','point_index'].some(key=>Object.hasOwn(row,key))))
-    throw Error('Figure table changes differ from their saved observation rows');
-   const previous=base.rowsAt(indices);
-   return decoded.map((row,index)=>({...previous[index],...row}));
-  }
-  return decoded;
+     !Array.isArray(storage.chunks)||(!starts&&storage.chunks.length!==Math.ceil(storage.row_count/512)))throw Error('Saved table row count changed');
+  return indices.map(rowAt);
  }
  Object.defineProperty(table,'rowsAt',{value:rowsAt});
  Object.defineProperty(table,'rows',{get:()=>rows??=rowsAt(Array.from({length:storage.row_count},(_,i)=>i))});
@@ -130,6 +127,38 @@ for(const model of Object.values(report.plots.models)){const subject=byId.get(mo
 for(const f of report.plots.figures){
  Object.defineProperty(f,'models',{get:()=>f.model_ids.map(id=>report.plots.models[id])});
  if(f.row_storage)lazyRows(f,'figure_'+f.id);
+ else if(f.diagnostic){
+  const d=f.diagnostic, obs=byTable.get(d.observations), values=byTable.get(f.source_table), k=d.ordinate;
+  if(!obs||!values||!['prediction','residual'].includes(k)||!Number.isSafeInteger(d.start)||d.start<0||
+     d.count!==obs.row_storage.row_count||d.start+d.count>values.row_storage.row_count)throw Error('Invalid diagnostic row range');
+  const rowsAt=indices=>{
+   const observations=obs.rowsAt(indices),candidates=values.rowsAt(indices.map(i=>d.start+i));
+   return observations.map((o,n)=>{
+    const c=candidates[n],i=indices[n];
+    if(c.candidate_id!==f.candidate_id||c.partition!==f.partition||c.observation_table!==d.observations||
+       c.point_index!==i||o.point_index!==i)throw Error('Diagnostic rows differ from their saved observation order');
+    const row={...o,candidate_id:c.candidate_id,method:c.method,partition:c.partition,unit:c.unit,predicted:c.predicted,
+     working_prediction_valid:c.working_prediction_valid,series:c.candidate_id,x:k==='prediction'?o.observed:c.predicted,
+     y:k==='prediction'?c.predicted:c.residual,valid:c[k+'_valid'],plotted:c[k+'_plotted'],plot_reason:c[k+'_reason']};
+    if(Object.hasOwn(o,'original_input')){
+     row.source_readings={inputs:o.original_input,input_units:o.original_input_units,target_column:o.target_column,target:o.original_target,target_unit:o.original_target_unit};
+     for(const key of ['original_input','original_input_units','target_column','original_target','original_target_unit','input_invalid_reason'])delete row[key];
+    }
+    if(Object.hasOwn(c,'train_range'))row.train_range=c.train_range;
+    delete row.coordinate_reason;
+    if(!row.plotted&&!row.working_prediction_valid&&o.coordinate_reason!=null)row.input_invalid_reason=o.coordinate_reason;
+    if(Object.hasOwn(d,'input_column')){
+     row.x=row.inputs[d.input_column];row.input_column=d.input_column;row.input_unit=d.input_unit;
+     const valid=row.valid&&row.input_coordinates_valid!==false&&Number.isFinite(row.x);
+     row.plotted=Boolean(valid&&Number.isFinite(row.y));
+     if(!valid&&!row.plot_reason)row.plot_reason='Saved public input is unavailable';
+    }
+    return row;
+   });
+  };
+  Object.defineProperty(f,'rowsAt',{value:rowsAt});
+  Object.defineProperty(f,'rows',{get:()=>rowsAt(Array.from({length:d.count},(_,i)=>i))});
+ }
  else{
   const source=()=>{const table=byTable.get(f.source_table);if(!table)throw Error('Missing saved figure source table '+f.source_table);return table;};
   Object.defineProperty(f,'rows',{get:()=>source().rows});
@@ -484,8 +513,9 @@ function subjectHtml(s,loaded=false){
  if(comparison?.cross_method_pareto?.groups.some(group=>group.candidate_ids.includes(s.id)))body+='<p><a href="#cross-method-candidates">Back to cross-method candidates</a></p>';
  if(s.kind==='ensemble')body+=targetFormula(s);else if(s.equation_output)body+=formula(s.equation_output)+definitionGuard(s);else if(!s.residual)body+=targetFormula(s);
  if(s.residual)body+='<p>陰関係の残差。target予測誤差とは別の数量です。</p>'+targetFormula(s.residual)+'<p>'+esc(s.residual.prediction_unavailable_reason)+'</p>';
- const nativeStates=[['native_admission','元nativeで実施した数値検査'],['numerical_availability','この保存状態での数値実行・比較pool'],['native_state','元nativeの式・係数状態'],['mathematical_state','今回の数学解析の式・係数状態']].filter(([key])=>s[key]!==undefined).map(([key,label])=>({role:label,saved:s[key]}));
- if(nativeStates.length)body+='<h4>元の数値検査と現在の解析対象</h4>'+tableHtml({columns:[{key:'role',label:'何の状態か'},{key:'saved',label:'保存された状態・理由'}],rows:nativeStates},true);
+ const nativeStates=[['native_admission','元nativeで実施した数値検査'],['numerical_availability','この保存状態での数値実行・比較pool'],['native_state','元nativeの式・係数状態'],['mathematical_state','今回の数学解析の式・係数状態'],['native_fidelity','現在の式に対応する数値照合'],['discovery_parent','親候補の保存状態'],['discovery_fit','この係数状態のfit実績'],['domain_certificate','この式の区間の根拠']].filter(([key])=>s[key]!=null&&(key!=='discovery_fit'||Object.keys(s[key]).length)).map(([key,label])=>({role:label,saved:s[key]}));
+ if(nativeStates.length)body+='<h4>数値照合と係数状態の根拠</h4>'+tableHtml({columns:[{key:'role',label:'何の状態か'},{key:'saved',label:'保存された状態・理由'}],rows:nativeStates},true);
+ if(s.discovery_parent_subject_id&&knownIds.has(s.discovery_parent_subject_id))body+='<p>親候補の式と条件 '+subjectLink(s.discovery_parent_subject_id)+'</p>';
  const pars=s.parameters||[];
  body+=parameterTable(pars);
  const parts=s.equation_output?.readable?.parts||[];
@@ -583,7 +613,7 @@ function figureEquationKey(labels,comparison){
 function figureHtml(f,ids,{equationsInContext=false}={}){
  const entry=presentation.figures[f.id];
  if(!entry)return '';
- const files=Object.entries(entry.files||{}).filter(([,path])=>path).map(([format,path])=>'<a href="'+esc(path)+'" download>'+esc(format.toUpperCase())+'</a>');
+ const files=Object.entries(entry.files||{}).filter(([,path])=>path).map(([format,path])=>'<a href="'+esc(path)+'" download>'+esc(f.diagnostic&&format==='csv'?'CANDIDATE CSV':format==='observations_csv'?'OBSERVATIONS CSV':format.toUpperCase())+'</a>');
  const labels=figureEquationLabels(f,ids),title=SymbolicFigures.equationTitle(f,new Map(labels));
  const showKey=!equationsInContext&&labels.length;
  const key=showKey?'<div data-figure-equations></div>':'';
@@ -591,6 +621,7 @@ function figureHtml(f,ids,{equationsInContext=false}={}){
  return '<details'+(f.collection==='request'&&f.supplementary?'':' open')+' class="figure-block" id="figure-'+esc(f.id)+'"><summary aria-label="'+esc(title)+'"><span class="show-figure">'+esc(title)+'</span><span class="hide-figure" aria-hidden="true">Hide figure</span></summary>'
    +plot+key
    +(files.length?'<p class="plot-links">'+files.join('')+'</p>':'')
+   +(f.diagnostic&&files.length?'<p>この図の全行と条件を取り出すには <code>python -m ml_platform_symbolic evidence OUTPUT --figure '+esc(f.id)+' --output one-figure</code></p>':'')
    +lazyDetails('Conditions and all saved rows',()=>figureEvidence(f,ids))+'</details>';
 }
 function figurePanels(figures,ids){
@@ -621,7 +652,7 @@ function drawPlot(element){
  try{
   glyphs??=parseElement('figure-glyphs');
   const width=plotWidth(element),instanceId='chart-'+(++svgInstance);
-  const figure={...f,rows:f.rows,models:f.models.filter(m=>saved.subject_ids.includes(m.candidate_id)),visible_subject_ids:saved.subject_ids};
+  const figure={...f,diagnostic_source:entry.diagnostic_source,rows:f.rows,models:f.models.filter(m=>saved.subject_ids.includes(m.candidate_id)),visible_subject_ids:saved.subject_ids};
   const axisMath=Object.fromEntries(Object.entries(entry.axis_math||{}).map(([axis,id])=>[axis,chartMathAsset(id)]));
   const labels=figureEquationLabels(f,ids),comparison=f.collection==='comparison';
   const shared=element.closest('[data-figure-panel-group]')?.querySelector('[data-panel-equations]');
@@ -700,7 +731,7 @@ function quantityActionsHtml(refs,ids=null){
 function operationHtml(operation,subject){
  const target=operation.id==='relation_residual'?subject?.residual:subject;
  let body='<article class="reuse-operation" data-operation="'+esc(operation.id)+'"><h4>'+esc(operation.title)+'</h4>'+(operation.id==='relation_residual'?'<p>この操作の対象は元の関係式Rです。明示target枝の式・guardとは別です。</p>':'')+targetFormula(target)+'<p>'+esc(operation.input_meaning)+'</p>';
- if(operation.required_columns.length)body+=tableHtml({columns:[{key:'column',label:'この操作に必要な列'},{key:'role',label:'入力の役割'},{key:'unit',label:'CSVの公開入力単位'},{key:'declared_working_domain',label:'元の宣言域'},{key:'working_unit',label:'宣言域の単位'},{key:'domain_coordinates',label:'宣言域の座標'}],rows:operation.required_columns});
+ if(operation.required_columns.length)body+=tableHtml({columns:[{key:'column',label:'この操作に必要な列'},{key:'role',label:'入力の役割'},{key:'unit',label:'CSVの公開入力単位'},{key:'declared_public_domain',label:'公開入力の軸範囲'},{key:'declared_working_domain',label:'計算座標の軸範囲'},{key:'working_unit',label:'宣言域の単位'},{key:'domain_coordinates',label:'宣言域の座標'},{key:'domain_conversion_unresolved',label:'換算が未確定の理由'}],rows:operation.required_columns});
  if(operation.input_kind==='csv'&&operation.identifier)body+='<p>行ID '+esc(operation.identifier.column)+'（'+(operation.identifier.required?'必須':'省略可')+'）: '+esc(operation.identifier.meaning)+'</p>';
  if(operation.input_kind==='csv'&&operation.csv_example)body+='<details><summary>必要列と行IDのCSV書式例</summary><pre>'+esc(operation.csv_example)+'</pre></details>';
  if(operation.missing_parameters.length)body+='<p class="notice">数値化の前に明示bindする係数: '+esc(operation.missing_parameters.join(', '))+'</p>';

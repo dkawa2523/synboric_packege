@@ -10,7 +10,7 @@ from ...estimation import (
     _fit_condition_metadata, compile_fit_response, fit_observation_use, fit_response_on_rows, fit_soft_residuals,
     require_fit_feasible, response_point_dependencies, validate_fit_observation_use,
 )
-from ...execution_views import bind_view, execution_group
+from ...execution_views import bind_view, execution_group, fitted_record
 from ...expressions import evaluate
 from ...fitting import affine_combinations, fit_constraints, fit_vector, solve_affine_combinations, verify_affine_replay
 from ...hypotheses import _prediction_evaluation, evaluate_observed_prediction, observed_input_valid
@@ -105,8 +105,8 @@ def _groups(record, result, fitted):
                 "terms": [{"expression": term["expression"], "value": term["groups"][row["group"]]}
                           if "groups" in term else term for term in basis["terms"]],
             }
-        yield bind_view({**record, "id": identifier, "variant": "joint_group_fit", "candidate_id": record["id"],
-                         "equation": eq, "origin": origin, "native_check": {"passed": None, "kind": "joint Train fit"}},
+        yield bind_view(fitted_record(record, id=identifier, variant="joint_group_fit", candidate_id=record["id"],
+                                     equation=eq, origin=origin, native_check={"passed": None, "kind": "joint Train fit"}),
                         {"name": "value", "settings": {"group": group}})
 
 

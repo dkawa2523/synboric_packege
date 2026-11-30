@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from ..expressions import evaluate
+from .base import constraint_activity
 from ..fitting import fit_coefficients
 from ..response_search import compile_response_constraints, response_bounds, response_feasible, response_values
 
@@ -14,11 +15,18 @@ class ResponseRefinement:
         self.compiled = compile_response_constraints(request)
         self.records = []
         self.record_file = record_file
+        self.constraint_evaluations = 0
+        self.save()
+
+    def activity(self):
+        return constraint_activity("direct", self.constraint_evaluations, unit="coefficient constraint callback evaluations",
+            stage="coefficient_optimization", source="Counter in the RASR beam coefficient refinement constraint callback before native ranking")
 
     def save(self):
         if self.record_file is not None:
             from ..data import write_json
-            write_json(self.record_file, {"stage": "native candidate coefficient refinement before native ranking", "attempts": self.records})
+            write_json(self.record_file, {"stage": "native candidate coefficient refinement before native ranking", "attempts": self.records,
+                                         "constraint_activity": {"required_responses": self.activity()}})
 
     def __call__(self, tokens, native_X, native_y, initial):
         from .rasr import export_candidate
@@ -33,6 +41,7 @@ class ResponseRefinement:
                                         self.fitted, r.variables, r.target)
             points = np.asarray(self.compiled['points'], dtype=float)
             def values(equation):
+                self.constraint_evaluations += 1
                 return response_values(evaluate(equation, points, r.variables), self.compiled, equation=equation, variables=r.variables)
             lower, upper = response_bounds(self.compiled)
             diagnostics = {}

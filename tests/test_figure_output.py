@@ -142,7 +142,7 @@ def comparison(synthetic_problem, tmp_path):
     return compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
 
 
-def test_static_method_and_comparison_exports_bind_complete_rows(comparison, tmp_path):
+def test_static_method_and_comparison_exports_bind_complete_rows(comparison, tmp_path, monkeypatch):
     frozen = read_json(comparison / "comparison.json")
     output = export_outputs(comparison, output_dir=tmp_path / "view")
     view = load_report_view(output)
@@ -177,6 +177,23 @@ def test_static_method_and_comparison_exports_bind_complete_rows(comparison, tmp
     subject_by_id = {subject["id"]: subject for subject in view["subjects"]}
     embedded_by_id = {subject["id"]: subject for subject in embedded["subjects"]}
     assert len(saved_plots["method_groups"]) == 2
+    from ml_platform_symbolic import read_report_evidence
+    from ml_platform_symbolic.report_storage import ReportDocument
+
+    group_reads = []
+    resolve = ReportDocument._resolve
+    def record_group(report, path, *args, **kwargs):
+        if path[:2] == ("plots", "method_groups"):
+            group_reads.append(path)
+        return resolve(report, path, *args, **kwargs)
+
+    first_group = saved_plots["method_groups"][0]
+    with monkeypatch.context() as patch:
+        patch.setattr(ReportDocument, "_resolve", record_group)
+        one = read_report_evidence(output, figures=[first_group["figure_id"]])
+    assert group_reads == [("plots", "method_groups", 0)]
+    assert one["method_groups"] == [{k: first_group[k] for k in
+        ("id", "attempt_id", "method", "seed", "conditions", "condition_sha256", "evaluation") if k in first_group}]
     for group in saved_plots["method_groups"]:
         figure = figures_by_id[group["figure_id"]]
         files = index["figures"][figure["id"]]["files"]
@@ -212,11 +229,20 @@ def test_static_method_and_comparison_exports_bind_complete_rows(comparison, tmp
         table = output / files["csv"]
         with table.open(encoding="utf-8", newline="") as stream:
             rows = list(csv.DictReader(stream))
+        if binding := reference.get("diagnostic_source"):
+            start, count = binding["start"], binding["count"]
+            rows = rows[start:start + count]
+            assert [row["candidate_id"] for row in rows] == [figure["candidate_id"]] * count
+            obs = output / files["observations_csv"]
+            assert digest(obs) == binding["observations_sha256"]
+            with obs.open(encoding="utf-8", newline="") as stream:
+                rows = [{**values, **observed} for values, observed in zip(rows, csv.DictReader(stream), strict=True)]
         assert len(rows) == len(figure["rows"]) == reference["row_count"]
         assert reference["csv_sha256"] == digest(table)
         note = (output / files["txt"]).read_text(encoding="utf-8")
         assert figure["title"] in note and files["csv"] in note
-        metadata = json.loads(note[note.index("\n{\n"):])
+        metadata = (next(item for item in map(json.loads, note.splitlines()) if item["id"] == figure["id"])
+                    if binding else json.loads(note[note.index("\n{\n"):]))
         assert {row["id"]: row["figure_symbol"] for row in metadata.get("equation_references", [])} == {
             identifier: f"f{symbols[identifier]}" for identifier in figure["equation_symbols"]}
         assert all(row["public_equation"] == subject_by_id[row["id"]]["equation_output"]["public_text"]
@@ -287,6 +313,15 @@ def test_static_method_and_comparison_exports_bind_complete_rows(comparison, tmp
         if figure["collection"] == "method" and figure["kind"] == "selection_tradeoff":
             assert plotted_rows == {i for i, row in enumerate(figure["rows"]) if row["plotted"]}
     assert comparison_positions == {"header", "below"}
+    from ml_platform_symbolic.report_storage import write_inventory
+    from ml_platform_symbolic.reporting import verify_report
+    assert verify_report(output)["diagnostic_bindings_checked"] > 1
+    wrong = index["figures"][diagnostics[0]["id"]]["diagnostic_source"]
+    wrong["start"] += 1
+    write_inventory(output, index)
+    with pytest.raises(ValueError, match="Diagnostic figure inventory"):
+        verify_report(output)
+
 
 
 def test_no_images_and_standalone_report_keep_exact_figure_values(comparison, tmp_path):
@@ -296,13 +331,14 @@ def test_no_images_and_standalone_report_keep_exact_figure_values(comparison, tm
     assert not (output / "figures").exists()
     index = read_json(output / "metadata/output_index.json")
     assert index["figures"]
-    assert all(set(item["files"]) == {"csv", "txt"} for item in index["figures"].values())
+    assert all(set(item["files"]) == ({"csv", "observations_csv", "txt"} if item.get("diagnostic_source") else {"csv", "txt"})
+               for item in index["figures"].values())
     loaded = load_report_view(output)
     assert loaded["display_ids"] == selected
     assert loaded["plots"] == saved["plots"]
     overlay = next(figure for figure in loaded["plots"]["figures"] if figure["kind"] == "residual_by_input")
-    subset = read_report_evidence(output, tables=[overlay["source_table"]])
-    assert subset["tables"][overlay["source_table"]]["rows"] == overlay["rows"]
+    subset = read_report_evidence(output, figures=[overlay["id"]])
+    assert subset["figures"][overlay["id"]]["rows"] == overlay["rows"]
 
     standalone = render_report(output, output=tmp_path / "standalone.html")
     parsed = embedded_report(standalone.read_text(encoding="utf-8"))

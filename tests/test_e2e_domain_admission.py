@@ -123,10 +123,10 @@ def test_fixed_safe_checked_and_saved_metadata_roundtrip(tmp_path):
     fitted = solve(r, eq, g)
     cert = g.certificate()
     assert cert["proof"]["stage"] == "fixed"
-    path = save_prediction(tmp_path / "model.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": fitted}, {"variables": r.variables, "target": r.target, "feature_ranges": [[2.1, 4.0]]}, {"native_check": {"rational_domain_admission": cert}, "options": r.options}))
+    path = save_prediction(tmp_path / "model.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": fitted}, {"variables": r.variables, "target": r.target, "feature_ranges": [[2.1, 4.0]]}, {"domain_certificate": cert, "options": r.options}))
     loaded = load_prediction(path)
     np.testing.assert_array_equal(loaded.predict(pd.DataFrame({"x": r.X[:, 0]})), evaluate(fitted, r.X, r.variables))
-    assert loaded.metadata["native_check"]["rational_domain_admission"] == cert
+    assert loaded.metadata["domain_certificate"] == cert
     assert loaded.metadata["options"] == r.options
 
 
@@ -246,11 +246,11 @@ def test_ordinary_response_fit_adds_final_evidence_and_preserves_originals(tmp_p
 
     r = request()
     eq = equation(r)
-    parent = Candidate("native", "e2e", 17, eq, {"passed": True, "refinement_type": "NoRef"})
+    parent = Candidate("native", eq, {"passed": True}, details={"refinement_type": "NoRef"})
     original = deepcopy(parent)
     fitted, meta = fit_responses([parent], r, DiscoveryContext(tmp_path), prepare_response_fit(r))
     assert len(fitted) == 1 and parent == original
-    assert fitted[0].native_check["rational_domain_admission"]["proof"]["status"] == "safe"
+    assert fitted[0].domain_certificate["proof"]["status"] == "safe"
     assert meta["rational_domain_admission"]["statuses"]["unsafe"] > 0
     assert meta["attempts"][0]["rational_domain_admission"]["stage"] == "final"
 
@@ -307,7 +307,7 @@ def test_unknown_is_not_fixed_success_and_hook_cannot_silently_switch_solver(tmp
 def test_full_known_outer_ast_evidence_and_saved_native_lineage(tmp_path, monkeypatch):
     from contextlib import nullcontext
 
-    from ml_platform_symbolic.engines.base import Candidate, DiscoveryResult
+    from ml_platform_symbolic.engines.base import DiscoveryResult
 
     r = request()
     r.variables[0]["domain"] = [-1, 1]
@@ -334,22 +334,26 @@ def test_full_known_outer_ast_evidence_and_saved_native_lineage(tmp_path, monkey
 
     def native(proposed, context, _prepared):
         assert "rational_domain_admission" not in proposed.options
+        from ml_platform_symbolic.engines.base import checked_candidate, native_input_context, native_output
+
         seen.append(proposed)
-        return DiscoveryResult(
-            [Candidate("native", "e2e", 17, equation(r, "mul,0.3,x_0"), {"passed": True, "refinement_type": "NoRef"})],
-            "ok",
-            {"fixture": "not native execution"},
-        )
+        parent = checked_candidate("native", equation(r, "mul,0.3,x_0"), proposed,
+                                   lambda X: 0.3 * X[:, 0], reference="Fixture linear slot predictor")
+        parent.details["refinement_type"] = "NoRef"
+        return DiscoveryResult([parent], "ok", {
+            "native_outputs": [native_output("native", proposed, {"prefix": "mul,0.3,x_0"}, candidate=parent)],
+            "native_output_context": native_input_context(proposed, proposed.variables, proposed.target),
+        })
 
     monkeypatch.setattr(e2e, "_discover", native)
     monkeypatch.setattr(e2e, "torch_thread_scope", lambda opts: nullcontext())
     result = e2e.discover(r, DiscoveryContext(tmp_path, assets_dir=tmp_path))
     assert len(result.candidates) == 1 and len(seen) == 1
-    cert = result.candidates[0].native_check["rational_domain_admission"]
+    cert = result.candidates[0].domain_certificate
     assert cert["proof"]["status"] == "safe" and cert["proof"]["stage"] == "final"
     assert result.summary["rational_domain_admission"]["proof_calls"] > 1
     assert r.options == original
-    assert result.candidates[0].native_check["native_slot_parity"]["passed"] is True
+    assert result.candidates[0].origin == "derived" and result.candidates[0].parent["candidate_id"] == "native"
 
 
 def test_last_candidate_budget_denial_marks_stage_incomplete(tmp_path):
@@ -357,7 +361,7 @@ def test_last_candidate_budget_denial_marks_stage_incomplete(tmp_path):
 
     r = request()
     r.options["rational_domain_admission"]["max_calls"] = 1
-    parent = Candidate("native", "e2e", 17, equation(r), {"passed": True, "refinement_type": "NoRef"})
+    parent = Candidate("native", equation(r), {"passed": True}, details={"refinement_type": "NoRef"})
     fitted, meta = fit_responses([parent], r, DiscoveryContext(tmp_path), prepare_response_fit(r))
     assert not fitted and not meta["complete"]
     assert meta["rational_domain_admission"]["budget_denials"] > 0
@@ -369,7 +373,7 @@ def test_last_fixed_candidate_shrunken_proof_budget_is_discovery_incomplete(tmp_
 
     r = request()
     r.options["rational_domain_admission"]["max_total_operations"] = 2
-    parent = Candidate("fixed", "e2e", 17, equation(r, "div,1,sub,x_0,3"), {"passed": True, "refinement_type": "NoRef"})
+    parent = Candidate("fixed", equation(r, "div,1,sub,x_0,3"), {"passed": True}, details={"refinement_type": "NoRef"})
     fitted, meta = fit_responses([parent], r, DiscoveryContext(tmp_path), prepare_response_fit(r))
     assert not fitted and not meta["complete"]
     assert meta["rational_domain_admission"]["budget_denials"] == 1

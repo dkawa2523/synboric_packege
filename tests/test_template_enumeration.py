@@ -102,7 +102,7 @@ def test_joint_original_response_fit_respects_outer_bounds(tmp_path):
     assert best.equation["parameters"]["a"]["bounds"] == [0, 4]
     assert result.summary["attempted_structures"] == 14
     assert result.summary["grammar_exhausted"]
-    assert "no independent" in best.native_check["kind"]
+    assert best.origin == "constructed" and best.native_check["reference_predictions"] is None
     assert (tmp_path / "enumeration_attempts.json").is_file()
 
 
@@ -544,7 +544,7 @@ def test_explicit_budget_reaches_three_independent_dimensional_slopes(tmp_path):
     assert result.summary["termination"] == "structure_budget"
     best = min(result.candidates, key=lambda c: np.linalg.norm(evaluate(c.equation, X, request.variables) - request.y))
     # All three c*u bodies first occur here in the unchanged ordered product.
-    assert best.candidate_id == "template_enumeration/7/1855"
+    assert best.candidate_id == "1855"
     np.testing.assert_allclose(evaluate(best.equation, X, request.variables), request.y, atol=2e-7)
     assert len(best.equation["parameters"]) == 3
 

@@ -104,6 +104,9 @@ def test_known_form_response_changes_the_fit_only_in_search_mode(synthetic_probl
     assert row["eligible"] is eligible
     np.testing.assert_allclose(record["equation"]["parameters"]["a"]["value"], expected, atol=1e-6)
     assert ("response_fit" in record["origin"]["summary"]) is (mode == "search")
+    if mode == "search":
+        work = record["origin"]["summary"]["constraint_activity"]["required_responses"]
+        assert work["measurement"] == "direct" and work["count"] > 0 and work["evaluated"]
 
 
 @pytest.mark.parametrize("sign", [-1., 1.])

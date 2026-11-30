@@ -35,6 +35,63 @@ def plan(**kwargs):
     return {"mode": "crossed", "unit": "group", "resample_seeds": [2, 3], "search_seeds": [7, 8], **kwargs}
 
 
+@pytest.mark.parametrize("operation,extension", [("discover", "json"), ("fit", "yaml")])
+def test_stability_children_keep_the_declared_selection_boundary(tmp_path, operation, extension):
+    import json
+    from decimal import Decimal
+
+    from ml_platform_symbolic import freeze_discovery_comparison, prepare_discovery_task, run_task_discovery
+    from ml_platform_symbolic.equation_evaluation import load_study
+
+    refs = problem(tmp_path)
+    bound = "7.00000000000000001"
+    settings = plan(mode="search", resample_seeds=[0], search_seeds=[7], operation=operation,
+                    study_plan={"regions": {"edge": {"x": ["ENDPOINT", 10]}}})
+    if operation == "fit":
+        source = create_study({"prepared_run": refs["run"], "sources": [{"manual": {
+            "id": "line", "expression": "a*x", "parameters": {"a": {"value": 1, "trainable": True, "unit": "1"}}}}]},
+            run_dir=tmp_path / "source-study")
+        settings["fit"] = {"study": str(source), "ids": ["line@manual"]}
+    path = tmp_path / f"stability.{extension}"
+    if extension == "yaml":
+        import yaml
+        text = yaml.safe_dump(settings).replace("ENDPOINT", bound)
+    else:
+        text = json.dumps(settings).replace('"ENDPOINT"', bound)
+    path.write_text(text, encoding="utf-8")
+    experiment = prepare_stability(refs, path, run_dir=tmp_path / "experiment")
+    manifest = read_json(experiment / "experiment.json", parse_float=Decimal)
+    assert manifest["plan"]["study_plan"]["regions"]["edge"]["x"][0] == Decimal(bound)
+    run, = manifest["runs"]
+    prepared = experiment / run["prepared"]
+    task = experiment / run["task"]
+    assert read_json(prepared.parent / "study_plan.json", parse_float=Decimal)["regions"]["edge"]["x"][0] == Decimal(bound)
+    if operation == "discover":
+        prepare_discovery_task(prepared, run_dir=task)
+        run_task_discovery(task, "linear", 7)
+        freeze_discovery_comparison(task)
+        studies = [task / "study"]
+    else:
+        run_stability_fit(experiment, run["run_id"])
+        studies = [task / "initial-study", task / "study"]
+    for study in studies:
+        context, _, rows, arrays = load_study(study)
+        assert context["regions"]["edge"]["x"][0] == bound
+        keep = np.isin(arrays["selection_ids"], ["s7", "s8", "s9"])
+        assert list(arrays["selection_ids"][~keep]) == ["s6"]
+        for i, row in enumerate(rows):
+            metric = row["regions"]["edge"]
+            assert metric["n_rows"] == 3
+            errors = arrays[f"c{i}_selection_prediction"][keep] - arrays["selection_y"][keep]
+            assert metric["rmse"] == pytest.approx(np.sqrt(np.mean(errors**2)))
+    result_dir = compare_stability(experiment, run_dir=tmp_path / "result")
+    experiment.rename(tmp_path / "detached-experiment")
+    raw = read_json(result_dir / "result.json", parse_float=Decimal)
+    assert raw["assumptions"]["plan"]["study_plan"]["regions"]["edge"]["x"][0] == Decimal(bound)
+    saved = read_stability_result(result_dir)
+    assert saved["assumptions"]["plan"]["study_plan"]["regions"]["edge"]["x"][0] == bound
+
+
 def test_draws_keep_exact_selection_and_never_copy_final(tmp_path):
     refs = problem(tmp_path)
     directory = prepare_stability(refs, plan(study_plan={"data_kind": "Constructed deterministic observations; not equipment measurements",

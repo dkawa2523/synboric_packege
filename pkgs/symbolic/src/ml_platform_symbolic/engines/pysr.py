@@ -11,7 +11,7 @@ from ..coordinates import source_complexity_costs, source_equation
 from ..data import write_json
 from ..expressions import inspect_equation, parse_expression
 from ..response_search import requested_response_constraints
-from .base import ExportError, _evidence_data, _number_evidence, native_input_context, native_output, rejected_export, DiscoveryResult, _require_parity, checked_candidate, validate_options, validated_request
+from .base import ExportError, _evidence_data, _number_evidence, native_input_context, native_output, rejected_export, DiscoveryResult, _require_parity, checked_candidate, constraint_activity, validate_options, validated_request
 from .base import native_input_indices as native_feature_indices
 
 OPERATORS = {
@@ -491,18 +491,21 @@ def _discover(request, context, *, recovering):
     activity = {}
     if guard_scope := response_evidence.get("template_guards"):
         finite_losses = int(np.isfinite(model.equations_["loss"]).sum())
-        activity["template_guards"] = {**guard_scope, "evaluated": True if finite_losses else None,
-                                       "count": finite_losses, "unit": "returned finite guarded native objectives"}
+        activity["template_guards"] = {**guard_scope, **constraint_activity(
+            "finite_witness", finite_losses, unit="returned finite guarded native objectives", stage="search_fitness",
+            source="PySR Hall of Fame loss under the guarded objective used for search and constant optimization; every finite row passed the guards",
+        )}
     if response_evidence["search_response_constraints"]:
         # The pinned native front stores evaluated custom objectives. In this
         # objective no finite value can bypass the additional probe evaluation.
         # An empty or nonfinite front does not establish that probes were absent.
         finite_losses = None if recovering else int(np.isfinite(model.equations_["loss"]).sum())
-        response_evidence["execution"] = {
-            "evaluated": True if finite_losses else None,
-            "count": finite_losses,
-            "unit": "returned finite native objectives requiring probe evaluation",
-        }
+        response_evidence["execution"] = constraint_activity(
+            "unknown" if recovering else "finite_witness", finite_losses,
+            unit="returned finite native objectives requiring probe evaluation", stage="search_fitness",
+            source=("CSV recovery has no original guarded-objective execution record" if recovering else
+                    "PySR Hall of Fame loss under the configured search objective; every finite row requires its probe evaluations"),
+        )
         if requested_response_constraints(request.limits) and request.limits.get("response_mode", "search") == "search":
             activity["required_responses"] = response_evidence["execution"]
         if request.limits.get("search_target_domain") and any(
@@ -648,11 +651,13 @@ def _discover(request, context, *, recovering):
                 )
 
             candidate = checked_candidate(
-                "pysr", index, equation, request, predict,
+                index, equation, request, predict,
+                reference=("PySR.predict on the recovered Hall of Fame CSV expression" if recovering else
+                           "PySR.predict on the fitted Hall of Fame row with pinned Julia raw diagnostics when applicable"),
                 nested_ieee_predict=nested_predict if template is None and not recovering else None,
                 nested_ieee_powers=(2, 3),
             )
-            coefficient_unit_evidence[str(index)] = candidate.native_check.get("coefficient_unit_inference", {})
+            coefficient_unit_evidence[str(index)] = candidate.coefficient_unit_inference or {}
             if candidate.native_check.get("raw_reversed_batch_checked"):
                 candidate.native_check["comparison_semantics"] = (
                     "Julia raw diagnostic signed-zero, signed-Inf, and NaN masks. "
@@ -662,9 +667,9 @@ def _discover(request, context, *, recovering):
                     "Original Julia Hall of Fame expression with early exit and fusion disabled for raw diagnostics."
                 )
             candidates.append(candidate)
-            native_outputs.append(native_output("pysr", index, request, original, candidate=candidate, semantics=semantics))
+            native_outputs.append(native_output(index, request, original, candidate=candidate, semantics=semantics))
         except (ValueError, TypeError) as exc:
-            output = native_output("pysr", index, request, original, error=exc, equation=equation,
+            output = native_output(index, request, original, error=exc, equation=equation,
                                    stage=stage, semantics=semantics, formal_equation=formal_equation)
             native_outputs.append(output)
             rejected.append(rejected_export(output, index=int(index)))
@@ -673,6 +678,7 @@ def _discover(request, context, *, recovering):
         ("partial" if recovering else "ok") if candidates else "failed",
         {
             "native_recovery": recovery,
+            "native_execution_status": "unknown" if recovering else "completed",
             "version": version("pysr"),
             "juliacall": version("juliacall"),
             "native_search_operators": {"binary": binary, "unary": unary},
@@ -705,7 +711,6 @@ def _discover(request, context, *, recovering):
             "rejected_exports": rejected,
             "native_outputs": native_outputs,
             "native_output_context": native_input_context(request, [request.variables[i] for i in feature_indices], request.target),
-            "native_probe_tables": getattr(request, "_native_probe_tables", {}),
             "template_evidence": template_evidence,
             "template_native_support": {
                 "outer_structure": "enforced during native search",

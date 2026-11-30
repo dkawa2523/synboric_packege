@@ -94,10 +94,10 @@ def test_shared_preflight_uses_the_frozen_projection(synthetic_problem):
     cfg["search"] = {"engines": ["torchsisso"]}
     cfg["requirements"] = {"allowed_operators": ["add", "mul"], "unit_search": True, "allowed_variables": ["x"]}
     excluded = review_inputs(deepcopy(cfg))
-    torchsisso = excluded["engines"]["torchsisso"]
+    torchsisso = excluded["attempts"]["torchsisso/42"]
     assert excluded["feature_columns"] == ["x", "duration"]
     assert torchsisso["native_input_columns"] == ["x"]
     assert torchsisso["adapter_validation"] == "blocked"
     assert "effective inputs (x [m/s])" in torchsisso["adapter_input_issues"][0]["reason"]
     cfg["requirements"]["allowed_variables"].append("duration")
-    assert review_inputs(deepcopy(cfg))["engines"]["torchsisso"]["adapter_validation"] == "passed"
+    assert review_inputs(deepcopy(cfg))["attempts"]["torchsisso/42"]["adapter_validation"] == "passed"

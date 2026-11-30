@@ -520,13 +520,14 @@ def _discover(request, context, validated):
         if template is None and _has_reviewed_nested_arithmetic(program):
             raw_predict = lambda X, _valid, _scale: predict(X)
         candidate = checked_candidate(
-            "physo", index, equation, request, predict, native_ieee=template is None,
+            index, equation, request, predict, native_ieee=template is None,
+            reference="Pinned PhySO Program with its fitted free constants and active input projection",
             nested_ieee_predict=raw_predict, nested_ieee_powers=tuple(POWERS.values()),
         )
         if candidate.native_check.get("raw_reversed_batch_checked"):
             candidate.native_check["native_arithmetic_source"] = "PhySO 1.1.11 Program, default wrapper and unprotected Torch tokens"
         if response is not None:
-            candidate.native_check.update(finite_point_feasible=True,
+            candidate.fit.update(finite_point_feasible=True,
                 response_stage="coefficient_fit_before_native_reward_and_RNN_update",
                 solver_converged=None,
                 convergence_scope="aggregate reward-visit diagnostics only, not candidate-level convergence proof")
@@ -561,15 +562,15 @@ def _discover(request, context, validated):
                 exports[key] = checked
             original = originals[index]
             if isinstance(checked, Exception):
-                output = native_output("physo", index, request, original, error=checked,
+                output = native_output(index, request, original, error=checked,
                                        semantics=_formal_semantics(program))
                 rejected.append(rejected_export(output, index=index))
             else:
                 # Keep cached evidence private and assign the current ladder/front rank.
                 candidate = deepcopy(checked) if key is not None else checked
-                candidate.candidate_id = f"physo/{request.seed}/{index}"
+                candidate.candidate_id = str(index)
                 candidates.append(candidate)
-                output = native_output("physo", index, request, original, candidate=candidate,
+                output = native_output(index, request, original, candidate=candidate,
                                        semantics=_formal_semantics(program))
             native_outputs.append(output)
             native_programs.append(original)
@@ -643,7 +644,6 @@ def _discover(request, context, validated):
                 "rejected_exports": rejected,
                 "native_outputs": native_outputs,
             "native_output_context": native_input_context(request, template.formal if template else native_variables, {**request.target, "unit": template.slot["unit"]} if template else request.target),
-                "native_probe_tables": getattr(request, "_native_probe_tables", {}),
                 "constraint_support": capabilities()["constraints"],
             },
             {"native_programs": str(raw)},

@@ -1,5 +1,7 @@
 """One actual native sparse-descriptor roundtrip on X never supplied to fitting."""
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -43,6 +45,9 @@ def test_one_descriptor_export_failure_does_not_discard_other_models(tmp_path, m
     monkeypatch.setattr(torchsisso_oracle, "descriptor_values", fail_once)
     result = discover(request, DiscoveryContext(tmp_path))
     assert len(result.candidates) == 1
+    assert result.summary["native_effective_rows"] == len(request.y)
+    assert result.summary["native_row_evidence"] == dict.fromkeys(
+        ["expanded_descriptor_rows", "regressor_design_rows", "regressor_target_rows"], len(request.y))
     [rejected] = result.summary["rejected_exports"]
     assert rejected["index"] == 0 and rejected["reason"] == "Unreviewed descriptor"
     assert rejected["stage"] == "native_descriptor_replay"
@@ -54,7 +59,7 @@ def test_one_descriptor_export_failure_does_not_discard_other_models(tmp_path, m
     assert context["target"] == {"unit": "1"} and native["dimensional"] is False
     assert native["rejected_exports"][0]["native_output_id"] == rejected["native_output_id"]
     assert evidence["numerical_availability"]["status"] == "unavailable"
-    assert result.candidates[0].candidate_id.endswith("/1")
+    assert result.candidates[0].candidate_id == "1"
 
 
 @pytest.mark.native
@@ -108,7 +113,7 @@ def test_native_log_model_exports_without_claiming_zero_is_valid(tmp_path):
         root=tmp_path / "run",
     )
     context, records, _, _ = load_study(study)
-    record = next(record for record in records if record["candidate_id"].endswith("/0"))
+    record = next(record for record in records if record["candidate_id"] == "0")
     bundle = save_prediction(tmp_path / "prediction.json", Prediction(record, record["origin"]))
     model = load_prediction(bundle)
     summary = read_json(discoveries[0]["summary"])
@@ -143,13 +148,13 @@ def test_fresh_native_descriptors_match_reloaded_sparse_model(tmp_path):
         root=tmp_path / "run",
     )
     context, records, _, _ = load_study(study)
-    record = next(record for record in records if record["candidate_id"].endswith("/1"))
+    record = next(record for record in records if record["candidate_id"] == "1")
     bundle = save_prediction(tmp_path / "prediction.json", Prediction(record, record["origin"]))
     model = load_prediction(bundle)
     summary = read_json(discoveries[0]["summary"])
     assert summary["validation_probe_count"] > 0
-    native_models = read_json(summary["native_artifacts"]["native_models"])["models"]
-    rank = int(record["candidate_id"].split("/")[-1])
+    native_models = read_json(Path(discoveries[0]["summary"]).parent / summary["native_artifacts"]["native_models"])["models"]
+    rank = int(record["candidate_id"])
     native = native_models[rank]
     unseen = rng.uniform(0.2, 2.5, (17, 4))
     native_frame = pd.DataFrame(unseen, columns=[v["id"] for v in model.schema["variables"]])
@@ -183,12 +188,12 @@ def test_dimensional_native_search_and_fresh_predictions(tmp_path):
         root=tmp_path / "run",
     )
     context, records, rows, _ = load_study(study)
-    selected = next(i for i, record in enumerate(records) if record["candidate_id"].endswith("/1"))
+    selected = next(i for i, record in enumerate(records) if record["candidate_id"] == "1")
     record = records[selected]
     bundle = save_prediction(tmp_path / "prediction.json", Prediction(record, record["origin"]))
     model = load_prediction(bundle)
     summary = read_json(discoveries[0]["summary"])
-    native = read_json(summary["native_artifacts"]["native_models"])
+    native = read_json(Path(discoveries[0]["summary"]).parent / summary["native_artifacts"]["native_models"])
     assert summary["dimensional"] and summary["native_candidates"] == 2
     assert {m["term_count"] for m in native["models"]} == {1, 2}
     assert model.record["equation"]["parameters"]["intercept"]["unit"] == "m"

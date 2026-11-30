@@ -299,26 +299,26 @@ def test_declared_derivative_does_not_substitute_a_one_sided_boundary(synthetic_
     assert derivative["values"][1] == pytest.approx(2)
 
 
-def test_secants_keep_signed_working_increments_when_public_origin_hides_endpoint_difference():
-    from ml_platform_symbolic.equation_evaluation.backends.interpretation import run
-    from ml_platform_symbolic.expressions import parse_expression
-    from ml_platform_symbolic.hypotheses import Prediction
+def _formula_path(directory, expression, schema, *, at, direction, steps=(0,), derivative_step=None):
+    from ml_platform_symbolic import analyze_formula
+    from ml_platform_symbolic.formula import read_formula_analysis
+
+    path = {"id": "explicit", "at": at, "direction": direction, "steps": list(steps), "path_unit": "1"}
+    if derivative_step is not None:
+        path["derivative_step"] = derivative_step
+    run = analyze_formula({"id": "law", "schema": schema, "expression": expression, "options": {"paths": [path]}},
+                          run_dir=directory)
+    return read_formula_analysis(run)[1]["paths"][0]
+
+
+def test_secants_keep_signed_working_increments_when_public_origin_hides_endpoint_difference(tmp_path):
 
     variables = [{"id": "x0", "column": "x", "unit": "1"}]
     schema = {"variables": variables, "target": {"column": "y", "unit": "1"},
               "unit_coordinates": {"columns": {"y": {"origin": "calibration",
                   "source_unit": "1", "problem_unit": "1", "scale": 1., "offset": -1e16,
               }}}}
-    prediction = Prediction.bind({"id": "affine_output", "kind": "explicit",
-                                  "equation": parse_expression("x0", variables, trainable=False)}, schema)
-    context = prediction.schema
-    arrays = {"train_X": np.array([[0.], [1.]]), "selection_X": np.array([[0.], [1.]]),
-              "selection_ids": np.array(["a", "b"])}
-    result = run(context, [prediction.record], [{"requirements_eligible": True}], arrays, None, {
-        "paths": [{"id": "explicit", "at": {"x": 0.}, "direction": {"x": 1.},
-                   "steps": [0., 1.], "path_unit": "1"}],
-    })
-    path, = result["results"][0]["paths"]
+    path = _formula_path(tmp_path / "secant", "x", schema, at={"x": 0}, direction={"x": 1}, steps=[0, 1])
     assert path["prediction"] == [1e16, 1e16] and path["valid"] == [True, True]
     assert path["secants"]["values"] == [1.] and path["secants"]["valid"] == [True]
     assert "without origin" in path["secants"]["calculation"]
@@ -329,91 +329,82 @@ def test_secants_keep_signed_working_increments_when_public_origin_hides_endpoin
     assert signed["values"] == [-.5]
 
 
-def test_derivative_rejects_a_matching_but_misrepresented_source_stencil():
-    from ml_platform_symbolic.equation_evaluation.numerical import path_derivative
-    from ml_platform_symbolic.expressions import parse_expression
-    from ml_platform_symbolic.hypotheses import Prediction
-
+def test_derivative_rejects_a_matching_but_misrepresented_source_stencil(tmp_path):
     variables = [{"id": "x0", "column": "x", "unit": "1"}]
     schema = {"variables": variables, "target": {"column": "y", "unit": "1"},
               "unit_coordinates": {"columns": {"x": {"origin": "calibration",
                   "source_unit": "1", "problem_unit": "1", "scale": 1., "offset": -1e16,
               }}}}
-    prediction = Prediction.bind({"id": "centered_input", "kind": "explicit",
-                                  "equation": parse_expression("x0", variables, trainable=False)}, schema)
-    spec = {"source_columns": ["x"], "source_points": [[1e16]], "at": {"x": 1e16},
-            "direction": {"x": 1.}, "steps": [0.], "path_unit": "1", "derivative_step": 3.}
+    spec = {"at": {"x": 1e16}, "direction": {"x": 1.}}
     coarse = ((1e16 + 3.) - (1e16 - 3.)) / 6.
     fine = ((1e16 + 1.5) - (1e16 - 1.5)) / 3.
     assert coarse == fine == 4. / 3.  # Agreement alone cannot establish the requested stencil.
-    unresolved = path_derivative(prediction.record, spec, prediction.schema)
+    raw = {"variables": variables, "target": schema["target"]}
+    unresolved = _formula_path(tmp_path / "unresolved", "x", raw, **spec, derivative_step=3)["derivative"]
     assert unresolved["values"] == [None] and unresolved["valid"] == [False]
     assert unresolved["source_increment_valid"] == [False]
     assert "not representable" in unresolved["invalid_reason"][0]
-    resolved = path_derivative(prediction.record, {**spec, "derivative_step": 4.}, prediction.schema)
+    resolved = _formula_path(tmp_path / "resolved", "x", raw, **spec, derivative_step=4)["derivative"]
     assert resolved["source_increment_valid"] == [True]
     assert resolved["values"] == [1.] and resolved["valid"] == [True]
+    # Centering the authored readings before rounding resolves the requested +/-3 and +/-1.5.
+    centered = _formula_path(tmp_path / "centered", "x", schema, **spec, derivative_step=3)["derivative"]
+    assert centered["source_increment_valid"] == [True]
+    assert centered["values"] == [1.] and centered["valid"] == [True]
 
 
-def test_path_varying_only_unused_public_input_has_a_proven_zero_directional_response():
-    from ml_platform_symbolic.equation_evaluation.numerical import path_derivative
-    from ml_platform_symbolic.expressions import parse_expression
-    from ml_platform_symbolic.hypotheses import Prediction
-
+def test_path_varying_only_unused_public_input_has_a_proven_zero_directional_response(tmp_path):
     variables = [{"id": "x0", "column": "x", "unit": "1"}, {"id": "x1", "column": "z", "unit": "1"}]
     schema = {"variables": variables, "target": {"column": "y", "unit": "1"}}
-    prediction = Prediction.bind({"id": "z_only", "kind": "explicit",
-                                  "equation": parse_expression("x1", variables, trainable=False)}, schema)
-    spec = {"source_columns": ["x", "z"], "source_points": [[0., 2.]], "at": {"x": 0., "z": 2.},
-            "direction": {"x": 1., "z": 0.}, "steps": [0.], "path_unit": "1", "derivative_step": .1}
-    derivative = path_derivative(prediction.record, spec, prediction.schema)
+    spec = {"at": {"x": 0., "z": 2.}, "direction": {"x": 1., "z": 0.}, "derivative_step": .1}
+    derivative = _formula_path(tmp_path / "independent", "z", schema, **spec)["derivative"]
     assert derivative["independent_of_path"] is True
     assert derivative["values"] == [0.] and derivative["valid"] == [True]
-    dependent = Prediction.bind({"id": "roundoff_hidden", "kind": "explicit",
-                                "equation": parse_expression("1e16+x0", variables, trainable=False)}, schema)
-    unresolved = path_derivative(dependent.record, spec, dependent.schema)
-    assert unresolved["independent_of_path"] is False
+    rounded = _formula_path(tmp_path / "rounded", "1e16+x", schema, **spec, steps=[0, .1])
+    assert rounded["prediction"] == [1e16, 1e16]
+    slope = rounded["derivative"]
+    assert slope["independent_of_path"] is False
+    assert slope["values"] == [1., 1.] and slope["valid"] == [True, True]
+    # The centered differences of x^3 at zero are h^2 and (h/2)^2.
+    unresolved = _formula_path(tmp_path / "disagreement", "x**3", schema, **spec)["derivative"]
+    assert unresolved["source_increment_valid"] == [True]
     assert unresolved["values"] == [None] and unresolved["valid"] == [False]
 
 
-def test_saved_path_comparison_uses_working_contrast_when_public_values_round_together(tmp_path, monkeypatch):
-
-    from ml_platform_symbolic.data import digest, write_json
+def test_saved_path_comparison_uses_working_contrast_when_public_values_round_together(synthetic_problem, tmp_path, monkeypatch):
+    import pandas as pd
+    from ml_platform_symbolic.data import digest
     from ml_platform_symbolic.equation_comparison import _path_comparisons
-    from ml_platform_symbolic.equation_evaluation.backends.interpretation import run
-    from ml_platform_symbolic.expressions import parse_expression
-    from ml_platform_symbolic.hypotheses import Prediction
 
-    variables = [{"id": "x0", "column": "x", "unit": "1"}]
-    schema = {"variables": variables, "target": {"column": "y", "unit": "1"},
-              "unit_coordinates": {"columns": {"y": {"origin": "calibration",
-                  "source_unit": "1", "problem_unit": "1", "scale": 1., "offset": -1e16,
-              }}}}
-    predictors = [Prediction.bind({"id": name, "kind": "explicit",
-                                   "equation": parse_expression(expression, variables, trainable=False)}, schema)
-                  for name, expression in (("one", "1"), ("zero", "0"))]
-    context = predictors[0].schema
-    arrays = {"train_X": np.array([[0.], [1.]]), "selection_X": np.array([[0.], [1.]]),
-              "selection_ids": np.array(["a", "b"])}
-    result = run(context, [prediction.record for prediction in predictors],
-                 [{"requirements_eligible": True}] * 2, arrays, None, {
-                     "paths": [{"id": "explicit", "at": {"x": 0.}, "direction": {"x": 1.},
-                                "steps": [0., 1.], "path_unit": "1"}],
-                 })
+    data = synthetic_problem["data"]
+    data.update(units={"x": "1", "y": "shiftedK"}, coordinate_roles={"y": "value"},
+                unit_definitions=[{"id": "test:shifted", "symbols": ["shiftedK"], "reference": "K",
+                                   "multiplier": "1", "offset": "-10000000000000000", "source": "Synthetic coordinate"}])
+    frame = pd.read_csv(data["local_path"])
+    frame.assign(y=1e16).to_csv(data["local_path"], index=False)
+    study = create_study({"problem": synthetic_problem, "sources": [
+        {"manual": {"id": name, "expression": "a", "parameters": {"a": {"value": value, "unit": "K", "trainable": False}}}}
+        for name, value in (("one", 1.), ("zero", 0.))]}, run_dir=tmp_path / "study")
+    context, _, _, _ = load_study(study)
+    directory = evaluate_equations(study, {"kind": "interpretation", "paths": [{
+        "id": "explicit", "at": {"x": 0.}, "direction": {"x": 1.}, "steps": [0., 1.], "path_unit": "1"}]},
+        run_dir=tmp_path / "analysis")
+    path = directory / "result.json"
+    result = read_json(path)
     first, second = (item["paths"][0] for item in result["results"])
     assert first["prediction"] == second["prediction"] == [1e16, 1e16]
     assert first["working_prediction"] == [1., 1.] and second["working_prediction"] == [0., 0.]
-    path = write_json(tmp_path / "result.json", result)
-    analysis = {"result": read_json(path), "path": str(path), "sha256": digest(path)}
-    monkeypatch.setattr("ml_platform_symbolic.hypotheses.evaluate_prediction",
+    monkeypatch.setattr("ml_platform_symbolic.hypotheses._prediction_evaluation",
                         lambda *args, **kwargs: pytest.fail("Comparing saved paths executed a prediction"))
-    pair, = _path_comparisons([analysis], [("one", "zero")], context)
+    ids = ["one@manual", "zero@manual"]
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", pair_ids=ids, evaluations=[directory])
+    pair, = read_json(comparison / "comparison.json")["analysis_comparisons"]
     assert pair["difference"] == [1., 1.] and pair["valid"] == [True, True]
     assert "without affine origin" in pair["difference_definition"]
-    altered = deepcopy(analysis)
+    altered = {"result": result, "path": str(path), "sha256": digest(path)}
     altered["result"]["results"][0]["paths"][0]["working_coordinate_role"] = "difference"
     with pytest.raises(ValueError, match="target units, quantity role or frozen output coordinates"):
-        _path_comparisons([altered], [("one", "zero")], context)
+        _path_comparisons([altered], [tuple(ids)], context)
 
 
 def test_csv_and_text_keep_reference_structure_reconstruction_and_all_masks(synthetic_problem, tmp_path):

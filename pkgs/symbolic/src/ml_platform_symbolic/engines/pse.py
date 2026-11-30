@@ -11,7 +11,7 @@ import numpy as np
 
 from ..data import write_json
 from ..expressions import lower_integer_powers, parse_expression
-from .base import DiscoveryResult, checked_candidate, validate_options
+from .base import DiscoveryResult, checked_candidate, native_input_context, native_output, rejected_export, validate_options, validated_request
 
 OPERATORS = {
     "add": "Add",
@@ -177,7 +177,7 @@ def validate_request(request, context):
 
 
 def discover(request, context):
-    resolved = validate_request(request, context)
+    resolved = validated_request(request, context, validate_request)
     return _discover(request, context, resolved)
 
 
@@ -364,9 +364,11 @@ def _discover(request, context, resolved):
             "common_refit": False,
         },
     )
-    candidates, rejected = [], []
+    candidates, rejected, native_outputs = [], [], []
     for record in records:
         index = record["index"]
+        equation = None
+        semantics = {"basis": "Retained native expression, fitted parameters and native initial or enumerated template"}
         try:
             if record["fit_origin"] == "unmapped native fit":
                 raise ValueError("Native fitted expression has no matching coefficient/template provenance")
@@ -377,16 +379,19 @@ def _discover(request, context, resolved):
             )
             expression = record.get("retained_expression", record["expression"])
             candidate = checked_candidate(
-                "pse",
                 index,
                 equation,
                 request,
                 lambda X, text=expression: np.asarray(expr_to_Y_pred(text, X, fitted.variables)).reshape(-1),
+                reference="PSRN expr_to_Y_pred with the retained native expression and fitted variable order",
             )
-            candidate.native_check.update(native_record=index, parameter_origin=record["fit_origin"])
+            candidate.details.update(native_record=index, parameter_origin=record["fit_origin"])
             candidates.append(candidate)
+            output = native_output(index, request, record, candidate=candidate, semantics=semantics)
         except (ValueError, TypeError) as exc:
-            rejected.append({"index": index, "reason": str(exc)})
+            output = native_output(index, request, record, error=exc, equation=equation, semantics=semantics)
+            rejected.append(rejected_export(output, index=index))
+        native_outputs.append(output)
     return DiscoveryResult(
         candidates,
         "ok" if candidates else "failed",
@@ -426,6 +431,8 @@ def _discover(request, context, resolved):
             "native_affine_initialization": "native mean/linear full coefficients; prun_const=False respected; separate from enumeration/Powell",
             "gpu_name": torch.cuda.get_device_name() if context.device.startswith("cuda") else None,
             "rejected_exports": rejected,
+            "native_outputs": native_outputs,
+            "native_output_context": native_input_context(request, request.variables, request.target),
             "constraint_support": capabilities()["constraints"],
         },
         {"pareto": native_path},

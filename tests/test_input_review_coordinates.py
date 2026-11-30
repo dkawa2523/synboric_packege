@@ -62,7 +62,7 @@ def test_mapped_public_preflight_matches_worker_coordinates(synthetic_problem, t
 
     monkeypatch.setattr(e2e, "validate_request", validate)
     review = review_inputs(deepcopy(cfg))
-    assert review["status"] == "inputs_valid" and review["engines"]["e2e"]["adapter_validation"] == "passed"
+    assert review["status"] == "inputs_valid" and review["attempts"]["e2e/42"]["adapter_validation"] == "passed"
     assert cfg == before
     preflight_request, preflight = seen[-1]
     refs = prepare(resolve_public_config(cfg), tmp_path / "prepare")
@@ -77,7 +77,8 @@ def test_mapped_public_preflight_matches_worker_coordinates(synthetic_problem, t
     def discover(request, context):
         worker_inputs.append((deepcopy(request), deepcopy(context.provenance)))
         original(request, context)
-        return DiscoveryResult([], "failed", {"scope": "dummy boundary test; no native execution"})
+        return DiscoveryResult([], "failed", {"native_execution_status": "not_started",
+                                              "scope": "coordinate boundary test; no native execution"})
 
     monkeypatch.setattr(e2e, "discover", discover)
     job_dir = tmp_path / "worker"
@@ -97,4 +98,4 @@ def test_mapped_public_preflight_matches_worker_coordinates(synthetic_problem, t
     for key in ["public_units", "unit_coordinates", "input_geometry"]:
         assert preflight[key] == worker_context[key] == job[key]
     assert preflight["input_geometry"]["source_variables"][0]["column"] == "x"
-    assert read_json(job_dir / "engine_summary.json")["native_execution_status"] == "completed"
+    assert read_json(job_dir / "worker_result.json")["native_execution_status"] == "not_started"

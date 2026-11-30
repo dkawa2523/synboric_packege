@@ -23,7 +23,12 @@ def glyph_atlas(figures):
     with TemporaryFile(mode="w+", encoding="utf-8", newline="\n") as requests:
         for figure in figures:
             metadata = {key: value for key, value in figure.items() if key != "rows"}
-            rows = iter(figure.get("rows", ()))
+            if "diagnostic" in figure:
+                # Diagnostic rows have one series, method and no cell labels.
+                # All geometry values stay in their evidence blocks.
+                rows = iter(figure["rows"][:1])
+            else:
+                rows = iter(figure.get("rows", ()))
             batch = list(islice(rows, 2048))
             while True:
                 requests.write(_request({"operation": "glyphs", "figures": [{**metadata, "rows": batch}]}))
@@ -139,7 +144,7 @@ def prepare_axes(figures, view):
 
 
 def render_figure(figure, csv_name, csv_sha256, *, width=1000, axes=None, equation_ids=(), equation_header=0, font=None):
-    svg = call_renderer({"figure": figure, "font": glyph_atlas([figure]) if font is None else font,
+    svg = call_renderer({"figure": {**figure, "rows": list(figure["rows"])}, "font": glyph_atlas([figure]) if font is None else font,
         "options": {"width": width, "csv": csv_name, "sha": csv_sha256, "axisMath": axes,
                     "equationIds": equation_ids, "equationHeader": equation_header}})
     return validate_math_svg(svg, "figure-" + figure["id"])

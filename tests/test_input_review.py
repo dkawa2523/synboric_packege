@@ -119,7 +119,7 @@ def test_declaration_blocker_is_not_misreported_as_readiness(synthetic_problem):
     synthetic_problem["search"] = {"engines": ["e2e"], "runtimes": {"e2e": {"device": "cuda"}}}
     review = review_inputs(deepcopy(synthetic_problem))
     assert review["status"] == "blocked"
-    reasons = [item["reason"] for item in review["engines"]["e2e"]["declared_input_issues"]]
+    reasons = [item["reason"] for item in review["attempts"]["e2e/42"]["declared_input_issues"]]
     assert any("Unsupported device" in reason for reason in reasons)
     assert any("model_assets" in reason for reason in reasons)
     assert review["not_checked"]
@@ -189,7 +189,7 @@ def test_adapter_review_gets_only_prepared_train_and_exact_worker_limits(synthet
     monkeypatch.setattr(dictionary, "validate_request", check)
     synthetic_problem["data"]["units"] = {"x": "cm", "y": "mm"}
     review = review_inputs(deepcopy(synthetic_problem))
-    assert review["engines"]["dictionary"]["adapter_validation"] == "passed"
+    assert review["attempts"]["dictionary/42"]["adapter_validation"] == "passed"
     before = seen[0].y.copy()
     frame = read_observations(synthetic_problem["data"]["local_path"])
     split = pd.read_csv(synthetic_problem["split"]["file"])
@@ -203,8 +203,37 @@ def test_review_blocks_native_options_before_import_or_discovery(synthetic_probl
     synthetic_problem["search"]["engine_options"] = {"dictionary": {"max_degre": 3}}
     review = review_inputs(deepcopy(synthetic_problem))
     assert review["status"] == "blocked"
-    assert review["engines"]["dictionary"]["adapter_validation"] == "blocked"
-    assert "Unsupported native options" in review["engines"]["dictionary"]["adapter_input_issues"][0]["reason"]
+    assert review["attempts"]["dictionary/42"]["adapter_validation"] == "blocked"
+    assert "Unsupported native options" in review["attempts"]["dictionary/42"]["adapter_input_issues"][0]["reason"]
+
+
+def test_trial_reviews_share_frozen_input_reads_and_isolate_validator_buffers(synthetic_problem, monkeypatch):
+    import numpy as np
+    from ml_platform_symbolic.engines import dictionary, runner
+
+    synthetic_problem["search"].update(seeds=[3, 5])
+    seen, reads = {}, []
+    original = runner.load_prepared
+
+    def read(*args, **kwargs):
+        reads.append((args[2], kwargs["record_use"]))
+        return original(*args, **kwargs)
+
+    def validate(request, context):
+        seen[request.seed] = request.y.copy()
+        request.y.setflags(write=True)
+        request.y[:] = 123456
+        request.target["unit"] = "m"
+
+    monkeypatch.setattr(runner, "load_prepared", read)
+    monkeypatch.setattr(dictionary, "validate_request", validate)
+    review = review_inputs(synthetic_problem)
+    assert review["status"] == "inputs_valid"
+    assert reads == [("train", False)]
+    assert seen.keys() == {3, 5}
+    np.testing.assert_array_equal(seen[3], seen[5])
+    assert not np.all(seen[5] == 123456)
+    assert review["target"]["unit"] == "1"
 
 
 def test_review_preserves_extension_without_optional_validation(synthetic_problem, monkeypatch):
@@ -213,7 +242,7 @@ def test_review_preserves_extension_without_optional_validation(synthetic_proble
     monkeypatch.delattr(dictionary, "validate_request")
     review = review_inputs(deepcopy(synthetic_problem))
     assert review["status"] == "inputs_valid"
-    assert review["engines"]["dictionary"]["adapter_validation"] == "not_available"
+    assert review["attempts"]["dictionary/42"]["adapter_validation"] == "not_available"
 
 
 def test_review_rejects_asset_hash_mismatch_without_loading_checkpoint(synthetic_problem, tmp_path):
@@ -229,8 +258,8 @@ def test_review_rejects_asset_hash_mismatch_without_loading_checkpoint(synthetic
     synthetic_problem["model_assets"] = {"e2e": {"manifest_file": str(manifest)}}
     review = review_inputs(deepcopy(synthetic_problem))
     assert review["status"] == "blocked"
-    assert review["engines"]["e2e"]["asset_verification"]["status"] == "blocked"
-    assert "checksum/size mismatch" in review["engines"]["e2e"]["asset_input_issues"][0]["reason"]
+    assert review["attempts"]["e2e/42"]["asset_verification"]["status"] == "blocked"
+    assert "checksum/size mismatch" in review["attempts"]["e2e/42"]["asset_input_issues"][0]["reason"]
 
 @pytest.mark.parametrize("text,match", [
     ('{"engineering_tolerance":0.001,"engineering_tolerance":1000}', "Duplicate JSON"),
@@ -263,7 +292,9 @@ def test_running_source_version_is_not_stale_installed_metadata(synthetic_proble
     monkeypatch.setattr(_version, "version", lambda _: "0.0.0-stale-test")
     identity = _version.package_identity()
     assert identity == {"version": expected, "mode": "source", "installed_metadata_version": "0.0.0-stale-test"}
-    assert review_inputs(deepcopy(synthetic_problem))["package_identity"] == identity
+    review = review_inputs(deepcopy(synthetic_problem))
+    assert review["prepared_package_identity"] == identity
+    assert review["review_runtime"]["version"] == expected
 
 
 def test_fixed_split_uses_the_same_strict_csv_boundary(synthetic_problem):

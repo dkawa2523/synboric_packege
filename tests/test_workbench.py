@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from ml_platform_symbolic.report_storage import read_report_document
-from ml_platform_symbolic import export_outputs, fit_hypotheses, render_report
+from ml_platform_symbolic import AuditUnavailable, export_outputs, fit_hypotheses, render_report, score_representatives
 from ml_platform_symbolic.data import read_json
 from ml_platform_symbolic.equation_comparison import compare_equations
 from ml_platform_symbolic.equation_evaluation import create_study, load_study
@@ -503,9 +503,6 @@ def test_basic_example_is_selection_only_and_exports_graphs(tmp_path):
 
 @pytest.mark.parametrize("history", ["unknown", "known_exposed", "declared_unseen"])
 def test_representative_test_scoring_preserves_indices_and_never_refits(synthetic_problem, tmp_path, monkeypatch, history):
-    import runpy
-    from pathlib import Path
-
     from ml_platform_symbolic import hypotheses, score_representatives
 
     config = plan(synthetic_problem)
@@ -527,29 +524,25 @@ def test_representative_test_scoring_preserves_indices_and_never_refits(syntheti
 
     monkeypatch.setattr(hypotheses, "evaluate_observed_prediction", tracked)
     monkeypatch.setattr("ml_platform_symbolic.fitting.fit_coefficients", forbidden)
-    score = runpy.run_path(str(Path(__file__).resolve().parents[1] / "benchmarks/score.py"))["main"]
-    output = tmp_path / "score"
-    score(comparison, output)
-    audit = read_json(output / "test/audit.json")
+    audit_dir = score_representatives(study, run_dir=tmp_path / "audit", comparison_dir=comparison)
+    output = export_outputs(comparison, output_dir=tmp_path / "output", audit_dir=audit_dir)
+    audit = read_json(audit_dir / "audit.json")
     assert calls == [records[1]["id"]]
     assert audit["results"][0]["source_index"] == 1
     expected = "holdout under explicit" if history == "declared_unseen" else "post-selection audit"
     assert audit["final_evidence_role"].startswith(expected)
     assert not audit["selection_changed"] and not audit["refit"]
-    with np.load(output / "test/predictions.npz") as arrays:
+    with np.load(audit_dir / "predictions.npz") as arrays:
         assert "c1_prediction" in arrays and "c0_prediction" not in arrays
         from ml_platform_symbolic.reporting import load_report_view
-        view = load_report_view(output / "output")
+        view = load_report_view(output)
         assert set(view["audit"]["rows"]) == {records[1]["id"]}
         assert [card["id"] for card in view["subjects"] if card["id"] in view["display_ids"]] == [records[1]["id"]]
         scatter = view["audit"]["rows"][records[1]["id"]]["prediction_scatter"]
         np.testing.assert_array_equal(scatter["predicted"], arrays["c1_prediction"])
         np.testing.assert_array_equal(scatter["observed"], arrays["observed"])
     assert (study / "study.json").read_bytes() == before
-    assert (output / "summary.csv").is_file()
-    assert all(row.get("reason") != "No eligible finite Selection candidate"
-               for row in read_json(output / "summary.json")["attempts"] if row["status"] == "scored")
-    assert list((output / "output/figures").rglob("*.png"))
+    assert list((output / "figures").rglob("*.png"))
     again = score_representatives(study, run_dir=tmp_path / "again", comparison_dir=comparison)
     assert read_json(again / "audit.json")["final_evidence_role"].startswith("post-selection audit")
 
@@ -569,45 +562,36 @@ def test_representative_scoring_refuses_selection_as_test(synthetic_problem, tmp
     assert not (tmp_path / "score").exists()
 
 
-def test_all_ineligible_benchmark_keeps_attempts_without_test_access(synthetic_problem, tmp_path):
-    import runpy
-    from pathlib import Path
-
+def test_all_ineligible_comparison_refuses_audit_without_final_access(synthetic_problem, tmp_path):
     config = plan(synthetic_problem)
     config["sources"] = [{"manual": {"id": "undefined", "expression": "x/(x-x)"}}]
     study = create_study(config, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
-    score = runpy.run_path(str(Path(__file__).resolve().parents[1] / "benchmarks/score.py"))["main"]
-    output = tmp_path / "score"
-    score(comparison, output)
-    summary = read_json(output / "summary.json")
-    assert summary["attempts"] and all(row["status"] == "no_eligible_candidate" for row in summary["attempts"])
-    assert summary["partition"] is None and not summary["final_accessed"]
-    assert all("invalid coverage" in row["reason"] for row in summary["attempts"])
-    assert not (output / "test").exists()
+    prepared = load_study(study)[0]["prepared"]
+    Path(prepared["final"]).unlink()
+    output = tmp_path / "audit"
+    with pytest.raises(AuditUnavailable, match="Audit labels were not opened"):
+        score_representatives(study, run_dir=output, comparison_dir=comparison)
+    assert not read_json(comparison / "comparison.json")["display_ids"]
+    assert not output.exists()
 
 
-def test_benchmark_audit_summary_survives_render_failure(synthetic_problem, tmp_path, monkeypatch):
-    import runpy
-    from pathlib import Path
-
+def test_saved_audit_survives_render_failure(synthetic_problem, tmp_path, monkeypatch):
     study = create_study(plan(synthetic_problem), run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
-    score = runpy.run_path(str(Path(__file__).resolve().parents[1] / "benchmarks/score.py"))["main"]
-    output = tmp_path / "score"
+    audit = score_representatives(study, run_dir=tmp_path / "audit", comparison_dir=comparison)
+    summary = read_json(audit / "audit.json")
 
     def fail_render(*args, **kwargs):
         raise OSError("render failed")
 
     with monkeypatch.context() as failure:
-        failure.setitem(score.__globals__, "export_outputs", fail_render)
+        failure.setattr("ml_platform_symbolic.reporting.render_report_data", fail_render)
         with pytest.raises(OSError, match="render failed"):
-            score(comparison, output)
-    summary = read_json(output / "summary.json")
-    assert summary["final_accessed"] and not summary["refit"] and not summary["selection_changed"]
-    assert (output / "summary.csv").is_file()
-    assert (output / "test/predictions.npz").is_file()
-    assert summary["partitions"]["final"] == {"n_rows": 12, "n_groups": 4}
+            export_outputs(comparison, output_dir=tmp_path / "failed-output", audit_dir=audit, figures=False)
+    assert summary["exposure"]["partition"] == "final" and summary["exposure"]["status"] == "read"
+    assert not summary["refit"] and not summary["selection_changed"]
+    assert (audit / "predictions.npz").is_file()
 
     def forbidden(*args, **kwargs):
         raise AssertionError("Re-rendering may only read frozen evidence")
@@ -617,11 +601,10 @@ def test_benchmark_audit_summary_survives_render_failure(synthetic_problem, tmp_
     context, _, _, _ = load_study(study)
     Path(context["prepared"]["run"]).unlink()
     Path(context["prepared"]["final"]).unlink()
-    audit = output / "test"
     recovered = tmp_path / "recovered"
     export_outputs(comparison, output_dir=recovered, audit_dir=audit, figures=False)
     assert read_report_document(recovered)["audit"]["partition"] == "Final"
-    assert read_json(output / "summary.json") == summary
+    assert read_json(audit / "audit.json") == summary
 
     with (audit / "predictions.npz").open("ab") as stream:
         stream.write(b"corrupt")
@@ -630,9 +613,6 @@ def test_benchmark_audit_summary_survives_render_failure(synthetic_problem, tmp_
 
 
 def test_external_audit_converts_units_retains_invalid_rows_and_reuses_saved_results(synthetic_problem, tmp_path, monkeypatch):
-    import runpy
-    from pathlib import Path
-
     from ml_platform_symbolic import data
 
     cfg = synthetic_problem
@@ -658,39 +638,39 @@ def test_external_audit_converts_units_retains_invalid_rows_and_reuses_saved_res
 
     monkeypatch.setattr(data, "load_prepared", forbidden)
     monkeypatch.setattr("ml_platform_symbolic.fitting.fit_coefficients", forbidden)
-    score = runpy.run_path(str(Path(__file__).resolve().parents[1] / "benchmarks/score.py"))["main"]
-    output = tmp_path / "score"
-    score(comparison, output, external=external)
-    summary = read_json(output / "summary.json")
-    assert summary["partition"] == "External" and not summary["final_accessed"]
+    audit = score_representatives(study, run_dir=tmp_path / "audit", comparison_dir=comparison, external=external)
+    output = export_outputs(comparison, output_dir=tmp_path / "output", audit_dir=audit)
+    summary = read_json(audit / "audit.json")
+    assert summary["exposure"]["partition"] == "external"
     assert not summary["refit"] and not summary["selection_changed"]
     assert summary["external_observations"]["n_rows"] == 3 and summary["external_observations"]["n_groups"] == 2
-    assert summary["attempts"][0]["external_rmse_max"] == pytest.approx(0.05)
-    assert summary["attempts"][0]["coverage"] == pytest.approx(2 / 3)
-    assert summary["attempts"][0]["prediction_support"] is False
-    evidence = summary["strata"]["f@manual"]
-    assert evidence["routine"]["prediction_support"]["established"] is True
-    assert evidence["outside"]["prediction_support"]["established"] is False
+    [subject] = summary["results"]
+    assert subject["id"] == "f@manual"
+    assert subject["prediction_support"]["criteria"]["rmse_max"] == pytest.approx(0.05)
+    assert subject["coverage"] == pytest.approx(2 / 3)
+    assert subject["prediction_support"]["established"] is False
+    evidence = subject["strata_prediction_support"]
+    assert evidence["routine"]["established"] is True
+    assert evidence["outside"]["established"] is False
     assert summary["train_ranges"]["n_rows"] == {"in_range": 1, "out_of_range": 1, "invalid_inputs": 1}
-    assert summary["train_range_metrics"]["f@manual"]["in_range"]["prediction_support"]["established"]
-    extrapolation = summary["train_range_metrics"]["f@manual"]["out_of_range"]
-    assert extrapolation["coverage"] == 1 and extrapolation["prediction_support"]["established"] is True
-    invalid = summary["train_range_metrics"]["f@manual"]["invalid_inputs"]
-    assert invalid["coverage"] == 0 and invalid["prediction_support"]["established"] is False
-    with np.load(output / "test/predictions.npz") as saved:
+    range_support = subject["train_range_prediction_support"]
+    assert range_support["in_range"]["established"]
+    assert subject["train_range"]["out_of_range"]["coverage"] == 1 and range_support["out_of_range"]["established"]
+    assert subject["train_range"]["invalid_inputs"]["coverage"] == 0 and not range_support["invalid_inputs"]["established"]
+    with np.load(audit / "predictions.npz") as saved:
         np.testing.assert_array_equal(saved["c0_valid"], [True, True, False])
         np.testing.assert_array_equal(saved["observed"], [1, 3, 4])
         np.testing.assert_array_equal(saved["train_range"], ["in_range", "out_of_range", "invalid_inputs"])
-    readout = read_report_document(output / "output")
+    readout = read_report_document(output)
     [figure] = [figure for figure in readout["plots"]["figures"]
                 if figure["kind"] == "observed_prediction" and figure.get("partition") == "External"]
-    figure_entry = read_json(output / "output/metadata/output_index.json")["figures"][figure["id"]]
-    points = output / "output" / figure_entry["files"]["csv"]
+    figure_entry = read_json(output / "metadata/output_index.json")["figures"][figure["id"]]
+    points = output / figure_entry["files"]["csv"]
     assert list(pd.read_csv(points)["train_range"]) == ["in_range", "out_of_range", "invalid_inputs"]
     observations.unlink()
     external.unlink()
     replay = tmp_path / "replay"
-    export_outputs(comparison, output_dir=replay, audit_dir=output / "test", figures=False)
+    export_outputs(comparison, output_dir=replay, audit_dir=audit, figures=False)
     assert read_report_document(replay)["audit"] == readout["audit"]
 
 
@@ -724,7 +704,7 @@ def test_external_audit_rejects_observed_target_outside_working_domain(synthetic
     assert not (audit / "predictions.npz").exists()
 
 
-def test_external_audit_readout_keeps_working_validity_when_public_values_overflow(synthetic_problem, tmp_path):
+def test_external_audit_readout_keeps_working_validity_when_public_values_overflow(synthetic_problem, tmp_path, monkeypatch):
     from ml_platform_symbolic import export_outputs, score_representatives
     from ml_platform_symbolic.data import digest, write_json
 
@@ -761,12 +741,51 @@ def test_external_audit_readout_keeps_working_validity_when_public_values_overfl
     [figure] = [figure for figure in view["plots"]["figures"]
                 if figure["kind"] == "observed_prediction" and figure.get("partition") == "External"]
     figure_entry = read_json(output / "metadata/output_index.json")["figures"][figure["id"]]
-    path = output / figure_entry["files"]["csv"]
-    points = pd.read_csv(path, keep_default_na=False)
+    from ml_platform_symbolic import export_figure_evidence, list_subject_figures
+    catalog = list_subject_figures(output, "f@manual")
+    assert {item["id"] for item in catalog["figures"]} == {
+        saved["id"] for saved in view["plots"]["figures"]
+        if "f@manual" in saved["subject_ids"] or "f@manual" in saved.get("equation_symbols", {})}
+    assert any(item["id"] == figure["id"] and item["partition"] == "External" for item in catalog["figures"])
+    assert all("rows" not in description for description in catalog["figures"])
+    with pytest.raises(ValueError, match="Unknown saved subject"):
+        list_subject_figures(output, "missing")
+    extracted = export_figure_evidence(output, figures=[figure["id"]], output_dir=tmp_path / "points")
+    points = pd.read_csv(extracted / (figure["id"] + ".csv"), keep_default_na=False)
     assert points.sample_id.tolist() == ["small", "large"]
     assert points.valid.tolist() == [True, True] and points.plotted.tolist() == [True, False]
+    from ml_platform_symbolic import reporting
+
+    opened = []
+    def open_once(path, **options):
+        opened.append(path)
+        return open_evidence(path, **options)
+
+    open_evidence = reporting._open_evidence
+    monkeypatch.setattr(reporting, "_open_evidence", open_once)
+    batch = export_figure_evidence(output, all_figures=True, output_dir=tmp_path / "batch")
+    assert opened == [output]
+    assert {item.stem for item in batch.glob("*.csv")} == {item["id"] for item in view["plots"]["figures"]}
+    for single in extracted.iterdir():
+        assert single.read_bytes() == (batch / single.name).read_bytes()
     assert (output / figure_entry["files"]["png"]).is_file()
     assert {path: digest(path) for path in before} == before
+
+    # An incomplete batch stays private even after its first figure was written.
+    from ml_platform_symbolic import report_storage
+    storage = report_storage.ReportDocument(*report_storage._report_inventory(output))
+    position = storage.index["figures"][figure["id"]]
+    part = storage.owners[("plots", "figures", position)][0]
+    pack = output / report_storage._block_name(part["pack"])
+    with pack.open("r+b") as stream:
+        stream.seek(part["offset"])
+        byte = stream.read(1)
+        stream.seek(part["offset"])
+        stream.write(bytes([byte[0] ^ 1]))
+    first_id = next(key for key in storage.index["figures"] if key != figure["id"])
+    with pytest.raises(ValueError, match="artifact changed"):
+        export_figure_evidence(output, figures=[first_id, figure["id"]], output_dir=tmp_path / "incomplete")
+    assert not (tmp_path / "incomplete").exists() and not list(tmp_path.glob(".figure-evidence-*"))
 
 
 @pytest.mark.parametrize("case,match", [
@@ -796,10 +815,8 @@ def test_external_audit_rejects_overlap_and_incompatible_units(synthetic_problem
     assert not (tmp_path / "audit").exists()
 
 
-def test_benchmark_twenty_candidates_compares_all_five_frozen_representatives(synthetic_problem, tmp_path, monkeypatch):
-    import runpy
+def test_audit_compares_all_five_frozen_representatives(synthetic_problem, tmp_path, monkeypatch):
     from contextlib import contextmanager
-    from pathlib import Path
 
     from ml_platform_symbolic import equation_comparison, selection
 
@@ -819,24 +836,20 @@ def test_benchmark_twenty_candidates_compares_all_five_frozen_representatives(sy
 
     # The fixture supplies five method origins; equations and stored predictions
     # are real common-study outputs, not substituted comparison results.
-    score = runpy.run_path(str(Path(__file__).resolve().parents[1] / "benchmarks/score.py"))["main"]
-
     @contextmanager
     def open_method_origins(path, *, verify_sources=False):
         yield method_origins(path)
 
     monkeypatch.setattr(equation_comparison, "open_study_evidence", open_method_origins)
     monkeypatch.setattr(selection, "open_study_evidence", open_method_origins)
-    monkeypatch.setitem(score.__globals__, "open_study_evidence", open_method_origins)
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
-    output = tmp_path / "score"
-    score(comparison, output)
-    frozen = read_json(output / "test/frozen_pool.json")["scored_ids"]
+    audit = score_representatives(study, run_dir=tmp_path / "audit", comparison_dir=comparison)
+    frozen = read_json(audit / "frozen_pool.json")["scored_ids"]
     pairs = read_json(comparison / "comparison.json")["pairs"]
     assert len(frozen) == 5 and len(pairs) == 10
     assert {p[k] for p in pairs for k in ("left", "right")} == set(frozen)
     assert all("_c0@" in identifier for identifier in frozen)
-    assert len(read_json(output / "summary.json")["attempts"]) == 5
+    assert [result["id"] for result in read_json(audit / "audit.json")["results"]] == frozen
 
 
 @pytest.mark.parametrize("different_data", [False, True])

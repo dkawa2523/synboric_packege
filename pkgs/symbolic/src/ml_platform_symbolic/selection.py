@@ -39,7 +39,7 @@ from .problem import bind_problem
 from .question_results import missing_precision, precision_questions, precision_requirements
 
 SELECTION_REPRESENTATIVE_RULE = "Minimum eligible finite Selection RMSE per discovery attempt and applicability conditions; exact ties by ID"
-COMPARISON_SCHEMA = 7
+COMPARISON_SCHEMA = 8
 AUDIT_SCHEMA = 6
 FINAL_HOLDOUT = "holdout under explicit user declaration"
 FINAL_AUDIT = "post-selection audit; prior exposure not excluded"
@@ -945,7 +945,7 @@ def _audit_hypotheses(study_dir, decision_dir, run_dir, external, final_labels, 
     if reason := _audit_blocker(
         (records[index] for index in indices), protocol, context["engineering_tolerance"], scope=scope,
     ):
-        raise ValueError(reason)
+        raise AuditUnavailable(reason)
     return _score_frozen_pool(
         study_dir, run_dir, context, records, rows, frozen_arrays, indices,
         scope=scope, decision_hash=digest(decision_path), comparison_hash=decision["comparison_sha256"],
@@ -996,8 +996,8 @@ def score_representatives(study_dir, *, run_dir, comparison_dir, external=None, 
     """Score the representatives in a saved Selection comparison on audit observations.
 
     Report exposure from the resolved observation evidence and keep Selection frozen.
-    Returns None without reading audit observations when no eligible representative
-    exists, or the only requested criterion has no eligible reference.
+    Raises AuditUnavailable before reading audit labels when the frozen subjects
+    and available inputs cannot answer any requested criterion.
     """
     comparison_path = Path(comparison_dir) / "comparison.json"
     comparison = read_comparison(comparison_path)
@@ -1011,9 +1011,9 @@ def score_representatives(study_dir, *, run_dir, comparison_dir, external=None, 
             raise ValueError("Representative audit needs fixed discovery-attempt and condition subjects")
         fixed_comparison_subjects(comparison, context, lookup)
         indices = [lookup[cid] for cid in selected]
-        if _audit_blocker((records[index] for index in indices), prediction_comparison,
-                          context["engineering_tolerance"], scope="representatives"):
-            return None
+        if reason := _audit_blocker((records[index] for index in indices), prediction_comparison,
+                                    context["engineering_tolerance"], scope="representatives"):
+            raise AuditUnavailable(reason)
         return _score_frozen_pool(
             study_dir, run_dir, context, records, rows, arrays, indices,
             scope="representatives", decision_hash=None, comparison_hash=digest(comparison_path),
@@ -1113,6 +1113,9 @@ def _score_audit_pairs(pair_ids, scored_rows, arrays, weights, regions, region_m
 class AuditUnavailable(ValueError):
     """Frozen input evidence leaves no assessable criterion before any target read."""
 
+    def __init__(self, reason):
+        super().__init__(f"{reason}. Audit labels were not opened")
+
 
 def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays, indices,
                        *, scope, decision_hash, comparison_hash, external=None, final_labels=None,
@@ -1133,7 +1136,7 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
     from .metrics import comparison_risk_summary, comparison_weights, score_prediction
 
     if external is None and "final" not in context["prepared"]:
-        raise ValueError("The prepared split has no Final partition; Selection is not a substitute")
+        raise AuditUnavailable("The prepared split has no Final partition; Selection is not a substitute")
     if external is not None and final_labels is not None:
         raise ValueError("Choose separate Final labels or external observations for this audit")
     named_regions = [name for name, bounds in context.get("regions", {}).items() if name != "all" or bounds]
@@ -1239,7 +1242,7 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
             if blocker and not can_audit_selected_residual(
                     X, source_X, input_text, columns["input_units"], observation_valid,
                     external["unit_definitions"] if external else None):
-                raise AuditUnavailable(f"{blocker}. Audit labels were not opened")
+                raise AuditUnavailable(blocker)
 
         label_request = final_label_request(provenance, final_labels) if external is None else None
         directory = new_directory(run_dir)

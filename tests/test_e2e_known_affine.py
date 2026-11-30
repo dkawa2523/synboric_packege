@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from ml_platform_symbolic.engines import e2e
-from ml_platform_symbolic.engines.base import Candidate, DiscoveryContext, DiscoveryRequest, DiscoveryResult
+from ml_platform_symbolic.engines.base import DiscoveryContext, DiscoveryRequest, DiscoveryResult, checked_candidate, native_input_context, native_output
 from ml_platform_symbolic.engines.e2e_template import prepare_known_affine
 from ml_platform_symbolic.expressions import evaluate, inspect_equation
 from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
@@ -51,12 +51,15 @@ def native_stub(monkeypatch, *, empty=False):
     def native(proposed, context, _prepared):
         calls.append((proposed, context))
         raw = e2e.export_candidate("mul,0.4,x_0", proposed.variables, [0.0], [2.0])
-        parent = Candidate("e2e/7/0", "e2e", 7, raw, {"passed": True, "refinement_type": "NoRef"})
+        parent = checked_candidate(0, raw, proposed, lambda X: 0.4 * X[:, 0] / 2.0, reference="Fixture slot linear coefficient")
+        parent.details["refinement_type"] = "NoRef"
         parents.append(deepcopy(parent))
         return DiscoveryResult(
             [] if empty else [parent],
             "failed" if empty else "ok",
-            {"complexity_budget": {"max_nodes": proposed.limits["max_nodes"]}},
+            {"complexity_budget": {"max_nodes": proposed.limits["max_nodes"]},
+             "native_outputs": [] if empty else [native_output(0, proposed, {"prefix": "mul,0.4,x_0"}, candidate=parent)],
+             "native_output_context": native_input_context(proposed, proposed.variables, proposed.target)},
         )
 
     monkeypatch.setattr(e2e, "_discover", native)
@@ -79,23 +82,51 @@ def test_ordinary_e2e_dispatches_identified_observations_then_original_response_
     assert reduced.limits["response_mode"] == "filter" and reduced.limits["probes"] == []
     assert native_context.checkpoint is None
     candidate = result.candidates[0]
-    assert candidate.engine == "e2e" and candidate.candidate_id.endswith("/known-affine-fit")
-    assert candidate.native_check["independent_native_oracle"] is False
-    assert candidate.native_check["native_slot_parity"]["passed"] is True
-    assert candidate.native_check["response_fit_applied"] is True
+    assert candidate.candidate_id == "0/known-affine-fit"
+    assert candidate.origin == "derived" and candidate.native_check["reference_predictions"] is None
+    assert candidate.parent == {"candidate_id": "0", "equation_sha256": parents[0].native_check["equation_sha256"]}
+    assert candidate.fit["response_fit_applied"] is True
     np.testing.assert_allclose(evaluate(candidate.equation, r.X, r.variables), r.y, atol=2e-6)
     archive = json.loads((tmp_path / "known_affine_native/candidates.json").read_text())
     assert archive[0]["equation"] == parents[0].equation
-    assert archive[0]["equation"]["parameters"]["c1"]["unit"] is None
+    native_summary = json.loads((tmp_path / "known_affine_native/summary.json").read_text())
+    original = native_summary["native_outputs"][0]["admission"]
+    assert original["checked_equation"] == archive[0]["equation"]
+    assert original["check"]["equation_sha256"] == candidate.parent["equation_sha256"]
+    assert original["check"]["probe_table_id"] in native_summary["native_probe_tables"]
     assert result.summary["decoder_conditioned_on_outer_ast"] is False
     assert result.summary["decoder_conditioned_on_response"] is False
     assert r.equation_template == saved.equation_template
     np.testing.assert_array_equal(r.y, saved.y)
     schema = {"variables": r.variables, "target": r.target, "feature_ranges": [[-1, 1]]}
-    path = save_prediction(tmp_path / "saved.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation}, schema, {"native_check": candidate.native_check}))
+    path = save_prediction(tmp_path / "saved.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation}, schema, {"native_check": candidate.native_check, "coefficient_unit_inference": candidate.coefficient_unit_inference}))
     np.testing.assert_array_equal(
         load_prediction(path).predict(pd.DataFrame(r.X, columns=["x"])), evaluate(candidate.equation, r.X, r.variables)
     )
+
+
+def test_rejected_slot_keeps_its_checked_state_when_formal_view_uses_the_outer_response(tmp_path, monkeypatch):
+    from ml_platform_symbolic.engines.base import ExportError
+
+    r = request()
+    def native(proposed, context, _prepared):
+        slot = e2e.export_candidate("x_0", proposed.variables, [0.0], [1.0])
+        with pytest.raises(ExportError) as rejected:
+            checked_candidate(0, slot, proposed, lambda X: X[:, 0] + 10)
+        output = native_output(0, proposed, {"prefix": "x_0"}, error=rejected.value,
+                               semantics={"basis": "fixture slot expression"})
+        return DiscoveryResult([], "failed", {"native_outputs": [output],
+            "native_output_context": native_input_context(proposed, proposed.variables, proposed.target)})
+
+    monkeypatch.setattr(e2e, "_discover", native)
+    monkeypatch.setattr(e2e, "torch_thread_scope", lambda opts: nullcontext())
+    result = e2e.discover(r, DiscoveryContext(tmp_path, assets_dir=tmp_path))
+    [output] = result.summary["native_outputs"]
+    assert output["admission"]["status"] == "rejected" and not result.candidates
+    slot = output["admission"]["checked_equation"]
+    whole = output["formal_equation"]
+    np.testing.assert_allclose(evaluate(slot, r.X, r.variables), r.X[:, 0])
+    np.testing.assert_allclose(evaluate(whole, r.X, r.variables), -r.X[:, 0])
 
 
 def test_actual_exported_normalization_and_source_budget_are_preserved(tmp_path, monkeypatch):
@@ -207,7 +238,7 @@ def test_source_conversion_counts_every_call_and_the_target_only_once(tmp_path, 
     assert len(calls) == 1 and result.status == "ok"
     candidate = result.candidates[0]
     np.testing.assert_allclose(evaluate(candidate.equation, r.X, r.variables), r.y, atol=2e-6)
-    assert candidate.native_check["source_n_nodes"] == 21
+    assert candidate.details["source_n_nodes"] == 21
     schema = {**provenance, "variables": r.variables, "target": r.target, "feature_ranges": [[-1, 1]]}
     model = load_prediction(save_prediction(tmp_path / "percent.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation}, schema, {})))
     np.testing.assert_allclose(model.predict(pd.DataFrame(r.X * 100, columns=["x"])), r.y * 100, atol=2e-4)
@@ -234,7 +265,7 @@ def test_frozen_affine_chart_counts_the_known_offset_and_the_slot(tmp_path, monk
     assert plan["fixed_outer_source_nodes"] == 8 and reduced.limits["max_nodes"] == 11
     result = e2e.discover(r, ctx)
     candidate = result.candidates[0]
-    assert candidate.native_check["source_n_nodes"] == 19
+    assert candidate.details["source_n_nodes"] == 19
     equation, variables = source_equation(candidate.equation, plan["coordinate_context"])
     np.testing.assert_allclose(evaluate(equation, (r.X - 0.25) / 2, variables), r.y, atol=2e-6)
 
@@ -315,7 +346,7 @@ def test_native_known_affine_source_and_working_limits(tmp_path):
     assert budget["variable_token_costs"] == {"x_0": 7} and budget["output_cost"] == 0
     assert budget["processed_rows"] and budget["masked_token_choices"]
     assert result.status == "ok" and result.candidates
-    assert all(c.native_check["source_n_nodes"] <= 33 for c in result.candidates)
+    assert all(c.details["source_n_nodes"] <= 33 for c in result.candidates)
     assert min(np.sqrt(np.mean((evaluate(c.equation, r.X, r.variables) - r.y) ** 2))
                for c in result.candidates) < 1e-4
 
@@ -372,5 +403,5 @@ def test_explicit_original_hard_enforcement_is_not_leaked_into_internal_filter(t
     assert result.candidates
     assert calls[0][0].limits["response_enforcement"] is None
     assert r.limits["response_enforcement"] == "hard"
-    assert result.candidates[0].native_check["finite_point_feasible"] is True
+    assert result.candidates[0].fit["finite_point_feasible"] is True
     assert result.summary["attempts"][0]["solver"]["solver"] == "SLSQP"

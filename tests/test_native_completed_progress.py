@@ -32,9 +32,18 @@ def test_real_completed_native_work_survives_process_interruption(tmp_path, monk
         "parfam": {"family": "polynomial", "degree": 1, "maxiter": 12, "repetitions": 30},
         "e2e": {"beam_size": 16, "n_trees_to_refine": 12, "refinement_seconds": 2},
     }
-    cfg = resolve_public_config(
-        {'data': {'local_path': str(tmp_path / 'table.csv'), 'target_column': 'y', 'feature_columns': ['x'], 'units': {'x': '1', 'y': '1'}, 'domain': {'x': [0.2, 2.0]}}, 'split': {'file': str(tmp_path / 'split.csv')}, 'search': {'engines': [engine], 'seeds': [0], 'max_wall_seconds': 60, 'allow_partial_engines': True, 'engine_options': {engine: engine_options[engine]}}, 'requirements': {'max_nodes': 100 if engine == 'e2e' else 16, 'allowed_operators': ['add', 'sub', 'mul', 'div', 'exp', 'sin', 'pow_int']}}
-    )
+    problem = {
+        "data": {"local_path": str(tmp_path / "table.csv"), "target_column": "y", "feature_columns": ["x"],
+                 "units": {"x": "1", "y": "1"}, "domain": {"x": [0.2, 2.0]}},
+        "split": {"file": str(tmp_path / "split.csv")},
+        "search": {"engines": [engine], "seeds": [0], "max_wall_seconds": 60, "allow_partial_engines": True,
+                   "engine_options": {engine: engine_options[engine]}},
+        "requirements": {"max_nodes": 100 if engine == "e2e" else 16,
+                         "allowed_operators": ["add", "sub", "mul", "div", "exp", "sin", "pow_int"]},
+    }
+    if engine == "e2e":
+        problem["model_assets"] = {"e2e": {"manifest_file": str(assets)}}
+    cfg = resolve_public_config(problem)
     refs = prepare(cfg, tmp_path / "prepared")
     directory = tmp_path / "native"
     real_popen = runner.subprocess.Popen
@@ -54,7 +63,7 @@ def test_real_completed_native_work_survives_process_interruption(tmp_path, monk
             while time.monotonic() < deadline:
                 checkpoint = directory / "completed_progress.json"
                 if checkpoint.is_file() and (engine != "e2e" or any(
-                    candidate["native_check"].get("refinement_type") == "BFGS"
+                    candidate["details"].get("refinement_type") == "BFGS"
                     for candidate in read_json(checkpoint)["payload"]["candidates"]
                 )):
                     # Inject the search interruption once; cleanup must reap the real process.
@@ -74,7 +83,7 @@ def test_real_completed_native_work_survives_process_interruption(tmp_path, monk
     assert summary["status"] == "partial", summary
     assert summary["native_execution_status"] == ("interrupted" if exit_kind == "wall" else "failed")
     assert summary["termination_reason"] == ("hard_wall_limit" if exit_kind == "wall" else "native_failure")
-    assert read_json(summary["original_execution"]["artifact"])["status"] in {"failed", "timeout"}
+    assert read_json(directory / summary["original_execution"]["artifact"])["status"] in {"failed", "timeout"}
     if engine == "physo":
         assert summary["native_work"]["optimizer_steps"] >= 1
     elif engine == "parfam":

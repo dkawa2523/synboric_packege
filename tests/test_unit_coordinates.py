@@ -166,9 +166,9 @@ def test_offset_dominated_fidelity_rejects_lost_signal():
     request = DiscoveryRequest(X, 1e9 + X[:, 0], np.arange(20), variables, {"unit": "1"}, ["add"], {}, 0, {})
     bad = parse_expression("1000000000", variables, trainable=False)
     with pytest.raises(ValueError, match="signal-scaled"):
-        checked_candidate("test", 0, bad, request, lambda x: 1e9 + x[:, 0])
+        checked_candidate(0, bad, request, lambda x: 1e9 + x[:, 0])
     good = parse_expression("1000000000+x0", variables, trainable=False)
-    assert checked_candidate("test", 0, good, request, lambda x: 1e9 + x[:, 0]).native_check["passed"]
+    assert checked_candidate(0, good, request, lambda x: 1e9 + x[:, 0]).native_check["passed"]
     from ml_platform_symbolic.numerical_fidelity import compare_predictions
 
     result = compare_predictions(np.array([1e15, 1e15 + 1]), np.array([1e15, 1e15 + 1]), scale=0.5)
@@ -184,14 +184,14 @@ def test_signal_fidelity_is_scale_metamorphic_without_physical_floor(factor):
     request = DiscoveryRequest(X, factor * X[:, 0], np.arange(20), variables, {"unit": "1"}, ["mul"], {}, 0, {})
     wrong = parse_expression("0", variables, trainable=False)
     with pytest.raises(ValueError, match="signal-scaled"):
-        checked_candidate("test", 0, wrong, request, lambda x: factor * x[:, 0])
+        checked_candidate(0, wrong, request, lambda x: factor * x[:, 0])
     good = parse_expression(
         "a*x0",
         variables,
         trainable=False,
         parameters={"a": {"value": factor, "trainable": False, "bounds": [factor, factor], "unit": "1"}},
     )
-    assert checked_candidate("test", 0, good, request, lambda x: factor * x[:, 0]).native_check["passed"]
+    assert checked_candidate(0, good, request, lambda x: factor * x[:, 0]).native_check["passed"]
     assert signal_scale(request.y) / factor == pytest.approx(np.std(X[:, 0]))
 
 

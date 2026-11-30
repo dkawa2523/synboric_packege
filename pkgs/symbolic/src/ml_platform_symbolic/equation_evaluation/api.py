@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import platform
 import subprocess
@@ -44,6 +43,7 @@ from ..data import (
     value_digest,
     verify_inventory,
     write_json,
+    write_study_request,
 )
 from ..domains import extension_members, register_extension_member, validate_bounds
 from ..ensemble import read_ensemble_evidence
@@ -62,7 +62,7 @@ from ..hypothesis_storage import (
 from ..metrics import comparison_weights
 from ..model import EQUATION_CHECK_POLICY, _bound_schema, _frozen_units
 from ..problem import bind_problem, constraint_limits, problem_requirements, requirement_reference
-from ..profile_evidence import profile_evidence
+from ..profile_evidence import native_admission, portable_search_evidence, profile_evidence, read_discovery_publication
 from ..question_results import declared_questions, prepare_quantities
 from ..units import declared_unit_labels, unit_policy, unit_spec
 from ..worker_process import stop_worker, worker_process
@@ -164,7 +164,7 @@ def _manual(definition, variables):
         "equation": equation,
         "source_constraints": {},
         "origin": {"engine": "manual", "knowledge": definition.get("knowledge", "user supplied hypothesis")},
-        "native_check": {"kind": "manual declaration; no native engine execution", "passed": True},
+        "native_check": {},
     }
 
 
@@ -178,7 +178,7 @@ def _check_source_units(schema, equations, provenance):
     check_source_coordinates(schema, provenance)
 
 
-def _collect(sources, base, refs, provenance, *, frozen_source=None):
+def _collect(sources, base, refs, provenance, *, frozen_source=None, discovery_hashes=None):
     records, bindings = [], {}
     common_requirements = requirement_reference(provenance)
     common_config = provenance["config"]
@@ -199,14 +199,21 @@ def _collect(sources, base, refs, provenance, *, frozen_source=None):
             continue
         if set(source) in ({"discovery"}, {"discovery", "prepared_run"}):
             path = (base / source["discovery"]).resolve()
-            summary = read_json(path)
-            source_profile = profile_evidence(path)
-            attempt_id = source_profile["summary_sha256"]
-            bindings[str(path)] = attempt_id
             source_run = (base / source["prepared_run"]).resolve() if "prepared_run" in source else Path(refs["run"])
-            if summary.get("prepared_sha256") != digest(source_run):
-                raise ValueError("Discovery prepared run identity mismatch")
-            _, native_context = load_prepared_run(source_run)
+            source_digest = digest(source_run)
+            publication = read_discovery_publication(
+                path, expected={"prepared_sha256": source_digest},
+                expected_summary_sha256=discovery_hashes[str(path)] if discovery_hashes is not None else None,
+                load_candidates=True,
+            )
+            summary = publication["summary"]
+            attempt_id = publication["summary_sha256"]
+            bindings.update(publication["bindings"])
+            bindings[str(source_run)] = source_digest
+            native_context = provenance if source_run == Path(refs["run"]) else load_prepared_run(source_run)[1]
+            job = publication["job"]
+            if any(job.get(key) != native_context.get(key) for key in ("variables", "target", "input_geometry", "unit_coordinates")):
+                raise ValueError("Discovery job coordinates differ from its frozen preparation")
             if any(
                 native_context.get(key) != provenance.get(key)
                 for key in ("data_sha256", "split_sha256", "variables", "target", "input_geometry")
@@ -224,53 +231,46 @@ def _collect(sources, base, refs, provenance, *, frozen_source=None):
             response_mode = native_request["required_responses"]["mode"]
             known_final = known_final_exposure(native_context)
             native_origin = {
-                "summary": summary, "profile_evidence": source_profile, "prepared_run": str(source_run),
+                "engine": summary["engine"], "seed": summary["seed"],
+                "summary": summary, "profile_evidence": profile_evidence(publication), "prepared_run": str(source_run),
                 "attempt_id": attempt_id,
                 "observation_use": prepared_cohorts(native_context, ("train",), include_declared_final=known_final),
                 "search_requirements_ref": native_requirements, "search_response_mode": response_mode,
+                "search_evidence": portable_search_evidence(job, summary),
                 "search_conditions_match": (native_requirements == common_requirements
                                             and native_config.get("fit_risk") == common_config.get("fit_risk")),
             }
-            bindings[str(source_run)] = digest(source_run)
-            candidate_path = path.with_name("candidates.jsonl")
             outputs = summary.get("native_outputs", [])
-            retained_native_ids = set()
-            portable = summary["status"] in {"ok", "partial"} and summary["portable_status"] == "candidates"
-            if not portable and not outputs:
+            candidates = publication["candidates"]
+            retained_native_ids = {item.candidate_id for item in candidates}
+            if not candidates and not outputs:
                 records.append({
-                    "id": discovery_subject_id(f"{summary['engine']}/{summary['seed']}", attempt_id, "native_result"),
+                    "id": discovery_subject_id(summary, attempt_id, "native_result"),
                     "kind": "native_result",
-                    "origin": {**summary, **native_origin}, "native_payload": deepcopy(summary),
+                    "origin": native_origin,
                     "unavailable_reason": summary.get("reason", "No portable point equation"),
                 })
-            if portable:
-                if digest(candidate_path) != summary["candidates_sha256"]:
-                    raise ValueError("Discovery candidates checksum mismatch")
-                bindings[str(candidate_path)] = digest(candidate_path)
-                for line in candidate_path.read_text(encoding="utf-8").splitlines():
-                    item = json.loads(line)
-                    retained_native_ids.add(item["candidate_id"])
-                    records.append({
-                        "id": discovery_subject_id(item["candidate_id"], attempt_id, "native"),
-                        "candidate_id": item["candidate_id"],
-                        "variant": "native", "kind": "explicit", "equation": item["equation"],
-                        "origin": {"engine": item["engine"], "seed": item["seed"], **native_origin},
-                        "native_check": item["native_check"],
-                    })
+            for item in candidates:
+                records.append({
+                    "id": discovery_subject_id(summary, attempt_id, item.origin, local_id=item.candidate_id),
+                    "candidate_id": item.candidate_id,
+                    "variant": item.origin, "discovery_origin": item.origin,
+                    "kind": "explicit", "equation": item.equation,
+                    "origin": native_origin,
+                    "native_check": item.native_check, "discovery_parent": item.parent,
+                    "discovery_fit": item.fit, "coefficient_unit_inference": item.coefficient_unit_inference,
+                    "domain_certificate": item.domain_certificate, "discovery_details": item.details,
+                })
             from ..formula import native_declaration
 
             schema = {key: deepcopy(native_context[key]) for key in (
                 "variables", "target", "unit_coordinates", "public_units", "input_geometry", "execution_domain", "unit_definitions"
             ) if key in native_context}
-            seen_outputs = set()
             for output in outputs:
                 output_id = output["native_output_id"]
-                if output_id in seen_outputs:
-                    raise ValueError("Duplicate returned native output identity")
-                seen_outputs.add(output_id)
                 if output["admission"]["status"] == "accepted" and output["candidate_id"] in retained_native_ids:
                     continue  # Existing numeric subject is the one returned formula.
-                identifier = discovery_subject_id(output_id, attempt_id, "native_output")
+                identifier = discovery_subject_id(summary, attempt_id, "native_output", local_id=output_id)
                 admission = output["admission"]
                 availability = output.get("numerical_availability")
                 if (not isinstance(availability, dict) or availability.get("status") != "unavailable"
@@ -278,17 +278,18 @@ def _collect(sources, base, refs, provenance, *, frozen_source=None):
                     raise ValueError("Native output without an executable subject requires saved numerical availability")
                 check = admission.get("check") or admission.get("details", {}).get("check", {})
                 record = {"id": identifier, "kind": "native_result", "native_output_id": output_id,
-                          "origin": {"engine": summary["engine"], "seed": summary["seed"], **native_origin},
+                          "candidate_id": output["candidate_id"] if admission["status"] == "accepted" else None,
+                          "origin": native_origin,
                           "native_check": {"passed": check.get("passed"), "kind": "original native check; separate execution availability",
                                            "native_output_id": output_id, "stage": admission["stage"]},
-                          "native_admission": {key: deepcopy(admission[key]) for key in ("status", "stage", "reason") if key in admission},
+                          "native_admission": native_admission(output),
                           "numerical_availability": deepcopy(availability), "unavailable_reason": availability["reason"]}
                 try:
                     record["formal_declaration"] = native_declaration(output, schema, identifier=identifier,
                         source_constraints={**constraint_limits(native_request), "response_mode": response_mode,
                                             "declaration": {**native_request["declaration"]["required_responses"],
                                                             "coordinates": "public"}},
-                        summary_sha256=bindings[str(path)])
+                        summary_sha256=attempt_id)
                 except (ValueError, TypeError, KeyError) as error:
                     record["formal_unavailable_reason"] = str(error)
                 records.append(record)
@@ -368,11 +369,18 @@ def _collect(sources, base, refs, provenance, *, frozen_source=None):
                 raise ValueError("Bundle target units differ")
             bindings[str(path)] = digest(path)
             source_origin = imported.get("origin", {})
+            if imported.get("discovery_origin"):
+                evidence = source_origin.get("search_evidence", {})
+                source_origin["search_conditions_match"] = (
+                    evidence.get("train_sha256") == provenance["partition_hashes"]["train"]
+                    and evidence.get("fit_risk") == common_config.get("fit_risk", "rows")
+                    and source_origin.get("search_requirements_ref") == common_requirements
+                )
             records.append(
                 {
                     **imported,
                     "id": bundle_subject_id(path),
-                    "candidate_id": path.stem,
+                    "candidate_id": imported["candidate_id"] if imported.get("discovery_origin") else path.stem,
                     "variant": "bundle",
                     "variables": schema["variables"],
                     "input_geometry": schema.get("input_geometry"),
@@ -594,7 +602,8 @@ def _study_constraints(provenance, additional, declared=None):
     # Keep postcheck-only response declarations separate from prepared search
     # and fit conditions. Each range belongs to its own points and scope.
     effective = {**requirements, **{key: additional[key] for key in additional if key not in response}}
-    return effective, {key: validated[key] for key in response}
+    projected = (*response, "exact_probes", "exact_response_bounds", "exact_target_domain")
+    return effective, {key: validated[key] for key in projected if key in validated}
 
 
 def resolve_study_inputs(plan, refs, provenance, *, record_use=True, declared=None):
@@ -857,6 +866,7 @@ def _resolve_study_inputs(plan, refs, provenance, *, record_use, declared):
     context = {
         "prepared": refs,
         "prepared_sha256": digest(refs["run"]),
+        "train_sha256": provenance["partition_hashes"]["train"],
         "variables": variables,
         "target": provenance["target"],
         "unit_coordinates": provenance.get("unit_coordinates"),
@@ -924,7 +934,7 @@ def _resolve_study_inputs(plan, refs, provenance, *, record_use, declared):
     return context, arrays
 
 
-def create_study(plan, *, run_dir):
+def create_study(plan, *, run_dir, _discovery_hashes=None, _declared_fields=None):
     """Resolve and evaluate on Train/Selection, then publish the complete Study."""
     destination = Path(run_dir).absolute()
     if destination.exists() or destination.is_symlink():
@@ -933,25 +943,25 @@ def create_study(plan, *, run_dir):
     with TemporaryDirectory(prefix=".study-", dir=destination.parent) as temporary:
         directory = (Path(temporary) / "study").resolve()
         directory.mkdir()
-        _write_study(plan, directory, destination.resolve())
+        _write_study(plan, directory, destination.resolve(), discovery_hashes=_discovery_hashes, declared=_declared_fields)
         if destination.exists() or destination.is_symlink():
             raise ValueError(f"Output must be a new directory: {destination}")
         directory.rename(destination)
     return destination.resolve()
 
 
-def _study_plan_file(path):
+def _study_plan_file(path, *, section=()):
+    """Read a document and retain the scientific declarations in its Study plan."""
     fields = ("regions", "slices", "additional_constraints", "derivative_steps")
     plan, problem_literals = load_config(path, problem_path=("problem",), literal_fields=fields,
-                                        exact_fields=("required_answers",))
+                                        exact_fields=("required_answers",), section=section)
     declared = {key: problem_literals.pop(key) for key in fields if key in problem_literals}
     return plan, problem_literals, declared
 
 
-def _write_study(plan, directory, owner):
+def _write_study(plan, directory, owner, *, discovery_hashes, declared):
     base = Path.cwd()
     declared_literals = None
-    declared = {}
     if isinstance(plan, (str, Path)):
         base = Path(plan).resolve().parent
         plan, declared_literals, declared = _study_plan_file(plan)
@@ -974,7 +984,9 @@ def _write_study(plan, directory, owner):
         path = (base / plan["prepared_run"]).resolve()
         refs, provenance = load_prepared_run(path)
     with unit_policy(provenance):
-        records, source_bindings = _collect(plan["sources"], base, refs, provenance, frozen_source=frozen_source)
+        records, source_bindings = _collect(
+            plan["sources"], base, refs, provenance, frozen_source=frozen_source, discovery_hashes=discovery_hashes,
+        )
         if frozen_source is not None and source_bindings.get(frozen_source[0]) != frozen_source[1]:
             raise ValueError("The frozen inference source changed before the Study opened its observations")
         from ..estimation import coefficient_inference
@@ -1005,12 +1017,10 @@ def _write_study(plan, directory, owner):
             variables, target = schema["variables"], schema["target"]
             previous = record.get("component_coefficient_units")
             if previous is None and record["kind"] == "ensemble":
-                previous = [member.get("native_check", {}).get("coefficient_unit_inference")
+                previous = [member.get("coefficient_unit_inference")
                             for member in record["members"]]
             elif previous is None and len(equations) == 1:
-                previous = [record.get("coefficient_unit_inference", record.get("native_check", {}).get(
-                    "coefficient_unit_inference"
-                ))]
+                previous = [record.get("coefficient_unit_inference")]
             completed = []
             for index, equation in enumerate(equations):
                 typed, evidence = complete_coefficient_units(equation, variables, target)
@@ -1104,7 +1114,7 @@ def _write_study(plan, directory, owner):
                 context, arrays, arrays, arrays["selection_X"], source=arrays["selection_source_X"], prefix="selection_",
             )
         rows = _numerical(context, records, arrays)
-    write_json(directory / "request.json", plan)
+    write_study_request(directory / "request.json", plan, declared)
     preparation = Path(refs["run"])
     if preparation.is_relative_to(directory):
         preparation = owner / preparation.relative_to(directory)

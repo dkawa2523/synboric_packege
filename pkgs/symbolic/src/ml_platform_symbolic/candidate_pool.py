@@ -7,20 +7,71 @@ from .expression_graph import expanded_equation
 from .response_search import requested_response_constraints
 
 
-def response_fit_check(native_check, constraints, *, response_mode=None):
-    """Check candidate lineage separately from agreement at the requested points."""
-    applied = native_check.get("response_fit_applied")
-    if applied is None:
-        return None
-    if response_mode is None:
-        response_mode = constraints.get("response_mode", "search")
-    return {
-        "name": "native_response_fit",
-        "status": "pass" if applied else "not_applied",
-        "required": response_mode == "search" and bool(requested_response_constraints(constraints)),
-        "reason": "Completed response-constrained coefficient stage" if applied
-        else "Native predictor was saved before response-constrained coefficient fitting",
-    }
+def _search_check(name, status, evidence, same_request, same_training_scope, *, required=True):
+    if not same_training_scope:
+        status = "not_established"
+        reason = "Saved search evidence does not cover this Train cohort"
+    elif not same_request:
+        status = "not_established"
+        reason = "Saved search used a different requirement or scope"
+    else:
+        reason = evidence.get("stage") if status == "pass" else evidence.get("reason")
+        if not reason:
+            reason = "No saved execution evidence for the required search stage"
+    return {"name": name, "status": status, "required": required, "reason": reason, "stage": "search_evidence"}
+
+
+def _guard_scope(constraints):
+    if constraints.get("response_mode", "search") != "search":
+        return (), (), (), ()
+    return (
+        constraints.get("probes") or (), constraints.get("exact_probes") or (), constraints.get("response_checks") or (),
+        (constraints.get("domain_probes") or ()) if constraints.get("search_target_domain") else (),
+    )
+
+
+def search_activity_checks(fit, constraints, application, *, source_constraints=None, same_training_scope=True):
+    """Use the published search evidence, separately from numerical constraint checks."""
+    from .equation_templates import has_finite_template_guards
+
+    source = constraints if source_constraints is None else source_constraints
+    checks = []
+    response = application.get("response_enforcement", {})
+    required = (constraints.get("response_mode", "search") == "search"
+                and bool(requested_response_constraints(constraints)))
+    applied = fit.get("response_fit_applied")
+    if "response_fit_applied" in fit and type(applied) is not bool:
+        raise ValueError("Response-fit activity of this state requires a boolean")
+    if required or applied is not None:
+        effective = response.get("effective")
+        confirmed = effective in {"hard", "soft"}
+        status = "pass" if confirmed else "not_applied" if effective == "not_applied" else "not_established"
+        name = "search_response_activity"
+        evidence = response
+        if applied is not None:
+            name = "native_response_fit"
+            if applied is False:
+                status = "not_applied"
+                evidence = {"reason": "Native predictor was saved before response-constrained coefficient fitting"}
+        keys = ("probes", "exact_probes", "response_bounds", "exact_response_bounds",
+                "response_checks", "response_enforcement", "exact_target_domain")
+        matches = not required or all(constraints.get(key) == source.get(key) for key in keys)
+        checks.append(_search_check(name, status, evidence, matches, same_training_scope, required=required))
+
+    template = constraints.get("equation_template")
+    for requirement, requested, matches in (
+        ("search_target_domain", constraints.get("search_target_domain"),
+         bool(source.get("search_target_domain")) and constraints.get("domain_probes") == source.get("domain_probes")
+         and constraints.get("exact_target_domain") == source.get("exact_target_domain")),
+        ("template_guards", template and template.get("slots") and has_finite_template_guards(template),
+         template == source.get("equation_template") and _guard_scope(constraints) == _guard_scope(source)),
+    ):
+        if requested:
+            evidence = application.get(requirement, {})
+            activity = evidence.get("status", "not_established")
+            checks.append(_search_check(requirement + "_activity", "pass" if activity == "observed" else activity,
+                                        evidence, matches, same_training_scope))
+    return checks
 
 
 def structure_key(equation):

@@ -46,8 +46,9 @@ def test_ambiguous_relation_roundtrip_uses_observed_target_only_for_residual(tmp
 
 
 def test_loaded_residual_and_common_evidence_share_values_and_full_input_mask(tmp_path):
+    from ml_platform_symbolic import create_study
+    from ml_platform_symbolic.equation_evaluation import load_study
     from ml_platform_symbolic.expressions import parse_expression
-    from ml_platform_symbolic.hypotheses import residual_evidence
 
     variables = [{"id": "x0", "column": "x", "unit": "1", "domain": [0., 2.]}]
     target = {"column": "y", "unit": "1", "domain": [-1., 1.]}
@@ -55,16 +56,29 @@ def test_loaded_residual_and_common_evidence_share_values_and_full_input_mask(tm
     relation = ImplicitRelation.bind({"id": "relation", "kind": "implicit", "residual": equation},
         {"variables": variables, "target": target,
          "execution_domain": {"kind": "box", "columns": ["x"], "bounds": [[.25, 1.25]]}})
-    loaded = load_relation(relation.save(tmp_path / "relation.json"))
-    frame = pd.DataFrame({"x": [.5, 1.], "y": [.25, -.5]})
-    np.testing.assert_array_equal(loaded.residual(frame), [-.25, -1.5])
-    record = loaded.record
-    diagnostics, values, valid = residual_evidence(
-        record, np.array([[.5], [1.], [3.], [np.nan], [.1]]), np.array([.25, -.5, 0., 0., .1]), variables, target,
-    )
-    np.testing.assert_array_equal(values[:2], loaded.residual(frame))
-    np.testing.assert_array_equal(valid, [True, True, False, False, False])
-    assert diagnostics["n_rows"] == 5 and diagnostics["residual_rms"] is None
+    path = relation.save(tmp_path / "relation.json")
+    loaded = load_relation(path)
+    frame = pd.DataFrame({"sample_id": list("abcde"), "x": [.5, 1., 3., .1, .5], "y": [.25, -.5, 0., .1, 2.]})
+    frame.to_csv(tmp_path / "data.csv", index=False)
+    frame[["sample_id"]].assign(partition=["train"] * 3 + ["selection"] * 2).to_csv(tmp_path / "split.csv", index=False)
+    problem = {"data": {"local_path": str(tmp_path / "data.csv"), "feature_columns": ["x"], "target_column": "y",
+                        "units": {"x": "1", "y": "1"}},
+               "split": {"file": str(tmp_path / "split.csv")}, "evaluation": {"mode": "exploratory"},
+               "search": {"engines": ["mean"]}}
+    study = create_study({"problem": problem, "sources": [{"relation": str(path), "candidate_id": "relation"}]},
+                         run_dir=tmp_path / "study")
+    _, _, [row], arrays = load_study(study)
+    receiver = loaded.residual_rows(frame)
+    np.testing.assert_array_equal(receiver.valid, [True, True, False, False, False])
+    for partition, part in (("train", receiver.iloc[:3]), ("selection", receiver.iloc[3:])):
+        valid = arrays[f"c0_{partition}_native_residual_valid"]
+        np.testing.assert_array_equal(valid, part.valid)
+        np.testing.assert_array_equal(arrays[f"c0_{partition}_native_residual"][valid], part.residual[part.valid])
+        evidence = row["residual_evidence"][partition]
+        assert (evidence["n_rows"], evidence["n_finite"], evidence["residual_rms"]) == (len(part), valid.sum(), None)
+    np.testing.assert_array_equal(receiver.residual[:2], [-.25, -1.5])
+    missing = loaded.residual_rows(pd.DataFrame({"x": [np.nan], "y": [0.]}))
+    assert not missing.valid[0] and missing.invalid_reason[0]
     with pytest.raises(ValueError, match="domain"):
         loaded.residual(pd.DataFrame({"x": [1.], "y": [2.]}))
     with pytest.raises(ValueError, match="domain"):

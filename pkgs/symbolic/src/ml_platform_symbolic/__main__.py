@@ -8,7 +8,9 @@ from .engines.runner import run_discovery
 from .equation_comparison import compare_equations
 from .equation_evaluation import create_study, evaluate_equations
 from .estimation import fit_hypotheses
-from .selection import assess_prediction_use, audit_hypotheses, choose_hypothesis, finalize_hypothesis
+from .selection import (
+    assess_prediction_use, audit_hypotheses, choose_hypothesis, finalize_hypothesis, score_representatives,
+)
 from .stage import prepare_problem
 
 
@@ -71,6 +73,9 @@ def main():
             for group in EVIDENCE_GROUPS:
                 item.add_argument("--" + group[:-1], dest=group, action="append", default=[],
                                   help=f"Read a saved item from {group}. Repeat to select several.")
+            item.add_argument("--output", help="Write complete figure CSV/TXT into a new directory")
+            item.add_argument("--figures-for", metavar="SUBJECT_ID", help="List figures involving one saved subject")
+            item.add_argument("--all-figures", action="store_true", help="Write each saved figure with --output")
             item.add_argument("--verify-all", action="store_true", help="Verify all indexed bytes without decoding full views")
         if name in {"outputs", "export"}:
             item.add_argument("--decision")
@@ -153,11 +158,13 @@ def main():
                 "--calibration-plan",
                 help="JSON predeclared policy; freezes predictor rather than adopting before calibration",
             )
-        if name in {"audit", "finalize"}:
-            item.add_argument("--decision", required=True)
         if name == "finalize":
+            item.add_argument("--decision", required=True)
             item.add_argument("--final-labels", help="Released CSV for a prepared deferred Final partition")
         if name == "audit":
+            subjects = item.add_mutually_exclusive_group(required=True)
+            subjects.add_argument("--decision", help="Use the audit subjects fixed by this decision")
+            subjects.add_argument("--comparison", help="Use the Selection representatives fixed by a by-method comparison")
             observations = item.add_mutually_exclusive_group()
             observations.add_argument("--external", help="JSON declaration of external observations; omit to use Final")
             observations.add_argument("--final-labels", help="Released CSV for a prepared deferred Final partition")
@@ -287,10 +294,14 @@ def main():
             calibration_plan=read_json(args.calibration_plan) if args.calibration_plan else None,
         )
     elif args.command == "audit":
-        result = audit_hypotheses(
-            args.input, args.decision, run_dir=args.run_dir,
-            external=args.external, final_labels=args.final_labels,
-        )
+        audit_options = {"run_dir": args.run_dir, "external": args.external, "final_labels": args.final_labels}
+        try:
+            if args.comparison is not None:
+                result = score_representatives(args.input, comparison_dir=args.comparison, **audit_options)
+            else:
+                result = audit_hypotheses(args.input, args.decision, **audit_options)
+        except (ValueError, OSError) as exc:
+            parser.exit(1, f"audit: {exc}\n")
     elif args.command == "calibrate":
         from .prediction_intervals import calibrate_prediction
 
@@ -311,10 +322,21 @@ def main():
             **_output_options(args),
         )
     elif args.command == "evidence":
-        from .reporting import read_report_evidence, verify_report
+        from .reporting import export_figure_evidence, list_subject_figures, read_report_evidence, verify_report
         from .report_storage import EVIDENCE_GROUPS
 
         selected = {group: getattr(args, group) for group in EVIDENCE_GROUPS}
+        if args.figures_for is not None:
+            if args.output or args.all_figures or args.verify_all or any(selected.values()):
+                parser.error("--figures-for takes one subject and returns its figure catalog")
+            print(json.dumps(list_subject_figures(args.input, args.figures_for), indent=2, ensure_ascii=False))
+            return
+        if args.output or args.all_figures:
+            if (not args.output or args.verify_all or any(ids for key, ids in selected.items() if key != "figures")
+                    or bool(args.figures) == bool(args.all_figures)):
+                parser.error("--output requires --figure ID or --all-figures with no other selections")
+            print(export_figure_evidence(args.input, output_dir=args.output, figures=args.figures, all_figures=args.all_figures))
+            return
         if args.verify_all and any(selected.values()):
             parser.error("--verify-all cannot be combined with item selections")
         result = verify_report(args.input) if args.verify_all else read_report_evidence(args.input, **selected)

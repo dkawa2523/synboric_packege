@@ -658,7 +658,7 @@
     });
     if(outside)body+=legend(T,box,{x:left+(right-left-box.width)/2,y:axisHeight},prefix);
     const context={font:font.identity};
-    for(const key of ['conditions','part_conditions','comparison_domain','comparison_domain_summary','input_domain_label','input_domain_summary','input_domain_coordinates','formula_input_coordinates','coefficient_role','analysis_sources','inference_conditions','inference_contexts','interval_context','observation_role','observation_history','subject_ids','method_group_id','axes','axis_ranges','series_order','series_labels','equation_symbols'])if(f[key]!==undefined)context[key]=f[key];
+    for(const key of ['diagnostic','diagnostic_source','source_table','candidate_id','conditions','part_conditions','comparison_domain','comparison_domain_summary','input_domain_label','input_domain_summary','input_domain_coordinates','formula_input_coordinates','coefficient_role','analysis_sources','inference_conditions','inference_contexts','interval_context','observation_role','observation_history','subject_ids','method_group_id','axes','axis_ranges','series_order','series_labels','equation_symbols'])if(f[key]!==undefined)context[key]=f[key];
     context.models=(f.models||[]).map(m=>{
       const out={};
       for(const key of ['candidate_id','label','parameters','guard_coordinates','conditions','condition_ids','part_conditions','input_domains','input_domain_coordinates','input_domain_summary','input_domain_label','declared_input_domain','execution_domain','execution_domain_summary','execution_domain_label','execution_domain_relation','execution_domain_coordinates','formula_input_coordinates','formula_input_summary','target_domain','target_domain_coordinates'])if(m[key]!==undefined)out[key]=m[key];
@@ -667,6 +667,7 @@
     return `<svg${attrs({xmlns:'http://www.w3.org/2000/svg',width,height,viewBox:`0 0 ${width} ${height}`,'data-layout':narrow?'narrow':'wide',role:'img',
       'aria-labelledby':prefix+'title '+prefix+'desc','data-kind':kind,'data-collection':f.collection,'data-partition':f.partition||'declared_path','data-figure-id':f.id,
       'data-equation-header-top':equationHeader?titleEnd:undefined,
+      'data-candidate-table-indices':f.diagnostic_source?JSON.stringify(indexed.map(([i])=>i+f.diagnostic.start)):undefined,
       'data-source-csv':options.csv||'','data-source-sha256':options.sha||'','data-source-row-indices':JSON.stringify(indexed.map(([i])=>i))})}><title id="${prefix}title">${esc(chartTitle)}</title><desc id="${prefix}desc">${esc(f.scope||'')}</desc><metadata data-saved-context="true">${esc(savedContextJSON(context))}</metadata>${T.defs()}${body}</svg>`;
   }
   function collectGlyphs(figures) {

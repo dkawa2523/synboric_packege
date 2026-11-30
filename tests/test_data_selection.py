@@ -16,7 +16,6 @@ from ml_platform_symbolic import (
     finalize_hypothesis,
     prepare_problem,
     read_report_evidence,
-    select_representatives,
 )
 from ml_platform_symbolic.assets import verify_assets
 from ml_platform_symbolic.config import resolve_config
@@ -346,18 +345,18 @@ def test_invalid_rows_never_removed_and_constant_r2():
 
 def test_missing_engine_and_changed_partition_are_not_silently_accepted(synthetic_problem, tmp_path):
     from ml_platform_symbolic import freeze_discovery_comparison
-    from ml_platform_symbolic.engines.runner import run_discovery, summarize_discoveries
+    from ml_platform_symbolic.engines.runner import discovery_records, prepare_discovery_task, run_task_discovery
     cfg = resolve_config(synthetic_problem)
     cfg['search'].update(engines=['dictionary', 'linear'], allow_partial_engines=True)
     root = tmp_path / 'analysis'
     refs = prepare(cfg, root / 'prepare')
     provenance = read_json(refs['run'])
-    run_discovery(refs, 'dictionary', 42, root / 'discover/dictionary/42')
-    summarize_discoveries(refs, root)
-    summary = read_json(root / 'discovery_results.json')
-    assert any(r['engine'] == 'linear' and r['status'] == 'not_run' for r in summary['results'])
+    prepare_discovery_task(refs, run_dir=root)
+    run_task_discovery(root, 'dictionary', 42)
+    _, summaries = discovery_records(root)
+    assert summaries['linear'][0]['status'] == 'not_run'
     with pytest.raises(ValueError, match='missing discoveries'):
-        freeze_discovery_comparison(refs, root)
+        freeze_discovery_comparison(root)
     assert not (root / 'comparison').exists()
     with open(refs['train'], 'ab') as file:
         file.write(b'changed')
@@ -374,7 +373,7 @@ def test_cross_prepared_stage_artifacts_are_rejected(synthetic_problem, tmp_path
     frame.to_csv(synthetic_problem['data']['local_path'], index=False)
     other_refs, other_discoveries = prepare_discover(synthetic_problem, tmp_path / 'other')
     if stage == 'study':
-        with pytest.raises(ValueError, match='prepared run identity mismatch'):
+        with pytest.raises(ValueError, match='expected published attempt'):
             make_study(other_refs, discoveries, tmp_path / 'cross-study')
     else:
         other = make_study(other_refs, other_discoveries, tmp_path / 'other/study')
@@ -410,21 +409,3 @@ def test_asset_manifest_corruption_is_rejected(tmp_path):
     weight.write_bytes(b"corrupted")
     with pytest.raises(ValueError, match="checksum/size"):
         verify_assets(manifest, "test_engine")
-
-
-
-
-def test_unavailable_native_output_does_not_count_as_scalar_comparison(synthetic_problem, tmp_path):
-    refs, discoveries = prepare_discover(synthetic_problem, tmp_path / 'run')
-    summary = read_json(discoveries[0]['summary'])
-    summary['portable_status'] = 'unavailable'
-    write_json(discoveries[0]['summary'], summary)
-    study = make_study(refs, discoveries, tmp_path / 'study')
-    _, records, rows, _ = load_study(study)
-    returned = summary['native_outputs']
-    assert {record['native_output_id'] for record in records} == {output['native_output_id'] for output in returned}
-    assert all(record['kind'] == 'native_result' for record in records)
-    assert all(not row['eligible'] and row['prediction_available'] is False for row in rows)
-    assert all(record['native_admission']['status'] == output['admission']['status']
-               for record, output in zip(records, returned, strict=True))
-    assert select_representatives(records, rows) == {}

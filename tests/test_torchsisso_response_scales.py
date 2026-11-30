@@ -235,6 +235,6 @@ def test_shared_fixed_affine_hard_response_native_and_reload(tmp_path, scale):
     np.testing.assert_allclose(prediction / scale, 2.9 - 2.6 * x[:, 0], atol=1e-7, rtol=0)
     response = json.loads((tmp_path / "torchsisso_response.json").read_text())
     assert response["models"][0]["optimizer_converged"]
-    assert result.candidates[0].native_check["finite_point_feasible"]
+    assert result.candidates[0].fit["finite_point_feasible"]
     bundle = save_prediction(tmp_path / "model.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, {"variables": variables, "target": target, "feature_ranges": [[-1.0, 1.0]]}, {}))
     np.testing.assert_array_equal(load_prediction(bundle).predict(pd.DataFrame({"x": x[:, 0]})), prediction)

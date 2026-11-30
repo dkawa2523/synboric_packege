@@ -11,23 +11,13 @@ def escape(value):
     return html.escape(str(value))
 
 
-def observation_figure(x, y, valid, *, identifier, kind, partition, source_sha256):
+def observation_figure(x, y, *, identifier, kind, partition, source_sha256):
     from ml_platform_symbolic.figure_render import prepare_axes, render_figure
 
-    def finite_or_none(value):
-        return value if value is not None and math.isfinite(value) else None
-
-    rows = []
-    for i, (x_value, y_value, ok) in enumerate(zip(x, y, valid, strict=True)):
-        x_value, y_value = finite_or_none(x_value), finite_or_none(y_value)
-        rows.append({"x": x_value, "y": y_value, "valid": ok, "point_index": i,
-                     "plotted": ok and x_value is not None and y_value is not None,
-                     "series": "Saved observations"})
-    count = sum(row["plotted"] for row in rows)
+    rows = [{"x": a, "y": b, "valid": True, "point_index": i, "plotted": True, "series": "Saved observations"}
+            for i, (a, b) in enumerate(zip(x, y, strict=True))]
     parity = kind == "observed_prediction"
     title = "Observed vs predicted · Full-data fit" if parity else "Residuals · Full-data fit"
-    if not count:
-        return f"<p>{title} ／ 描画可能 0 / {len(rows)} 行</p>"
     figure = {
         "id": identifier, "kind": kind, "collection": "request", "partition": partition, "title": title,
         "x_label": "Observed" if parity else "Predicted",
@@ -39,7 +29,7 @@ def observation_figure(x, y, valid, *, identifier, kind, partition, source_sha25
     }
     axes = prepare_axes([figure], {})
     svg = render_figure(figure, None, source_sha256, width=580, axes=axes.get(identifier))
-    return f"<figure>{svg}<figcaption>描画 {count} / 保存 {len(rows)} 行</figcaption></figure>"
+    return f"<figure>{svg}<figcaption>描画 {len(rows)} / 保存 {len(rows)} 行</figcaption></figure>"
 
 
 def _table(headers, rows):
@@ -48,30 +38,37 @@ def _table(headers, rows):
     return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
 
 
-def _attempt(row, case, source_sha256):
+def _attempt(row, case, source_sha256, tolerances):
     identifier = f"{case['dataset']}-start-{row['start']}"
     body = f"<article><h3>公式開始点 {escape(row['start'])} · {escape(row['status'])}</h3>"
     if "reason" in row:
         body += f"<p>{escape(row['reason'])}</p>"
-    fitted = row.get("parameters", {})
+    status = row["status"]
+    if status not in {"agreement", "disagreement", "failed"}:
+        raise ValueError("Unknown NIST comparison status")
+    fitted = None if status == "failed" else row["parameters"]
     body += _table(("係数", "開始値", "推定値", "公表認証値"), [
-        (name, row["initial"][name], fitted.get(name, "未確定"), certified)
+        (name, row["initial"][name], fitted[name] if fitted is not None else "未確定", certified)
         for name, certified in case["certified"].items()
     ])
-    metric_keys = ("prediction_relative_l2", "rss", "rss_relative_error")
-    body += _table(("指標", "全観測へのfit"), [
-        ("certified_rss", case["certified_rss"]), *((key, row[key]) for key in metric_keys if key in row),
+    if status == "failed":
+        return body + "</article>"
+    body += _table(("指標", "全観測へのfit", "照合上限"), [
+        ("certified_rss", case["certified_rss"], "—"), ("rss", row["rss"], "—"),
+        *((key, row[key], limit) for key, limit in tolerances.items()),
     ])
-    if saved := row.get("prediction_rows"):
-        observed, predicted, residual, valid = (saved[key] for key in ("observed", "predicted", "residual", "valid"))
-        shared = {"partition": saved["partition"], "source_sha256": source_sha256}
-        body += '<div class="figures">'
-        body += observation_figure(observed, predicted, valid, identifier=identifier + "-parity",
-                                   kind="observed_prediction", **shared)
-        body += observation_figure(predicted, residual, valid, identifier=identifier + "-residual",
-                                   kind="residual", **shared)
-        body += "</div>"
-    return body + "</article>"
+    saved = row["prediction_rows"]
+    observed, predicted, residual = (saved[key] for key in ("observed", "predicted", "residual"))
+    count = case["rows"]
+    if (saved["valid"] != [True] * count
+            or any(len(values) != count or not all(math.isfinite(value) for value in values)
+                   for values in (observed, predicted, residual))):
+        raise ValueError("A scored NIST fit requires complete finite predictions for every published observation")
+    shared = {"partition": saved["partition"], "source_sha256": source_sha256}
+    body += '<div class="figures">'
+    body += observation_figure(observed, predicted, identifier=identifier + "-parity", kind="observed_prediction", **shared)
+    body += observation_figure(predicted, residual, identifier=identifier + "-residual", kind="residual", **shared)
+    return body + "</div></article>"
 
 
 def write_report(directory):
@@ -83,7 +80,7 @@ def write_report(directory):
     section = f"<section><h2>{escape(case['dataset'])}</h2><p><code>{escape(case['reference_formula'])}</code></p>"
     section += "".join(f"<p>{escape(case[key])}</p>" for key in ("variables", "scope", "truth_status", "target_unit"))
     section += f"<p>出典 <code>{escape(case['source'])}</code></p>"
-    section += "".join(_attempt(row, case, source_sha256) for row in evidence["attempts"]) + "</section>"
+    section += "".join(_attempt(row, case, source_sha256, evidence["tolerances"]) for row in evidence["attempts"]) + "</section>"
     rendered = (
         '<!doctype html><html lang="ja"><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'

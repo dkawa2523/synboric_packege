@@ -13,6 +13,43 @@ def setup(tmp_path,monkeypatch):
  for name in ['hall_of_fame.csv','hall_of_fame.csv.bak']:(d/name).write_bytes(GOOD)
  return d
 
+def test_csv_recovery_retains_points_without_claiming_original_response_execution(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    import numpy as np
+    import pandas as pd
+    from ml_platform_symbolic.engines import pysr
+    from ml_platform_symbolic.engines.base import DiscoveryRequest, DiscoveryContext, result_evidence
+
+    setup(tmp_path, monkeypatch)
+    class CSVReader:
+        def __init__(self, **options):
+            pass
+
+        @classmethod
+        def from_file(cls, run_directory, **options):
+            reader = cls()
+            native = pd.read_csv(Path(run_directory) / "hall_of_fame.csv")
+            reader.equations_ = native.rename(columns=str.lower)
+            return reader
+
+        def predict(self, X, index):
+            return X[:, 0] + index
+
+    monkeypatch.setitem(sys.modules, "pysr", SimpleNamespace(PySRRegressor=CSVReader))
+    monkeypatch.setattr(pysr, "version", lambda name: "2.7.2")
+    X = np.arange(3.)[:, None]
+    request = DiscoveryRequest(X, X[:, 0], np.arange(3), [{"id": "x0", "column": "x", "unit": "1", "domain": [0, 2]}],
+        {"column": "y", "unit": "1"}, ["add"], {"max_nodes": 8, "max_wall_seconds": 60, "response_mode": "search",
+            "probes": [{"x": 1.0}], "response_bounds": [0., None]}, 17, {})
+    result = pysr.recover(request, DiscoveryContext(tmp_path))
+    summary = result_evidence(result, request._probe_tables, request.variables)
+    assert result.status == "partial" and len(result.candidates) == 2
+    work = summary["constraint_activity"]["required_responses"]
+    assert work["measurement"] == "unknown" and work["count"] is None and work["evaluated"] is None
+
+
 def test_recovery_fresh_identity_and_immutable_csv(tmp_path,monkeypatch):
  d=setup(tmp_path,monkeypatch);(d/'checkpoint.pkl').write_bytes(b'never unpickle')
  snapshot,evidence=r.recovered_run(tmp_path)

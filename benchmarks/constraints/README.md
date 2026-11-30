@@ -1,19 +1,21 @@
 # 有限応答制約の機構確認
 
-同じ観測・分割・演算・候補予算で、条件なし、生成後の明示filter、探索中の制約を比較する機構確認です。探索中のhard/soft、候補の有限点適合、solverの収束状態を、それぞれ保存した根拠から読み取ります。
+同じノイズ付き観測で、値域・増加応答の条件を探索へ渡した場合と条件なしの場合を比較します。固定した代表について、観測の予測誤差と、探索に使わなかった点での条件違反を別々に数えます。
 
 ## 処理の責務
 
-`prepare_inputs.py`は入力CSV・split・各armのproblem.json・共通study-plan.jsonと別検証点を生成するだけです。モデルを起動せず、独自の代表選択や精度採点を行いません。探索・Study・Selection比較は通常のlauncher、Final採点・露出記録・保存配列は共通scorerが担当します。
+`prepare_inputs.py` が共有する元表・分割、条件ごとのproblem.json、共通のstudy-plan.jsonと別検証点を作ります。以下はPySRを選ぶ例です。固定coreとclassicを用意し、リポジトリ直下のPowerShellで実行します。
 
-Train16 / Selection24は同じノイズ付き観測です。Finalはcleanな内挿61＋外挿81点、別応答検査は103中心でh=1e-4です。探索の条件は17中心で、別検査点を探索へ渡しません。生成seedをprepare時に固定し、公開された合成族なのでFinal履歴はknown_exposedです。新しい点を独立な法則発見と呼びません。
+Train 16行とSelection 24行は別の観測で、両条件に同じ表・分割を使います。Finalはノイズなしの内挿61行と外挿81行です。探索へは17中心の条件を渡し、終了後は別の103中心で応答を検査します。差分幅は `1e-4`。公開された合成族とseedを使うため、Final履歴は `known_exposed` です。
 
 ```powershell
-py -3.13 scripts/run_linux.py --profile core -- python benchmarks/constraints/prepare_inputs.py --output results/constraints-input
-py -3.13 scripts/run_linux.py --config results/constraints-input/none/problem.json --study-plan results/constraints-input/study-plan.json --run-dir results/constraints-none/calculation --compare
-py -3.13 scripts/run_linux.py --config results/constraints-input/search/problem.json --study-plan results/constraints-input/study-plan.json --run-dir results/constraints-search/calculation --compare
-py -3.13 scripts/run_linux.py --profile core -- python benchmarks/score.py --comparison results/constraints-search/calculation/comparison --output results/constraints-search-final
-py -3.13 scripts/run_linux.py --profile core -- python benchmarks/constraints/check_response.py --comparison results/constraints-search/calculation/comparison --audit results/constraints-search-final/test --checks results/constraints-input/response-checks.json --output results/constraints-search-response
+py -3.13 scripts/run_linux.py --profile core -- python benchmarks/constraints/prepare_inputs.py --engines pysr --output results/constraints-input
+foreach ($arm in 'none', 'search') {
+    $runDir = "results/constraints-$arm"
+    py -3.13 scripts/run_linux.py --config "results/constraints-input/$arm/problem.json" --study-plan results/constraints-input/study-plan.json --run-dir "$runDir/calculation" --compare
+    py -3.13 scripts/run_linux.py --profile core -- python -m ml_platform_symbolic audit "$runDir/calculation/study" --comparison "$runDir/calculation/comparison" --run-dir "$runDir/final"
+    py -3.13 scripts/run_linux.py --profile core -- python benchmarks/constraints/check_response.py --comparison "$runDir/calculation/comparison" --audit "$runDir/final" --checks results/constraints-input/response-checks.json --output "$runDir/response"
+}
 ```
 
 既定の [settings-main.json](settings-main.json) は、同じ主5手法・許可演算・元AST上限64・worker上限600秒で、条件なしの `none` とhardを要求する `search` を生成します。設定内の手法に絞る場合は `--engines` を指定します。予算やseedの変更、`filter` 対照の追加、探索へのsoft罰則は、`--settings` で指定するJSONの `methods`、`max_wall_seconds`、`seed`、`test_seed`、`arms`、`response_enforcement` に明示します。要求した段階で制約を扱えるかは実行前の確認で読みます。
@@ -22,4 +24,4 @@ py -3.13 scripts/run_linux.py --profile core -- python benchmarks/constraints/ch
 
 `check_response`は採点・通常発行と同じ監査読込で、完了済み監査を固定比較と代表IDに結び付けます。準備時に凍結した別103点だけに共通の `prediction_constraints` を適用し、無効点を保持します。探索、代表、係数、観測の採点値は保存済みのものを参照します。検査結果の範囲は指定した有限点です。
 
-通常の比較・監査は共通入口を使います。手法ごとの能力、要求した適用段階、有限点適合が意味する範囲は仕様書を参照してください。[比較実験](../README.md) [入力と応答条件](../../docs/user_manual.md#43-単位既知式応答条件) [応答制約の仕様](../../docs/developer_spec.md#33-応答制約)
+結果を読むときは同じ区画・同じ代表を選び、探索中のhard/soft、候補の有限点適合、solverの終了理由を確認してください。 [共通の比較と監査](../README.md) · [応答条件の指定](../../docs/user_manual.md) · [手法と条件の適用段階](../../docs/developer_spec.md)

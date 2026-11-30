@@ -42,9 +42,9 @@ def test_physical_native_exports_share_exact_dimensions_and_portable_reload(tmp_
         X, 3.0 + 2.0 * X[:, 0], np.arange(len(X)), VARIABLES, TARGET,
         ["add", "sub", "mul", "div"], {"max_nodes": 100, "require_units": True}, 17, {},
     )
-    candidate = checked_candidate(engine, 0, equation, request, lambda points: 3.0 + 2.0 * points[:, 0])
+    candidate = checked_candidate(0, equation, request, lambda points: 3.0 + 2.0 * points[:, 0])
     assert equation == before  # The supplied native export is not rewritten in place.
-    evidence = candidate.native_check["coefficient_unit_inference"]
+    evidence = candidate.coefficient_unit_inference
     assert evidence["status"] == "unique"
     for name, label in expected.items():
         assert unit_spec(candidate.equation["parameters"][name]["unit"]) == unit_spec(label)
@@ -120,8 +120,8 @@ def test_partial_native_export_metadata_is_visible_and_roundtrips_without_unit_a
     request = DiscoveryRequest(X, 3.0 + X[:, 0], np.arange(len(X)), VARIABLES, TARGET,
                                ["add", "sub", "mul", "div"],
                                {"max_nodes": 30, "require_units": True}, 17, {})
-    candidate = checked_candidate("e2e", 0, equation, request, lambda points: 3.0 + points[:, 0])
-    evidence = candidate.native_check["coefficient_unit_inference"]
+    candidate = checked_candidate(0, equation, request, lambda points: 3.0 + points[:, 0])
+    evidence = candidate.coefficient_unit_inference
     assert evidence["status"] == "underdetermined"
     assert evidence["units"] == {"c1": "A"}
     assert evidence["unknown_parameters"] == ["c3", "c5"]
@@ -141,10 +141,10 @@ def test_partial_native_export_metadata_is_visible_and_roundtrips_without_unit_a
             assert candidate.equation["parameters"][name][field] == parameter[field]
     schema = {"variables": VARIABLES, "target": TARGET, "feature_ranges": [[0, 3]]}
     record = {"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation,
-              "native_check": candidate.native_check}
+              "native_check": candidate.native_check, "coefficient_unit_inference": candidate.coefficient_unit_inference}
     saved = load_prediction(save_prediction(tmp_path / "partial.json", Prediction.bind(record, schema)))
     assert saved.equation == candidate.equation
-    assert saved.record["native_check"]["coefficient_unit_inference"] == evidence
+    assert saved.record["coefficient_unit_inference"] == evidence
     np.testing.assert_array_equal(saved.predict(pd.DataFrame({"voltage": X[:, 0]})), request.y)
 
 
@@ -170,7 +170,7 @@ def test_inconsistent_dimensions_are_rejected_even_when_unit_assurance_is_option
     request = DiscoveryRequest(X, evaluate(equation, X, VARIABLES), np.arange(len(X)), VARIABLES, TARGET,
                                ["add", "exp", "mul"], {"max_nodes": 20, "require_units": False}, 17, {})
     with pytest.raises(ValueError, match="inconsistent structural coefficient dimensions"):
-        checked_candidate("test", 0, equation, request, lambda points: evaluate(equation, points, VARIABLES))
+        checked_candidate(0, equation, request, lambda points: evaluate(equation, points, VARIABLES))
 
 
 def test_physical_shared_template_metadata_and_refitted_values_roundtrip(tmp_path):
@@ -197,7 +197,7 @@ def test_physical_shared_template_metadata_and_refitted_values_roundtrip(tmp_pat
     X = np.array([[0.2], [0.8], [1.3], [2.0]])
     request = DiscoveryRequest(X, evaluate(equation, X, VARIABLES), np.arange(len(X)), VARIABLES, TARGET,
                                ["add", "mul"], {"max_nodes": 25, "require_units": True}, 17, {})
-    candidate = checked_candidate("test", 0, equation, request, lambda points: evaluate(equation, points, VARIABLES))
+    candidate = checked_candidate(0, equation, request, lambda points: evaluate(equation, points, VARIABLES))
     assert equation == original
     assert candidate.equation["ast"] == original["ast"]
     assert candidate.equation["template"]["specification"] == template
@@ -229,10 +229,10 @@ def test_common_completion_does_not_rewrite_authoritative_outer_unit_declaration
     X = np.array([[0.2], [0.8], [1.3], [2.0]])
     request = DiscoveryRequest(X, 2 * X[:, 0], np.arange(len(X)), VARIABLES, TARGET,
                                ["mul"], {"max_nodes": 9}, 17, {})
-    candidate = checked_candidate("test", 0, equation, request, lambda points: 2 * points[:, 0])
+    candidate = checked_candidate(0, equation, request, lambda points: 2 * points[:, 0])
     assert candidate.equation == equation
     validate_template_binding(candidate.equation, VARIABLES)
-    evidence = candidate.native_check["coefficient_unit_inference"]
+    evidence = candidate.coefficient_unit_inference
     assert evidence["status"] == "unique" and evidence["applied_units"] == {}
     assert evidence["unmodified_authoritative_declarations"] == ["scale"]
     assert dimensions(candidate.equation, VARIABLES, TARGET)[0] == "unknown"
@@ -262,7 +262,7 @@ def test_partial_dimensions_in_shared_template_keep_fitted_values_and_slot_ident
     prediction = evaluate(original, X, VARIABLES)
     request = DiscoveryRequest(X, prediction, np.arange(len(X)), VARIABLES, TARGET,
                                ["add", "mul"], {"max_nodes": 30, "require_units": True}, 17, {})
-    candidate = checked_candidate("test", 0, equation, request, lambda points: 4.0 + 5.72 * points[:, 0])
+    candidate = checked_candidate(0, equation, request, lambda points: 4.0 + 5.72 * points[:, 0])
     assert equation == original and candidate.equation["ast"] == original["ast"]
     assert candidate.equation["template"]["specification"] == template
     assert len(candidate.equation["parameters"]) == 3
@@ -275,7 +275,7 @@ def test_partial_dimensions_in_shared_template_keep_fitted_values_and_slot_ident
     validate_template_binding(candidate.equation, VARIABLES)
     assert dimensions(candidate.equation, VARIABLES, TARGET)[0] == "unknown"
     record = {"id": "scalar_fixture", "kind": "explicit", "equation": candidate.equation,
-              "native_check": candidate.native_check}
+              "native_check": candidate.native_check, "coefficient_unit_inference": candidate.coefficient_unit_inference}
     schema = {"variables": VARIABLES, "target": TARGET, "feature_ranges": [[0, 3]]}
     saved = load_prediction(save_prediction(tmp_path / "partial-template.json", Prediction.bind(record, schema)))
     np.testing.assert_array_equal(saved.predict(pd.DataFrame({"voltage": X[:, 0]})), prediction)
@@ -405,7 +405,7 @@ def test_common_metadata_keeps_domain_holes_and_coefficient_bits():
     request = DiscoveryRequest(X, 2.0 / X[:, 0], np.arange(len(X)), variables, TARGET,
                                ["add", "div"], {"max_nodes": 10}, 17, {})
     with np.errstate(divide="ignore"):
-        candidate = checked_candidate("test", 0, equation, request, lambda points: 2.0 / points[:, 0])
+        candidate = checked_candidate(0, equation, request, lambda points: 2.0 / points[:, 0])
     points = np.array([[-1.0], [0.0], [1.0]])
     before, after = (evaluate(item, points, variables) for item in (equation, candidate.equation))
     np.testing.assert_array_equal(np.isfinite(before), [True, False, True])
@@ -444,7 +444,7 @@ def test_real_parfam_physical_affine_candidate_infers_units_and_reloads(tmp_path
     assert result.candidates
     for index, candidate in enumerate(result.candidates):
         assert candidate.native_check["passed"]
-        assert candidate.native_check["coefficient_unit_inference"]["status"] == "unique"
+        assert candidate.coefficient_unit_inference["status"] == "unique"
         assert dimensions(candidate.equation, VARIABLES, TARGET)[0] == "pass"
         prediction = evaluate(candidate.equation, X, VARIABLES)
         np.testing.assert_allclose(prediction, y, rtol=1e-8, atol=1e-10)

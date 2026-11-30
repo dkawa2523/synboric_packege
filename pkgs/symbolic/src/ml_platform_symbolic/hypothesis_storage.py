@@ -16,9 +16,12 @@ from .data import digest, read_json, write_json
 MAX_HYPOTHESIS_BYTES = 100_000_000
 
 
-def discovery_subject_id(native_id, attempt_id, kind):
-    """Name a Study subject using the native-local ID and the published attempt."""
-    return f"{native_id}~{attempt_id[:16]}@{kind}"
+def discovery_subject_id(summary, attempt_id, kind, *, local_id=None):
+    """Qualify a trial-local candidate or output with the published run identity."""
+    name = f"{summary['engine']}/{summary['seed']}"
+    if local_id is not None:
+        name += f"/{local_id}"
+    return f"{name}~{attempt_id[:16]}@{kind}"
 
 
 def bundle_subject_id(path):
@@ -77,6 +80,11 @@ def execution_record(record, *, evidence_digests=None):
     from copy import deepcopy
 
     result = deepcopy(record)
+    if result.get("discovery_origin"):
+        check = result["native_check"]
+        for field in ("reference_predictions", "real_valid"):
+            if field in check:
+                check.pop(field)
     if record.get("kind") == "native_result" and record.get("native_output_id"):
         from .profile_evidence import native_output_evidence
 
@@ -84,7 +92,9 @@ def execution_record(record, *, evidence_digests=None):
     origin = record.get("origin")
     if not isinstance(origin, dict):
         return result
-    historical = {"summary", "profile_evidence", "native_artifacts", "native_assets"}
+    historical = {"profile_evidence"}
+    if record.get("kind") != "native_result" or record.get("native_output_id"):
+        historical.add("summary")
     retained = {key: value for key, value in origin.items() if key not in historical}
     omitted = {}
     evidence_digests = {} if evidence_digests is None else evidence_digests

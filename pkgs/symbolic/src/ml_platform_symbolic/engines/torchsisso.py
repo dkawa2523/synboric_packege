@@ -18,6 +18,7 @@ from ..units import DIMENSION_NAMES, require_canonical, unit_dimensions
 from .base import (
     DiscoveryResult,
     checked_candidate,
+    constraint_activity,
     native_input_context,
     native_input_indices,
     validated_request,
@@ -245,7 +246,7 @@ def usable_descriptors(expanded, names, *, fit_intercept=True):
     return expanded[:, indices], [names[index] for index in indices], indices, removed
 
 
-def prepare_response_search(request, *, allow_template=False):
+def prepare_response_search(request):
     from ..domains import region_mask, validate_input_domain
     from ..response_search import (
         response_input_domain,
@@ -258,8 +259,6 @@ def prepare_response_search(request, *, allow_template=False):
     response_enforcement(request.limits, capabilities())
     if request.limits.get("response_mode", "search") != "search" or not requested_response_constraints(request.limits):
         return None
-    if (request.equation_template is not None or request.fixed_constants) and not allow_template:
-        raise NotImplementedError("TorchSISSO response search supports affine descriptor output only, not fixed outer/template expressions")
     if request.domain is not None and request.domain["columns"] != [v["column"] for v in request.variables]:
         raise ValueError("TorchSISSO response domain column order differs")
     validate_input_domain(request.X, request.variables)
@@ -279,11 +278,13 @@ def validate_request(request, context):
     feature_indices = native_input_indices(request, context)
     from .torchsisso_template import prepare
     template = prepare(request, context)
+    if request.fixed_constants and template is None:
+        raise NotImplementedError("TorchSISSO uses fixed constants inside a declared equation template")
     validate_options(request.options, SUPPORTED_OPTIONS)
     operators = template.operators if template else request.operators
     if not {"add", "mul"} <= set(operators):
         raise NotImplementedError("TorchSISSO native affine descriptor models require add and mul in the allowed operators")
-    compiled = prepare_response_search(request, allow_template=template is not None)
+    compiled = prepare_response_search(request)
     if template:
         template.validate_response(compiled)
     iterations = request.options.get("response_max_iterations", 200)
@@ -420,6 +421,7 @@ def discover(request, context):
             frame, native_operators, expansion, context.device, native_variables, native_target
         )
         raw_descriptor_count = len(names)
+        descriptor_rows = int(expanded.shape[0])
         if distinct_calls:
             expanded = template.design(expanded)
             y = torch.as_tensor(native_y, dtype=expanded.dtype, device=expanded.device)
@@ -445,12 +447,17 @@ def discover(request, context):
             native_operators, frame.copy(), expansion, context.device
         ).feature_space()
         raw_descriptor_count = len(names)
+        descriptor_rows = int(expanded.shape[0])
         expanded, names, _, removed = usable_descriptors(expanded, names)
         regressor = Regressor(
             expanded, y, names, request.options.get("n_term", 3), request.options.get("k", 10), context.device, False, node_budget=budget, response_search=response
         )
         models = fit_native(regressor)
         expanded, names = regressor.x, regressor.names
+    fit_rows = int(regressor.x.shape[0])
+    target_rows = int(regressor.y.shape[0])
+    if descriptor_rows != len(native_X) or fit_rows != target_rows or fit_rows != len(native_y):
+        raise ValueError("TorchSISSO descriptor expansion or coefficient fit changed the supplied observation rows")
     from .torchsisso_oracle import descriptor_values
 
     # Dimensional selection stays in the native builder. Replay only retained
@@ -518,7 +525,8 @@ def discover(request, context):
                 raise RuntimeError("TorchSISSO affine fit violated source-coordinate search budget")
             stage = "common_candidate_validation"
             parity_scale = template.output_signal_scale if not fit_intercept else None
-            candidate = checked_candidate("torchsisso", index, deepcopy(equation), request, native_predict, parity_scale=parity_scale)
+            candidate = checked_candidate(index, deepcopy(equation), request, native_predict, parity_scale=parity_scale,
+                reference="TorchSISSO selected descriptor replay with fitted affine weights and declared outer mapping")
             if compiled is not None:
                 stage = "portable_response_postcheck"
                 from ..expressions import evaluate
@@ -528,13 +536,13 @@ def discover(request, context):
                     equation=equation, variables=request.variables,
                 ):
                     raise ValueError("Portable constrained-SIS output failed original finite-point conditions")
-                candidate.native_check.update(finite_point_feasible=True, solver_converged=model["optimizer_converged"],
+                candidate.fit.update(finite_point_feasible=True, solver_converged=model["optimizer_converged"],
                     response_stage="constrained-SIS subset coefficient optimization", solver=model["solver"])
             candidates.append(candidate)
-            native_outputs.append(native_output("torchsisso", index, request, native_model, candidate=candidate,
+            native_outputs.append(native_output(index, request, native_model, candidate=candidate,
                 semantics={"basis": "pinned native descriptor replay and affine full-precision weights"}))
         except (ValueError, TypeError) as exc:
-            output = native_output("torchsisso", index, request, native_model, error=exc, equation=equation,
+            output = native_output(index, request, native_model, error=exc, equation=equation,
                 stage=stage, semantics={"basis": "pinned native descriptor operator mapping and whole-template export"})
             native_outputs.append(output)
             rejected.append({"index": index, "reason": str(exc),
@@ -563,10 +571,10 @@ def discover(request, context):
             else "unknown",
         },
     )
-    response_activity = None if compiled is None else {
-        "evaluated": response.feasibility_solves > 0, "count": response.feasibility_solves,
-        "unit": "subset feasibility LP calls with the declared response conditions",
-    }
+    response_activity = None if compiled is None else constraint_activity(
+        "direct", response.feasibility_solves, unit="subset feasibility LP calls with the declared response conditions",
+        stage="coefficient_optimization", source="Counter at the constrained-SIS subset coefficient feasibility LP solve",
+    )
     return DiscoveryResult(
         candidates,
         "ok" if candidates else "failed",
@@ -581,7 +589,7 @@ def discover(request, context):
                 "scope": capabilities()["template_scope"], "slot": template.name,
                 "shared_calls": len(template.calls), "fixed_slot_gains": template.gains, "loss_reference_scale": template.scale,
                 "slot_intercept": "fitted" if fit_intercept else "unidentifiable through the outer formula; representative zero",
-                "descriptor_call_rows": len(native_X), "joint_observation_rows": len(native_y),
+                "descriptor_call_rows": descriptor_rows, "joint_observation_rows": fit_rows,
                 "descriptor_design": "weighted sum of shared descriptors per observation divided by loss reference scale"
                 if distinct_calls else "one descriptor row per observation",
                 "loss_equivalence": "original y SSE = loss reference scale squared times composed-design SSE in real arithmetic; Float64 composition checked",
@@ -620,6 +628,9 @@ def discover(request, context):
             "native_search_operators": native_operators,
             "native_dtype": str(expanded.dtype),
             "input_rows": len(request.X),
+            "native_effective_rows": fit_rows,
+            "native_row_evidence": {"expanded_descriptor_rows": descriptor_rows, "regressor_design_rows": fit_rows,
+                                    "regressor_target_rows": target_rows},
             "native_input_variables": [v["id"] for v in native_variables],
             "native_input_columns": [v["column"] for v in native_variables],
             "export_precision": "observed native solve indices, raw-scale full coefficients/intercept; no rounded display parsing"
@@ -631,7 +642,6 @@ def discover(request, context):
             "rejected_exports": [rejected_export(output, index=i) for i, output in enumerate(native_outputs) if output["admission"]["status"] == "rejected"],
             "native_outputs": native_outputs,
             "native_output_context": native_input_context(request, native_variables, native_target),
-            "native_probe_tables": getattr(request, "_native_probe_tables", {}),
             "constraint_support": capabilities()["constraints"],
             "constraint_activity": {"required_responses": response_activity} if response_activity is not None else {},
         },

@@ -9,7 +9,7 @@ import sys
 import tomllib
 import zipfile
 from email.parser import Parser
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 def sha(path):
@@ -36,9 +36,8 @@ def validate_wheel_payload(archive, source):
     members = [
         name
         for name in archive.namelist()
-        if name.startswith("ml_platform_symbolic/") and (
-            name.endswith((".py", ".jl", ".html", ".js", ".mjs")) or name.startswith("ml_platform_symbolic/math_render/")
-        ) and not name.endswith("/")
+        if name.startswith("ml_platform_symbolic/") and not name.endswith("/")
+        and payload.is_runtime_file(PurePosixPath(name.removeprefix("ml_platform_symbolic/")))
     ]
     if len(members) != len(set(members)):
         raise ValueError("Candidate wheel contains duplicate runtime members")
@@ -87,7 +86,7 @@ def main():
         runtime = validate_wheel_payload(archive, project / "pkgs/symbolic/src/ml_platform_symbolic")
         renderer_manifest = json.loads(archive.read("ml_platform_symbolic/math_render/vendor/manifest.json"))
     output = args.output.resolve()
-    if not any(output.is_relative_to((project / name).resolve()) for name in ("build",)):
+    if not output.is_relative_to((project / "build").resolve()):
         raise ValueError("Build output must remain inside this project's build directory")
     output.mkdir(parents=True, exist_ok=False)
     wheels = output / "wheelhouse"
@@ -175,16 +174,12 @@ def main():
         encoding="utf-8",
     )
     shutil.copy2(project / "scripts/verify_internal_manifest.py", output / "verify_manifest.py")
-    examples = output / "examples"
-    examples.mkdir(parents=True)
-    for name in ("basic.py", "prediction_intervals.py"):
-        shutil.copy2(project / "examples" / name, examples / name)
     (output / "Dockerfile.lean").write_text(
         """FROM python@sha256:420310dd2ff7895895f0f1f9d15cae5a95dabceb8f1d6b9a23ef33c2c1c542c3
 COPY wheelhouse /wheels
 COPY requirements-lean.txt /requirements-lean.txt
 RUN python -m pip install --no-index --find-links /wheels --require-hashes -r /requirements-lean.txt && python -m pip check
-COPY examples /examples
+COPY native-source/examples/basic.py native-source/examples/prediction_intervals.py /examples/
 WORKDIR /app
 CMD ["symbolic", "--help"]
 """,

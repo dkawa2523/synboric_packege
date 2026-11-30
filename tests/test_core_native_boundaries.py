@@ -159,23 +159,25 @@ def test_numeric_angular_sum_is_order_independent_without_inventing_quantity_kin
 def test_atomic_completed_progress_is_bound_to_job_and_preserves_native_values(tmp_path, monkeypatch):
     from ml_platform_symbolic.data import read_json, write_json
     from ml_platform_symbolic.engines import progress
-    from ml_platform_symbolic.engines.base import Candidate, DiscoveryResult
+    from ml_platform_symbolic.engines.base import DiscoveryRequest, DiscoveryResult, checked_candidate
 
-    job = write_json(tmp_path / "job.json", {"seed": 4})
+    job = write_json(tmp_path / "job.json", {"seed": 4, "variables": V})
     eq = parse_expression("x0+1", V, trainable=False)
+    X = np.ones((2, 1))
+    request = DiscoveryRequest(X, X[:, 0] + 1, np.arange(len(X)), V, {"unit": "1"}, ["add"], {}, 4, {})
     native = write_json(tmp_path / "native.json", {"prefix": ["add", "x0", "1"], "constant": 1.0})
     result = DiscoveryResult(
-        [Candidate("test/4/0", "test", 4, eq, {"passed": True})],
+        [checked_candidate("0", eq, request, lambda rows: rows[:, 0] + 1, origin="constructed")],
         "partial",
         {"native_work": {"optimizer_steps": 3}},
         {"native": str(native)},
     )
-    progress.save_progress(job, result, {})
+    progress.save_progress(job, result, {}, request._probe_tables)
     previous = tmp_path / "completed_progress.json"
     with monkeypatch.context() as limited:
         limited.setattr(progress, "_MAX_SNAPSHOT_BYTES", previous.stat().st_size)
         result.summary["later_revisions"] = [100] * 10
-        assert progress.save_progress(job, result, {}) is False
+        assert progress.save_progress(job, result, {}, request._probe_tables) is False
     native.write_text("incomplete later write", encoding="utf-8")
     recovered, _, _ = progress.load_progress(job, V)
     assert read_json(recovered.native_artifacts["native"])["constant"] == 1.0

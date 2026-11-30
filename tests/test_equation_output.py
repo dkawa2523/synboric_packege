@@ -276,16 +276,61 @@ def test_report_uses_saved_observation_context_without_final_or_train_outcomes(
 
 
 
-def test_failed_render_does_not_leave_a_partial_result_directory(tmp_path, monkeypatch):
-    view = project_report_view({"question": "Saved", "candidates": [], "display_ids": [], "unit": "1"})
+def test_failed_render_does_not_leave_a_partial_result_directory(synthetic_problem, tmp_path, monkeypatch):
+    import errno
+    from ml_platform_symbolic.reporting import load_report_view
+    study = create_study({"problem": synthetic_problem, "sources": [{"manual": {"id": "f", "expression": "x"}}]},
+                         run_dir=tmp_path / "study")
+    comparison = compare_equations(study, by_method=True, run_dir=tmp_path / "comparison")
+    view = load_report_view(comparison)
 
     def failed(*args, **kwargs):
-        raise RuntimeError("Renderer unavailable")
+        with pytest.raises(ValueError, match="Another publication"):
+            export_output_data(view, output_dir=tmp_path / "failed", figures=False)
+        raise OSError(errno.ENOSPC, "No space in staged HTML")
 
     monkeypatch.setattr("ml_platform_symbolic.reporting.render_report_data", failed)
-    with pytest.raises(RuntimeError, match="Renderer unavailable"):
+    with pytest.raises(OSError, match="No space"):
         export_output_data(view, output_dir=tmp_path / "failed", figures=False, include_html=True)
-    assert not list(tmp_path.iterdir())
+    from ml_platform_symbolic.reporting import verify_report
+    assert not (tmp_path / "failed").exists()
+    stage = tmp_path / ".failed.publication" / "result"
+    with pytest.raises(ValueError, match="private workspace"):
+        verify_report(stage)
+    block = next((stage / "metadata" / "evidence").glob("*.bin"))
+    block.write_bytes(b"interrupted block")
+    with pytest.raises(ValueError, match="different inputs"):
+        export_output_data(view, output_dir=tmp_path / "failed", figures=False, include_html=False)
+    monkeypatch.undo()
+    finished = export_output_data(view, output_dir=tmp_path / "failed", figures=False, include_html=True)
+    assert verify_report(finished)["files_checked"] > 0
+    assert not stage.parent.exists()
+
+
+def test_retry_commits_verified_result_after_rename_failure_or_interrupted_acknowledgment(tmp_path, monkeypatch):
+    from importlib import import_module
+    from ml_platform_symbolic.reporting import verify_report
+
+    publisher = import_module("ml_platform_symbolic.publication")
+    view = project_report_view({"question": "Saved", "candidates": [], "display_ids": [], "unit": "1"})
+    actual = publisher.publish_new
+    for after in (False, True):
+        destination = tmp_path / str(after)
+        def interrupt(source, target, **kwargs):
+            if target == destination:
+                if after:
+                    actual(source, target, **kwargs)
+                raise PermissionError("interrupted commit")
+            actual(source, target, **kwargs)
+        with monkeypatch.context() as patch:
+            patch.setattr(publisher, "publish_new", interrupt)
+            with pytest.raises(PermissionError):
+                export_output_data(view, output_dir=destination, figures=False)
+        assert destination.exists() is after
+        with monkeypatch.context() as patch:
+            patch.setattr("ml_platform_symbolic.reporting._write_output_data", lambda *args, **kw: pytest.fail("regenerated"))
+            export_output_data(view, output_dir=destination, figures=False)
+        assert verify_report(destination)["files_checked"] > 0
 
 
 def test_result_is_published_beside_existing_calculation_records(tmp_path):

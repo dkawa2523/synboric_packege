@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from ml_platform_symbolic import data
 from ml_platform_symbolic.engines import progress, runner
-from ml_platform_symbolic.engines.base import Candidate, DiscoveryRequest, DiscoveryResult
+from ml_platform_symbolic.engines.base import Candidate, DiscoveryRequest, DiscoveryResult, checked_candidate
 from ml_platform_symbolic.expressions import parse_expression
 from ml_platform_symbolic.hypotheses import Prediction, load_prediction, save_prediction
 
@@ -145,18 +145,20 @@ def test_cleanup_failure_preserves_original_error_and_is_not_silent(tmp_path, mo
 
 
 def saved_snapshot(tmp_path):
-    job = data.write_json(tmp_path / "job.json", {"seed": 17})
+    job = data.write_json(tmp_path / "job.json", {"seed": 17, "variables": VARIABLES})
     native = data.write_json(tmp_path / "native.json", {"prefix": ["add", "x", "1"], "value": 1.0})
-    candidate = Candidate("probe/17/0", "probe", 17,
-                          parse_expression("x+1", VARIABLES, trainable=False), {"passed": True})
+    X = np.ones((2, 1))
+    request = DiscoveryRequest(X, X[:, 0] + 1, np.arange(len(X)), VARIABLES, {"unit": "1"}, ["add"], {}, 17, {})
+    candidate = checked_candidate("0", parse_expression("x+1", VARIABLES, trainable=False), request,
+                                  lambda rows: rows[:, 0] + 1, origin="constructed")
     result = DiscoveryResult([candidate], "partial", {"native_work": {"optimizer_steps": 3}}, {"native": str(native)})
-    assert progress.save_progress(job, result, {"seed": 17})
-    return job, native, result
+    assert progress.save_progress(job, result, {"seed": 17}, request._probe_tables)
+    return job, native, result, request._probe_tables
 
 
 @pytest.mark.parametrize("failure", ["fsync", "replace"])
 def test_snapshot_io_failure_keeps_old_checksum_artifact_and_unique_pending(tmp_path, monkeypatch, failure):
-    job, native, result = saved_snapshot(tmp_path)
+    job, native, result, tables = saved_snapshot(tmp_path)
     target = tmp_path / "completed_progress.json"
     previous = target.read_bytes()
     # This name was used by old versions; a concurrent/stale file is not ours to overwrite or remove.
@@ -175,7 +177,7 @@ def test_snapshot_io_failure_keeps_old_checksum_artifact_and_unique_pending(tmp_
                 raise PermissionError(errno.EACCES, "Injected snapshot rename refusal")
             injected.setattr(data.os, "replace", fail)
         with pytest.raises(OSError):
-            progress.save_progress(job, result, {"seed": 17})
+            progress.save_progress(job, result, {"seed": 17}, tables)
     assert target.read_bytes() == previous
     recovered, provenance, checksum = progress.load_progress(job, VARIABLES)
     assert recovered.summary["native_work"]["optimizer_steps"] == 3
@@ -187,18 +189,19 @@ def test_snapshot_io_failure_keeps_old_checksum_artifact_and_unique_pending(tmp_
 
 def worker_fixture(tmp_path, monkeypatch, discover, *, persist=None):
     job = {"engine": "probe", "seed": 17, "operators": ["add"], "limits": {"max_wall_seconds": 60},
-           "runtime_extensions": []}
+           "runtime_extensions": [], "preflight": {"reason": ""}}
     request = DiscoveryRequest(np.ones((2, 1)), np.ones(2), np.arange(2), VARIABLES,
                                {"unit": "1"}, ["add"], job["limits"], 17, {})
     module = SimpleNamespace(discover=discover,
                              capabilities=lambda: {"operators": ["add"], "requires_assets": False})
     monkeypatch.setattr(runner, "discovery_request", lambda _, **options: request)
     monkeypatch.setattr(runner, "get_engine", lambda _: module)
+    monkeypatch.setattr(runner, "verify_review_runtime", lambda *args, **kwargs: None)
     if persist is not None:
         monkeypatch.setattr(runner, "_persist_result", persist)
     path = data.write_json(tmp_path / "job.json", job)
     runner._worker(path)
-    return data.read_json(tmp_path / "engine_summary.json")
+    return data.read_json(tmp_path / "worker_result.json")
 
 
 @pytest.mark.parametrize("error", [OSError(errno.ENOSPC, "Injected candidate storage full"),
@@ -222,7 +225,7 @@ def test_worker_distinguishes_returned_native_from_persistence_failure(tmp_path,
 
 def test_failed_publication_does_not_report_converted_candidates_as_saved(tmp_path, monkeypatch):
     equation = parse_expression("x+1", VARIABLES, trainable=False)
-    candidates = [Candidate(f"probe/17/{index}", "probe", 17, equation, {"passed": True}) for index in range(2)]
+    candidates = [Candidate(str(index), equation, {}) for index in range(2)]
 
     def discover(request, context):
         return DiscoveryResult(candidates, "ok", {"native_execution_status": "completed", "optimizer_steps": 7})
@@ -275,11 +278,12 @@ def test_checkpoint_validation_error_is_not_hidden_as_optional_io_failure(tmp_pa
 
 
 def test_storage_recovery_keeps_completed_native_distinct_from_partial_saved_pool(tmp_path, monkeypatch):
-    job_path, _, _ = saved_snapshot(tmp_path)
+    job_path, _, _, _ = saved_snapshot(tmp_path)
     job = {"variables": VARIABLES, "operators": ["add"], "engine": "probe", "device": "cpu"}
-    request = SimpleNamespace(operators=[])
-    monkeypatch.setattr(runner, "discovery_request", lambda _: request)
+    request = SimpleNamespace(operators=[], _probe_tables={})
+    monkeypatch.setattr(runner, "discovery_request", lambda *args, **kwargs: request)
     monkeypatch.setattr(runner, "get_engine", lambda _: SimpleNamespace(capabilities=lambda: {"operators": ["add"]}))
+    monkeypatch.setattr(runner, "verify_recovery_runtime", lambda _: None)
     monkeypatch.setattr(runner, "_persist_result", lambda *args: {"status": "partial"})
     original = {"status": "failed", "native_execution_status": "completed", "reason": "Candidate save failed",
                 "storage_error": {"errno": errno.ENOSPC, "stage": "candidate_persistence"}}

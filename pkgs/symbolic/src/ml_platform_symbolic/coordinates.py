@@ -35,6 +35,42 @@ def input_variables(schema):
     return (schema.get("input_geometry") or {}).get("source_variables", schema["variables"])
 
 
+def check_quantity_meaning(left_role, left_kind, right_role, right_kind):
+    if left_role != right_role:
+        raise ValueError("Comparison quantity roles differ")
+    if left_kind != right_kind:
+        raise ValueError("Comparison quantity kinds differ")
+
+
+def quantity_alignment(left, a, right, b, *, exact=True):
+    """Map a declared right working quantity into the matching left coordinate."""
+    def quantity(schema, definition):
+        with unit_policy(schema):
+            return unit_spec(definition.get("unit")), quantity_role(definition)
+
+    def physical_conversion(schema, definition):
+        saved = frozen_coordinate(schema, definition)
+        if saved is None:
+            return True
+        with unit_policy(schema):
+            return (saved["scale"], saved["offset"]) == quantity_conversion(
+                public_unit(schema, definition), definition.get("unit"), quantity_role(definition))
+
+    if a["column"] != b["column"]:
+        raise ValueError("Comparison needs the same declared input/output quantities in the same order")
+    if (frozen_coordinate(left, a) != frozen_coordinate(right, b)
+            and not (physical_conversion(left, a) and physical_conversion(right, b))):
+        raise ValueError("Different non-unit coordinate maps need an explicit shared physical declaration")
+    left_spec, left_role = quantity(left, a)
+    right_spec, right_role = quantity(right, b)
+    check_quantity_meaning(left_role, a.get("quantity_kind"), right_role, b.get("quantity_kind"))
+    if left_spec == right_spec and a.get("unit") == b.get("unit"):
+        return Fraction(1), Fraction(0)
+    if left_spec is None or right_spec is None:
+        raise ValueError("Comparison requires compatible units with established meanings")
+    return quantity_coefficients(right_spec, left_spec, left_role, require_exact=exact)
+
+
 def validate_quantity_kinds(kinds, columns, setting):
     if (not isinstance(kinds, dict) or set(kinds) - set(columns)
             or any(kind is not None and (not isinstance(kind, str) or not kind.strip() or kind.strip() != kind)
@@ -65,7 +101,26 @@ def target_axis_bounds(schema, *, require_exact=True):
     return bounds
 
 
-def source_axis_bounds(schema):
+def target_prediction_membership(values, schema):
+    """Resolve equality with a projected endpoint against its original target restriction."""
+    from .domains import within_bounds
+
+    bounds = schema["target"].get("domain")
+    accepted = within_bounds(values, bounds)
+    if not bounds or not schema.get("declared_target_domains"):
+        return accepted
+    for index, edge in enumerate(bounds):
+        if edge is None or not np.any(values == edge):
+            continue
+        limit = target_axis_bounds(schema, require_exact=False)[index]
+        if limit is not None:
+            point = _decimal_fraction(edge)
+            if (point < limit if index == 0 else point > limit):
+                accepted &= values != edge
+    return accepted
+
+
+def source_axis_bounds(schema, *, unresolved=None):
     """Intersect original axis bounds in source working coordinates."""
     from .domains import intersect_bounds
 
@@ -83,11 +138,18 @@ def source_axis_bounds(schema):
             return
         units = region.get("units", {})
         for i, (variable, limits) in enumerate(zip(variables, region.get("bounds", [None] * len(variables)), strict=True)):
-            if limits is None:
+            name = variable["column"]
+            if limits is None or unresolved is not None and name in unresolved:
                 continue
             unit = variable.get("unit")
-            scale, offset = quantity_coefficients(units.get(variable["column"], unit), unit, quantity_role(variable),
-                                                  require_exact=True)
+            try:
+                scale, offset = quantity_coefficients(units.get(name, unit), unit, quantity_role(variable), require_exact=True)
+            except UnresolvedUnitConversion as error:
+                if unresolved is None:
+                    raise
+                unresolved[name] = str(error)
+                bounds[i] = None
+                continue
             projected = [None if value is None else Fraction(str(value)) * scale + offset for value in limits]
             bounds[i] = intersect_bounds(bounds[i], projected if scale > 0 else projected[::-1])
 
@@ -95,6 +157,59 @@ def source_axis_bounds(schema):
         for region in geometry.get("declared_domains", [geometry["domain"]] if geometry.get("domain") else []):
             intersect(region)
     return bounds
+
+
+def declared_axis_domains(schema):
+    """Readable axis limits for the handoff and report, in working and public coordinates."""
+    from decimal import Decimal, localcontext
+
+    def display(value):
+        if value is None:
+            return None
+        try:
+            number = float(value)
+        except OverflowError:
+            number = None
+        if number is not None and np.isfinite(number) and Fraction(str(number)) == value:
+            return number
+        if isinstance(value, Fraction):
+            with localcontext() as context:
+                context.prec = 512
+                decimal = Decimal(value.numerator) / Decimal(value.denominator)
+            if Fraction(decimal) == value:
+                return str(decimal)
+        return str(value)
+
+    def pair(limits):
+        return None if limits is None or all(x is None for x in limits) else [display(x) for x in limits]
+
+    variables = input_variables(schema)
+    unresolved = {}
+    limits = source_axis_bounds(schema, unresolved=unresolved)
+    result = {}
+    target = schema.get("target")
+    axes = list(zip(variables, limits, strict=True))
+    if target:
+        try:
+            axes.append((target, target_axis_bounds(schema)))
+        except UnresolvedUnitConversion as error:
+            unresolved[target["column"]] = str(error)
+            axes.append((target, None))
+    for definition, working in axes:
+        public = None
+        if working is not None:
+            try:
+                scale, offset = public_to_working_coefficients(schema, definition, require_exact=True)
+                public = [None if bound is None else (bound - offset) / scale for bound in working]
+                if scale < 0:
+                    public.reverse()
+            except UnresolvedUnitConversion as error:
+                unresolved[definition["column"]] = str(error)
+        column = definition["column"]
+        result[column] = {"declared_working_domain": pair(working), "declared_public_domain": pair(public)}
+        if column in unresolved:
+            result[column]["domain_conversion_unresolved"] = unresolved[column]
+    return result
 
 
 def canonical_problem(config):
@@ -695,18 +810,27 @@ def _observed_region(readings, source, schema, variables, supplied, region):
         rows = region.get(field, {})
         if not rows:
             continue
-        tolerance = np.broadcast_to(rows.get("atol", 0), (len(rows["rhs"]),))
-        for row, rhs, limit in zip(rows["matrix"], rows["rhs"], tolerance, strict=True):
-            weights = [Fraction(str(value)) for value in row]
-            coefficients = [weight * scale for weight, (scale, _) in zip(weights, maps, strict=True)]
-            bias = sum(weight * offset for weight, (_, offset) in zip(weights, maps, strict=True)) - Fraction(str(rhs))
-            precise = all(known or not weight for known, weight in zip(exact, weights, strict=True))
-            directions = (1, -1) if field == "equalities" else (1,)
-            for direction in directions:
-                signs = affine_reading_signs(readings, [direction * coefficient for coefficient in coefficients],
-                                             direction * bias - Fraction(str(limit)), exact=precise)
-                decided &= np.isfinite(signs)
-                accepted &= ~(signs > 0)
+        inside, known = affine_row_membership(readings, rows, maps, exact, equality=field == "equalities")
+        accepted &= inside
+        decided &= known
+    return accepted, decided
+
+
+def affine_row_membership(readings, rows, maps, exact, *, equality):
+    accepted = np.ones(len(readings), dtype=bool)
+    decided = np.ones(len(readings), dtype=bool)
+    tolerance = np.broadcast_to(rows.get("atol", 0), (len(rows["rhs"]),))
+    for row, rhs, limit in zip(rows["matrix"], rows["rhs"], tolerance, strict=True):
+        weights = [Fraction(str(value)) for value in row]
+        coefficients = [weight * scale for weight, (scale, _) in zip(weights, maps, strict=True)]
+        bias = sum(weight * offset for weight, (_, offset) in zip(weights, maps, strict=True)) - Fraction(str(rhs))
+        precise = all(known or not weight for known, weight in zip(exact, weights, strict=True))
+        directions = (1, -1) if equality else (1,)
+        for direction in directions:
+            signs = affine_reading_signs(readings, [direction * coefficient for coefficient in coefficients],
+                                         direction * bias - Fraction(str(limit)), exact=precise)
+            decided &= np.isfinite(signs)
+            accepted &= ~(signs > 0)
     return accepted, decided
 
 
@@ -831,15 +955,11 @@ def working_direction(schema, direction, supplied):
 
 def probe_coordinates(readings, schema, supplied=None):
     """Project points and apply a separately declared working region once."""
-    from .domains import region_mask, within_bounds
-
     if supplied is None:
         supplied = [public_unit(schema, variable) for variable in input_variables(schema)]
     working, source, reasons = observation_coordinates(np.asarray(readings, dtype=object), schema, supplied,
                                                         allow_invalid_numeric=True)
-    admitted = region_mask(working, additional_execution_region(schema))
-    for i, variable in enumerate(schema["variables"]):
-        admitted &= within_bounds(working[:, i], variable.get("domain"))
+    admitted = input_membership(working, schema, original_domain_checked=True)
     reasons[~admitted & np.equal(reasons, None)] = "outside_declared_execution_input_domain"
     return working, source, reasons
 
@@ -910,6 +1030,18 @@ def additional_execution_region(schema):
     return remaining(region)
 
 
+def input_membership(X, schema, *, original_domain_checked=False):
+    """Apply working input bounds and the part of the region that still needs checking."""
+    from .domains import region_mask, within_bounds
+
+    X = np.asarray(X, dtype=float)
+    domain = additional_execution_region(schema) if original_domain_checked else schema["execution_domain"]
+    valid = region_mask(X, domain)
+    for i, variable in enumerate(schema["variables"]):
+        valid &= within_bounds(X[:, i], variable.get("domain"))
+    return valid
+
+
 def mapped_allowed_variables(allowed, geometry, variables):
     """Project a source allow-list through independently usable chart axes."""
     source_ids = [v["id"] for v in geometry["source_variables"]]
@@ -967,13 +1099,8 @@ def authored_response_batches(constraints, schema):
 
 def authored_response_membership(readings, working, source, target, supplied):
     """Validate source context changes while retaining the frozen working evaluation points."""
-    from .domains import region_mask, within_bounds
-
     if target.get("input_geometry") is not None and target["input_geometry"] == source.get("input_geometry"):
-        valid = region_mask(working, additional_execution_region(target))
-        for i, variable in enumerate(target["variables"]):
-            valid &= within_bounds(working[:, i], variable.get("domain"))
-        return valid
+        return input_membership(working, target, original_domain_checked=True)
     projected, _, reasons = probe_coordinates(readings, target, supplied)
     return np.equal(reasons, None) & np.equal(projected, working).all(axis=1)
 

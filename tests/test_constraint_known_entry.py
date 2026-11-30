@@ -89,7 +89,7 @@ def test_unsupported_template_is_preserved_as_blocked_without_unconstrained_fall
         assert load_problem(refs["run"])["requirements"]["equation_template"] is not None
         review = read_json(refs["review"])
         assert review["status"] == "blocked"
-        issues = review["engines"]["proged"]
+        issues = review["attempts"]["proged/17"]
         assert any("template is unsupported" in issue["reason"] for key in (
             "declared_input_issues", "adapter_input_issues") for issue in issues[key])
     assert not list((tmp_path / "blocked").rglob("worker.log"))
@@ -105,7 +105,7 @@ def test_incompatible_template_profile_is_preserved_as_blocked(entry, settings, 
         assert prepared["config"]["search"]["engine_options"]["torchsisso"]["dimensional"] is False
         review = read_json(refs["review"])
         assert review["status"] == "blocked"
-        issues = review["engines"]["torchsisso"]
+        issues = review["attempts"]["torchsisso/17"]
         assert any("dimensional" in issue["reason"] for key in (
             "declared_input_issues", "adapter_input_issues") for issue in issues[key])
     assert not list((tmp_path / "blocked").rglob("worker.log"))

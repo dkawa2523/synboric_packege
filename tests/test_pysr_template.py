@@ -177,7 +177,7 @@ def test_unsupported_template_subprocess_records_not_started(tmp_path, synthetic
     import sys
 
     from ml_platform_symbolic.config import resolve_config
-    from ml_platform_symbolic.data import load_prepared_run, prepare, read_json, write_json
+    from ml_platform_symbolic.data import digest, load_prepared_run, prepare, read_json, write_json
     from ml_platform_symbolic.engines.runner import discovery_job
 
     request = unsupported_request(restriction)
@@ -196,7 +196,7 @@ def test_unsupported_template_subprocess_records_not_started(tmp_path, synthetic
     job = write_json(tmp_path / "job.json", discovery_job(refs, provenance, engine, 7))
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), *sys.path])}
     result = subprocess.run(
-        [sys.executable, "-m", "ml_platform_symbolic.engines.worker", str(job)],
+        [sys.executable, "-m", "ml_platform_symbolic.engines.worker", str(job), "--job-sha256", digest(job)],
         env=env,
         capture_output=True,
         text=True,
@@ -204,8 +204,8 @@ def test_unsupported_template_subprocess_records_not_started(tmp_path, synthetic
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    summary = read_json(tmp_path / "engine_summary.json")
-    assert summary["status"] == ("unsupported" if restriction == "guarded_slots" else "blocked")
+    summary = read_json(tmp_path / "worker_result.json")
+    assert summary["status"] == ("blocked" if restriction == "fixed_guard" else "unsupported")
     assert summary["native_execution_status"] == "not_started"
     assert reason in summary["reason"]
     assert not (tmp_path / "candidates.jsonl").exists()

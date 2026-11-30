@@ -13,7 +13,7 @@ from ..equation_templates import instantiate_template, slot_schema, validate_tem
 from ..expressions import evaluate, inspect_equation
 from ..fitting import fit_coefficients, fit_constraints
 from ..response_search import response_feasible, response_input_domain
-from .base import DiscoveryResult, checked_candidate, rejected_export
+from .base import DiscoveryResult, checked_candidate, constraint_activity, rejected_export, result_evidence
 from .e2e_response import prepare_response_fit
 
 
@@ -165,14 +165,14 @@ def prepare_known_affine(request, context):
     if all(cost == 1 for cost in variable_costs.values()):
         source_budget = working_budget if source_budget is None else min(working_budget, source_budget)
     limits = {
-        **request.limits,
+        **{name: value for name, value in request.limits.items()
+           if name not in {"exact_probes", "exact_response_bounds", "exact_target_domain"}},
         "max_nodes": source_budget,
         "response_mode": "filter",
         "response_enforcement": None,
         "probes": [],
         "response_checks": [],
         "response_bounds": [None, None],
-        "equation_template": None,
     }
     proposed = replace(
         request,
@@ -290,10 +290,12 @@ def discover_known_affine(request, context, proposed, plan, prepared):
         output["template_interpretation"] = {"template": deepcopy(plan["template"]),
                                               "slot": plan["slot"], "loss_identity": plan["loss_identity"]}
         if output["admission"]["status"] == "accepted":
-            output["admission"]["checked_equation"] = deepcopy(slot_equation)
             output["numerical_availability"] = {"status": "unavailable", "stage": "whole_template_interpretation",
                 "reason": "Native slot is admitted separately; assembled whole response is not a native numerical admission"}
         if slot_equation is not None and output.get("formal_semantics") is not None:
+            # The admission (including a refused export) was performed on the slot.
+            # The formal view below has the original response as its subject.
+            output["admission"].setdefault("checked_equation", slot_equation)
             try:
                 whole, _ = _whole_equation(slot_equation, request, plan)
             except (ValueError, TypeError, KeyError) as error:
@@ -302,7 +304,7 @@ def discover_known_affine(request, context, proposed, plan, prepared):
                 output["formal_equation"] = whole
                 output["formal_semantics"]["outer_structure"] = "Exact declared affine outer AST and shared slot calls; original native slot arithmetic retained separately"
     archive = write_json(directory / "candidates.json", [asdict(c) for c in native.candidates])
-    write_json(directory / "summary.json", native.summary)
+    write_json(directory / "summary.json", result_evidence(native, proposed._probe_tables, proposed.variables))
     # Observation evidence is Train-only and never substitutes true slot structure.
     np.savez_compressed(
         directory / "observations.npz",
@@ -317,7 +319,6 @@ def discover_known_affine(request, context, proposed, plan, prepared):
         "native_output_context": {**deepcopy(native.summary.get("native_output_context", {})),
                                   "whole_target": deepcopy(request.target),
                                   "template": deepcopy(plan["template"]), "loss_identity": plan["loss_identity"]},
-        "native_probe_tables": deepcopy(native.summary.get("native_probe_tables", {})),
         "rejected_exports": [rejected_export(output) for output in native_outputs
                              if output["admission"]["status"] == "rejected"],
         "method_kind": "e2e_exact_affine_observation_reduction",
@@ -340,6 +341,7 @@ def discover_known_affine(request, context, proposed, plan, prepared):
         "fidelity": "native parity belongs to archived slot candidates; assembled strict-real variants use common evaluator consistency only",
         "numerical_scope": "MSE proportionality is algebraic, not invariant pretrained proposals, BFGS tolerances, convergence or performance",
         "native_summary": native.summary,
+        "native_execution_status": native.summary.get("native_execution_status", "unknown"),
         "input_rows": native.summary.get("input_rows"),
         "native_work": native.summary.get("native_work"),
         "attempts": attempts,
@@ -363,10 +365,11 @@ def discover_known_affine(request, context, proposed, plan, prepared):
         )
         if plan["compiled_response"] is not None:
             calls = sum(item["solver"].get("response_constraint_evaluations", 0) for item in attempts)
-            summary["constraint_activity"] = {"required_responses": {
-                "evaluated": calls > 0, "count": calls,
-                "unit": "original-y fit constraint callback evaluations",
-            }}
+            summary["constraint_activity"] = {"required_responses": constraint_activity(
+                "direct", calls, unit="original-y fit constraint callback evaluations",
+                stage="coefficient_optimization",
+                source="Sum of the original response callback counts across attempted known affine whole-template fits",
+            )}
         partial = (termination in {"wall_budget", "in_progress", "gate_budget"} or native.status == "partial"
                    or (plan.get("domain_admission") is not None and plan["domain_admission"].budget_denials > 0))
         if not candidates:
@@ -389,7 +392,7 @@ def discover_known_affine(request, context, proposed, plan, prepared):
             return result("wall_budget")
         if plan.get("domain_admission") is not None and plan["domain_admission"].unavailable_reason() is not None:
             return result("gate_budget")
-        row = {"parent_id": parent.candidate_id, "parent_refinement_type": parent.native_check.get("refinement_type")}
+        row = {"parent_id": parent.candidate_id, "parent_refinement_type": parent.details.get("refinement_type")}
         if plan.get("domain_admission") is not None:
             plan["domain_admission"].begin()
         row["solver"] = {}
@@ -399,28 +402,20 @@ def discover_known_affine(request, context, proposed, plan, prepared):
                 diagnostics=row["solver"]
             )
             candidate = checked_candidate(
-                "e2e",
-                len(candidates),
+                parent.candidate_id + "/known-affine-fit",
                 equation,
                 request,
                 lambda X, equation=equation: evaluate(equation, X, request.variables),
-                native_ieee=False,
+                native_ieee=False, origin="derived", parent=parent,
+                reference="Common evaluation of the assembled known affine template fitted to original y",
             )
-            candidate.candidate_id = parent.candidate_id + "/known-affine-fit"
-            candidate.native_check.update(
-                kind="original_y_known_affine_fit; common evaluator consistency, not native full-response parity",
-                independent_native_oracle=False,
-                parent_native_slot_id=parent.candidate_id,
-                parent_refinement_type=row["parent_refinement_type"],
-                native_slot_parity=deepcopy(parent.native_check),
-                solver_converged=fit.get("success"),
-                source_n_nodes=source_complexity(equation, plan["coordinate_context"]),
-                finite_point_feasible=plan["compiled_response"] is not None,
-            )
+            candidate.details.update(refinement_type="known-affine-fit", parent_refinement_type=row["parent_refinement_type"],
+                                     source_n_nodes=source_complexity(equation, plan["coordinate_context"]))
+            candidate.fit["solver_converged"] = fit.get("success")
             if plan["compiled_response"] is not None:
-                candidate.native_check["response_fit_applied"] = True
+                candidate.fit.update(response_fit_applied=True, finite_point_feasible=True)
             if plan.get("domain_admission") is not None:
-                candidate.native_check["rational_domain_admission"] = plan["domain_admission"].certificate()
+                candidate.domain_certificate = plan["domain_admission"].certificate()
             candidates.append(candidate)
             row.update(status="accepted", candidate_id=candidate.candidate_id, solver=fit)
         except (ValueError, TypeError, FloatingPointError, OverflowError, np.linalg.LinAlgError) as error:

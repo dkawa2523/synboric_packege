@@ -454,17 +454,18 @@ def equation_rows(view, *, report_reference=None):
                    state_role=card.get("state_role"), prediction_available=card.get("prediction_available"),
                    component=component, member_index=member, member_id=item.get("id") if member is not None else None,
                    weight=item.get("weight") if member is not None else None,
-                   coefficient_unit_inference=deepcopy(item.get("coefficient_unit_inference", card.get(
-                       "coefficient_unit_inference", (item.get("native_check") or card.get("native_check") or {}).get("coefficient_unit_inference")))),
+                   coefficient_unit_inference=deepcopy(item.get("coefficient_unit_inference",
+                                                                card.get("coefficient_unit_inference"))),
                    eligible=card.get("eligible"), reason=card.get("reason"), variant=card.get("variant"),
                    subject=deepcopy(card.get("subject")), execution_view=deepcopy(card.get("execution_view")),
                    uncertainty_scope=deepcopy(card.get("uncertainty_scope")),
                    subject_conditions=deepcopy([row for row in conditions
                        if row["subject_id"] == card["id"] or card["id"] in row.get("associated_subject_ids", [])]),
-                   branch=deepcopy((card.get("residual") or {}).get("branch")),
                    prediction_unavailable_reason=(card.get("residual") or {}).get("prediction_unavailable_reason"),
                    native_result=deepcopy(card.get("native_result")))
-        for key in ("native_admission", "numerical_availability", "native_state", "mathematical_state"):
+        for key in ("declared_domains", "native_admission", "numerical_availability", "native_state", "mathematical_state",
+                    "native_fidelity", "discovery_origin", "discovery_parent", "discovery_parent_subject_id",
+                    "discovery_fit", "domain_certificate"):
             if key in card:
                 row[key] = deepcopy(card[key])
         if card.get("native_result") and view.get("hypotheses") is not None:

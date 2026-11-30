@@ -14,10 +14,11 @@ from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 
+from .publication import cached, checkpoint, publication
 from .report_data import ANALYSIS_MEMBER_NAMES, REPORT_SCHEMA, build_report_view, build_statistical_view
 from .report_storage import (
-    EVIDENCE_DIRECTORY, EVIDENCE_GROUPS, INDEX_NAME, OUTPUT_LAYOUT, REPORT_INDEX_BYTES, REPORT_NAME, TABLE_GROUPS,
-    ReportDocument, _report_inventory, report_entry_limit, write_report_document,
+    EVIDENCE_DIRECTORY, EVIDENCE_GROUPS, INDEX_NAME, MEDIA_NAME, OUTPUT_LAYOUT, PAGE_FILE, REPORT_NAME, TABLE_GROUPS,
+    ReportDocument, _report_inventory, figure_subjects, report_entry_limit, write_inventory, write_report_document,
 )
 
 
@@ -28,8 +29,29 @@ def read_report_evidence(output, *, subjects=(), tables=(), answers=(), figures=
     row indices of the selected rows. Figures keep their saved points and model
     references. A named attachment retrieves the original saved analysis payload.
     """
+    report, manifest = _open_evidence(output, selective=True)
+    with report.batch_reads():
+        return _read_evidence(report, manifest, subjects=subjects, tables=tables, answers=answers,
+                              figures=figures, attachments=attachments)
+
+
+def _open_evidence(output, *, selective=False):
+    from .report_data import _check_report_version
+
+    directory, inventory, manifest = _report_inventory(output, selective=selective)
+    report = ReportDocument(directory, inventory, manifest, selective=selective)
+    _check_report_version(report.identity)
+    return report, manifest
+
+
+def _evidence_identity(report):
+    return {key: report.identity[key] for key in ("comparison_sha256", "study_sha256", "artifact_kind")
+            if key in report.identity}
+
+
+def _read_evidence(report, manifest, *, subjects=(), tables=(), answers=(), figures=(), attachments=()):
     from .report_data import (
-        _check_report_storage, _display_rows, _report_source, _report_table_resolver, _resolve_plot_figure,
+        _report_source, _report_table_resolver, _resolve_plot_figure,
         _report_record_resolver, _resolve_plot_model, _resolve_report_card, _resolve_request_subject_attachment,
         _row_subject_ids, _saved_owner,
     )
@@ -40,19 +62,14 @@ def read_report_evidence(output, *, subjects=(), tables=(), answers=(), figures=
                 or len(set(ids)) != len(ids)):
             raise ValueError("Evidence IDs within each group must be distinct strings")
 
-    directory, inventory, manifest = _report_inventory(output)
-    report = ReportDocument(directory, inventory, manifest)
-    _check_report_storage(report.document)
-    _display_rows(report.document.get("equation_display"))
-    identity = {key: report.document[key] for key in ("comparison_sha256", "study_sha256", "artifact_kind")
-                if key in report.document}
+    identity = _evidence_identity(report)
     if not any(requested.values()):
         catalog = {key: list(report.index[key]) for key in requested}
         catalog["answers"] = [{"id": identifier, "title": item["title"], "request_item": item["request_item"]}
                               for identifier, item in report.index["answers"].items()]
         return {**identity, "integrity_scope": "catalog", "catalog": catalog}
     for key, ids in requested.items():
-        if unknown := set(ids) - report.index[key].keys():
+        if unknown := [identifier for identifier in ids if identifier not in report.index[key]]:
             raise ValueError(f"Unknown saved {key} IDs: {sorted(unknown)}")
 
     def indexed(group, identifier, path, *, descendants=True):
@@ -116,7 +133,7 @@ def read_report_evidence(output, *, subjects=(), tables=(), answers=(), figures=
             item_source["source_complexity_budget"] = _source_budget(item_source, source_by_subject)
         return item
 
-    resolve_table = _report_table_resolver(table, shared, source, table_chunk=table_chunk)
+    resolve_table = _report_table_resolver(shared, source, table_chunk=table_chunk)
 
     @cache
     def checked_table(identifier, indices=None):
@@ -149,7 +166,7 @@ def read_report_evidence(output, *, subjects=(), tables=(), answers=(), figures=
         if any(location.get(key) != item[key] for key in ("title", "request_item")):
             raise ValueError("Saved answer description differs from its index: " + identifier)
         scope = set(item["subject_ids"]) | set(item.get("comparison_subject_ids", ())) | set(item["target_subject_ids"])
-        if scope - report.index["subjects"].keys():
+        if any(identifier not in report.index["subjects"] for identifier in scope):
             raise ValueError("Saved answer references a missing subject: " + identifier)
         for linked in (*item["answer_refs"], *item["detail_refs"]):
             key, indices = linked["table_id"], linked["row_indices"]
@@ -165,7 +182,7 @@ def read_report_evidence(output, *, subjects=(), tables=(), answers=(), figures=
         resolved_answers[identifier] = item
         for evidence_id in item["evidence_ids"]:
             index = position("attachments", evidence_id)
-            metadata = _saved_owner(report.document["attachments"].__getitem__, index, "Invalid saved answer source location")
+            metadata = report.get(("attachments", index), descendants=False)
             if metadata["id"] != evidence_id:
                 raise ValueError("Saved answer source differs from its index: " + evidence_id)
             related_sources[evidence_id] = {key: val for key, val in metadata.items() if key != "result"}
@@ -173,7 +190,12 @@ def read_report_evidence(output, *, subjects=(), tables=(), answers=(), figures=
     resolved_figures = {}
     for identifier in selected_figures:
         saved = indexed("figure", identifier, ("plots", "figures", position("figures", identifier)))
-        resolved_figures[identifier] = _resolve_plot_figure(saved, model, lambda tid: checked_table(tid)["rows"], shared)
+        for subject_id in figure_subjects(saved):
+            subject = include_subject(subject_id)
+            if origin := subject.get("figure_origin"):
+                include_subject(origin["subject_id"])
+        resolved_figures[identifier] = _resolve_plot_figure(saved, model, lambda tid: checked_table(tid)["rows"], shared,
+            lambda tid, indices: checked_table(tid, tuple(indices))["rows"])
     for key, scope in condition_subjects.items():
         selected = required_rows.setdefault(key, set())
         for index, row in enumerate(checked_table(key)["rows"]):
@@ -190,10 +212,82 @@ def read_report_evidence(output, *, subjects=(), tables=(), answers=(), figures=
     for identifier in attachments:
         saved = indexed("attachment", identifier, ("attachments", position("attachments", identifier)))
         resolved_attachments[identifier] = _resolve_request_subject_attachment(saved, record)
-    execution = _report_execution(directory, manifest, report, resolved_subjects, resolved_answers)
+    figure_context = {}
+    if resolved_figures:
+        figure_context["context"] = report.get(("context",)) if "context" in report.fields else {}
+        group_ids = {figure.get("method_group_id") for figure in resolved_figures.values()} - {None}
+        if group_ids:
+            figure_context["method_groups"] = report.method_context(group_ids)
+    execution = _report_execution(report.directory, manifest, report, resolved_subjects, resolved_answers)
     return {**identity, "integrity_scope": "selected_evidence", "subjects": resolved_subjects, "tables": resolved_tables,
             "answers": resolved_answers, "figures": resolved_figures, "answer_sources": related_sources,
-            "attachments": resolved_attachments, "execution": execution}
+            "attachments": resolved_attachments, "execution": execution, **figure_context}
+
+
+def list_subject_figures(output, subject):
+    """Find the saved figures for one exact subject without reading their observations."""
+    report, _ = _open_evidence(output, selective=True)
+    with report.batch_reads():
+        descriptions = []
+        for identifier in report.subject_figures(subject):
+            position = report.index["figures"].get(identifier)
+            if type(position) is not int or position < 0:
+                raise ValueError("Invalid saved figure location")
+            figure = report.get(("plots", "figures", position), descendants=False)
+            subjects = figure_subjects(figure)
+            if figure["id"] != identifier or subject not in subjects:
+                raise ValueError("Saved subject figure catalog differs from its figure")
+            descriptions.append({**{field: figure[field] for field in
+                ("id", "title", "kind", "collection", "partition", "method_group_id") if field in figure},
+                "subject_ids": subjects})
+        return {**_evidence_identity(report), "subject_id": subject,
+                "integrity_scope": "subject_figure_catalog", "figures": descriptions}
+
+
+def export_figure_evidence(output, *, output_dir, figures=(), all_figures=False):
+    """Write standalone saved row tables and complete equation/condition notes for named figures."""
+    from .publication import publish_new
+
+    report, manifest = _open_evidence(output, selective=not all_figures)
+    directory = Path(output_dir).absolute()
+    if directory.exists() or directory.is_symlink():
+        raise ValueError("Figure evidence output already exists; choose a new directory")
+    if directory.resolve().is_relative_to(report.directory):
+        raise ValueError("Figure evidence must be written outside the frozen publication")
+    if bool(figures) == bool(all_figures):
+        raise ValueError("Choose named figures or all_figures")
+    catalog = report.index["figures"]
+    chosen = catalog if all_figures else list(figures)
+    if len(set(chosen)) != len(chosen) or any(identifier not in catalog for identifier in chosen):
+        raise ValueError("Choose distinct saved figure IDs from the catalog")
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".figure-evidence-", dir=directory.parent) as temporary:
+        staged = Path(temporary) / "figures"
+        staged.mkdir()
+        with report.batch_reads():
+            for identifier in chosen:
+                _export_one_figure(staged, identifier, report, manifest)
+                report.release()
+        publish_new(staged, directory)
+    return directory
+
+
+def _export_one_figure(staged, identifier, report, manifest):
+    from .figure_output import _figure_columns, _file_id
+
+    name = _file_id(identifier)
+    evidence = _read_evidence(report, manifest, figures=[identifier])
+    figure = evidence.pop("figures")[identifier]
+    rows = figure.pop("rows")
+    sha = _write_csv(staged / (name + ".csv"), rows, _figure_columns(rows))
+    escaped = [{name: value for name, value in row.items() if isinstance(value, str) and csv_cell(value) != value}
+               for row in rows]
+    note = {"figure": figure,
+            "original_csv_strings": {str(i): cells for i, cells in enumerate(escaped) if cells}, "rows_csv": name + ".csv", "rows_csv_sha256": sha,
+            "row_count": len(rows), **evidence}
+    with (staged / (name + ".txt")).open("x", encoding="utf-8") as stream:
+        json.dump(note, stream, indent=2, ensure_ascii=False, allow_nan=False)
+        stream.write("\n")
 
 
 def _report_execution(directory, manifest, report, subjects, answers):
@@ -236,17 +330,21 @@ def _report_execution(directory, manifest, report, subjects, answers):
 def verify_report(output):
     """Check all published file bytes and the report inventory without loading every answer."""
     from .portable_results import _result_file_limits, _verify_entry
-    from .report_data import _check_report_storage
 
     directory, inventory, manifest = _report_inventory(output)
     report = ReportDocument(directory, inventory, manifest)
-    _check_report_storage(report.document)
     limits = {} if manifest is None else _result_file_limits(directory, manifest, inventory)
+    report.verify_packs()
+    report.method_context(report.method_positions)
+    report.release()
     for name in report.files:
-        if name != REPORT_NAME:
+        if name not in {REPORT_NAME, PAGE_FILE, MEDIA_NAME} and not name.startswith(EVIDENCE_DIRECTORY):
             _verify_entry(directory, report.files, name, limits.get(name, report_entry_limit(name)))
+    from .figure_output import verify_diagnostic_sources
+    bindings = verify_diagnostic_sources(directory, inventory, report)
     return {"integrity_scope": "complete_inventory_bytes", "files_checked": len(report.files),
-            "artifact_kind": report.document.get("artifact_kind")}
+            "diagnostic_bindings_checked": bindings,
+            "artifact_kind": report.identity.get("artifact_kind")}
 
 
 def load_report_view(
@@ -257,7 +355,7 @@ def load_report_view(
     prediction_interval=None,
     coverage=None,
     audit_dir=None,
-    supplemental_comparison=None,
+    supplemental_comparison=None, _defer_diagnostics=False,
 ):
     """Read the existing evidence boundary, without loading predictor runtimes."""
     if Path(comparison_dir).is_file():
@@ -289,7 +387,7 @@ def load_report_view(
             raise ValueError("A detached result keeps its frozen evidence; it accepts only display options")
         from .portable_results import load_result
 
-        received = load_result(root, load_predictors=False)
+        received = load_result(root, load_predictors=False, _defer_diagnostics=_defer_diagnostics)
         return _show_analysis(received["view"], show_ids)
     # Presentation bundles are replayable without loading original data or runtimes.
     index_path = root / INDEX_NAME
@@ -303,12 +401,12 @@ def load_report_view(
         directory, inventory, manifest = _report_inventory(root)
         report = ReportDocument(directory, inventory, manifest)
         for name, expected in report.files.items():
-            if name == REPORT_NAME or name.startswith(EVIDENCE_DIRECTORY):
+            if name in {REPORT_NAME, PAGE_FILE, MEDIA_NAME} or name.startswith(EVIDENCE_DIRECTORY):
                 continue  # The report reader verifies these bytes while reading the evidence.
             path = (directory / name).resolve()
             if not path.is_relative_to(directory) or not path.is_file() or digest(path) != expected:
                 raise ValueError(f"Saved output artifact changed or missing: {name}")
-        return _show_analysis(resolve_report_view(report.get(())), show_ids)
+        return _show_analysis(resolve_report_view(report.get(()), _defer_diagnostics=_defer_diagnostics), show_ids)
     return build_report_view(
         comparison_dir,
         decision_dir=decision_dir,
@@ -316,7 +414,7 @@ def load_report_view(
         prediction_interval=prediction_interval,
         coverage=coverage,
         audit_dir=audit_dir,
-        supplemental_comparison=supplemental_comparison,
+        supplemental_comparison=supplemental_comparison, _defer_diagnostics=_defer_diagnostics,
     )
 
 
@@ -334,7 +432,7 @@ def render_report(comparison_dir, *, output, **view_options):
     output = Path(output)
     if output.exists():
         raise ValueError("Report output already exists; preserve earlier readout")
-    return render_report_data(load_report_view(comparison_dir, **view_options), output=output)
+    return render_report_data(load_report_view(comparison_dir, _defer_diagnostics=True, **view_options), output=output)
 
 
 def normalize_report_data(value, _memo=None):
@@ -363,6 +461,8 @@ def _figure_presentation(figure, known, saved_files):
     source = files.get("csv", "embedded:" + figure["id"])
     sha = saved_files.get("csv_sha256") or _figure_csv_digest(figure["rows"])
     presentation = {"csv": source, "sha": sha, "row_count": len(figure["rows"]), "files": files}
+    if "diagnostic_source" in saved_files:
+        presentation["diagnostic_source"] = saved_files["diagnostic_source"]
     if figure["collection"] != "request":
         return presentation
 
@@ -658,6 +758,8 @@ def _encode_csv(stream, rows, fields):
 
 
 def _write_csv(path, rows, fields):
+    if saved := cached(path):
+        return saved
     checksum = hashlib.sha256()
     with path.open("xb") as stream:
         def write(line):
@@ -666,7 +768,7 @@ def _write_csv(path, rows, fields):
             checksum.update(data)
 
         _encode_csv(SimpleNamespace(write=write), rows, fields)
-    return checksum.hexdigest()
+    return checkpoint(path, checksum.hexdigest())
 
 
 
@@ -686,15 +788,9 @@ def export_output_data(view, *, output_dir, figures=True, include_html=True):
     if view.get("schema_version") != REPORT_SCHEMA:
         raise ValueError("Unsupported report view; generate the current saved readout")
     directory = Path(output_dir)
-    if directory.exists() or directory.is_symlink():
-        raise ValueError("Output directory already exists; choose a new readout directory")
-    directory.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".result-", dir=directory.parent) as temporary:
-        staged = Path(temporary) / "result"
-        _write_output_data(view, output_dir=staged, figures=figures, include_html=include_html)
-        if directory.exists() or directory.is_symlink():
-            raise ValueError("Output directory already exists; choose a new readout directory")
-        staged.rename(directory)
+    with publication(directory, view, {"kind": "outputs", "figures": figures, "html": include_html}) as state:
+        if state is not None:
+            _write_output_data(view, output_dir=state.stage, figures=figures, include_html=include_html, resuming=True)
     return directory
 
 
@@ -769,7 +865,9 @@ def _write_equation_details(view, equations, templates, directory):
     tex = ["% LaTeX fragments require amsmath; labels are escaped text.",
            "% Equations are display only. See equations.json for exact AST, units and arithmetic semantics.",
            "% Parameters refer to working coordinates. Unknown units are not dimensionless."]
-    native_states = ("native_admission", "numerical_availability", "native_state", "mathematical_state")
+    native_states = ("native_admission", "numerical_availability", "native_state", "mathematical_state",
+                     "native_fidelity", "discovery_origin", "discovery_parent", "discovery_parent_subject_id",
+                     "discovery_fit", "domain_certificate")
     for row in equations:
         identity = f"{row['candidate_id']} / {row['component']}"
         if row["member_index"] is not None:
@@ -777,11 +875,11 @@ def _write_equation_details(view, equations, templates, directory):
         text.extend([identity, f"Method: {row['method']}; eligible: {row['eligible']}; {row['display_status']}",
                      "Public: " + (row.get("public_text") or "unavailable"),
                      "Working: " + (row.get("text") or "unavailable")])
-        for field in ("state_role", "prediction_available", *native_states, "native_result", "execution_view", "subject", "uncertainty_scope", "branch", "prediction_unavailable_reason", "coefficient_unit_inference", "readable_ref"):
+        for field in ("state_role", "prediction_available", *native_states, "native_result", "execution_view", "subject", "uncertainty_scope", "prediction_unavailable_reason", "coefficient_unit_inference", "readable_ref"):
             if row.get(field) is not None or field in native_states and field in row:
                 text.append(f"{field}: " + json.dumps(row[field], ensure_ascii=False, allow_nan=False))
         tex.append(r"\[" + latex_name(identity) + r"\]")
-        for field in ("state_role", "prediction_available", *native_states, "execution_view", "uncertainty_scope", "branch", "prediction_unavailable_reason"):
+        for field in ("state_role", "prediction_available", *native_states, "execution_view", "uncertainty_scope", "prediction_unavailable_reason"):
             if row.get(field) is not None or field in native_states and field in row:
                 tex.append(r"\noindent " + latex_name(field + ": " + json.dumps(row[field], ensure_ascii=False)) + r"\par")
         for coordinate in ("public_latex", "latex"):
@@ -798,6 +896,7 @@ def _write_equation_details(view, equations, templates, directory):
                 text.append(line)
                 tex.append(r"\noindent " + latex_name(line) + r"\par")
         for title, value in (("Stored coefficient declarations", (row.get("equation") or {}).get("parameters")),
+                             ("Declared domains", row.get("declared_domains")),
                              ("Saved subject conditions", row.get("subject_conditions"))):
             if value:
                 line = title + ": " + json.dumps(value, ensure_ascii=False, allow_nan=False)
@@ -846,6 +945,11 @@ def _operation_lines(operation, subject):
     for column in operation["required_columns"]:
         unit = " [" + str(column["unit"]) + "]" if column.get("unit") is not None else ""
         lines.append("必要列: " + column["column"] + unit + " / " + column["role"])
+        if column.get("domain_conversion_unresolved"):
+            lines.append("  宣言域の座標換算が未確定: " + column["domain_conversion_unresolved"])
+        if column.get("declared_public_domain") is not None:
+            lines.append("  公開入力の軸範囲 [" + str(column["unit"]) + "]: " +
+                         json.dumps(column["declared_public_domain"], ensure_ascii=False))
         if column.get("declared_working_domain") is not None:
             lines.append("  元の宣言域 [" + str(column["working_unit"]) + "; " + column["domain_coordinates"] + "]: " +
                          json.dumps(column["declared_working_domain"], ensure_ascii=False))
@@ -873,7 +977,7 @@ def _readout_reuse_lines(view):
     table_ids = {table["id"] for section in view["sections"] for table in section["tables"]}
     lines = ["この出力は読解資料です。名前付き実行ファイルを同梱したpackageではありません。",
              "prediction_availableは保存した式状態の数値実行可能性で、実行ファイルの同梱判定ではありません。",
-             "対象IDはtables/subjects.csv、完全な凍結schemaはmetadata/report.jsonで確認します。",
+             "対象IDはtables/subjects.csv、凍結schemaはevidenceの対象式指定で確認します。",
              "点値の入力に観測targetは不要です。陰関係の残差はtargetも必要で、未値式は明示bindが必要です。",
              "新入力の有限実行と、元観測の精度・用途支持を区別してください。"]
     if "subject_inputs" in table_ids:
@@ -885,8 +989,9 @@ def _readout_reuse_lines(view):
     interval = view.get("interval")
     if interval:
         arguments = ["prediction_interval='SAVED_INTERVAL'"]
-        if view.get("decision"):
-            arguments.append("decision_dir='SAVED_DECISION'")
+        if decision := view.get("decision"):
+            decision_source = "ASSESSED_DECISION" if decision.get("frozen_choice_sha256") else "SAVED_DECISION"
+            arguments.append(f"decision_dir='{decision_source}'")
         if interval.get("heldout"):
             arguments.append("coverage='SAVED_COVERAGE.json'")
         if (view.get("audit") or {}).get("provided"):
@@ -928,7 +1033,7 @@ def _primary_table_lines(table, row_indices, shown_conditions):
     return lines
 
 
-def _write_output_data(view, *, output_dir, figures=True, include_html=True):
+def _write_output_data(view, *, output_dir, figures=True, include_html=True, resuming=False):
     """Publish the single materialized answer projection and its complete evidence."""
     from .data import digest, value_digest, write_json
     from .equation_output import equation_rows
@@ -939,26 +1044,31 @@ def _write_output_data(view, *, output_dir, figures=True, include_html=True):
     if directory.is_symlink() or directory.exists() and not directory.is_dir():
         raise ValueError("Output stage must be an owned directory")
     generated = ("tables", "metadata", "figures", "report.html", "README.txt", "equations.txt")
-    if any((directory / name).exists() or (directory / name).is_symlink() for name in generated):
+    if not resuming and any((directory / name).exists() or (directory / name).is_symlink() for name in generated):
         raise ValueError("Output stage already contains presentation files; preserve earlier readout")
     view = normalize_report_data(view)
     # The public writer owns an unpublished temporary directory. A portable
     # writer may already have placed its selected scientific members here.
     directory.mkdir(parents=True, exist_ok=True)
     tables, metadata = directory / "tables", directory / "metadata"
-    tables.mkdir()
-    metadata.mkdir()
+    tables.mkdir(exist_ok=resuming)
+    metadata.mkdir(exist_ok=resuming)
     files = {}
     saved_report = pack_report_view(view)
     report_path = write_report_document(directory, saved_report, file_hashes=files)
     report_reference = {"artifact": REPORT_NAME, "sha256": digest(report_path)}
     files[REPORT_NAME] = report_reference["sha256"]
     equations = equation_rows(view, report_reference=report_reference)
-    write_json(metadata / "equations.json", equations, indent=None)
+    if not cached(metadata / "equations.json"):
+        write_json(metadata / "equations.json", equations, indent=None)
+        checkpoint(metadata / "equations.json")
     by_id = {subject["id"]: subject for subject in view["subjects"]}
     numbers = {subject["id"]: i for i, subject in enumerate(view["subjects"], 1)}
     _write_equation_tables(view, equations, numbers, by_id, tables, files)
-    _write_equation_details(view, equations, {s["id"]: s.get("template") for s in view["subjects"]}, directory)
+    if not (cached(directory / "equations.txt") and cached(metadata / "equations.tex")):
+        _write_equation_details(view, equations, {s["id"]: s.get("template") for s in view["subjects"]}, directory)
+        checkpoint(directory / "equations.txt")
+        checkpoint(metadata / "equations.tex")
     catalog = [{"id": subject["id"], "label": subject["label"], "display_name": subject["display_name"], "state_role": subject["state_role"], "kind": subject["kind"],
                 "formula": subject.get("formula_display"), "method": subject.get("method"),
                 "eligible": subject.get("eligible"), "reason": subject.get("reason"),
@@ -1002,14 +1112,16 @@ def _write_output_data(view, *, output_dir, figures=True, include_html=True):
             if rows is table["rows"]:
                 exported_tables[table["id"]] = (csv_path, checksum)
             table_files = {"csv": csv_path.as_posix()}
-            if table["role"] != "figure_rows":
+            if table["role"] not in {"figure_rows", "diagnostic_data"}:
                 text_path = Path("metadata", table["id"] + ".txt")
-                with (directory / text_path).open("w", encoding="utf-8", newline="\n") as text:
-                    text.write(table["title"] + "\n条件: " + str(table.get("scope") or "保存した解析要求を参照") + "\n\n")
-                    for row in rows:
-                        for key in fields:
-                            text.write(key + ": " + json.dumps(row.get(key), ensure_ascii=False, allow_nan=False) + "\n")
-                        text.write("\n")
+                if not cached(directory / text_path):
+                    with (directory / text_path).open("w", encoding="utf-8", newline="\n") as text:
+                        text.write(table["title"] + "\n条件: " + str(table.get("scope") or "保存した解析要求を参照") + "\n\n")
+                        for row in rows:
+                            for key in fields:
+                                text.write(key + ": " + json.dumps(row.get(key), ensure_ascii=False, allow_nan=False) + "\n")
+                            text.write("\n")
+                    checkpoint(directory / text_path)
                 table_files["txt"] = text_path.as_posix()
             table_inventory.append({"id": table["id"], "section": section["id"], "title": table["title"],
                                     "rows": len(table["rows"]), "columns": fields, "primary_columns": table.get("primary_columns", []),
@@ -1028,19 +1140,20 @@ def _write_output_data(view, *, output_dir, figures=True, include_html=True):
     figure_sources = {figure["id"]: exported_tables[figure["source_table"]]
                       for figure in saved_report["plots"]["figures"]
                       if "row_storage" not in figure and figure.get("source_table") in exported_tables}
-    figure_inventory = write_figures(plot_data, directory, source_tables=figure_sources, file_hashes=files,
+    figure_inventory = write_figures(plot_data, directory, source_tables=figure_sources, observation_tables=exported_tables, file_hashes=files,
                                      display_ids=view.get("display_ids", []), images=figures, axes=axes,
                                      subjects={subject["id"]: subject for subject in view["subjects"]}, font=figure_font)
-    if include_html:
+    if include_html and not cached(directory / "report.html"):
         render_report_data(view, output=directory / "report.html", figure_inventory=figure_inventory, axes=axes,
                            figure_font=figure_font, packed=saved_report)
+        checkpoint(directory / "report.html")
     lines = [view["question"], "", "report.html: 今回の問い、対象式・数量、条件、答え、根拠。" if include_html else
              "HTML: この出力では省略。主回答と完全値はtables/、式と条件はequations.txtを参照。",
              "tables/: HTMLと同じ主表および全保存列。metadata/: 完全な根拠・数式・条件。",
              "保存した回答・表・図は python -m ml_platform_symbolic evidence OUTPUT で選び、照合できます。",
              "表示は探索・予測・fit・採点・採用を実行しません。式の同梱・表示と運用採用は別です。", "", "対象式:"]
     if figure_inventory:
-        lines[3:3] = ["手法内と式間比較の図・完全値CSV・条件TXTはmetadata/output_index.jsonのfiguresを参照。",
+        lines[3:3] = ["図と元表の対応はmetadata/output_index.jsonのfiguresにあります。対象式の図は evidence OUTPUT --figures-for SUBJECT_ID で一覧できます。単独で渡す図は python -m ml_platform_symbolic evidence OUTPUT --figure FIGURE_ID --output one-figure で全行と条件を書き出します。",
                       "別の式の画像発行はoutputs --showにその式のIDを指定して再出力します。" if figures else
                       "独立PNG/SVGは省略されています。図の元CSVと条件TXTを参照。"]
     lines.extend(s["display_name"] + " | " + s["state_role"] + " | " + s["id"] + " | " + str(s.get("formula_display") or s["kind"]) for s in view["subjects"])
@@ -1120,19 +1233,20 @@ def _write_output_data(view, *, output_dir, figures=True, include_html=True):
                                       + " | ".join(t["files"].values()) for t in table_inventory])
     (directory / "README.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     for path in sorted(directory.rglob("*")):
-        if path.is_file() and (name := path.relative_to(directory).as_posix()) not in files:
+        name = path.relative_to(directory).as_posix()
+        if path.is_file() and name not in files and name not in {INDEX_NAME, MEDIA_NAME, "result_manifest.json"}:
             files[name] = digest(path)
-    write_json(directory / INDEX_NAME, {"layout_version": OUTPUT_LAYOUT,
+    write_inventory(directory, {"layout_version": OUTPUT_LAYOUT,
         "scope": "One saved answer projection; rendering executes no scientific analysis.",
         "study_sha256": view.get("study_sha256"), "comparison_sha256": view.get("comparison_sha256"),
         "files": files, "figures": figure_inventory, "unavailable": plot_data["unavailable"], "tables": table_inventory,
         "csv_scope": "Spreadsheet formula-like strings are apostrophe-prefixed; JSON preserves exact values."},
-        max_bytes=REPORT_INDEX_BYTES)
+    )
     return files
 
 
 
 def export_outputs(comparison_dir, *, output_dir, figures=True, include_html=True, **view_options):
     """Comparison or verified detached result to text/LaTeX/tables/plot files."""
-    view = load_report_view(comparison_dir, **view_options)
+    view = load_report_view(comparison_dir, _defer_diagnostics=True, **view_options)
     return export_output_data(view, output_dir=output_dir, figures=figures, include_html=include_html)

@@ -1154,3 +1154,58 @@ def test_study_interpretation_preserves_comparison_domain_through_child_and_read
     fixed_request, family_request = read_formula_request(analysis / row["math_artifacts"])["compare"]
     assert fixed_request["domain"] == family_request["domain"] == domain
     assert family_request["coefficients"] == "family"
+
+def test_authored_decimal_domain_survives_analysis_comparison_and_prediction(tmp_path):
+    import json
+    from fractions import Fraction
+
+    import pandas as pd
+    from ml_platform_symbolic import analyze_formula, bind_formula, load_prediction
+    from ml_platform_symbolic.coordinates import source_axis_bounds, target_axis_bounds
+    from ml_platform_symbolic.formula import read_formula_analysis, unpack_hypotheses
+
+    endpoint = "1.00000000000000001"
+    declaration = {"id": "original", "expression": "x", "schema": {
+        "variables": [{"id": "x0", "column": "x", "unit": "1", "domain": ["LOW", 2]}],
+        "target": {"column": "y", "unit": "1"}}}
+    partner = {"id": "limited_output", "expression": "x", "schema": {
+        "variables": [{"id": "x0", "column": "x", "unit": "1"}],
+        "target": {"column": "y", "unit": "1", "domain": ["LOW", 2]}}}
+    plan = {**declaration, "options": {"forms": [], "compare": [{"source": partner}]}}
+    path = tmp_path / "formula.json"
+    path.write_text(json.dumps(plan).replace('"LOW"', endpoint), encoding="utf8")
+    result = analyze_formula(path, run_dir=tmp_path / "analysis")
+    path.unlink()
+    left, saved = read_formula_analysis(result)
+    [right] = unpack_hypotheses(saved["comparison_formulas"])
+    assert source_axis_bounds(left["schema"])[0][0] == target_axis_bounds(right["schema"])[0] == Fraction(endpoint)
+    frame = pd.DataFrame({"x": ["1", endpoint, "1.5"]})
+    for formula, validity, reason in [(left, [False, True, True], "outside_declared_input_domain"),
+                                      (right, [False, False, True], "outside_declared_target_domain")]:
+        bound = bind_formula(formula, {}, run_dir=tmp_path / formula["id"])
+        rows = load_prediction(bound / "prediction.json").evaluate_rows(frame)
+        assert rows.valid.tolist() == validity
+        assert rows.invalid_reason[0] == reason
+
+def test_decimal_execution_region_and_chart_axes_survive_binding(tmp_path):
+    import json
+    import pandas as pd
+    from ml_platform_symbolic import bind_formula, load_prediction
+
+    schema = {"variables": [{"id": "u", "column": "u", "unit": "1", "domain": ["LOW", 3]}],
+              "target": {"column": "y", "unit": "1"},
+              "input_geometry": {"schema_version": 1, "source_variables": [{"id": "x", "column": "x", "unit": "1"}],
+                  "domain": {"kind": "box", "columns": ["x"], "bounds": [[0, 2]]},
+                  "map": {"kind": "affine_chart", "source_columns": ["x"], "target_columns": ["u"],
+                          "source_space": "source", "target_space": "working",
+                          "source_units": {"x": "1"}, "target_units": {"u": "1"},
+                          "forward": {"matrix": [[1]], "offset": [1]}, "inverse": {"matrix": [[1]], "offset": [-1]}}},
+              "execution_domain": {"kind": "affine", "columns": ["u"],
+                                   "inequalities": {"matrix": [[1]], "rhs": ["HIGH"]}}}
+    file = tmp_path / "input.json"
+    text = json.dumps({"id": "charted", "expression": "u", "schema": schema})
+    file.write_text(text.replace('"LOW"', "1.00000000000000001").replace('"HIGH"', "1.99999999999999999"), encoding="utf8")
+    bound = bind_formula(file, {}, run_dir=tmp_path / "bound")
+    rows = load_prediction(bound / "prediction.json").evaluate_rows(pd.DataFrame({"x": ["0", ".5", "1"]}))
+    assert rows.valid.tolist() == [False, True, False]
+    assert rows.prediction.iloc[1] == 1.5

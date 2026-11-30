@@ -74,4 +74,4 @@ def test_public_review_maps_source_variable_usage_to_proven_axes(synthetic_probl
     assert review["status"] == "inputs_valid"
     assert review["requirements"]["allowed_variables"] == [f"x{i}" for i, name in enumerate(["x", "z"]) if name in allowed]
     assert [variable["column"] for variable in review["working_variables"]] == ["u", "v"]
-    assert all(item["native_input_columns"] == expected for item in review["engines"].values())
+    assert all(item["native_input_columns"] == expected for item in review["attempts"].values())

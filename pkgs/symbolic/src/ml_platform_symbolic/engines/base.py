@@ -7,7 +7,7 @@ import numpy as np
 
 from ..domains import expression_bounds, region_points
 from ..expression_graph import expanded_equation
-from ..expressions import evaluate, evaluate_native
+from ..expressions import evaluate, evaluate_native, inspect_equation
 from ..numerical_fidelity import compare_predictions, signal_scale
 
 
@@ -27,6 +27,11 @@ class DiscoveryRequest:
     equation_template: dict | None = None
     weights: np.ndarray | None = None
     input_geometry: dict | None = None
+    _probe_tables: dict = field(default_factory=dict, repr=False, compare=False)
+
+    def __post_init__(self):
+        if "equation_template" in self.limits:
+            raise ValueError("Declare the adapter equation template in DiscoveryRequest.equation_template")
 
 
 @dataclass
@@ -53,10 +58,14 @@ def validated_request(request, context, validate):
 @dataclass
 class Candidate:
     candidate_id: str
-    engine: str
-    seed: int
     equation: dict
     native_check: dict
+    origin: str = "native"
+    parent: dict | None = None
+    fit: dict = field(default_factory=dict)
+    coefficient_unit_inference: dict | None = None
+    domain_certificate: dict | None = None
+    details: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -92,20 +101,23 @@ class ExportError(ValueError):
         self.details = _evidence_data(details or {})
 
 
-def native_output(engine, index, request, native, *, candidate=None, error=None,
+def native_output(index, request, native, *, candidate=None, error=None,
                   equation=None, stage="equation_construction", semantics=None, formal_equation=None):
     """Freeze one returned native object independently of numerical admission."""
-    output_id = f"{engine}/{request.seed}/{index}"
+    output_id = str(index)
     from ..data import value_digest
 
     native = _evidence_data(native)
     item = {"native_output_id": output_id, "candidate_id": output_id,
             "native_snapshot_sha256": value_digest(native),
+            "working_schema_sha256": value_digest({"variables": request.variables, "target": request.target}),
             "native": deepcopy(native)}
     if candidate is not None:
         item["candidate_id"] = candidate.candidate_id
         item["admission"] = {"status": "accepted", "stage": "common_candidate_validation",
-                             "check": deepcopy(candidate.native_check)}
+                             "origin": candidate.origin,
+                             "check": deepcopy(candidate.native_check),
+                             "checked_equation": deepcopy(candidate.equation)}
     else:
         item["admission"] = {"status": "rejected", "stage": getattr(error, "stage", stage),
                              "reason": str(error), "details": deepcopy(getattr(error, "details", {}))}
@@ -151,17 +163,183 @@ def archive_native_outputs(outputs, points, executable_ids, *, stage, reason):
                 "reason": "Original native output is not among the returned execution candidates"}
 
 
+def _probe_ids(candidates, outputs):
+    from ..profile_evidence import _native_probe_table_ids
+
+    candidate_tables = {candidate.native_check.get("probe_table_id") for candidate in candidates}
+    if None in candidate_tables:
+        raise ValueError("Candidate has no probe table reference")
+    return (candidate_tables
+            | set().union(*(_native_probe_table_ids(output) for output in outputs)))
+
+
+def _validate_check(check, origin, equation_sha256, table):
+    if (check.get("passed") is not True or check.get("equation_sha256") != equation_sha256
+            or not isinstance(check.get("reference"), str) or not check["reference"]):
+        raise ValueError("Candidate has no accepted numerical evidence for its exact equation state")
+    count = len(table["X"])
+    mask = check.get("real_valid", [])
+    if len(mask) != count or any(type(valid) is not bool for valid in mask):
+        raise ValueError("Candidate validity evidence differs from the probe table")
+    reference = check.get("reference_predictions")
+    if origin == "native" or reference is not None:
+        if (not isinstance(reference, dict) or len(reference["values"]) != count
+                or len(reference["classes"]) != count):
+            raise ValueError("Candidate reference predictions differ from the probe table")
+
+
+def constraint_activity(measurement, count, *, unit, stage, source):
+    """Describe observed work, including what a zero can establish."""
+    if measurement not in ("direct", "finite_witness", "unknown"):
+        raise ValueError("Unknown constraint activity measurement")
+    if stage not in ("generation", "search_fitness", "coefficient_optimization", "search"):
+        raise ValueError("Constraint activity requires an actual search stage")
+    if any(not isinstance(value, str) or not value.strip() for value in (unit, source)):
+        raise ValueError("Constraint activity requires its unit and measurement source")
+    if measurement == "unknown":
+        if count is not None:
+            raise ValueError("Unknown constraint activity cannot have an observed count")
+        evaluated = None
+    else:
+        if type(count) is not int or count < 0:
+            raise ValueError("Measured constraint activity requires a nonnegative integer count")
+        evaluated = count > 0
+        if measurement == "finite_witness" and count == 0:
+            evaluated = None
+    return {"measurement": measurement, "count": count, "unit": unit, "stage": stage,
+            "source": source, "evaluated": evaluated}
+
+
+def validate_constraint_activity(activity, *, native_execution_status=None):
+    if not isinstance(activity, dict):
+        raise ValueError("Constraint activity must map each requirement to its measured work")
+    for requirement, observed in activity.items():
+        if (not isinstance(requirement, str) or not requirement.strip() or not isinstance(observed, dict)
+                or not {"measurement", "count", "unit", "stage", "source", "evaluated"} <= observed.keys()):
+            raise ValueError("Incomplete constraint activity evidence")
+        fact = constraint_activity(observed["measurement"], observed["count"], unit=observed["unit"],
+                                   stage=observed["stage"], source=observed["source"])
+        if observed["evaluated"] is not fact["evaluated"]:
+            raise ValueError("Constraint activity evaluated flag contradicts its measurement and count")
+        if native_execution_status == "not_started" and fact["evaluated"] is True:
+            raise ValueError("A trial that never started cannot report observed constraint activity")
+
+
+def validate_result_evidence(candidates, summary, variables):
+    """Check the same saved evidence on completion, recovery and Study import."""
+    from ..data import value_digest
+
+    validate_constraint_activity(summary.get("constraint_activity", {}),
+                                 native_execution_status=summary.get("native_execution_status"))
+    outputs = summary.get("native_outputs", [])
+    tables = summary["native_probe_tables"]
+    if _probe_ids(candidates, outputs) - tables.keys():
+        raise ValueError("Candidate evidence is missing a referenced probe table")
+    if any(value_digest(table) != identity for identity, table in tables.items()):
+        raise ValueError("Candidate probe table checksum mismatch")
+    identifiers = [candidate.candidate_id for candidate in candidates]
+    output_ids = [output["native_output_id"] for output in outputs]
+    for ids in (identifiers, output_ids):
+        if any(not isinstance(identifier, str) or not identifier.strip() for identifier in ids) or len(ids) != len(set(ids)):
+            raise ValueError("Duplicate or empty trial-local candidate/output identity")
+    original_states = {}
+    if outputs:
+        native_context = summary.get("native_output_context")
+        if not isinstance(native_context, dict) or not native_context:
+            raise ValueError("Returned native records require their actual native input context")
+        identity = value_digest(native_context)
+        for output in outputs:
+            if (value_digest(output["native"]) != output["native_snapshot_sha256"]
+                    or output["native_context_sha256"] != identity):
+                raise ValueError("Original return differs from its saved input/snapshot binding")
+            admission = output["admission"]
+            if admission["status"] == "accepted":
+                local_id = output["candidate_id"]
+                state = value_digest(admission["checked_equation"])
+                check = admission["check"]
+                table = tables[check["probe_table_id"]]
+                if (local_id in original_states
+                        or output["working_schema_sha256"] != table["working_schema_sha256"]):
+                    raise ValueError("Original return differs from its checked candidate state")
+                origin = admission["origin"]
+                if origin not in {"native", "constructed"}:
+                    raise ValueError("Original return cannot claim the fit evidence of a derived state")
+                _validate_check(check, origin, state, table)
+                original_states[local_id] = (state, origin, check)
+            elif admission["status"] != "rejected":
+                raise ValueError("Invalid original return admission status")
+    states = {candidate.candidate_id: value_digest(candidate.equation) for candidate in candidates}
+    parents = {}
+    for candidate in candidates:
+        identifier = candidate.candidate_id
+        check = candidate.native_check
+        if not isinstance(candidate.fit, dict):
+            raise ValueError("Candidate fit evidence must be a mapping")
+        if "response_fit_applied" in candidate.fit and type(candidate.fit["response_fit_applied"]) is not bool:
+            raise ValueError("Candidate response_fit_applied must be a boolean when present")
+        inspect_equation(candidate.equation, variables)
+        _validate_check(check, candidate.origin, states[identifier], tables[check["probe_table_id"]])
+        if identifier in original_states and original_states[identifier] != (states[identifier], candidate.origin, check):
+            raise ValueError("Candidate differs from the checked state of its original return")
+        if candidate.origin == "native" and identifier not in original_states:
+            raise ValueError("Native candidate has no matching accepted original return")
+        if candidate.origin not in {"native", "constructed", "derived"}:
+            raise ValueError("Invalid discovery candidate origin")
+        parent = candidate.parent
+        if candidate.origin == "derived":
+            if not isinstance(parent, dict):
+                raise ValueError("Derived candidate has no parent state")
+            parent_id = parent["candidate_id"]
+            parent_state = states.get(parent_id, original_states.get(parent_id, (None,))[0])
+            if parent_state is None or parent["equation_sha256"] != parent_state:
+                raise ValueError("Derived candidate parent does not resolve to its checked state")
+            parents[identifier] = parent_id
+        elif parent is not None:
+            raise ValueError("Only derived candidates may refer to a parent")
+    resolved = set()
+    for identifier in parents:
+        path = set()
+        while identifier in parents and identifier not in resolved:
+            if identifier in path:
+                raise ValueError("Cycle in derived candidate parents")
+            path.add(identifier)
+            identifier = parents[identifier]
+        resolved.update(path)
+
+
+def result_evidence(result, tables, variables):
+    """Freeze the evidence actually referenced by one publication."""
+    from ..data import value_digest
+    from ..profile_evidence import validate_discovery_outcome
+
+    validate_discovery_outcome(result.status, len(result.candidates), result.summary)
+    summary = result.summary.copy()
+    outputs = [output.copy() for output in summary.get("native_outputs", [])]
+    if outputs:
+        context = summary.get("native_output_context")
+        identity = value_digest(context)
+        for output in outputs:
+            output["native_context_sha256"] = identity
+        summary["native_outputs"] = outputs
+    table_ids = _probe_ids(result.candidates, outputs)
+    if table_ids - tables.keys():
+        raise ValueError("Candidate evidence is missing a referenced probe table")
+    summary["native_probe_tables"] = {identity: tables[identity] for identity in sorted(table_ids)}
+    validate_result_evidence(result.candidates, summary, variables)
+    return summary
+
+
 def native_input_context(request, variables, target, **details):
     """One run-scoped map of actual native coordinates to the common problem."""
     return {"inputs": deepcopy(variables), "target": deepcopy(target),
             "coordinates": "native working inputs/target; explicit maps are retained below",
             "working_inputs": deepcopy(request.variables), "working_target": deepcopy(request.target),
-            "working_check_domain": deepcopy(getattr(request, "domain", None)),
+            "working_check_domain": deepcopy(request.domain),
             "working_check_domain_coordinates": "common working inputs before native projection/normalization/slot maps",
             "working_check_stage": "structural IEEE eligibility and numerical admission, only when the recorded output stage reaches them",
             "configured_check_probes": deepcopy(request.limits.get("probes", [])),
-            "template": deepcopy(getattr(request, "equation_template", None)),
-            "fixed_constants": deepcopy(getattr(request, "fixed_constants", {})),
+            "template": deepcopy(request.equation_template),
+            "fixed_constants": deepcopy(request.fixed_constants),
             **deepcopy(details)}
 
 
@@ -176,25 +354,23 @@ def _number_evidence(values):
 def _probe_table(request, X, points):
     from ..data import value_digest
 
-    row_ids = getattr(request, "row_ids", None)
     table = {"X": np.asarray(X, dtype=float).tolist(),
              "variables": [variable["id"] for variable in request.variables],
-             "train_row_ids": [str(row_ids[i]) for i in points] if row_ids is not None else None,
+             "working_schema_sha256": value_digest({"variables": request.variables, "target": request.target}),
+             "train_row_ids": [str(request.row_ids[i]) for i in points],
              "train_row_positions": list(map(int, points)),
              "generated_start": len(points), "seed": request.seed,
              "generated_policy": "region_points: declared domain/interior/boundary/configured probes",
-             "domain": deepcopy(getattr(request, "domain", None)), "configured_probes": deepcopy(request.limits.get("probes", []))}
+             "domain": deepcopy(request.domain), "configured_probes": deepcopy(request.limits.get("probes", []))}
     identity = value_digest(table)
-    if not hasattr(request, "_native_probe_tables"):
-        request._native_probe_tables = {}
-    request._native_probe_tables.setdefault(identity, table)
+    request._probe_tables.setdefault(identity, table)
     return identity
 
 
 def _parity_inputs(request, *, need_scale):
-    domain = getattr(request, "domain", None)
+    domain = request.domain
     probes = request.limits.get("probes", [])
-    arrays = (request.X, request.y, getattr(request, "row_ids", None))
+    arrays = (request.X, request.y, request.row_ids)
     scope = (request.seed, request.variables, domain, probes)
     # Probe providers on extension domains can evaluate caller code. Share only
     # built-in cohorts over owned, read-only arrays from the frozen request.
@@ -300,10 +476,16 @@ def _require_parity(native, portable, scale, *, signed_zero=False):
 
 
 def _checked_candidate(
-    engine, index, equation, request, native_predict, *, native_ieee=True, parity_scale=None,
-    nested_ieee_predict=None, nested_ieee_powers=(),
+    index, equation, request, native_predict, *, native_ieee=True, parity_scale=None,
+    nested_ieee_predict=None, nested_ieee_powers=(), origin="native", parent=None,
+    reference=None, retain_reference=False,
 ):
-    domain = getattr(request, "domain", None)
+    from ..data import value_digest
+
+    if origin not in {"native", "constructed", "derived"} or (origin == "derived") != (parent is not None):
+        raise ValueError("Derived candidates require a parent; other origins cannot declare one")
+    request = getattr(request, "_comparison_request", request)
+    domain = request.domain
     use_raw = False
     if native_ieee and equation.get("arithmetic", "strict_real") == "strict_real":
         from ..domains import domain_variables
@@ -371,7 +553,7 @@ def _checked_candidate(
                 else "strict real; invalid intermediates propagate; checks respect declared input domain"
             )
             if native_ieee
-            else "common evaluator oracle",
+            else "strict real comparison",
         }
     )
     check.update(
@@ -381,21 +563,30 @@ def _checked_candidate(
         common_prediction_semantics="finite real-domain projection; invalid intermediate rows retained separately",
         common_real_domain_valid_points=int(valid.sum()),
     )
+    unit_inference = None
     if any(parameter.get("unit") is None for parameter in equation["parameters"].values()):
         from ..parameters import complete_coefficient_units
 
-        equation, evidence = complete_coefficient_units(equation, request.variables, request.target)
-        check["coefficient_unit_inference"] = evidence
-        if evidence["status"] == "inconsistent":
+        equation, unit_inference = complete_coefficient_units(equation, request.variables, request.target)
+        if unit_inference["status"] == "inconsistent":
             raise ExportError("Exported equation has inconsistent structural coefficient dimensions",
                               stage="common_coefficient_unit_validation", equation=equation,
-                              details={"coefficient_unit_inference": evidence, "check": check})
-    return Candidate(f"{engine}/{request.seed}/{index}", engine, request.seed, equation, check)
+                              details={"coefficient_unit_inference": unit_inference, "check": check})
+    check.update(
+        equation_sha256=value_digest(equation),
+        reference=reference or {"native": "native_predictor", "constructed": "common_evaluator",
+                                "derived": "common_evaluator_after_fit"}[origin],
+        reference_predictions=_number_evidence(native) if origin == "native" or retain_reference else None,
+        real_valid=valid.tolist(),
+    )
+    parent_ref = ({"candidate_id": parent.candidate_id, "equation_sha256": value_digest(parent.equation)}
+                  if parent is not None else None)
+    return Candidate(str(index), deepcopy(equation), check, origin, parent_ref, coefficient_unit_inference=unit_inference)
 
 
-def checked_candidate(engine, index, equation, request, native_predict, **options):
+def checked_candidate(index, equation, request, native_predict, **options):
     try:
-        return _checked_candidate(engine, index, equation, request, native_predict, **options)
+        return _checked_candidate(index, equation, request, native_predict, **options)
     except ExportError as error:
         if error.equation is None:
             error.equation = deepcopy(equation)

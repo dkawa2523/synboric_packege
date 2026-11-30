@@ -1,6 +1,6 @@
 # ベンチマーク入力
 
-基盤の評価に使う7代表の観測と由来を示します。判定する問いに合う代表を選び、各表と固定分割を使います。計画・実行と監査の手順は比較実験の説明を参照してください。[比較実験](../benchmarks/README.md)
+探索式を観測で比べる6ケースと、指定式の係数を認証値に照合する1ケースを収録しています。表の区画数は順にTrain・Selection・Finalです。行IDと分割は同じ入力の再計算で保持します。NOAAには内部Finalがなく、NISTは全行をfitします。 [ケース別の実行手順](../benchmarks/README.md)
 
 | 代表 | 判定する用途 | 固定入力・区画 | 由来 |
 | --- | --- | --- | --- |
@@ -12,19 +12,23 @@
 | dimensional_sparse | 複数単位と不要特徴を全て保持した探索、元座標の式、内挿/外挿 | [120 / 40 / 140](dimensional_sparse/metadata.json)、全6入力。Finalは内挿80・外挿60 | 固定PCG64合成観測、ノイズの標準偏差は0.02 m |
 | NIST Chwirut2 | 指定式・公式2開始点による共通係数solver | [全54行](nist/Chwirut2.dat)をfit。holdoutではない | NIST StRD、Ceres収録原文、[NIST-PD notice](nist/LICENSE-NIST-PD.txt) |
 
-Yachtの群は入力の船型5値の完全一致から作ったもので、元実験IDではありません。正解機構がないため、良い予測を流体機構や因果の同定と呼びません。refractionの公開真式は採点参照に限り、探索演算や初期値の選択へ使いません。
+### 元観測と固定した条件
+
+Yachtの群は入力の船型5値の完全一致から構成しました。予測精度と式の簡潔さを評価できますが、船型群の一致だけから元実験IDや流体機構を特定することはできません。 [原ZIPの指紋](yacht/source.sha256) · [表・分割の由来](yacht/metadata.json)
 
 LangmuirのCSV圧力はkPaです。入力設定はkPaを直接宣言し、共通の単位境界で換算します。17点の曲線で小さい誤差差が出ても、吸着機構・係数一意性を決めません。有次元log等で候補が不適格なら、無言の補正をせず理由を残します。
 
 NOAAは同じ観測地点で別年へ式を適用する監査です。2026年の固定監査窓は1月1日から10月31日までの304日で、欠測かつ非補正IRだった2日を除いた302行を使います。保存した原payloadには1月1日から11月17日までの321日があり、11月1日から17日までの17日は固定窓の外にあります。窓の終端を選んだ理由は未記録です。除外台帳は固定窓内の2日を記録します。2025年の既取得外部表は[原観測と由来](noaa/external-2025/metadata.json)として保持します。Train範囲の判定には入力軸ごとの最小値と最大値を使います。温度degCはoffsetを持つ値、誤差のKは差として扱います。
 
-合成ケースの真式、ノイズなし参照値、生成で使った変数の情報は採点専用です。観測出典と参照は別の入力として指定し、探索へは宣言した観測列を渡します。dimensional_sparseの不要特徴も保持します。固定代表の選択後に真式との関係、または同じFinal行でノイズなし参照への誤差と有効行を照合できます。 [refractionの真式](refraction/scorer-truth.json) · [非線形・ノイズの参照](nonlinear_noisy_ood/scorer-reference.json) · [単位と不要特徴の参照](dimensional_sparse/scorer-reference.json) · [採点の実行](../benchmarks/README.md#採点専用の参照)
+### 選択後に使う独立参照
 
-Chwirut2の全点fitと認証値の照合条件は実行手順に記載します。[NIST Chwirut2の係数推定](../benchmarks/nist.md)
+Refractionの公開式、合成ケースの生成式とノイズなし参照値は、代表を固定してから採点に使います。探索にはノイズを含む観測と宣言した列を渡し、Dimensional Sparseの不要特徴も保持します。固定代表について、同じFinal行上の元観測に対する誤差と、参照に対する誤差を区別して照合できます。 [Refractionの参照式](refraction/scorer-truth.json) · [非線形・ノイズの参照](nonlinear_noisy_ood/scorer-reference.json) · [単位と不要特徴の参照](dimensional_sparse/scorer-reference.json) · [参照を使う採点](../benchmarks/README.md#採点専用の参照)
+
+Chwirut2はNIST StRDの非線形回帰用データです。同梱のASCIIはCeres収録版で、54観測、公式開始点、認証係数・RSSを含みます。固定したSHA-256は `c37e5522a34f9a57e18d7d10f8736202eabc0c33b8e7ad0010e618db04b57411` です。NIST-PDのnoticeはこの資料に付属します。 [同梱原文](nist/Chwirut2.dat) · [Ceresの収録原文](https://raw.githubusercontent.com/ceres-solver/ceres-solver/master/data/nist/Chwirut2.dat) · [NISTの原資料説明](https://itl.nist.gov/div898/strd/nls/data/chwirut2.shtml) · [NISTの認証値](https://www.itl.nist.gov/div898/strd/nls/data/LINKS/v-chwirut2.shtml) · [fitの手順](../benchmarks/nist.md)
 
 ## 由来・露出・保存範囲
 
-[manifest.json](manifest.json)は明示した入力・由来ファイルのSHA256、[exposure.json](exposure.json)は利用歴です。保持した探索用5ケースのFinalとNOAA外部表は既露出です。sourceや設定を更新してもknown_exposedを維持し、未使用testへ戻しません。Chwirut2には独立testがありません。新しい性能の判断には、新sourceで生成した計算証拠を使います。
+入力・由来ファイルの指紋はmanifest、ラベルの利用歴はexposureに保存しています。内部Finalを持つ5ケースとNOAAの2025・2026年外部表はすべて既露出です。実装や設定を変えて再探索しても、この履歴は `known_exposed` のままです。 [入力と由来の指紋](manifest.json) · [露出台帳](exposure.json)
 
 原観測、分割、取得元、license notice、除外台帳、利用歴を、表とともに保持します。過去のモデル・Study・比較・図表は、実行した時点の証拠として検証記録から参照します。[実行と検証](../docs/validation.md)
 
@@ -33,3 +37,14 @@ Airfoil、Concrete、CCPP、Abalone、friction、VDP1、USGS Potomac、Proton、
 ## 機構確認
 
 [既知外枠](../benchmarks/partial_equations/README.md)はmultiplicative / positive_domain / wrong_prior / zero_factorの4対照、seed1729を保持します。全体損失、外側logの実数領域、構造不一致、倍率0で観測情報がない条件を確認します。性能データセット数へ加算しません。異なる入力への同名関数共有は既存のnative・保存テストで確認します。
+
+## Yachtの元ZIPから表と分割を再現する
+
+同梱の原ZIPと指紋を新しいディレクトリへコピーし、リポジトリ直下から次を実行します。元ZIPをオフラインで読み、既定seed 42で船型群を分割します。比較に使う原本は `data/yacht/` にあります。
+
+```powershell
+$destination = 'results/yacht-acquisition'
+New-Item -ItemType Directory -Path "$destination/yacht" -ErrorAction Stop | Out-Null
+Copy-Item -LiteralPath data/yacht/source.zip,data/yacht/source.sha256 -Destination "$destination/yacht"
+py -3.13 scripts/prepare_validation_data.py --out $destination --offline
+```

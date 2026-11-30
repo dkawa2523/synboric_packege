@@ -130,14 +130,21 @@ def test_fixed_comparison_diagnostics_share_saved_rows_and_partition_scales():
         assert residual["axes"]["y"] == {"quantity": "residual", "unit": "degC", "label": "ΔdegC"}
         for figure in (parity, residual):
             assert "row_storage" not in original[figure["id"]]
-            assert figure["rows"] is tables(view)[figure["source_table"]]["rows"]
+            recipe = original[figure["id"]]["diagnostic"]
+            start, count = recipe["start"], recipe["count"]
+            values = tables(view)[figure["source_table"]]["rows"][start:start + count]
+            assert [value["candidate_id"] for value in values] == [entry["subject_id"]] * count
+            assert [row["observed"] for row in figure["rows"]] == [20., 21.]
+            field = "predicted" if figure is parity else "residual"
+            assert [row["y"] for row in figure["rows"]] == [value[field] for value in values]
             assert [row["sample_id"] for row in figure["rows"]] == sample_ids
             assert [row["inputs"] for row in figure["rows"]] == [{"x": 2.}, {"x": 3.}]
             assert figure["rows"][0]["plotted"] is (entry["subject_id"] == "a")
         by_input = next(figure for figure in figures.values()
                         if figure["kind"] == "residual_by_input" and figure["candidate_id"] == entry["subject_id"])
         overlay = tables(packed)[by_input["source_table"]]
-        assert overlay["row_base"] == residual["source_table"]
+        assert by_input["source_table"] == residual["source_table"]
+        assert by_input["diagnostic"] == {**residual["diagnostic"], "input_column": "x", "input_unit": "m"}
         assert "sample_id" not in overlay["row_storage"]["keys"] and "inputs" not in overlay["row_storage"]["keys"]
         assert [(row["sample_id"], row["x"], row["y"], row["valid"]) for row in by_input["rows"]] == [
             (row["sample_id"], row["inputs"]["x"], row["y"], row["valid"]) for row in residual["rows"]]
@@ -206,12 +213,12 @@ def test_report_reuses_explicit_transformation_identity_even_when_asts_match():
     equation = parse_expression("x0", schema["variables"], trainable=False)
     equation["guards"] = [{"expression": {"var": "x0"}, "relation": "nonzero", "lower": 0}]
     original = _declaration_card("original", equation, schema, method="declared", origin="saved source", declaration=True)
-    original["record"] = {"id": "original", "schema": schema, "equation": equation}
+    original["record"] = {"id": "original", "kind": "formula_declaration", "schema": schema, "equation": equation}
     cards = [original]
     for identifier, owner, index in (("other-owner", "other-analysis", 1), ("cancel", "this-analysis", 1), ("factor", "this-analysis", 2)):
         card = _declaration_card(identifier, equation, schema, method="saved transform", origin="saved evidence", declaration=True)
         card.update(source={"formula": f"derived/{index:03d}/formula.json"},
-                    record={"id": identifier, "schema": schema, "equation": equation},
+                    record={"id": identifier, "kind": "formula_declaration", "schema": schema, "equation": equation},
                     interpretations=[{"analysis_sha256": owner, "equation": equation}])
         cards.append(card)
     result = {"result_kind": "formula.analysis/v2", "id": "original", "outcome": "ok", "analysis_sha256": "this-analysis", "transformations": [
@@ -1072,6 +1079,7 @@ def test_response_purpose_uses_saved_pair_answers_and_folds_absolute_prediction_
 
 def test_conditions_catalog_keeps_inherited_hard_separate_from_public_execution_guard():
     import numpy as np
+    from ml_platform_symbolic.engines.base import constraint_activity
     from ml_platform_symbolic.hypotheses import Prediction
     from ml_platform_symbolic.profile_evidence import observed_search_application
 
@@ -1092,13 +1100,16 @@ def test_conditions_catalog_keeps_inherited_hard_separate_from_public_execution_
         "source_constraints": requested}, schema).record
     plan = {"units": "structural unit check before fitting",
             "response_enforcement": {"requested": "hard", "effective": "hard"}}
-    execution = {"evaluated": True, "count": 2, "unit": "bounded joint Train coefficient fit"}
+    execution = constraint_activity("direct", 2, unit="bounded joint Train coefficient fit",
+                                    stage="coefficient_optimization", source="fixture counter")
     application = observed_search_application(plan, {
         "native_execution_status": "completed", "constraint_activity": {"required_responses": execution}})
     native["constraint_application"] = {"requested": requested, "search_conditions_match": True,
         "search_plan": plan, "search_application": application,
+        "search_requirements_ref": {"requirements_sha256": "original-request"},
         "native_declaration": {"response_bounds": "supports constrained coefficient fitting"},
-        "evaluation": [{"name": "domain_prediction_validity", "status": "pass", "method": "finite domain points"}]}
+        "evaluation": [{"name": "domain_prediction_validity", "status": "pass", "method": "finite domain points"},
+                       {"name": "search_response_activity", "stage": "search_evidence", "status": "pass"}]}
     view = project_report_view(independent({}, candidates=[card, native]))
     subject = next(card for card in view["subjects"] if card["id"] == "line")
     assert subject["guard_coordinates"] == "public" and "x_work" not in subject["guard_summary"]
@@ -1115,18 +1126,25 @@ def test_conditions_catalog_keeps_inherited_hard_separate_from_public_execution_
     assert "postcheck only" not in source_condition["actual_application"]
     observed = {row["quantity"]: row for row in native_conditions if row.get("application_stage") == "search"}
     assert "bounded joint Train coefficient fit" in observed["response_enforcement"]["actual_application"]
+    assert observed["response_enforcement"]["source_requirements_ref"] == {"requirements_sha256": "original-request"}
     assert observed["native_execution_status"]["text"] == "completed"
     assert observed["native_execution_status"]["actual_application"] is None
     planned_units = next(row for row in native_conditions
                          if row.get("application_stage") == "search_plan" and row.get("quantity") == "units")
     assert planned_units["actual_application"] is None
     assert any(row.get("application_stage") == "postcheck" and row["owner_status"] == "pass" for row in native_conditions)
+    assert [row["quantity"] for row in native_conditions if row.get("application_stage") == "search_evidence"] == ["search_response_activity"]
     assert any(row.get("application_stage") == "native_capability" and row["actual_application"] is None for row in native_conditions)
     model = next(model for model in view["plots"]["models"] if model["candidate_id"] == "line")
     assert model["conditions"] == subject["conditions"] and model["condition_ids"] == subject["condition_ids"]
     assert model["input_domains"][0]["domain"] == schema["variables"][0].get("domain")
     assert model["input_domain_coordinates"] == "canonical source inputs before input geometry"
     assert "x [1]" in model["input_domain_summary"] and "[0, 2]" in model["input_domain_summary"]
+    native["constraint_application"]["search_conditions_match"] = False
+    changed_view = project_report_view(independent({}, candidates=[native]))
+    changed_conditions = tables(changed_view)["subject_conditions"]["rows"]
+    declaration_row = next(row for row in changed_conditions if row.get("condition_kind") == "応答値の宣言条件")
+    assert declaration_row["search_application"] is None
     assert model["execution_domain"] == schema["execution_domain"]
     assert model["execution_domain_label"] == "式の入力域（計算座標）" and "[0.25, 1.25]" in model["execution_domain_summary"]
     assert "input_geometry" not in model["execution_domain_summary"] and model["execution_domain_relation"] == "separate"
@@ -1286,6 +1304,8 @@ def test_named_read_verifies_only_its_transitive_report_evidence(tmp_path, monke
     from ml_platform_symbolic.data import digest, write_json
     from ml_platform_symbolic.hypotheses import Prediction
 
+    from ml_platform_symbolic import report_pages
+    monkeypatch.setattr(report_pages, "PAGE_BYTES", 450)
     monkeypatch.setattr(report_storage, "INLINE_BYTES", 256)
     schema = {"variables": [{"id": "x0", "column": "x", "unit": "1"}], "target": {"column": "y", "unit": "1"}}
     cards = []
@@ -1313,6 +1333,42 @@ def test_named_read_verifies_only_its_transitive_report_evidence(tmp_path, monke
     assert expected["subjects"]["observed"]["source"]["source_complexity_budget"]["max_nodes"] == 4
     assert expected["tables"]["observed"]["rows"] == [{"value": "observed" * 80}]
 
+    # A named read authenticates only the reached index pages. The media catalogue
+    # and an unrelated leaf can be unavailable even when the named evidence is intact.
+    media = output / report_storage.MEDIA_NAME
+    moved = media.rename(tmp_path / "media.json")
+    assert read_report_evidence(output, subjects=["observed"], tables=["observed"]) == expected
+    with pytest.raises(ValueError, match="missing"):
+        verify_report(output)
+    moved.rename(media)
+    opened = set()
+    read_page = report_pages.ReportPages._read
+    def track(self, ref):
+        opened.add(ref)
+        return read_page(self, ref)
+    with monkeypatch.context() as patch:
+        patch.setattr(report_pages.ReportPages, "_read", track)
+        read_report_evidence(output, subjects=["observed"], tables=["observed"])
+        selected_pages = opened.copy()
+        opened.clear()
+        read_report_evidence(output, subjects=["other"], tables=["other"])
+    extra = opened - selected_pages
+    assert extra
+    offset = next(iter(extra))[0]
+    with (output / report_pages.PAGE_FILE).open("r+b") as stream:
+        stream.seek(offset)
+        original = stream.read(1)
+        stream.seek(offset)
+        stream.write(bytes([original[0] ^ 1]))
+    assert read_report_evidence(output, subjects=["observed"], tables=["observed"]) == expected
+    with pytest.raises(ValueError, match="artifact changed"):
+        read_report_evidence(output, subjects=["other"], tables=["other"])
+    with pytest.raises(ValueError, match="artifact changed"):
+        verify_report(output)
+    with (output / report_pages.PAGE_FILE).open("r+b") as stream:
+        stream.seek(offset)
+        stream.write(original)
+
     packed = read_report_document(output)
     stale = deepcopy(packed)
     stale["hypotheses"]["records"][0]["record"]["equation"]["ast"] = {"const": 99}
@@ -1321,41 +1377,55 @@ def test_named_read_verifies_only_its_transitive_report_evidence(tmp_path, monke
     hashes = {}
     report_path = report_storage.write_report_document(rehashed, stale, file_hashes=hashes)
     hashes[report_storage.REPORT_NAME] = digest(report_path)
-    write_json(rehashed / report_storage.INDEX_NAME, {"layout_version": report_storage.OUTPUT_LAYOUT, "files": hashes})
+    report_storage.write_inventory(rehashed, {"layout_version": report_storage.OUTPUT_LAYOUT, "files": hashes})
     assert verify_report(rehashed)["integrity_scope"] == "complete_inventory_bytes"
     with pytest.raises(ValueError, match="Independent hypothesis state checksum differs"):
         read_report_evidence(rehashed, subjects=["observed"])
-    stale_index = read_json(report_path)
-    stale_index["evidence_blocks"][0]["path"][-1] = -1
-    write_json(report_path, stale_index)
+    # Even after rehashing the metadata, a range outside its scientific pack is invalid.
+    from ml_platform_symbolic.report_pages import PAGE_FILE, ReportPages, write_pages
+    header = read_json(report_path)
+    entries = dict(ReportPages(rehashed, header["pages"], report_storage.REPORT_INDEX_BYTES, complete=True).entries())
+    one = next(value for name, value in entries.items() if json.loads(name)[0] == "value" and value[0] == "parts")
+    one[1][0]["offset"] = report_storage.REPORT_BLOCK_BYTES
+    header["pages"] = write_pages(rehashed, entries, report_storage.REPORT_INDEX_BYTES)
+    write_json(report_path, header)
     hashes[report_storage.REPORT_NAME] = digest(report_path)
-    write_json(rehashed / report_storage.INDEX_NAME, {"layout_version": report_storage.OUTPUT_LAYOUT, "files": hashes})
-    with pytest.raises(ValueError, match="Invalid saved report evidence owner"):
+    hashes[PAGE_FILE] = digest(rehashed / PAGE_FILE)
+    report_storage.write_inventory(rehashed, {"layout_version": report_storage.OUTPUT_LAYOUT, "files": hashes})
+    with pytest.raises(ValueError, match="Invalid saved report evidence block"):
         verify_report(rehashed)
 
     other_display = packed["subjects"][1]["equation_output"]["display_fields"]["semantic_notes"]
-    descriptor = read_json(output / report_storage.REPORT_NAME)
-    owners = {tuple(owner["path"]): owner["parts"] for owner in descriptor["evidence_blocks"]}
+    owners = report_storage.ReportDocument(*report_storage._report_inventory(output)).owners
     other_context = packed["hypotheses"]["records"][1]["context"]
     shared = packed["shared_table_values"].index("other" * 80)
     unrelated = [("hypotheses", "contexts", other_context), ("equation_display", "texts", other_display),
                  ("shared_table_values", shared), ("subjects", 1)]
 
-    def remove_block(path):
-        name = owners[path][-1]["sha256"] + ".bin"
-        block = output / report_storage.EVIDENCE_DIRECTORY / name
-        block.rename(tmp_path / name)
+    def damage_owner(path):
+        _damage_report_part(output, owners[path][-1])
 
     for path in unrelated:
-        remove_block(path)
+        damage_owner(path)
     assert read_report_evidence(output, subjects=["observed"], tables=["observed"]) == expected
-    with pytest.raises(ValueError, match="missing"):
+    with pytest.raises(ValueError, match="artifact changed"):
         verify_report(output)
-    with pytest.raises(ValueError, match="Saved report entry missing"):
+    with pytest.raises(ValueError, match="artifact changed"):
         load_report_view(output)
-    remove_block(("shared_table_values", packed["shared_table_values"].index("observed" * 80)))
-    with pytest.raises(ValueError, match="Saved report entry missing"):
+    damage_owner(("shared_table_values", packed["shared_table_values"].index("observed" * 80)))
+    with pytest.raises(ValueError, match="artifact changed"):
         read_report_evidence(output, tables=["observed"])
+
+
+def _damage_report_part(directory, part):
+    from ml_platform_symbolic.report_storage import _block_name
+
+    path = directory / _block_name(part["pack"])
+    with path.open("r+b") as stream:
+        stream.seek(part["offset"])
+        first = stream.read(1)
+        stream.seek(part["offset"])
+        stream.write(bytes([first[0] ^ 1]))
 
 
 def test_named_answer_reads_only_requested_physical_blocks_inside_a_table(tmp_path, monkeypatch):
@@ -1374,35 +1444,34 @@ def test_named_answer_reads_only_requested_physical_blocks_inside_a_table(tmp_pa
                               "columns": [{"key": "sample_id", "label": "Observation"}], "rows": rows})
     answer["detail_refs"].append({"table_id": "many-rows", "row_indices": [512]})
     output = export_output_data(view, output_dir=tmp_path / "output", figures=False, include_html=False)
-    document = read_json(output / report_storage.REPORT_NAME)
-    path = tuple(document["evidence_index"]["tables"]["many-rows"])
-    chunks = {owner["path"][-1]: [report_storage._block_name(part["sha256"]) for part in owner["parts"]]
-              for owner in document["evidence_blocks"] if tuple(owner["path"][:-1]) == (*path, "row_storage", "chunks")}
+    storage = report_storage.ReportDocument(*report_storage._report_inventory(output))
+    path = tuple(storage.index["tables"]["many-rows"])
+    chunks = {owner[-1]: parts for owner, parts in storage.owners.items()
+              if owner[:-1] == (*path, "row_storage", "chunks")}
     assert set(chunks) == {0, 1, 2}
     assert read_report_evidence(output, tables=["many-rows"])["tables"]["many-rows"]["rows"] == rows
 
-    read_entry = report_storage._read_entry
+    read_part = report_storage.ReportDocument._read_part
     opened = set()
 
-    def record(*args):
-        opened.add(args[2])
-        return read_entry(*args)
+    def record(self, part):
+        opened.add(part["sha256"])
+        return read_part(self, part)
 
     with monkeypatch.context() as patch:
-        patch.setattr(report_storage, "_read_entry", record)
+        patch.setattr(report_storage.ReportDocument, "_read_part", record)
         focused = read_report_evidence(output, answers=[answer["id"]])
     assert focused["tables"]["many-rows"]["row_indices"] == [512]
     assert focused["tables"]["many-rows"]["rows"] == [rows[512]]
-    assert set(chunks[1]) <= opened
-    assert not opened.intersection([*chunks[0], *chunks[2]])
+    assert {part["sha256"] for part in chunks[1]} <= opened
+    assert not opened.intersection(part["sha256"] for part in chunks[0] + chunks[2])
 
-    unrelated = output / chunks[0][0]
-    unrelated.rename(tmp_path / "unrelated.bin")
+    _damage_report_part(output, chunks[0][0])
     assert read_report_evidence(output, answers=[answer["id"]]) == focused
-    with pytest.raises(ValueError, match="missing"):
+    with pytest.raises(ValueError, match="artifact changed"):
         verify_report(output)
-    (output / chunks[1][0]).rename(tmp_path / "selected.bin")
-    with pytest.raises(ValueError, match="missing"):
+    _damage_report_part(output, chunks[1][0])
+    with pytest.raises(ValueError, match="artifact changed"):
         read_report_evidence(output, answers=[answer["id"]])
 
 

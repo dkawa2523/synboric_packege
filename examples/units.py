@@ -13,9 +13,10 @@ import numpy as np
 import pandas as pd
 from ml_platform_symbolic import (
     freeze_discovery_comparison,
+    prepare_discovery_task,
     prepare_problem,
     publish_discovery_comparison,
-    run_discovery,
+    run_task_discovery,
 )
 
 
@@ -93,8 +94,9 @@ def run(root):
         "final_history": "known_exposed",
     }
     refs = prepare_problem(config, run_dir=root / "prepare", study_plan=plan)
-    run_discovery(refs, "template_enumeration", 7, root / "discover" / "template_enumeration" / "7")
-    compared = freeze_discovery_comparison(refs, root)
+    prepare_discovery_task(refs, run_dir=root)
+    run_task_discovery(root, "template_enumeration", 7)
+    compared = freeze_discovery_comparison(root)
     report = publish_discovery_comparison(root, output_dir=output / "outputs")
     study = root / "study"
     return {"study": str(study), "comparison": str(compared), "results": str(report),

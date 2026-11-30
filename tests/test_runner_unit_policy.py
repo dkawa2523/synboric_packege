@@ -29,10 +29,11 @@ def test_saved_policy_is_used_for_unit_search_preflight():
 def test_worker_keeps_policy_through_adapter_and_result_persistence(tmp_path, monkeypatch):
     observed = []
     job = {**coordinates(), "engine": "probe", "seed": 17,
-           "operators": ["add"], "limits": {"max_wall_seconds": 60}, "runtime_extensions": []}
+           "operators": ["add"], "limits": {"max_wall_seconds": 60}, "runtime_extensions": [], "preflight": {"reason": ""}}
     search = DiscoveryRequest(np.ones((2, 1)), np.ones(2), np.arange(2),
         [{"id": "x", "column": "x", "unit": "J"}], {"unit": "J"}, ["add"], job["limits"], 17, {})
     monkeypatch.setattr(runner, "discovery_request", lambda _, **options: search)
+    monkeypatch.setattr(runner, "verify_review_runtime", lambda *args, **kwargs: None)
 
     def discover(request, context):
         observed.append(("discover", unit_spec("J") is not None))
@@ -49,7 +50,7 @@ def test_worker_keeps_policy_through_adapter_and_result_persistence(tmp_path, mo
     monkeypatch.setattr(runner, "_persist_result", persist)
     path = write_json(tmp_path / "job.json", job)
     runner._worker(path)
-    assert read_json(tmp_path / "engine_summary.json")["status"] == "ok"
+    assert read_json(tmp_path / "worker_result.json")["status"] == "ok"
     assert observed == [("discover", True), ("persist", True)]
     assert unit_spec("J") is not None
 

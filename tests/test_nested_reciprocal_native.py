@@ -49,14 +49,14 @@ def test_nested_reciprocal_rejects_unknown_arithmetic_and_batch_or_sign_mismatch
     equation = parse_expression(FORMULA, VARIABLES, trainable=False)
     r = reciprocal_request()
     with pytest.raises(ValueError, match="Unsupported nested reciprocal"):
-        checked_candidate("engine", 0, equation, r, arithmetic)
+        checked_candidate(0, equation, r, arithmetic)
 
     mixed = parse_expression(FORMULA + " + sin(x0)", VARIABLES, trainable=False)
     with pytest.raises(ValueError, match="outside reviewed arithmetic"):
-        checked_candidate("engine", 0, mixed, r, arithmetic, nested_ieee_predict=lambda X, *_: arithmetic(X))
+        checked_candidate(0, mixed, r, arithmetic, nested_ieee_predict=lambda X, *_: arithmetic(X))
 
     with pytest.raises(ValueError, match="signed-zero masks"):
-        checked_candidate("engine", 0, equation, r, arithmetic,
+        checked_candidate(0, equation, r, arithmetic,
                           nested_ieee_predict=lambda X, *_: arithmetic(X) + 0.)
 
     def batch_dependent(X, *_):
@@ -65,7 +65,7 @@ def test_nested_reciprocal_rejects_unknown_arithmetic_and_batch_or_sign_mismatch
         return arithmetic(X)
 
     with pytest.raises(ValueError, match="IEEE boundaries"):
-        checked_candidate("engine", 0, equation, r, arithmetic, nested_ieee_predict=batch_dependent)
+        checked_candidate(0, equation, r, arithmetic, nested_ieee_predict=batch_dependent)
 
 
 @pytest.mark.native
@@ -91,7 +91,7 @@ def test_physo_actual_unprotected_program_replay(tmp_path):
         return raw(torch.tensor(X.T.copy(), dtype=torch.float64)).numpy()
 
     np.testing.assert_array_equal(predict(PROBES), EXPECTED)
-    candidate = checked_candidate("physo", 0, _export(raw, VARIABLES, {}), reciprocal_request(), predict,
+    candidate = checked_candidate(0, _export(raw, VARIABLES, {}), reciprocal_request(), predict,
                                   nested_ieee_predict=lambda X, *_: predict(X))
     assert_roundtrip(candidate, tmp_path)
 
@@ -130,9 +130,9 @@ def test_pysr_julia_raw_context_and_default_valid_rows(tmp_path):
     equation = export_expression(FORMULA, VARIABLES)
     r = reciprocal_request()
     with pytest.raises(ValueError, match="PySR predict disagrees on common-valid probes"):
-        checked_candidate("pysr", 0, equation, r, predict,
+        checked_candidate(0, equation, r, predict,
                           nested_ieee_predict=lambda X, valid, scale: native(
                               expression, X, valid, scale, lambda rows: predict(rows) + 1))
-    candidate = checked_candidate("pysr", 0, equation, r, predict,
+    candidate = checked_candidate(0, equation, r, predict,
                                   nested_ieee_predict=lambda X, valid, scale: native(expression, X, valid, scale, predict))
     assert_roundtrip(candidate, tmp_path)

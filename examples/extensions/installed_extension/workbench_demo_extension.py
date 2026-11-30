@@ -29,16 +29,18 @@ def initialize():
 
 def capabilities():
     return dict(
+        role="Fit a declared univariate polynomial family on Train using NumPy least squares",
         operators=["add", "mul", "pow_int"],
-        constraints={"units": "postchecked", "domain": "provided feasible points", "max_nodes": "postchecked"},
+        supported_options=["degree"],
+        constraints={"operators": "verify the declared degree fits the allowed operators before fitting",
+                     "units": "postchecked", "domain": "provided feasible points", "max_nodes": "postchecked"},
         requires_assets=False,
         devices=["cpu"],
     )
 
 
-def discover(request, context):
-    from ml_platform_symbolic.data import write_json
-    from ml_platform_symbolic.engines.base import DiscoveryResult, checked_candidate, validate_options
+def validate_request(request, context):
+    from ml_platform_symbolic.engines.base import validate_options
 
     validate_options(request.options, {"degree"})
     degree = request.options.get("degree", 2)
@@ -48,8 +50,15 @@ def discover(request, context):
     # adapter can use the common dimensional helpers for its own native basis.
     if request.variables[0].get("unit") != "1" or request.target.get("unit") != "1":
         raise ValueError("Demo polynomial coefficients are dimensionless only")
-    native = np.polynomial.Polynomial.fit(request.X[:, 0], request.y, degree)
-    coefficients = native.convert().coef
+    required_operators = {"add", "mul"} | ({"pow_int"} if degree > 1 else set())
+    if missing := required_operators.difference(request.operators):
+        raise ValueError(f"Degree {degree} polynomial requires operators {sorted(missing)}")
+    return degree
+
+
+def polynomial_equation(coefficients, variable):
+    if not np.isfinite(coefficients).all():
+        raise ValueError("Power-basis conversion produced a nonfinite coefficient")
     terms, parameters = [], {}
     for power, value in enumerate(coefficients):
         name = f"c{power}"
@@ -58,7 +67,7 @@ def discover(request, context):
         )
         term = {"param": name}
         if power:
-            feature = {"var": request.variables[0]["id"]}
+            feature = {"var": variable}
             if power > 1:
                 feature = {"op": "pow_int", "args": [feature, {"const": power}]}
             term = {"op": "mul", "args": [term, feature]}
@@ -66,32 +75,52 @@ def discover(request, context):
     ast = terms[0]
     for term in terms[1:]:
         ast = {"op": "add", "args": [ast, term]}
-    equation = dict(schema_version=3, ast=ast, parameters=parameters)
-    candidate = checked_candidate("numpy_polynomial_demo", 0, equation, request, lambda X: native(X[:, 0]))
-    artifact = write_json(
-        context.work_dir / "numpy_native_fit.json",
-        dict(
-            algorithm="numpy.polynomial.Polynomial.fit",
-            numpy_version=np.__version__,
-            degree=degree,
-            native_coefficients=native.coef.tolist(),
-            domain=native.domain.tolist(),
-            window=native.window.tolist(),
-            converted_coefficients=coefficients.tolist(),
-            assumption="Declared polynomial family and fixed-X least squares; no unknown-family or EIV claim",
-        ),
+    return dict(schema_version=3, ast=ast, parameters=parameters)
+
+
+def discover(request, context):
+    from ml_platform_symbolic.data import write_json
+    from ml_platform_symbolic.engines.base import (
+        DiscoveryResult,
+        checked_candidate,
+        native_input_context,
+        native_output,
+        rejected_export,
+        validated_request,
     )
+
+    degree = validated_request(request, context, validate_request)
+    native = np.polynomial.Polynomial.fit(request.X[:, 0], request.y, degree)
+    original = dict(
+        algorithm="numpy.polynomial.Polynomial.fit", numpy_version=np.__version__,
+        degree=degree, native_coefficients=native.coef.tolist(),
+        domain=native.domain.tolist(), window=native.window.tolist(),
+    )
+    semantics = {"basis": "NumPy power basis with an affine domain-to-window map; exported coefficients use x directly"}
+    candidates, rejected = [], []
+    equation = None
+    try:
+        equation = polynomial_equation(native.convert().coef, request.variables[0]["id"])
+        candidate = checked_candidate(0, equation, request, lambda X: native(X[:, 0]))
+    except (ValueError, TypeError, OverflowError, FloatingPointError) as error:
+        output = native_output(0, request, original, error=error, equation=equation, semantics=semantics)
+        rejected.append(rejected_export(output))
+    else:
+        output = native_output(0, request, original, candidate=candidate, semantics=semantics)
+        candidates.append(candidate)
+    artifact = write_json(context.work_dir / "numpy_native_fit.json", output["native"])
     return DiscoveryResult(
-        [candidate],
-        "ok",
-        dict(native_execution_status="completed", effective_degree=degree),
+        candidates,
+        "ok" if candidates else "failed",
+        dict(native_execution_status="completed", effective_degree=degree, native_effective_rows=len(request.X),
+             native_work={"completed_least_squares_fits": 1}, native_outputs=[output], rejected_exports=rejected,
+             native_output_context=native_input_context(request, request.variables, request.target)),
         {"native_fit": str(artifact)},
     )
 
 
 def run(context, records, rows, arrays, directory, options):
     import pandas as pd
-
     from ml_platform_symbolic import Prediction
     from ml_platform_symbolic.coordinates import execution_region
     from ml_platform_symbolic.domains import region_mask

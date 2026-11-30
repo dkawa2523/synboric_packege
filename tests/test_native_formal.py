@@ -32,6 +32,30 @@ def request():
                             VARIABLES, SCHEMA["target"], ["exp", "div"], {"probes": []}, 3, {})
 
 
+@pytest.mark.parametrize("retained", [True, False])
+def test_original_admission_rejects_contradictory_evidence(retained):
+    from ml_platform_symbolic.engines.base import DiscoveryResult, result_evidence, validate_result_evidence
+
+    r = request()
+    equation = parse_expression("x0", VARIABLES, trainable=False)
+    candidate = checked_candidate("0", equation, r, lambda rows: rows[:, 0])
+    original = native_output("0", r, {"formula": "x0"}, candidate=candidate)
+    candidates = [candidate] if retained else []
+    summary = result_evidence(DiscoveryResult(candidates, "ok", {
+        "native_outputs": [original],
+        "native_output_context": native_input_context(r, r.variables, r.target),
+    }), r._probe_tables, r.variables)
+    bad = deepcopy(summary)
+    bad["native_outputs"][0]["admission"]["check"]["passed"] = False
+    with pytest.raises(ValueError, match="accepted numerical evidence"):
+        validate_result_evidence(candidates, bad, r.variables)
+    if retained:
+        bad = deepcopy(summary)
+        bad["native_outputs"][0]["admission"]["check"]["reference_predictions"]["values"][0] += 1.0
+        with pytest.raises(ValueError, match="original return"):
+            validate_result_evidence(candidates, bad, r.variables)
+
+
 def test_native_fidelity_shares_only_the_same_frozen_probe_cohort(synthetic_problem, tmp_path, monkeypatch):
     from dataclasses import replace
 
@@ -52,23 +76,23 @@ def test_native_fidelity_shares_only_the_same_frozen_probe_cohort(synthetic_prob
         return original(X, *args, **kwargs)
 
     monkeypatch.setattr(base, "region_points", region_points)
-    first = checked_candidate("pysr", 0, equation, request, lambda X: X[:, 0])
-    second = checked_candidate("pysr", 1, equation, request, lambda X: X[:, 0])
+    first = checked_candidate(0, equation, request, lambda X: X[:, 0])
+    second = checked_candidate(1, equation, request, lambda X: X[:, 0])
     assert len(calls) == 1 and first.native_check == second.native_check
     probe_id = first.native_check["probe_table_id"]
-    table = request._native_probe_tables[probe_id]
+    table = request._probe_tables[probe_id]
     expected = np.random.default_rng(3).permutation(len(request.X))[:64]
     assert table["train_row_ids"] == request.row_ids[expected].tolist()
     assert table["X"][:len(expected)] == request.X[expected].tolist()
     assert first.native_check["train_points"] == len(expected)
 
     replaced = replace(request, X=request.X + 1)
-    different = checked_candidate("pysr", 2, equation, replaced, lambda X: X[:, 0])
+    different = checked_candidate(2, equation, replaced, lambda X: X[:, 0])
     assert len(calls) == 2 and calls[-1] is replaced.X
     assert different.native_check["probe_table_id"] != probe_id
 
     request.y = np.full_like(request.y, 5.)
-    changed = checked_candidate("pysr", 3, equation, request, lambda X: X[:, 0])
+    changed = checked_candidate(3, equation, request, lambda X: X[:, 0])
     assert len(calls) == 3
     assert changed.native_check["absolute_scale"] == 0
 
@@ -78,8 +102,8 @@ def test_refused_real_formula_has_math_without_prediction_and_cannot_rebind_or_t
     equation = parse_expression("exp(a/x0)", VARIABLES, trainable=False, parameters={
         "a": {"value": 1., "trainable": True, "unit": "1", "bounds": [.1, 2.]}})
     with pytest.raises(ExportError) as caught:
-        checked_candidate("native", 4, equation, r, lambda X: np.exp(1 / X[:, 0]))
-    output = native_output("native", 4, r, {"prefix": ["exp", "div", "a", "x0"],
+        checked_candidate(4, equation, r, lambda X: np.exp(1 / X[:, 0]))
+    output = native_output(4, r, {"prefix": ["exp", "div", "a", "x0"],
                                             "parameters": deepcopy(equation["parameters"])},
                            error=caught.value, semantics={"basis": "ordinary exp and division"})
     assert output["admission"]["stage"] == "ieee_composition_eligibility"
@@ -99,7 +123,7 @@ def test_refused_real_formula_has_math_without_prediction_and_cannot_rebind_or_t
     }}, run_dir=tmp_path / "analysis")
     frozen, result = read_formula_analysis(saved)
     assert result["boundaries"][0]["outcome"] == "ok"
-    assert result["native_output_id"] == "native/3/4"
+    assert result["native_output_id"] == "4"
     assert "working_check_domain" in frozen["source"]["native_evidence"]["input_context"]
     assert result["native_admission"]["status"] == "rejected"
     assert "prediction" not in result and not (saved / "prediction.json").exists()
@@ -155,18 +179,18 @@ def test_failed_parity_keeps_values_masks_and_run_shared_probe_rows():
     r = request()
     equation = parse_expression("x0", VARIABLES, trainable=False)
     with pytest.raises(ExportError) as caught:
-        checked_candidate("native", 0, equation, r, lambda X: X[:, 0] + 10.)
+        checked_candidate(0, equation, r, lambda X: X[:, 0] + 10.)
     evidence = caught.value.details
     assert evidence["check"]["passed"] is False
-    table = r._native_probe_tables[evidence["probe_table_id"]]
+    table = r._probe_tables[evidence["probe_table_id"]]
     assert set(table["train_row_ids"]) == {"left", "right"}
     X = np.asarray(table["X"])[evidence["row_indices"]]
     np.testing.assert_array_equal(evidence["portable"]["values"], X[:, 0])
     np.testing.assert_array_equal(evidence["native"]["values"], X[:, 0] + 10.)
     assert evidence["strict_valid"] == [True] * len(X)
     with pytest.raises(ExportError):
-        checked_candidate("native", 1, equation, r, lambda X: X[:, 0] + 1.)
-    assert len(r._native_probe_tables) == 1
+        checked_candidate(1, equation, r, lambda X: X[:, 0] + 1.)
+    assert len(r._probe_tables) == 1
 
 
 def test_failed_ieee_comparison_is_serializable_without_erasing_nonfinite_class():
@@ -188,15 +212,15 @@ def test_dimension_refusal_keeps_completed_native_check_probe_closure():
         "b": {"value": 2., "trainable": False, "unit": "m"},
     })
     with pytest.raises(ExportError) as caught:
-        checked_candidate("inconsistent_units", 0, equation, r, lambda X: X[:, 0] + 2.)
+        checked_candidate(0, equation, r, lambda X: X[:, 0] + 2.)
     assert caught.value.stage == "common_coefficient_unit_validation"
     check = caught.value.details["check"]
     assert check["passed"] is True
-    output = native_output("inconsistent_units", 0, r, {"expression": "a*x0+b"}, error=caught.value)
+    output = native_output(0, r, {"expression": "a*x0+b"}, error=caught.value)
     context = native_input_context(r, VARIABLES, SCHEMA["target"])
     output["native_context_sha256"] = value_digest(context)
     evidence = native_output_evidence({"native_output_id": output["native_output_id"], "origin": {"summary": {
-        "native_outputs": [output], "native_output_context": context, "native_probe_tables": r._native_probe_tables}}})
+        "native_outputs": [output], "native_output_context": context, "native_probe_tables": r._probe_tables}}})
     assert set(evidence["probe_tables"][check["probe_table_id"]]["train_row_ids"]) == set(r.row_ids)
 
 
@@ -215,11 +239,11 @@ def test_actual_physo_refusal_preserves_native_tokens_before_formal_analysis(tmp
     r = request()
     equation = _export(program, VARIABLES, {})
     with pytest.raises(ExportError) as caught:
-        checked_candidate("physo", 0, equation, r, lambda X: np.zeros(len(X)))
+        checked_candidate(0, equation, r, lambda X: np.zeros(len(X)))
     original = _native_program(program, 0, program.free_consts.class_values.detach().cpu().numpy())
     assert original["tokens"][2]["fixed_const"] == 1.
     assert original["tokens"][3]["var_id"] == 0
-    output = native_output("physo", 0, r, original, error=caught.value, semantics=_formal_semantics(program))
+    output = native_output(0, r, original, error=caught.value, semantics=_formal_semantics(program))
     protected_library = Library(args_make_tokens={
         "op_names": ["exp", "div"], "use_protected_ops": True,
         "input_var_ids": {"x0": 0}, "input_var_units": {"x0": [0.]},
@@ -248,7 +272,7 @@ def test_public_bounded_pool_archives_accepted_native_as_closed_mathematics(synt
         prepare_problem,
         run_discovery,
     )
-    from ml_platform_symbolic.data import read_json
+    from ml_platform_symbolic.data import read_json, write_json
     from ml_platform_symbolic.equation_evaluation import load_study
 
     config = deepcopy(synthetic_problem)
@@ -287,6 +311,16 @@ def test_public_bounded_pool_archives_accepted_native_as_closed_mathematics(synt
     assert original["native_admission"]["status"] == "accepted" and "prediction" not in original
     package = export_result(standalone, subjects={"archived": archive["id"]}, figures=False,
                             run_dir=tmp_path / "package")
+    write_json(summary_path, {**summary, "status": "failed"})
+    with pytest.raises(ValueError):
+        create_study({"prepared_run": refs["run"], "sources": [{"discovery": str(summary_path)}]},
+                     run_dir=tmp_path / "failed-with-retained-study")
+    write_json(summary_path, summary)
+    with (summary_path.parent / "portable_candidates.jsonl").open("ab") as stream:
+        stream.write(b"\n")
+    with pytest.raises(ValueError):
+        create_study({"prepared_run": refs["run"], "sources": [{"discovery": str(summary_path)}]},
+                     run_dir=tmp_path / "damaged-archive-study")
     sender.rename(tmp_path / "removed-sender")
     received = load_result(package)
     declaration = read_json(received["formulas"]["archived"])
@@ -315,8 +349,8 @@ def test_standalone_transformed_native_keeps_original_check_and_probe_closure_af
     equation = parse_expression("(a*x0+a)/a", VARIABLES, parameters={
         "a": {"value": 1., "trainable": True, "unit": "1", "bounds": [.5, 2.]}}, trainable=False)
     with pytest.raises(ExportError) as caught:
-        checked_candidate("checked_program", 0, equation, r, lambda X: X[:, 0] + 2.)
-    output = native_output("checked_program", 0, r,
+        checked_candidate(0, equation, r, lambda X: X[:, 0] + 2.)
+    output = native_output(0, r,
         {"prefix": ["div", "add", "mul", "a", "x0", "a", "a"], "coefficients": [1.]},
         error=caught.value, semantics={"basis": "ordinary affine/rational program"})
     context = native_input_context(r, VARIABLES, SCHEMA["target"])
@@ -325,7 +359,7 @@ def test_standalone_transformed_native_keeps_original_check_and_probe_closure_af
     record = {"id": declaration["id"], "kind": "native_result", "native_output_id": output["native_output_id"],
               "formal_declaration": declaration,
               "origin": {"summary": {"native_outputs": [output], "native_output_context": context,
-                                      "native_probe_tables": r._native_probe_tables}}}
+                                      "native_probe_tables": r._probe_tables}}}
     sender = tmp_path / "sender"
     sender.mkdir()
     analysis = analyze_formula({"source": record, "options": {"forms": ["cancel"]}}, run_dir=sender / "analysis")
@@ -410,8 +444,8 @@ def test_public_native_math_keeps_nonadmission_strength(synthetic_problem, tmp_p
     expression = "exp(1/x0)" if eligibility_only else "x0"
     equation = parse_expression(expression, variables, trainable=False)
     with pytest.raises(ExportError) as caught:
-        checked_candidate("checked_program_fixture", 0, equation, r, lambda rows: rows[:, 0] + 10.)
-    output = native_output("checked_program_fixture", 0, r, {"expression": expression},
+        checked_candidate(0, equation, r, lambda rows: rows[:, 0] + 10.)
+    output = native_output(0, r, {"expression": expression},
                           error=caught.value, semantics={"basis": "ordinary real operators of the supplied checked program"})
     context = native_input_context(r, variables, target)
     output["native_context_sha256"] = value_digest(context)
@@ -423,7 +457,7 @@ def test_public_native_math_keeps_nonadmission_strength(synthetic_problem, tmp_p
         "portable_status": "unavailable", "native_candidates": 1, "exported_candidates": 0, "selection_candidates": 0,
         "reason": str(caught.value), "prepared_sha256": digest(refs["run"]), "job_sha256": digest(job_path),
         "constraint_application": {}, "capability_declaration": {"constraints": {}}, "response_enforcement": None,
-        "native_outputs": [output], "native_output_context": context, "native_probe_tables": getattr(r, "_native_probe_tables", {}),
+        "native_outputs": [output], "native_output_context": context, "native_probe_tables": getattr(r, "_probe_tables", {}),
         "rejected_exports": [rejected_export(output, index=0)]})
     study = create_study({"prepared_run": refs["run"], "sources": [{"discovery": str(summary)}]}, run_dir=tmp_path / "study")
     _, [record], _, _ = load_study(study)
@@ -461,8 +495,8 @@ def test_e2e_policy_archives_original_accepted_point_without_reintroducing_execu
 
     r = request()
     equation = export_candidate("add,x_0,1.0", VARIABLES, [0.], [1.])
-    original = checked_candidate("e2e", 0, equation, r, lambda X: X[:, 0] + 1.)
-    output = native_output("e2e", 0, r, {"prefix": "add,x_0,1.0", "refinement_type": "NoRef"},
+    original = checked_candidate(0, equation, r, lambda X: X[:, 0] + 1.)
+    output = native_output(0, r, {"prefix": "add,x_0,1.0", "refinement_type": "NoRef"},
                            candidate=original, semantics={"basis": "E2E original prefix with frozen unit scaler"})
     archive_native_outputs([output], {original.candidate_id: original.equation}, {original.candidate_id + "/response-fit"},
         stage="explicit_response_admission_policy", reason="Originals excluded by explicit response/domain policy")
@@ -474,7 +508,7 @@ def test_e2e_policy_archives_original_accepted_point_without_reintroducing_execu
     record = {"id": declaration["id"], "kind": "native_result", "native_output_id": output["native_output_id"],
               "formal_declaration": declaration,
               "origin": {"summary": {"native_outputs": [output], "native_output_context": context,
-                                      "native_probe_tables": r._native_probe_tables}}}
+                                      "native_probe_tables": r._probe_tables}}}
     run = analyze_formula(record, run_dir=tmp_path / "math")
     saved, result = read_formula_analysis(run)
     assert result["native_admission"]["status"] == "accepted" and "prediction" not in result

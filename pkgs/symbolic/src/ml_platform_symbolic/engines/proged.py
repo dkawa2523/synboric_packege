@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from ..data import write_json
-from .base import DiscoveryResult, checked_candidate, validate_options
+from .base import DiscoveryResult, checked_candidate, native_input_context, native_output, rejected_export, validate_options, validated_request
 from .symbolic_tree import export_symbolic
 
 OPERATORS = {"add", "sub", "mul", "div", "neg", "pow_int", "pow", "exp", "log", "sqrt", "abs", "sin", "cos", "tanh"}
@@ -120,7 +120,7 @@ def validate_request(request, context):
 
 
 def discover(request, context):
-    optimizer, iterations, bounds = validate_request(request, context)
+    optimizer, iterations, bounds = validated_request(request, context, validate_request)
     import ProGED.parameter_estimation as native_estimation
     from ProGED import EqDisco
     from ProGED.configs import settings as native_defaults
@@ -156,6 +156,7 @@ def discover(request, context):
         settings["generator"] = GeneratorGrammar(grammar, depth_limit=depth)
     model = EqDisco(**settings)
     candidates, rejected, completed, bound_usage, optimizer_work = [], [], [], [], []
+    native_outputs = []
     grammar = request.options.get("grammar", str(model.generator.grammar))
     phase = {"phase": "generation", "generated_count": None, "fit_started_count": 0,
              "fit_completed_count": 0, "generation_seconds": 0.0, "native_fit_seconds": 0.0,
@@ -180,6 +181,8 @@ def discover(request, context):
             "license": "BSD-3-Clause",
             "native_candidates": len(completed),
             "rejected_exports": rejected,
+            "native_outputs": list(native_outputs),
+            "native_output_context": native_input_context(request, request.variables, request.target),
             "grammar": grammar,
             "grammar_sha256": hashlib.sha256(grammar.encode("utf-8")).hexdigest(),
             "native_optimizer": optimizer,
@@ -230,6 +233,8 @@ def discover(request, context):
                     bound_usage.append({"native_index": index, "parameter": str(key), "value": value,
                         "lower_distance": value - bounds[0], "upper_distance": bounds[1] - value,
                         "normalized_margin": min(value - bounds[0], bounds[1] - value) / (bounds[1] - bounds[0])})
+        equation = None
+        semantics = {"basis": "ProGED expression, ordered rhs_vars and fitted parameter values"}
         try:
             if not candidate.valid:
                 raise ValueError("Native ProGED model did not fit successfully")
@@ -238,19 +243,17 @@ def discover(request, context):
                 for parameter in equation["parameters"].values():
                     parameter["bounds"] = list(bounds)
             columns = [ids.index(str(symbol)) for symbol in candidate.rhs_vars]
-            candidates.append(
-                checked_candidate(
-                    "proged",
-                    index,
-                    equation,
-                    request,
-                    lambda X, native=candidate, order=columns: np.asarray(
-                        native.evaluate(X[:, order], native.params)
-                    ).reshape(-1),
-                )
+            checked = checked_candidate(
+                index, equation, request,
+                lambda X: np.asarray(candidate.evaluate(X[:, columns], candidate.params)).reshape(-1),
+                reference="ProGED model.evaluate with its own rhs_vars order and fitted parameters",
             )
+            candidates.append(checked)
+            output = native_output(index, request, completed[-1], candidate=checked, semantics=semantics)
         except (ValueError, TypeError, OverflowError) as exc:
-            rejected.append({"index": index, "reason": str(exc)})
+            output = native_output(index, request, completed[-1], error=exc, equation=equation, semantics=semantics)
+            rejected.append(rejected_export(output, index=index))
+        native_outputs.append(output)
 
     def fit_native_models(function, models):
         for index, candidate in enumerate(models):

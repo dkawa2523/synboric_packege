@@ -7,7 +7,7 @@ import numpy as np
 
 from .constraints import artifact_size_coordinate, check_constraints
 from .data import model_output, read_json
-from .hypotheses import _validate_ensemble_weights
+from .hypotheses import _validate_ensemble_weights, ensemble_native_check
 from .model import _frozen_units
 from .units import unit_policy
 
@@ -30,23 +30,20 @@ class FormulaEnsemble:
              "target": self.schema["target"]}, self.schema, self.metadata,
         )
 
-    def _working_members(self, frame, units):
-        from .coordinates import additional_execution_region
-        from .hypotheses import _input_valid, ensemble_member_values
+    def predict_members(self, frame, *, units=None, output_unit=None):
+        """Rows × original particles; duplicates and their native mass are retained."""
+        from .coordinates import input_membership
+        from .hypotheses import ensemble_member_values
 
         prediction = self._prediction()
         schema = prediction.schema
         X = prediction.input_matrix(frame, units)
         with unit_policy(schema):
-            admitted = _input_valid(X, schema["variables"], additional_execution_region(schema))
-            values, valid = ensemble_member_values(prediction.record, X, schema["variables"], input_admitted=admitted)
+            admitted = input_membership(X, schema, original_domain_checked=True)
+            values, valid = ensemble_member_values(prediction.record, X, input_admitted=admitted)
         if not valid.all():
             raise ValueError("Ensemble member undefined/outside declared domain; no rows or particles were removed")
-        return values
-
-    def predict_members(self, frame, *, units=None, output_unit=None):
-        """Rows × original particles; duplicates and their native mass are retained."""
-        return model_output(self._working_members(frame, units), self.schema, output_unit)
+        return model_output(values, schema, output_unit)
 
     def predict(self, frame, *, units=None, output_unit=None):
         """Native-weighted mean conditional on the saved fitted coefficients."""
@@ -128,17 +125,12 @@ def read_ensemble_evidence(path):
             if any(check["required"] and check["status"] != "pass" for check in checks):
                 raise ValueError("A native ensemble member violates/has unknown required constraints; no mass was filtered")
     metadata = dict(payload["metadata"])
-    parity = [member.get("native_check", {}).get("passed") for member in members]
-    checked = all(value is True for value in parity)
     return {
         "source_size_coordinate": size_coordinate,
         "variables": schema["variables"], "target": schema["target"], "source_schema": schema,
         "origin": {key: metadata[key] for key in ("engine", "seed") if metadata.get(key) is not None},
         "native_metadata": metadata, "source_constraints": constraints, "source_operators": operators,
-        "native_check": {
-            "passed": False if any(value is False for value in parity) else True if checked else None,
-            "kind": "all saved member native checks" if checked else "imported ensemble native parity unverified",
-        },
+        "native_check": ensemble_native_check(members),
         "kind": "ensemble", "members": members,
         "uncertainty_scope": metadata.get(
             "uncertainty_scope", "structural points conditional on fitted constants; not observation intervals"),

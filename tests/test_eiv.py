@@ -1567,7 +1567,7 @@ def test_reduced_composition_eiv_uses_source_measurements_and_exact_latent_manif
     prepared = prepare_problem(problem, run_dir=directory / "prepare-discovery")
     review = review_prepared(prepared)
     assert review["status"] == "blocked"
-    assert "3 frozen Train measurements" in review["engines"]["linear"]["declared_input_issues"][0]["reason"]
+    assert "3 frozen Train measurements" in review["attempts"]["linear/42"]["declared_input_issues"][0]["reason"]
     attempt = run_discovery(prepared, "linear", 42, directory / "discovery")
     summary = read_json(attempt["summary"])
     assert summary["status"] == "unsupported" and summary["native_execution_status"] == "not_started"

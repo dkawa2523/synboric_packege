@@ -13,7 +13,7 @@ from ..domains import probe_points, validation_constraints
 from ..ensemble import read_ensemble_evidence
 from ..expressions import canonical_integer_powers, inspect_equation
 from ..model import _frozen_units
-from .base import DiscoveryResult, checked_candidate, validate_options
+from .base import DiscoveryResult, checked_candidate, native_input_context, native_output, rejected_export, validate_options, validated_request
 
 NATIVE_OPERATORS = {
     "add": "+",
@@ -203,7 +203,7 @@ def validate_request(request, context):
 
 
 def discover(request, context):
-    resolved = validate_request(request, context)
+    resolved = validated_request(request, context, validate_request)
     # PySIPS requests Python AGraph objects, but Bingo can still default their
     # evaluation/simplification to an older installed C++ opcode set. Use the
     # official Python backend for the complete fit/export lifetime, then restore
@@ -266,15 +266,24 @@ def _discover(request, context, resolved):
             "constants": constants,
         }
         candidate = None
+        equation = None
+        error = None
         try:
             equation = export_graph(model, request.variables)
             candidate = checked_candidate(
-                "pysips", index, equation, request, lambda X: np.asarray(original.evaluate_equation_at(X)).reshape(-1)
+                index, equation, request, lambda X: np.asarray(original.evaluate_equation_at(X)).reshape(-1),
+                reference="Bingo AGraph.evaluate_equation_at on the original PySIPS particle and coefficient state",
             )
-            record.update(equation=equation, native_check=candidate.native_check)
+            record.update(equation=candidate.equation, native_check=candidate.native_check,
+                          coefficient_unit_inference=candidate.coefficient_unit_inference)
         except (ValueError, TypeError, IndexError) as exc:
             record["export_failure"] = str(exc)
-        return record, candidate
+            error = exc
+        return record, candidate, equation, error
+
+    def particle_probe_tables(records):
+        identities = {record["native_check"]["probe_table_id"] for record in records if "native_check" in record}
+        return {identity: request._probe_tables[identity] for identity in sorted(identities)}
 
     def crossover(proposal, model):
         if not any(parent != model for parent in proposal._gene_pool):
@@ -295,12 +304,13 @@ def _discover(request, context, resolved):
         for index, (model, weight) in enumerate(zip(steps[-1].params[:, 0], weights, strict=True)):
             if weight > 0:
                 native_mean += weight * np.asarray(model.evaluate_equation_at(probes)).reshape(-1)
-            record, _ = record_particle(model, index, weight)
+            record, _, _, _ = record_particle(model, index, weight)
             before_refit.append(record)
         raw_path = write_json(
             context.work_dir / "native_smc_population.json",
             {
                 "population": before_refit,
+                "native_probe_tables": particle_probe_tables(before_refit),
                 "tempering_sequence": np.asarray(phases).reshape(-1).tolist(),
                 "scope": "actual final SMC state BEFORE native per-particle point refit; coefficient modes are not posterior draws",
                 "scores_are_weights": False,
@@ -338,22 +348,27 @@ def _discover(request, context, resolved):
     scores = np.asarray(scores).reshape(-1)
     phases = np.asarray(fitted.phis_, dtype=float).reshape(-1)
     weights = observations["final_smc_weights"]
-    candidates, rejected, population = [], [], []
+    candidates, rejected, population, native_outputs = [], [], [], []
     for index, (model, score, weight) in enumerate(zip(models, scores, weights, strict=True)):
-        record, candidate = record_particle(model, index, weight)
+        record, candidate, equation, error = record_particle(model, index, weight)
         record.update(
             native_score=float(score) if np.isfinite(score) else None,
             score_nonfinite=str(score) if not np.isfinite(score) else None,
         )
         population.append(record)
+        original = {key: record[key] for key in ("particle", "weight", "commands", "constants", "native_score", "score_nonfinite")}
+        output = native_output(index, request, original, candidate=candidate, error=error, equation=equation,
+            semantics={"basis": "Bingo simplified command array and ordered constants after the final PySIPS point refit"})
+        native_outputs.append(output)
         if candidate is not None:
             candidates.append(candidate)
         else:
-            rejected.append({"particle": index, "reason": record["export_failure"]})
+            rejected.append(rejected_export(output, particle=index))
     artifacts["refitted_points"] = write_json(
         context.work_dir / "native_refitted_points.json",
         {
             "population": population,
+            "native_probe_tables": particle_probe_tables(population),
             "scope": "native final point refits; NMLL scores are NOT weights",
             "weight_scope": "original SMC row weights; coefficient refits do not make posterior parameter samples",
         },
@@ -393,6 +408,7 @@ def _discover(request, context, resolved):
                         "equation": r["equation"],
                         "weight": r["weight"],
                         "native_check": r["native_check"],
+                        "coefficient_unit_inference": r["coefficient_unit_inference"],
                     }
                     for r in positive
                 ],
@@ -405,6 +421,7 @@ def _discover(request, context, resolved):
                     "version": version("pysips"),
                     "source_revision": "e155455d1dcd569495655d49f8438ab4e2636c3f",
                     "provenance": context.provenance,
+                    "native_probe_tables": particle_probe_tables(positive),
                     "uncertainty_scope": "weighted structural points conditional on native fitted coefficient modes; no observation/parameter posterior intervals",
                     "zero_weight_particles_omitted": len(before_refit) - len(positive),
                     "coefficient_refit": False,
@@ -428,6 +445,9 @@ def _discover(request, context, resolved):
             "source_revision": "e155455d1dcd569495655d49f8438ab4e2636c3f",
             "license": "NASA-1.3",
             "native_candidates": len(models),
+            "native_outputs": native_outputs,
+            "native_output_context": native_input_context(request, request.variables, request.target,
+                stage="native point refit after SMC; weights belong to the earlier sampling population"),
             "native_graph_backend": "official Bingo Python evaluation and simplification; caller backends restored after export",
             "native_search_operators": native_ops,
             "requested_generation_operators": search_operators,

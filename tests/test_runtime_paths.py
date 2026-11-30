@@ -304,7 +304,7 @@ def test_compare_launcher_stops_before_final(
         if stage == "publish":
             checkpoint = json.loads((root / "container_execution.json").read_text())
             assert checkpoint["comparison_complete"] and checkpoint["phase"] == "publish"
-        if stage in {"prepare", "prepared"}:
+        if stage == "prepare":
             assert ("--prepared" in command) == (source_flag == "--prepared")
             assert command[command.index(source_flag) + 1] == expected_source
             root.mkdir(parents=True, exist_ok=True)
@@ -334,7 +334,7 @@ def test_compare_launcher_stops_before_final(
         ],
     )
     assert run_linux.main() == (1 if external else 0)
-    assert stages == ["prepared" if source_flag == "--prepared" else "prepare", "discover", "summarize", "compare", "publish"]
+    assert stages == ["prepare", "discover", "summarize", "compare", "publish"]
     assert len(set(images_used)) == 1 and images_used[0].startswith(
         "symbolic-handoff:run-"
     )
@@ -456,6 +456,37 @@ def test_task_forwards_explicit_extensions_and_profile_without_importing_them_on
     assert execution["status"] == ("failed" if declaration_drift else "comparison_finished")
     assert execution["runtime_extensions"]["declaration_file"] == str(declarations)
     assert "installed_in_container_only" not in sys.modules
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_task_dispatch_keeps_static_refusal_on_one_seed(launcher_project, monkeypatch, partial):
+    project = launcher_project
+    (project / "input.json").write_text("{}")
+    root = project / "results/seed-review"
+    ran = []
+
+    def checked(command, **_):
+        stage = command[command.index("scripts/container_stage.py") + 1]
+        if stage == "prepare":
+            (root / "state.json").write_text(json.dumps({
+                "search": {"engines": ["external"], "seeds": [3, 4], "allow_partial_engines": partial,
+                           "runtimes": {"external": {"profile": "core"}}},
+                "blocked": {"external/3": "unsupported seed"},
+            }))
+        if stage == "discover":
+            ran.append(command[command.index("--seed") + 1])
+
+    monkeypatch.setattr(run_linux, "checked", checked)
+    monkeypatch.setattr(sys, "argv", [
+        "run_linux.py", "--config", "input.json", "--run-dir", "results/seed-review",
+    ])
+    if partial:
+        assert run_linux.main() == 0 and ran == ["4"]
+    else:
+        with pytest.raises(RuntimeError, match="external/3: unsupported seed"):
+            run_linux.main()
+        assert ran == []
+        assert json.loads((root / "container_execution.json").read_text())["preflight_not_run"] == ["external/4"]
 
 
 def test_task_refuses_ambiguous_runtime_before_native_work(launcher_project, monkeypatch):

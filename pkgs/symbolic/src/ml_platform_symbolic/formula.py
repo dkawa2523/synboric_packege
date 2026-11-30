@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .coordinates import exact_chart, execution_region, source_axis_bounds, target_axis_bounds, validate_quantity_kinds
+from .coordinates import exact_chart, execution_region, quantity_alignment, source_axis_bounds, target_axis_bounds, validate_quantity_kinds
 from .data import digest, input_variables, public_unit, read_json, validate_model_coordinates, value_digest, write_json
 from .expression_graph import compact_equation, expanded_equation
 from .expressions import (
@@ -37,7 +37,7 @@ from .parameters import (
     with_parameters,
 )
 from .units import (
-    UnresolvedUnitConversion, apply_coordinate, apply_quantity_map, authored_calibration, convert_quantity, frozen_coordinate,
+    UnresolvedUnitConversion, apply_coordinate, apply_quantity_map, authored_calibration, convert_quantity,
     output_difference, public_to_working_coefficients, quantity_coefficients, quantity_conversion, quantity_role,
     _decimal_fraction, read_quantity_map, resolve_unit_definitions, unit_policy, unit_spec,
 )
@@ -57,12 +57,110 @@ def _decimal_data(value, *, exact=False):
     return value
 
 
+def _formula_region_data(region):
+    """Retain the arithmetic of region predicates; extension settings stay data of the extension."""
+    result = _decimal_data(region)
+    if not isinstance(region, dict):
+        return result
+    for key in ("bounds", "equalities", "inequalities"):
+        if key in region:
+            result[key] = _decimal_data(region[key], exact=True)
+    if "regions" in region:
+        result["regions"] = [_formula_region_data(child) for child in region["regions"]]
+    if "source_domain" in region:
+        result["source_domain"] = _formula_region_data(region["source_domain"])
+    return result
+
+
+def formula_schema_data(authored):
+    """Keep original source restrictions alongside the Float64 execution schema."""
+    from .domains import observation_bounds
+
+    schema = _decimal_data(authored)
+    if not isinstance(schema, dict) or not isinstance(schema.get("variables"), list):
+        return schema
+
+    if "unit_definitions" in authored:
+        schema["unit_definitions"] = _decimal_data(authored["unit_definitions"], exact=True)
+
+    def axis_limits(definitions, projected):
+        result = []
+        for definition, saved in zip(definitions, projected, strict=True):
+            limits = _decimal_data(definition.get("domain"), exact=True)
+            if limits is not None:
+                observation_bounds(limits)
+                saved["domain"] = [float(v) if isinstance(v, str) else v for v in _decimal_data(limits)]
+            result.append(limits)
+        return result
+
+    geometry = authored.get("input_geometry") or {}
+    working_bounds = axis_limits(authored["variables"], schema["variables"])
+    source = input_variables(authored)
+    bounds = axis_limits(source, input_variables(schema)) if geometry else working_bounds
+    region = geometry.get("domain")
+    exact_region = _formula_region_data(region)
+    exact_box = {"kind": "box", "columns": [v["column"] for v in source], "bounds": bounds}
+    if "execution_domain" in authored:
+        schema["execution_domain"] = _formula_region_data(authored["execution_domain"])
+    projected = schema.get("input_geometry")
+    if geometry.get("declared_domains") is not None:
+        projected["declared_domains"] = _decimal_data(geometry["declared_domains"], exact=True)
+    elif (bounds != [v.get("domain") for v in input_variables(schema)] or exact_region != _decimal_data(region)
+          or working_bounds != [v.get("domain") for v in schema["variables"]]):
+        if projected is None:
+            projected = schema["input_geometry"] = {
+                "schema_version": 1, "source_variables": deepcopy(schema["variables"]), "map": None,
+                "domain": {**exact_box, "space_id": "source",
+                           "bounds": [v.get("domain") for v in schema["variables"]]},
+            }
+        projected["declared_domains"] = [exact_box] + ([exact_region] if region else [])
+        if geometry and not geometry.get("map") and working_bounds != bounds:
+            projected["declared_domains"].append({**exact_box, "bounds": working_bounds})
+    if geometry.get("map") is not None:
+        working = schema["variables"]
+        if working_bounds != [v.get("domain") for v in working]:
+            columns = [v["column"] for v in working]
+            chart_limits = {"kind": "box", "columns": columns, "bounds": working_bounds}
+            prior = schema.get("execution_domain")
+            schema["execution_domain"] = ({"kind": "intersection", "columns": columns, "regions": [prior, chart_limits]}
+                                          if prior else chart_limits)
+            for variable, limits in zip(working, working_bounds, strict=True):
+                if variable.get("domain") != limits:
+                    variable.pop("domain", None)
+        mapping = geometry.get("declared_map") or {key: geometry["map"][key]
+                  for key in ("source_units", "target_units", "forward", "inverse")}
+        projected["declared_map"] = _decimal_data(mapping, exact=True)
+    target = authored.get("target") or {}
+    if "declared_target_domains" in authored:
+        schema["declared_target_domains"] = _decimal_data(authored["declared_target_domains"], exact=True)
+    elif target.get("domain") is not None:
+        limits = _decimal_data(target["domain"], exact=True)
+        observation_bounds(limits)
+        schema["target"]["domain"] = [float(v) if isinstance(v, str) else v for v in limits]
+        if limits != schema["target"]["domain"]:
+            schema["declared_target_domains"] = [{"unit": target.get("unit"), "bounds": limits}]
+    return schema
+
+
+def _formula_input_data(plan):
+    result = _decimal_data(plan)
+    if not isinstance(plan, dict):
+        return result
+    if "schema" in plan:
+        result["schema"] = formula_schema_data(plan["schema"])
+    elif isinstance(plan.get("source"), dict):
+        result["source"] = _formula_input_data(plan["source"])
+    if "options" in plan:
+        result["options"] = formula_math_options(plan["options"])
+    return result
+
+
 def formula_math_options(options):
     """Preserve exact input literals where the mathematical request consumes them."""
     if not isinstance(options, dict):
         return _decimal_data(options)
     result = _decimal_data(options)
-    for field, exact_fields in (("properties", {"domain", "at", "bounds"}), ("compare", {"domain"}),
+    for field, exact_fields in (("properties", {"domain", "at", "bounds"}),
                                 ("paths", {"at", "direction", "steps", "derivative_step", "local_exponent"}),
                                 ("surfaces", {"axes", "at", "reference"})):
         if isinstance(options.get(field), list):
@@ -71,6 +169,13 @@ def formula_math_options(options):
                 if isinstance(item, dict) else _decimal_data(item)
                 for item in options[field]
             ]
+    if isinstance(options.get("compare"), list):
+        for index, item in enumerate(options["compare"]):
+            if isinstance(item, dict):
+                reference = _formula_input_data(item)
+                if "domain" in item:
+                    reference["domain"] = _decimal_data(item["domain"], exact=True)
+                result["compare"][index] = reference
     if "reference" in options:
         result["reference"] = _decimal_data(options["reference"], exact=True)
     return result
@@ -80,10 +185,7 @@ def _formula_plan_file(path):
     plan = read_json(path, parse_float=Decimal)
     if not isinstance(plan, dict):
         raise ValueError("Formula input must be an object")
-    result = _decimal_data(plan)
-    if "options" in plan:
-        result["options"] = formula_math_options(plan["options"])
-    return result
+    return _formula_input_data(plan)
 
 
 def _editable(value):
@@ -405,9 +507,10 @@ def _mark_mathematical_state(declaration):
 
 
 def _native_formal_source(output):
-    admission = output["admission"]
+    from .profile_evidence import native_admission
+
     return {
-        "native_admission": {key: deepcopy(admission[key]) for key in ("status", "stage", "reason") if key in admission},
+        "native_admission": native_admission(output),
         "numerical_availability": deepcopy(output["numerical_availability"]),
         "formal_semantics": deepcopy(output["formal_semantics"]),
     }
@@ -615,7 +718,7 @@ def _declaration(source, *, reading=False):
         raise ValueError("Unknown formula input setting; analysis requests belong under options")
     if ("expression" in source) == ("equation" in source):
         raise ValueError("Formula input needs exactly one expression or equation")
-    schema = _editable(source.get("schema"))
+    schema = formula_schema_data(_editable(source.get("schema")))
     if not isinstance(schema, dict) or not {"variables", "target"} <= schema.keys():
         raise ValueError("Formula schema must declare variables and the target quantity")
     coordinates = schema.get("unit_coordinates", {})
@@ -1318,7 +1421,7 @@ def _sample_paths(declaration, prediction, options):
     paths = []
     for index, (spec, X) in enumerate(inputs):
         public, valid, working, input_valid, whole = public_prediction(
-            prediction.record, X, schema, source_points=path_readings(spec, spec["source_columns"]))
+            prediction.record, path_readings(spec, spec["source_columns"]), schema)
         unit = public_unit(schema, schema["target"])
         terms, scope, reconstruction = sample_parts(
             prediction.equation, prediction.record, context, X, [f"query:{i}" for i in range(len(X))],
@@ -2425,7 +2528,7 @@ def _stability(prediction, paths, precision):
         for path in paths:
             readings = path_readings(path, path["source_columns"])
             X, _ = public_points(readings, schema)
-            _, _, floats, _, valid = public_prediction(prediction.record, X, schema, source_points=readings)
+            _, _, floats, _, valid = public_prediction(prediction.record, readings, schema)
             references, errors, reasons = [], [], []
             for point, value, ok in zip(X, floats, valid, strict=True):
                 if not np.isfinite(point).all():
@@ -2580,7 +2683,7 @@ def _perturbations(declaration, prediction, paths, options):
         for path in paths:
             points = path_readings(path, columns)
             working, _, _ = probe_coordinates(points, schema, units)
-            base = public_prediction(prediction.record, None, schema, source_points=points)
+            base = public_prediction(prediction.record, points, schema)
             item = {"kind": "input_finite_change", "column": column, "request": deepcopy(step), "path_id": path["id"],
                     "path_identity": path["path_identity"], "public_step": float(width),
                     "input_unit": public_unit(schema, definitions[column]), "changes": {}}
@@ -2588,7 +2691,7 @@ def _perturbations(declaration, prediction, paths, options):
                 changed_points = displaced_readings(points, direction, sign * width)
                 changed_working, _, _ = probe_coordinates(changed_points, schema, units)
                 representable = displacement_resolution(working, changed_working, projected, sign * float(width))
-                changed = public_prediction(prediction.record, None, schema, source_points=changed_points)
+                changed = public_prediction(prediction.record, changed_points, schema)
                 changed = (changed[0], changed[1] & representable, *changed[2:])
                 item["changes"][label] = {"source_points": _clean(np.asarray(changed_points, dtype=float).tolist()),
                                           "step_representable": representable.tolist(), **contrast(base, changed)}
@@ -2604,8 +2707,8 @@ def _perturbations(declaration, prediction, paths, options):
                 "paths": []}
         for path in paths:
             source_points = path_readings(path, columns)
-            base = public_prediction(prediction.record, None, schema, source_points=source_points)
-            changed = public_prediction(changed_prediction.record, None, schema, source_points=source_points)
+            base = public_prediction(prediction.record, source_points, schema)
+            changed = public_prediction(changed_prediction.record, source_points, schema)
             item["paths"].append({"path_id": path["id"], "path_identity": path["path_identity"], **contrast(base, changed)})
         results.append(item)
     for path in paths:
@@ -2786,7 +2889,8 @@ def _joint_input_premises(schema, working, *, source=None):
         equalities.extend(rows)
         guards.extend(bounds)
     if source is not None and (geometry is None or geometry.get("map") is not None):
-        rows, bounds = _exact_affine_region({"kind": "box", "bounds": [v.get("domain") for v in schema["variables"]]}, working)
+        limits = [v.get("domain") for v in schema["variables"]]
+        rows, bounds = _exact_affine_region({"kind": "box", "bounds": limits}, working)
         equalities.extend(rows)
         guards.extend(bounds)
     if geometry:
@@ -2837,44 +2941,13 @@ def _validate_comparison_domain(domain, schema):
 
 def _comparison_units(left, right, *, exact=True, source_inputs=False):
     """Map declared right working quantities into the matching left coordinates."""
-    def quantity(schema, definition):
-        with unit_policy(schema):
-            return unit_spec(definition.get("unit")), quantity_role(definition)
-
-    def physical_conversion(schema, definition):
-        saved = frozen_coordinate(schema, definition)
-        if saved is None:
-            return True
-        with unit_policy(schema):
-            return (saved["scale"], saved["offset"]) == quantity_conversion(
-                public_unit(schema, definition), definition.get("unit"), quantity_role(definition))
-
-    def alignment(a, b):
-        if a["column"] != b["column"]:
-            raise ValueError("Comparison needs the same declared input/output quantities in the same order")
-        if (frozen_coordinate(left, a) != frozen_coordinate(right, b)
-                and not (physical_conversion(left, a) and physical_conversion(right, b))):
-            raise ValueError("Different non-unit coordinate maps need an explicit shared physical declaration")
-        left_spec, left_role = quantity(left, a)
-        right_spec, right_role = quantity(right, b)
-        if left_role != right_role:
-            raise ValueError("Comparison quantity roles differ")
-        left_kind, right_kind = a.get("quantity_kind"), b.get("quantity_kind")
-        if left_kind is not None and right_kind is not None and left_kind != right_kind:
-            raise ValueError("Comparison quantity kinds differ")
-        if left_spec == right_spec and a.get("unit") == b.get("unit"):
-            return Fraction(1), Fraction(0)
-        if left_spec is None or right_spec is None:
-            raise ValueError("Comparison requires compatible units with established meanings")
-        return quantity_coefficients(right_spec, left_spec, left_role, require_exact=exact)
-
     left_axes, right_axes = (input_variables(left), input_variables(right)) if source_inputs else (left["variables"], right["variables"])
     if len(left_axes) != len(right_axes):
         raise ValueError("Comparison input quantities differ")
     if left.get("equation_check_policy") != right.get("equation_check_policy"):
         raise ValueError("Comparison requires the same frozen equation-check policy")
-    inputs = [alignment(a, b) for a, b in zip(left_axes, right_axes, strict=True)]
-    target = alignment(left["target"], right["target"])
+    inputs = [quantity_alignment(left, a, right, b, exact=exact) for a, b in zip(left_axes, right_axes, strict=True)]
+    target = quantity_alignment(left, left["target"], right, right["target"], exact=exact)
     if exact and not source_inputs and _affine_bounds(target_axis_bounds(right), *target) != target_axis_bounds(left):
         raise ValueError("Comparison target support differs after resolving units")
     return inputs, target
@@ -3212,7 +3285,7 @@ def _comparison_prediction(prediction, schema, alignment, source_points):
     from .equation_evaluation.numerical import public_prediction
 
     if alignment is None:
-        public, valid, values, _, working_valid = public_prediction(prediction.record, None, schema, source_points=source_points)
+        public, valid, values, _, working_valid = public_prediction(prediction.record, source_points, schema)
         return public, valid, values, working_valid
     _, target = alignment
     left_units = {variable["column"]: public_unit(schema, variable) for variable in input_variables(schema)}
@@ -3223,7 +3296,7 @@ def _comparison_prediction(prediction, schema, alignment, source_points):
         raise ValueError("Comparison input unit definitions conflict between the two frozen declarations")
     with unit_policy(prediction.schema, definitions={**left_definitions, **right_definitions}):
         _, _, right_values, _, valid = public_prediction(
-            prediction.record, None, prediction.schema, source_points=source_points, source_units=left_units,
+            prediction.record, source_points, prediction.schema, source_units=left_units,
         )
     values = apply_quantity_map(right_values, *target, allow_invalid=True)
     valid = valid & np.isfinite(values)
@@ -3813,7 +3886,7 @@ def _analyze_formula(plan, *, run_dir):
                 for path in result["paths"]:
                     source_points = path_readings(path, path["source_columns"])
                     a, av, aw, _, a_working_valid = public_prediction(
-                        prediction.record, None, schema, source_points=source_points)
+                        prediction.record, source_points, schema)
                     b, bv, bw, b_working_valid = _comparison_prediction(other_prediction, schema, alignment, source_points)
                     valid = av & bv
                     domain_valid = np.ones(len(source_points), dtype=bool)

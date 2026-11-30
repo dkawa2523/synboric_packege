@@ -5,9 +5,9 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "workbench-demo-extension"
 version = "1.0.0"
-description = "Explicit installed region, native adapter and evaluation extension example"
+description = "Explicit polynomial, period-search, region and evaluator extensions"
 requires-python = ">=3.11"
-dependencies = ["ml-platform-symbolic==2.2.0"]
+dependencies = ["ml-platform-symbolic==2.2.0", "astropy==7.2.3"]
 
 [tool.setuptools]
-py-modules = ["workbench_demo_extension"]
+py-modules = ["workbench_demo_extension", "workbench_lomb_scargle"]

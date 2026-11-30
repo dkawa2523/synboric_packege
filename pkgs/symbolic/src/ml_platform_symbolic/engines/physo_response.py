@@ -9,6 +9,7 @@ import hashlib
 from pathlib import Path
 import numpy as np
 from ..expressions import evaluate
+from .base import constraint_activity
 from ..fitting import fit_coefficients, fit_constraints
 from ..response_search import response_bounds, response_values, response_feasible
 
@@ -132,8 +133,8 @@ class ResponseReward:
                 'native_reward_equal_duplicate_elimination': False,
                 'native_duplicate_setting_overridden': getattr(self, 'native_duplicate_requested', None),
                 'factory_calls': self.factory_calls, 'counts': dict(self.counts),
-                'execution': {'evaluated': self.constraint_evaluations > 0, 'count': self.constraint_evaluations,
-                              'unit': 'constraint evaluations before native reward'},
+                'execution': constraint_activity('direct', self.constraint_evaluations, unit='coefficient constraint evaluations',
+                    stage='coefficient_optimization', source='Counter in the PhySO coefficient fit constraint callback before native reward and RNN update'),
                 'count_scope': 'program visits across reward batches; repeated structures count again',
                 'batches': self.batches, 'examples': self.examples,
                 'max_nfev_per_program': self.request.options.get('response_max_nfev', 200)}

@@ -37,9 +37,9 @@ def test_coherent_differences_complete_dimensions_without_inventing_roles(tmp_pa
     X = np.array([[-1.0], [0.0], [2.0]])
     request = DiscoveryRequest(X, 2.5 * X[:, 0], np.arange(3), variables, target,
                                ["mul"], {"max_nodes": 9}, 17, {})
-    candidate = checked_candidate("quantity", 0, equation, request, lambda p: 2.5 * p[:, 0])
+    candidate = checked_candidate(0, equation, request, lambda p: 2.5 * p[:, 0])
     assert candidate.equation == typed
-    assert candidate.native_check["coefficient_unit_inference"] == evidence
+    assert candidate.coefficient_unit_inference == evidence
     model = load_prediction(save_prediction(tmp_path / "difference.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": typed}, {
         "variables": variables, "target": target, "feature_ranges": [[-1, 2]],
     }, {"coefficient_unit_inference": evidence})))

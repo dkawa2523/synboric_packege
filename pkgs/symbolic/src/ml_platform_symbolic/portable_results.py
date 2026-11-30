@@ -6,11 +6,8 @@ collection; it never reconstructs a predictor from a rounded display equation.
 
 import csv
 import io
-import os
 import re
-import tempfile
 from copy import deepcopy
-from datetime import UTC, datetime
 from pathlib import Path
 
 from ._version import package_identity, runtime_identity
@@ -25,10 +22,11 @@ from .hypothesis_storage import (
     unpack_hypotheses,
     write_hypotheses,
 )
-from .report_storage import EVIDENCE_DIRECTORY, INDEX_NAME, OUTPUT_LAYOUT, REPORT_INDEX_BYTES, REPORT_NAME, report_entry_limit
+from .publication import cached, checkpoint, require_published
+from .report_storage import EVIDENCE_DIRECTORY, INDEX_NAME, REPORT_INDEX_BYTES, REPORT_NAME, report_entry_limit
 
 MAX_RESULT_ENTRY_BYTES = 100_000_000
-RESULT_SCHEMA = 19
+RESULT_SCHEMA = 20
 
 
 def _runtime_requirements(schema):
@@ -149,13 +147,14 @@ def _interval_artifact(metadata, schema, view, *, catalog):
 
 def _subject_kind(record):
     """Use the same saved format for publication and not-yet-included actions."""
-    from .hypotheses import prediction_equations
+    from .hypotheses import point_prediction
 
     if record.get("kind") == "formula_declaration":
         return "formula"
-    if prediction_equations(record) and record.get("native_check", {}).get("passed") is not False:
+    _, reason = point_prediction(record)
+    if reason is None:
         return "prediction"
-    return "relation" if record.get("kind") == "implicit" else "record"
+    return "relation" if record["kind"] == "implicit" else "record"
 
 
 def _formula_subject(record, kind):
@@ -181,7 +180,7 @@ def _subject_capabilities(record, kind):
 
 def _operation_guide(operation, schema, card, view, *, pairs=None):
     """Receiving instructions for one actual operation; no numerical execution."""
-    from .coordinates import input_variables
+    from .coordinates import declared_axis_domains, input_variables
     from .data import public_unit
     titles = {"point_prediction": "新しい入力でtargetの点値を計算する",
               "response_difference": "明示した二点のtarget予測差を計算する",
@@ -190,8 +189,9 @@ def _operation_guide(operation, schema, card, view, *, pairs=None):
               "formula_analysis": "保存した式宣言で数学要求を解析する",
               "saved_record": "保存宣言を読む（数値実行物なし）"}
     csv_input = operation not in {"formula_analysis", "saved_record"}
+    domains = declared_axis_domains(schema) if csv_input else {}
     required = [{"column": v["column"], "role": "公開入力", "unit": public_unit(schema, v),
-                 "declared_working_domain": deepcopy(v.get("domain")), "working_unit": v.get("unit"),
+                 **domains[v["column"]], "working_unit": v.get("unit"),
                  "domain_coordinates": "canonical source inputs before input geometry"} for v in input_variables(schema)] if csv_input else []
     group = execution_group(card.get("record") or card) if csv_input else None
     if group is not None:
@@ -202,7 +202,7 @@ def _operation_guide(operation, schema, card, view, *, pairs=None):
     if operation == "relation_residual":
         target = schema["target"]
         required.append({"column": target["column"], "role": "実際に観測したtarget", "unit": public_unit(schema, target),
-                         "declared_working_domain": deepcopy(target.get("domain")), "working_unit": target.get("unit"),
+                         **domains[target["column"]], "working_unit": target.get("unit"),
                          "domain_coordinates": "canonical target"})
     columns = list(dict.fromkeys(row["column"] for row in required))
     example = io.StringIO()
@@ -352,18 +352,23 @@ def _write_subject(directory, index, card, view, *, evidence_digests=None):
     metadata_sha256 = None
     if kind == "formula":
         _validate_declaration(record)
-        write_json(path, record, indent=None, max_bytes=20_000_000)
+        if not cached(path):
+            write_json(path, record, indent=None, max_bytes=20_000_000)
         receiving_id = None
     else:
         verify_subject(record)
         if kind == "prediction":
             metadata = _subject_metadata(record, card, view)
             metadata_sha256 = value_digest(metadata)
-            save_prediction(path, Prediction(record, metadata))
+            if not cached(path):
+                save_prediction(path, Prediction(record, metadata))
             receiving_id = None if execution_group(record) else bundle_subject_id(path)
         else:
-            write_hypotheses(path, [record], max_bytes=20_000_000 if kind == "relation" else MAX_RESULT_ENTRY_BYTES)
+            if not cached(path):
+                write_hypotheses(path, [record], max_bytes=20_000_000 if kind == "relation" else MAX_RESULT_ENTRY_BYTES)
             receiving_id = relation_subject_id(path, record["id"]) if kind == "relation" else None
+    if not cached(path):
+        checkpoint(path)
     return {
         "file": path.relative_to(directory).as_posix(), "kind": kind,
         "source_id": card["id"], "source_label": card.get("label"),
@@ -415,7 +420,8 @@ def _next_action(alias, entry, inputs, target, *, individual=False, formula_opti
             + f"result = {operation})\nprint(result)\n"
             "# predictions/のREADME.txt・inputs.csv・predictions.csv・prediction_info.jsonを一組で保持します。\n"
             + ("# validは有限実行だけを表し、精度・共同支持・用途採用を保証しません。" if kind == "prediction" else
-               f"# 観測target列{target['column']!r}も必要です。無効行があれば全体を拒否し、行を削除しません。"))
+               f"# 観測target列{target['column']!r}も必要です。残差を計算できない行はvalid=Falseとし、"
+               "invalid_reasonに理由を保存します。"))
 
 
 def _subject_operations(alias, entry, card, view):
@@ -456,7 +462,7 @@ def _subject_operations(alias, entry, card, view):
 def _operation_facts(guide):
     """Check the input and evidence binding independently of explanatory text."""
     fields = ("id", "input_kind", "execution_group", "guard_coordinates", "condition_refs", "missing_parameters")
-    columns = ("column", "unit", "declared_working_domain", "working_unit", "required_literal")
+    columns = ("column", "unit", "declared_public_domain", "declared_working_domain", "domain_conversion_unresolved", "working_unit", "required_literal")
     required = guide.get("required_columns")
     identifier = guide.get("identifier")
     if (not isinstance(required, list) or any(not isinstance(row, dict) for row in required)
@@ -637,17 +643,9 @@ def _verify_entry(directory, files, name, limit):
 
 
 def _result_output_index(directory, manifest):
-    from .data import decode_json
-    from .report_storage import _read_entry
+    from .report_storage import _inventory
 
-    index = decode_json(_read_entry(directory, {INDEX_NAME: manifest["output_index_sha256"]},
-                                    INDEX_NAME, REPORT_INDEX_BYTES))
-    if (not isinstance(index, dict) or index.get("layout_version") != OUTPUT_LAYOUT
-            or not isinstance(index.get("files"), dict)):
-        raise ValueError("Result package needs the current complete output inventory")
-    if any(index["files"].get(name) != sha for name, sha in manifest["execution_files"].items()):
-        raise ValueError("Result execution members differ from the output inventory")
-    return index
+    return _inventory(directory, manifest)
 
 
 def _verify_report_identity(view, manifest):
@@ -863,27 +861,36 @@ def export_result(
             or any(not isinstance(alias, str) or not alias.strip() or "\n" in alias
                    or not isinstance(selector, str) for alias, selector in subjects.items())):
         raise ValueError("subjects maps single-line receiving aliases to frozen report IDs or stable labels")
-    directory = Path(run_dir).resolve()
-    if directory.exists():
-        raise ValueError(f"Output must be new: {directory}")
+    directory = Path(run_dir).absolute()
     directory.parent.mkdir(parents=True, exist_ok=True)
     view = load_report_view(
-        source, decision_dir=decision_dir, audit_dir=audit_dir, prediction_interval=prediction_interval,
+        source, decision_dir=decision_dir, audit_dir=audit_dir, prediction_interval=prediction_interval, _defer_diagnostics=True,
         coverage=coverage, show_ids=show_ids, supplemental_comparison=supplemental_comparison,
     )
     catalog = _catalog(view)
     if (prediction_interval is None and (Path(source) / "result_manifest.json").is_file()
             and (view.get("reuse") or {}).get("interval") == "interval"):
         prediction_interval = Path(source).resolve() / "interval"
-    view["detached_result"] = {
-        "created_at": datetime.now(UTC).isoformat(),
-        "scope": "Stored answers and explicit subjects; source paths/exposure are historical references.",
-    }
     if (view.get("decision") or {}).get("interval_sha256") and prediction_interval is None:
         raise ValueError("Calibrated-use handoff must include its assessed prediction_interval explicitly")
-    with tempfile.TemporaryDirectory(prefix=f".{directory.name}-", dir=directory.parent) as temporary:
-        staged = Path(temporary) / "result"
-        staged.mkdir()
+    from .publication import publication
+
+    interval_inputs = {}
+    if prediction_interval is not None:
+        for name in ("prediction.json", "interval.json", COVERAGE_OBSERVATIONS):
+            path = Path(prediction_interval) / name
+            if path.exists():
+                interval_inputs[name] = digest(path)
+    options = {"kind": "export", "figures": figures, "html": True, "subjects": list(subjects.items()),
+               "show": show_ids, "interval": interval_inputs}
+    with publication(directory, view, options) as state:
+        if state is None:
+            return directory
+        staged = state.stage
+        view["detached_result"] = {
+            "created_at": state.created_at,
+            "scope": "Stored answers and explicit subjects; source paths/exposure are historical references.",
+        }
         entries, evidence_digests = {}, {}
         included = set()
         for index, (alias, selector) in enumerate(subjects.items(), 1):
@@ -902,11 +909,18 @@ def export_result(
                 view["display_rule"] = "Saved display subjects plus explicitly packaged inputs; display is not comparison or adoption"
         if prediction_interval is not None:
             interval_dir = staged / "interval"
-            interval_dir.mkdir()
+            interval_dir.mkdir(exist_ok=True)
             for name in ("prediction.json", "interval.json"):
-                shutil.copy2(Path(prediction_interval) / name, interval_dir / name)
+                if not cached(interval_dir / name):
+                    shutil.copy2(Path(prediction_interval) / name, interval_dir / name)
+                if digest(interval_dir / name) != interval_inputs[name]:
+                    raise ValueError("Interval input changed during result publication")
+                checkpoint(interval_dir / name, interval_inputs[name])
             fingerprint = digest(interval_dir / "interval.json")
             observations = read_coverage_observation_use(prediction_interval, fingerprint)
+            ledger = Path(prediction_interval) / COVERAGE_OBSERVATIONS
+            if (digest(ledger) if ledger.exists() else None) != interval_inputs.get(COVERAGE_OBSERVATIONS):
+                raise ValueError("Coverage observation input changed during result publication")
             heldout = view["interval"].get("heldout")
             if heldout is not None:
                 observations.append(coverage_observation_use(heldout, fingerprint, calibration=view["interval"]))
@@ -929,11 +943,11 @@ def export_result(
             "next_action": "受け取ったフォルダー一式をreceived-resultとして保持し、対象別のコードで新CSVを処理します。"
                            "個別ファイルだけを使う場合は、その専用手順を選びます。入力単位と保存先は実際の利用に合わせます。",
         }
-        files = _write_output_data(view, output_dir=staged, figures=figures, include_html=True)
+        files = _write_output_data(view, output_dir=staged, figures=figures, include_html=True, resuming=True)
         execution_files = _execution_entry_limits(entries, interval=view["reuse"]["interval"])
         manifest = {
             "schema_version": RESULT_SCHEMA, "kind": "frozen_equation_result",
-            "output_index_sha256": digest(staged / INDEX_NAME),
+            "publication_sha256": digest(staged / INDEX_NAME),
             "execution_files": {name: files[name] for name in execution_files},
             "artifact_kind": view.get("artifact_kind"), "artifact_source": view.get("artifact_source"),
             "subjects": entries, "interval": view["reuse"]["interval"],
@@ -952,11 +966,11 @@ def export_result(
         for entry in entries.values():
             _read_subject(staged / entry["file"], entry, manifest, view, catalog=catalog_index,
                           evidence_digests=evidence_digests)
-        os.replace(staged, directory)
     return directory
 
 
 def _read_manifest(directory):
+    require_published(directory)
     path = directory / "result_manifest.json"
     if path.is_symlink() or path.stat().st_size > REPORT_INDEX_BYTES:
         raise ValueError("Result manifest exceeds its owned package boundary")
@@ -972,7 +986,7 @@ def _read_manifest(directory):
     if members.keys() != manifest["execution_files"].keys():
         raise ValueError("Result package has missing or unexpected execution members")
     if any(not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{64}", sha) is None
-           for sha in (manifest.get("output_index_sha256"), *manifest["execution_files"].values())):
+           for sha in (manifest.get("publication_sha256"), *manifest["execution_files"].values())):
         raise ValueError("Unsupported result inventory binding")
     execution = manifest.get("execution")
     if (not isinstance(execution, dict) or set(execution) != {"producer_runtime", "decision"}
@@ -1045,20 +1059,19 @@ def _load_result_execution(directory, *, subject=None, interval=False, residual=
     return model, producer, {name: files[name] for name in entries}
 
 
-def load_result(directory, *, load_predictors=True):
+def load_result(directory, *, load_predictors=True, _defer_diagnostics=False):
     """Verify the complete current package and read its saved inputs and answers."""
     from .hypotheses import Prediction
     from .implicit import ImplicitRelation, _relation_metadata
     from .prediction_intervals import PredictionInterval
     from .report_data import resolve_report_view
-    from .report_storage import _read_report_document
+    from .report_storage import ReportDocument
 
     directory = Path(directory).resolve()
     manifest = _read_manifest(directory)
     inventory = _safe_entries(directory, manifest)
-    view = resolve_report_view(_read_report_document(directory, inventory))
+    view = resolve_report_view(ReportDocument(directory, inventory, manifest).get(()), _defer_diagnostics=_defer_diagnostics)
     catalog = {card["id"]: card for card in _catalog(view)}
-    _verify_report_identity(view, manifest)
     reuse = view.get("reuse") or {}
     if reuse.get("subjects") != manifest["subjects"] or reuse.get("interval") != manifest.get("interval"):
         raise ValueError("Result reuse instructions differ from the packaged artifacts")

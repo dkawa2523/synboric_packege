@@ -20,15 +20,15 @@ from .data import (
     read_json,
     relative_reference,
     replicate_site_column,
+    save_study_plan,
     value_digest,
     write_json,
+    write_study_request,
 )
 
 
 def _plan(value):
-    from .config import load_config
-
-    value = load_config(value) if isinstance(value, (str, Path)) else deepcopy(value)
+    value = deepcopy(value)
     allowed = {"mode", "unit", "resample_seeds", "search_seeds", "engines", "operation", "fit", "study_plan", "structure_patterns"}
     if not isinstance(value, dict) or set(value) - allowed:
         raise ValueError("Stability plan declares mode/unit/seeds/engines/operation/fit/study_plan/structure_patterns")
@@ -94,14 +94,19 @@ def prepare_stability(prepared, plan, *, run_dir):
     from ._version import runtime_identity
     from .equation_evaluation.api import (
         _observation_context,
+        _study_plan_file,
         final_exposure,
         open_study_evidence,
         resolve_study_inputs,
     )
-    from .input_review import review_prepared
+    from .input_review import save_preparation_review
+    declared = None
+    if isinstance(plan, (str, Path)):
+        plan, _, declared = _study_plan_file(plan, section=("study_plan",))
     request = _plan(plan)
     refs, provenance = load_prepared_run(prepared)
-    parent_context, parent_arrays = resolve_study_inputs(request.get("study_plan", {}), refs, provenance)
+    parent_context, parent_arrays = resolve_study_inputs(request.get("study_plan", {}), refs, provenance,
+                                                        declared=declared)
     parent_context["final_exposure"] = final_exposure(provenance, [], history=parent_context["final_history"])
     observation_context = _observation_context(parent_context, parent_arrays)
     fit_source = None
@@ -268,15 +273,10 @@ def prepare_stability(prepared, plan, *, run_dir):
                 stability_parent={"prepared_sha256": parent_hash, "resample_seed": resample_seed,
                                   "search_seed": search_seed, "draw_sha256": draw_hash, "selection_sha256": selection_hash,
                                   "final_copied": False})
-            child_provenance.pop("preparation", None)
-            write_json(child / "run.json", child_provenance)
-            review = review_prepared(child / "run.json")
-            write_json(child / "input_review.json", review)
-            child_provenance["preparation"] = {"review_sha256": digest(child / "input_review.json")}
             child_plan = {"final_history": "unknown", **request.get("study_plan", {})}
-            write_json(child / "study_plan.json", child_plan)
-            child_provenance["preparation"]["study_plan_sha256"] = digest(child / "study_plan.json")
+            child_provenance["preparation"] = save_study_plan(child, child_plan, declared)
             write_json(child / "run.json", child_provenance)
+            save_preparation_review({"run": child / "run.json"})
             scheduled.append({"run_id": run_id, "resample_seed": resample_seed, "search_seed": search_seed,
                               "prepared": str((child / "run.json").relative_to(directory)),
                               "prepared_sha256": digest(child / "run.json"),
@@ -289,7 +289,7 @@ def prepare_stability(prepared, plan, *, run_dir):
                 "meaning": "Train draws and search seeds; not posterior probabilities or prediction intervals"}
     if fit_source is not None:
         manifest["fit_source"] = fit_source
-    write_json(directory / "experiment.json", manifest)
+    write_study_request(directory / "experiment.json", manifest, {"plan": {"study_plan": declared}} if declared else None)
     return directory
 
 
@@ -313,11 +313,11 @@ def _fixed_fit_source(directory, manifest):
 def run_stability_fit(experiment, run_id, *, run_dir=None):
     """Execute a scheduled fixed-structure refit using existing fit and comparison."""
     from .equation_comparison import compare_equations
-    from .equation_evaluation.api import create_study, open_study_evidence
+    from .equation_evaluation.api import _study_plan_file, create_study, open_study_evidence
     from .estimation import fit_hypotheses
     from .hypotheses import Prediction, save_prediction
 
-    directory, manifest = _experiment(experiment)
+    directory, manifest, _ = _experiment(experiment)
     run = next((r for r in manifest["runs"] if r["run_id"] == run_id), None)
     if run is None or run["operation"] != "fit":
         raise ValueError("Unknown scheduled fit run")
@@ -335,14 +335,16 @@ def run_stability_fit(experiment, run_id, *, run_dir=None):
     prepared = directory / run["prepared"]
     if digest(prepared) != run["prepared_sha256"]:
         raise ValueError("Stability child prepared changed")
-    child_plan = read_json(prepared.parent / "study_plan.json")
-    study = create_study({**child_plan, "prepared_run": str(prepared), "sources": sources}, run_dir=task / "initial-study")
+    child_plan, _, declared = _study_plan_file(prepared.parent / "study_plan.json")
+    study = create_study({**child_plan, "prepared_run": str(prepared), "sources": sources},
+                         run_dir=task / "initial-study", _declared_fields=declared)
     with open_study_evidence(study, verify_sources=True) as (_, imported, _, _):
         imported_ids = [r["id"] for r in imported]
     fit = fit_hypotheses(study, run_dir=task / "fits", ids=imported_ids,
                          estimator=options.get("estimator", "least_squares"), options=options.get("options"))
     fitted = read_json(fit / "fits.json")["artifacts"]
-    study = create_study({**child_plan, "prepared_run": str(prepared), "sources": [{"derived": p} for p in fitted]}, run_dir=task / "study")
+    study = create_study({**child_plan, "prepared_run": str(prepared), "sources": [{"derived": p} for p in fitted]},
+                         run_dir=task / "study", _declared_fields=declared)
     return compare_equations(study, run_dir=task / "comparison", by_method=True)
 
 
@@ -397,12 +399,13 @@ def _check_child_fits(task, context, records, sources, options):
 
 
 def _experiment(source):
+    from .equation_evaluation.api import _study_plan_file, _validate_observation_context
+
     directory = Path(source).resolve()
     path = directory / "experiment.json" if directory.is_dir() else directory
-    manifest = read_json(path)
+    manifest, _, declared = _study_plan_file(path, section=("plan", "study_plan"))
     if manifest.get("schema_version") != 3 or manifest.get("result_kind") != "stability_experiment":
         raise ValueError("Expected a current stability experiment")
-    from .equation_evaluation.api import _validate_observation_context
 
     _validate_observation_context(manifest.get("observation_context"))
     if manifest["observation_context"]["prepared_sha256"] != manifest["parent"]["prepared_sha256"]:
@@ -410,7 +413,7 @@ def _experiment(source):
     _validate_fit_source(manifest, manifest["plan"])
     if digest(path.parent / manifest["parent"]["run"]) != manifest["parent"]["prepared_sha256"]:
         raise ValueError("Stability parent preparation changed")
-    return path.parent, manifest
+    return path.parent, manifest, declared
 
 
 def _validate_fit_source(saved, plan):
@@ -486,7 +489,7 @@ def compare_stability(experiment, *, run_dir):
     from .data import model_output
     from .units import output_difference, output_width
 
-    directory, manifest = _experiment(experiment)
+    directory, manifest, declared = _experiment(experiment)
     plan = manifest["plan"]
     patterns = plan.get("structure_patterns")
     methods = plan["engines"] if patterns else []
@@ -622,7 +625,8 @@ def compare_stability(experiment, *, run_dir):
     if patterns:
         result["structure_patterns"] = _pattern_frequencies(plan, results)
     _validate_stability_result(result)
-    write_json(output / "result.json", result)
+    write_study_request(output / "result.json", result,
+                        {"assumptions": {"plan": {"study_plan": declared}}} if declared else None)
     write_json(output / "manifest.json", {"schema_version": 1, "kind": "stability_result",
         "files": {p.relative_to(output).as_posix(): digest(p) for p in sorted(output.rglob("*")) if p.is_file()}})
     return output
@@ -630,13 +634,16 @@ def compare_stability(experiment, *, run_dir):
 
 def read_stability_result(source):
     """Read detached saved evidence, without accessing parent runs or predicting."""
+    from decimal import Decimal
+
     from .data import verify_inventory
+    from .formula import _decimal_data
 
     directory = Path(source).resolve()
     if directory.is_file():
         directory = directory.parent
     verify_inventory(directory, "stability_result", required=("result.json",))
-    result = read_json(directory / "result.json")
+    result = read_json(directory / "result.json", parse_float=lambda token: _decimal_data(Decimal(token), exact=True))
     _validate_stability_result(result)
     return result
 

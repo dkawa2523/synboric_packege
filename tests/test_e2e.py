@@ -179,17 +179,17 @@ def test_real_e2e_native_export_and_shape_correct_refinement(tmp_path):
         {"beam_size": 8, "n_trees_to_refine": 8, "refinement_seconds": 3},
     )
     baseline = discover(request, DiscoveryContext(tmp_path / "baseline", "cpu", assets))
-    job = write_json(tmp_path / "checkpointed" / "job.json", {"seed": request.seed})
+    job = write_json(tmp_path / "checkpointed" / "job.json", {"seed": request.seed, "variables": request.variables})
     saved_stages = []
 
     def checkpoint(snapshot):
         saved_stages.append(snapshot.summary)
-        return save_progress(job, snapshot, {})
+        return save_progress(job, snapshot, {}, request._probe_tables)
 
     result = discover(request, DiscoveryContext(job.parent, "cpu", assets, checkpoint=checkpoint))
     assert result.status == "ok" and result.candidates
     assert baseline.candidates == result.candidates
-    assert all("response_fit_applied" not in candidate.native_check for candidate in result.candidates)
+    assert all("response_fit_applied" not in candidate.fit for candidate in result.candidates)
     assert read_json(baseline.native_artifacts["native_candidates"]) == read_json(result.native_artifacts["native_candidates"])
     assert baseline.summary["effective_search_options"] == result.summary["effective_search_options"]
     assert baseline.summary["native_row_usage"] == result.summary["native_row_usage"]
@@ -198,9 +198,9 @@ def test_real_e2e_native_export_and_shape_correct_refinement(tmp_path):
     assert saved_stages[0]["native_refinement_counts"]["BFGS"] == 0
     assert saved_stages[0]["native_refinement_counts"]["NoRef"] > 0
     saved, _, _ = load_progress(job, v)
-    assert any(candidate.native_check["refinement_type"] == "BFGS" for candidate in saved.candidates)
+    assert any(candidate.details["refinement_type"] == "BFGS" for candidate in saved.candidates)
     for candidate in saved.candidates:
-        assert "/completed/" in candidate.candidate_id
+        assert candidate.candidate_id.startswith("completed/")
         assert any(replace(candidate, candidate_id=terminal.candidate_id) == terminal for terminal in result.candidates)
     assert result.summary["native_effective_rows"] == len(X)
     assert result.summary["native_refinement_counts"]["BFGS"] > 0

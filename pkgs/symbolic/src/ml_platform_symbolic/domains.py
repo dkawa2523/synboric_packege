@@ -44,6 +44,13 @@ def intersect_bounds(left, right):
 def within_bounds(values, bounds):
     valid = np.ones(np.shape(values), dtype=bool)
     if bounds is not None:
+        if any(isinstance(bound, str) for bound in bounds):
+            from fractions import Fraction
+            from .coordinates import _reading_bounds
+
+            readings = np.asarray(values).reshape(-1, 1)
+            inside, decided = _reading_bounds(readings, bounds, Fraction(1), Fraction(0), True)
+            return (inside & decided).reshape(np.shape(values))
         if bounds[0] is not None:
             valid &= values >= bounds[0]
         if bounds[1] is not None:
@@ -166,7 +173,7 @@ _EXTENSION_LOCK = RLock()
 _INITIALIZING_EXTENSION = ContextVar("initializing_extension", default=None)
 
 
-def register_extension_member(kind, name, member, *, duplicate):
+def register_extension_member(kind, name, member, *, duplicate, implementation_files=None):
     global _INSTALLED_EXTENSIONS
     key = kind, name
     with _EXTENSION_LOCK:
@@ -174,10 +181,12 @@ def register_extension_member(kind, name, member, *, duplicate):
         pending = _INITIALIZING_EXTENSION.get()
         if key in members or (pending is not None and key in pending[1]):
             raise ValueError(duplicate)
+        if implementation_files is not None and (pending is None or not set(implementation_files) <= pending[2]):
+            raise ValueError("Engine adapter and its declared helpers must belong to the explicitly initialized extension's fingerprint")
         if pending is None:
             _INSTALLED_EXTENSIONS = ({**members, key: (member, None)}, modules)
         else:
-            owner, staged = pending
+            owner, staged, _ = pending
             staged[key] = member, owner
 
 
@@ -229,7 +238,7 @@ def register_runtime_extension(module, version, *, expected_sha256=None, expecte
                 raise ValueError("Runtime extension changed in an initialized process")
             return declaration.copy()
         staged = {}
-        token = _INITIALIZING_EXTENSION.set((declaration, staged))
+        token = _INITIALIZING_EXTENSION.set((declaration, staged, set(files)))
         try:
             native.initialize()
         finally:
@@ -323,6 +332,13 @@ def _affine_membership(X, rows, equality):
     from fractions import Fraction
     from math import fsum
 
+    if any(isinstance(value, str) for key in ("matrix", "rhs", "atol")
+           for value in np.asarray(rows.get(key, []), dtype=object).flat):
+        from .coordinates import affine_row_membership
+
+        valid, decided = affine_row_membership(X, rows, [(Fraction(1), Fraction(0))] * X.shape[1],
+                                              [True] * X.shape[1], equality=equality)
+        return valid & decided
     matrix, rhs = np.asarray(rows["matrix"], dtype=float), np.asarray(rows["rhs"], dtype=float)
     atol = np.broadcast_to(np.asarray(rows.get("atol", 0), dtype=float), rhs.shape)
     accepted = np.ones(len(X), dtype=bool)
@@ -410,7 +426,8 @@ def domain_variables(variables, region):
             if bounds is None:
                 continue
             previous = variable.get("domain") or [None, None]
-            combined = intersect_bounds(previous, bounds)
+            hints = [float(value) if isinstance(value, str) else value for value in bounds]
+            combined = intersect_bounds(previous, hints)
             validate_bounds(combined)
             variable["domain"] = combined
     return result
@@ -487,7 +504,7 @@ def check_region_definition(region, columns):
         raise ValueError("Region bounds shape differs from columns")
     for bounds in region.get("bounds", []):
         if bounds is not None:
-            validate_bounds(bounds)
+            observation_bounds(bounds)
     for name in ("equalities", "inequalities"):
         rows = region.get(name, {})
         if not rows:
@@ -500,7 +517,11 @@ def check_region_definition(region, columns):
         if not np.isfinite(A).all() or not np.isfinite(b).all():
             raise ValueError("Affine region coefficients must be finite")
         tolerance = np.asarray(rows.get("atol", 0), dtype=float)
-        if tolerance.shape not in {(), (len(A),)} or not np.isfinite(tolerance).all() or (tolerance < 0).any():
+        from .units import _decimal_fraction
+
+        original_tolerance = np.asarray(rows.get("atol", 0), dtype=object)
+        if (tolerance.shape not in {(), (len(A),)} or not np.isfinite(tolerance).all()
+                or any(_decimal_fraction(item) < 0 for item in original_tolerance.flat)):
             raise ValueError("Affine tolerance is nonnegative in each constraint's stated coordinate")
 
 

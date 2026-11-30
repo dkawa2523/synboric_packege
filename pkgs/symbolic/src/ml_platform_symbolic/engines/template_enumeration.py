@@ -27,7 +27,7 @@ from ..response_search import (
 )
 from ..units import require_canonical, unit_spec
 from ._enumeration_units import assign_coefficient_units
-from .base import DiscoveryResult, checked_candidate, validate_options
+from .base import DiscoveryResult, checked_candidate, constraint_activity, validate_options, validated_request
 
 BINARY = ("add", "sub", "mul", "div")
 UNARY = ("neg", "abs", "sqrt", "log", "exp", "sin", "cos", "tanh")
@@ -382,7 +382,7 @@ def validate_request(request, context):
 
 
 def discover(request, context):
-    slots, options = validate_request(request, context)
+    slots, options = validated_request(request, context, validate_request)
     mode = request.limits.get("response_mode", "search")
     constrained = mode == "search" and bool(request.limits.get("probes") or request.limits.get("response_checks"))
     compiled = compile_response_constraints(request) if constrained or options.get("objective") == "mse" else None
@@ -449,9 +449,10 @@ def discover(request, context):
 
     def result(status, termination):
         if constrained:
-            activity = {
-                "evaluated": evaluations > 0, "count": evaluations, "unit": "coefficient constraint callback evaluations",
-            }
+            activity = constraint_activity(
+                "direct", evaluations, unit="coefficient constraint callback evaluations", stage="coefficient_optimization",
+                source="Counter in the joint fit callback across all enumerated structures and restarts",
+            )
             summary["response_search"]["execution"] = activity
             summary["constraint_activity"] = {"required_responses": activity}
         summary.update(
@@ -521,7 +522,8 @@ def discover(request, context):
             # dimensions, parameter identity/bounds, or template structure.
             checks = check_constraints(
                 prototype, request.variables, request.target, request.operators,
-                {"require_units": False, **request.limits}, include_response=False,
+                {"require_units": False, **request.limits, "equation_template": request.equation_template},
+                include_response=False,
                 context={**(context.provenance or {}), "variables": request.variables, "target": request.target},
             )
             failed = [c for c in checks if c["required"] and c["status"] != "pass"]
@@ -589,7 +591,7 @@ def discover(request, context):
                     }
                 )
                 if best is None or objective < best[0]:
-                    best = objective, fitted, loss
+                    best = objective, fitted, loss, fit_info
             except (ValueError, TypeError, OverflowError, np.linalg.LinAlgError) as exc:
                 ledger["fit_attempts"].append(
                     {
@@ -604,16 +606,16 @@ def discover(request, context):
             try:
                 fitted = best[1]
                 candidate = checked_candidate(
-                    "template_enumeration",
                     index,
                     fitted,
                     request,
                     lambda X, fitted=fitted: evaluate(fitted, X, request.variables),
-                    native_ieee=False,
+                    native_ieee=False, origin="constructed",
+                    reference="Common evaluation of the enumerated template and selected coefficient fit",
                 )
-                candidate.native_check["kind"] = (
-                    "shared_evaluator_reference; no independent engine export oracle"
-                )
+                candidate.fit["solver_converged"] = best[3].get("success")
+                if constrained:
+                    candidate.fit["finite_point_feasible"] = True
                 candidates.append(candidate)
                 ledger.update(
                     status="candidate",

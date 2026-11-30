@@ -88,6 +88,7 @@ def test_native_search_uses_response_objective_not_only_final_filter(tmp_path):
     assert "execution" not in results[0].summary["response_search"]
     assert "execution" not in results[1].summary["response_search"]
     execution = results[2].summary["response_search"]["execution"]
+    assert execution["measurement"] == "direct" and execution["stage"] and execution["source"]
     assert execution["evaluated"] and execution["count"] > 0
     assert min(abs(v+1) for v in slopes[0]) < 0.05
     assert min(abs(v+1) for v in slopes[1]) < 0.05
@@ -145,8 +146,8 @@ def test_checkpoint_preserves_native_candidates_and_the_selected_scope(tmp_path,
     r = request()
     r.options["candidate_scope"] = scope
     baseline = discover(r, DiscoveryContext(tmp_path / "baseline"))
-    job = write_json(tmp_path / "checkpointed" / "job.json", {"seed": r.seed})
-    context = DiscoveryContext(job.parent, checkpoint=lambda result: save_progress(job, result, {}))
+    job = write_json(tmp_path / "checkpointed" / "job.json", {"seed": r.seed, "variables": r.variables})
+    context = DiscoveryContext(job.parent, checkpoint=lambda result: save_progress(job, result, {}, r._probe_tables))
     completed = discover(r, context)
     saved, _, _ = load_progress(job, r.variables)
     assert baseline.candidates == completed.candidates

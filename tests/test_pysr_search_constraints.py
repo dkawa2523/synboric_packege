@@ -154,7 +154,7 @@ def test_julia_group_weighted_objective_uses_declared_mass():
 @pytest.mark.native
 @pytest.mark.parametrize("with_template", [False, True])
 def test_pysr_native_fit_uses_response_objective_and_exports_same_prediction(tmp_path, with_template):
-    from ml_platform_symbolic.engines.base import DiscoveryContext, DiscoveryRequest
+    from ml_platform_symbolic.engines.base import DiscoveryContext, DiscoveryRequest, result_evidence
     from ml_platform_symbolic.engines.pysr import discover
 
     original = request()
@@ -194,14 +194,15 @@ def test_pysr_native_fit_uses_response_objective_and_exports_same_prediction(tmp
             "parameters": {},
         }
         req.equation_template = validate_template(req.equation_template, req.variables, req.target, req.operators, {})
-        req.limits["equation_template"] = req.equation_template
     result = discover(req, DiscoveryContext(work_dir=tmp_path))
     assert result.summary["response_search"]["search_response_constraints"]
     assert result.candidates
     assert all(candidate.native_check["passed"] for candidate in result.candidates)
-    returned = result.summary["native_outputs"]
+    evidence = result_evidence(result, req._probe_tables, req.variables)
+    returned = evidence["native_outputs"]
     assert len(returned) == result.summary["native_candidates"]
     work = result.summary["response_search"]["execution"]
+    assert work["measurement"] == "finite_witness" and work["stage"] and work["source"]
     assert work["evaluated"] is True
     assert work["count"] == sum(np.isfinite(float(item["native"]["loss"])) for item in returned)
     assert {output["candidate_id"] for output in returned if output["admission"]["status"] == "accepted"} == {
@@ -574,7 +575,9 @@ def test_hard_response_uses_same_terms_without_hidden_tolerance():
     assert evidence["terms"] == original["terms"]
     assert evidence["response_enforcement"]["effective"] == "hard"
     assert evidence["weight"] is None
-    assert "response < T(0.0) && return L(Inf)" in hard["loss_function"]
+    assert "certified, excess = probe_stencil" in hard["loss_function"]
+    assert "certified || return L(Inf)" in hard["loss_function"]
+    assert "probe_y[2] < 0.0 && return L(Inf)" in hard["loss_function"]
     assert "penalty +=" not in hard["loss_function"]
     req.options["constraint_weight"] = 2
     with pytest.raises(ValueError, match="only to soft"):
@@ -668,7 +671,7 @@ def test_nonfinite_native_hall_rows_are_recorded_without_losing_valid_candidate(
 
     monkeypatch.setitem(sys.modules, "pysr", SimpleNamespace(PySRRegressor=FakeNative))
     monkeypatch.setattr(adapter, "version", lambda _: "test-double")
-    r = request(mode="filter")
+    r = request(mode="search")
     req = DiscoveryRequest(
         r.X,
         r.y,
@@ -682,6 +685,9 @@ def test_nonfinite_native_hall_rows_are_recorded_without_losing_valid_candidate(
     )
     result = adapter.discover(req, DiscoveryContext(tmp_path))
     assert len(result.candidates) == int(include_valid)
+    work = result.summary["constraint_activity"]["required_responses"]
+    assert work["measurement"] == "finite_witness" and work["count"] == int(include_valid)
+    assert work["evaluated"] is (True if include_valid else None)
     assert result.status == ("ok" if include_valid else "failed")
     assert len(result.summary["rejected_exports"]) == 3
     rows = json.loads((tmp_path / "pysr_native.json").read_text())["equations"]

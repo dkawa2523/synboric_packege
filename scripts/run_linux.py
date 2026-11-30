@@ -868,9 +868,9 @@ def run_task(runtime, source, plan_argument, container_dir, extension_arguments)
     common = ["python", "scripts/container_stage.py"]
     with execution_scope(runtime, "prepare"):
         try:
-            preparing = (["prepared", "--prepared", source] if args.prepared
-                         else ["prepare", "--config", source, *plan_argument])
-            invoke(runtime, "core", [*common, *preparing, "--run-dir", container_dir, *extension_arguments])
+            source_option = "--prepared" if args.prepared else "--config"
+            invoke(runtime, "core", [*common, "prepare", source_option, source, *plan_argument,
+                                     "--run-dir", container_dir, *extension_arguments])
             state = json.loads((directory / "state.json").read_text(encoding="utf-8"))
             search = state["search"]
             continue_on_failure = search.get("allow_partial_engines", False)
@@ -878,7 +878,7 @@ def run_task(runtime, source, plan_argument, container_dir, extension_arguments)
             families = {}
             unavailable_images = {}
             for engine in search["engines"]:
-                if engine in blocked:
+                if all(f"{engine}/{seed}" in blocked for seed in search["seeds"]):
                     continue
                 try:
                     family = runtime_profile(engine, search.get("runtimes", {}).get(engine, {}), profiles)
@@ -894,23 +894,31 @@ def run_task(runtime, source, plan_argument, container_dir, extension_arguments)
                             )
                     reason = unavailable_images.get(family)
                 if reason is not None:
-                    blocked[engine] = reason
                     for seed in search["seeds"]:
-                        execution["attempt_failures"][f"{engine}/{seed}"] = {
+                        key = f"{engine}/{seed}"
+                        if key in blocked:
+                            continue
+                        blocked[key] = reason
+                        execution["attempt_failures"][key] = {
                             "runtime_unavailable": reason,
                         }
                 else:
                     families[engine] = family
             persist_execution(runtime)
             if blocked and not continue_on_failure:
+                execution["preflight_not_run"] = [
+                    f"{engine}/{seed}" for engine in search["engines"] for seed in search["seeds"]
+                    if f"{engine}/{seed}" not in blocked
+                ]
+                persist_execution(runtime)
                 raise RuntimeError(
                     "Input/runtime preflight blocked: "
                     + " | ".join(f"{k}: {v}" for k, v in blocked.items())
                 )
             for engine in state["search"]["engines"]:
-                if engine in blocked:
-                    continue
                 for seed in search["seeds"]:
+                    if f"{engine}/{seed}" in blocked:
+                        continue
                     execution["phase"] = f"discover:{engine}/{seed}"
                     persist_execution(runtime)
                     try:

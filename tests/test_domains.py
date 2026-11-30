@@ -27,7 +27,7 @@ def test_arrhenius_parity_uses_independent_points_in_declared_temperature_domain
         observed.append(probes.copy())
         return np.exp(-810 / probes[:, 0])
 
-    candidate = checked_candidate("native", 0, equation, request, native)
+    candidate = checked_candidate(0, equation, request, native)
     assert candidate.native_check["passed"]
     assert observed[0].min() >= 300 and observed[0].max() <= 900
     assert len(np.unique(observed[0])) > len(X)
@@ -74,7 +74,7 @@ def test_internal_shifted_pole_is_not_hidden_by_random_domain_probes(outer):
     X = np.array([[0.5], [1.0], [2.0]])
     request = DiscoveryRequest(X, np.ones(3), np.arange(3), variables, {"unit": "1"}, [outer, "div", "sub"], {}, 42, {})
     with pytest.raises(ValueError, match="IEEE"):
-        checked_candidate("native", 0, equation, request, lambda probes: getattr(np, outer)(1 / (probes[:, 0] - 0.37)))
+        checked_candidate(0, equation, request, lambda probes: getattr(np, outer)(1 / (probes[:, 0] - 0.37)))
 
 
 def test_literal_fractional_exponent_stays_fixed_during_refit_and_display():

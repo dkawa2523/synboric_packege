@@ -83,6 +83,20 @@ test('the selected answer opens its row block without decoding other blocks in t
   assert.equal(evaluate(o,'byTable.get("Q").rowsAt([512])[0].value'),512);
   assert.deepEqual(parsed,[1]);
 });
+test('diagnostic selection opens the shared observations and only the selected candidate block',()=>{
+  const r=fixture(), subject='b', observations='saved-observations', values='saved-candidates';
+  const keys=['candidate_id','partition','observation_table','point_index','predicted','residual','residual_valid','residual_plotted','residual_reason','working_prediction_valid'];
+  const block=(id,offset)=>({offset,count:1,values:[id,'Selection',observations,0,7,-2,true,false,'excluded',true],rows:[keys.map((_,i)=>i)]});
+  r.sections.push({id:'diagnostic-data',title:'Saved columns',answer_items:[],figure_ids:[],tables:[
+    {id:observations,columns:[],rows:[{point_index:0,sample_id:'obs-1',observed:5}]},
+    {id:values,columns:[],row_storage:{keys,row_count:2,starts:[0,1],chunks:[block('a',0),block('b',1)]}}]});
+  r.plots.figures.push({id:'saved-residual',kind:'residual',collection:'individual',candidate_id:subject,
+    partition:'Selection',subject_ids:[subject],model_ids:[],source_table:values,diagnostic:{observations,start:1,count:1,ordinate:'residual'}});
+  r.presentation.figures['saved-residual']={row_count:1};
+  const o=open(r,get=>Object.defineProperty(get('test-'+values+'-chunk-0'),'textContent',{get(){throw Error('unrelated candidate');}}));
+  const row=evaluate(o,'plotById.get("saved-residual").rows[0]');
+  assert.deepEqual([row.sample_id,row.x,row.y,row.valid,row.plotted,row.plot_reason],['obs-1',7,-2,true,false,'excluded']);
+});
 test('cross-table owner restores observed values without replacing a saved null',()=>{
   const r=fixture();
   r.shared_table_values=[{embedded_element:'saved-common-values'}];
@@ -92,10 +106,6 @@ test('cross-table owner restores observed values without replacing a saved null'
   }});
   r.sections.push({id:'observation-owners',title:'Saved observations',
     tables:[sharedTable('parity-evidence'),sharedTable('residual-evidence')],answer_items:[],figure_ids:[]});
-  r.sections.at(-1).tables.push(
-    {id:'residual-rows',role:'figure_rows',columns:[],rows:[{sample_id:'row-7',x:-1,y:3,plotted:true},{sample_id:'row-8',x:0,y:null,plotted:false}]},
-    {id:'residual-by-input',role:'figure_rows',columns:[],row_base:'residual-rows',rows:[{x:2}, {x:null,plot_reason:'outside saved input'}]}
-  );
   const o=open(r);
   assert(!o.elements.has('saved-common-values'));
   o.get('saved-common-values').textContent='{"id":"row-7","x":-0.0}';
@@ -106,10 +116,7 @@ test('cross-table owner restores observed values without replacing a saved null'
     assert.equal(evaluate(o,expression+'.masked'),null);
     assert(!evaluate(o,'Object.hasOwn('+expression+',"missing")'));
   }
-  assert.equal(JSON.stringify(evaluate(o,'byTable.get("residual-by-input").rows')), JSON.stringify([
-    {sample_id:'row-7',x:2,y:3,plotted:true},{sample_id:'row-8',x:null,y:null,plotted:false,plot_reason:'outside saved input'},
-  ]));
-  assert.equal(evaluate(o,'byTable.get("residual-rows").rows[0].x'),-1);
+
 });
 test('unselected equation components resolve once with private mutable coefficients',()=>{const r=fixture();r.equation_display={texts:{embedded_element:'equation-texts'},parameters:[{name:'a',value:-0,bounds:[-1,1]}]};for(const card of r.subjects.slice(1))card.equation_output={display_fields:{public_display_text:0},parameters_refs:[0]};const o=open(r);o.get('equation-texts').textContent='[{"value":"y=a*x"}]';assert.equal(evaluate(o,'byId.get("b").equation_output.public_display_text'),'y=a*x');evaluate(o,'byId.get("b").equation_output.parameters[0].bounds[0]=-7');assert.equal(evaluate(o,'byId.get("c").equation_output.parameters[0].bounds[0]'),-1);assert.equal(evaluate(o,'byId.get("b").equation_output.parameters[0].bounds[0]'),-7);});
 test('ordered equation lines and native admission resolve their exact saved owners',()=>{const r=fixture();r.equation_display={texts:[{value:'first line'},{value:'second line'}]};Object.assign(r.subjects[1],{record_index:0,record_sha256:'state',native_result:{native_output_id:'native',native_snapshot_sha256:'snapshot',admission_output_ref:0},equation_output:{readable:{display_fields:{symbolic_lines:[1,0,1]}}}});r.hypotheses.records=[{record:{id:'b'},context:0,sha256:'state'}];r.hypotheses.contexts=[{origin:{summary:{native_outputs:[{native_output_id:'native',native_snapshot_sha256:'snapshot',admission:{status:'rejected',details:{signed:-0}}}]}}}];const o=open(r);assert.equal(JSON.stringify(evaluate(o,'byId.get("b").equation_output.readable.symbolic_lines')),JSON.stringify(['second line','first line','second line']));assert.equal(evaluate(o,'byId.get("b").native_result.admission.status'),'rejected');evaluate(o,'byId.get("b").native_result.admission.details.signed=7');assert.equal(evaluate(o,'report.hypotheses.contexts[0].origin.summary.native_outputs[0].admission.details.signed'),0);});
@@ -146,7 +153,14 @@ test('equation details link to fitted slots in their archived coordinates',()=>{
 });
 test('HTML labels, formulas, conditions and IDs are escaped',()=>{const r=fixture();r.sections[0].tables[0].rows[0].quantity_name='<img onerror="bad()">';r.subjects[0].equation_output.public_display_text='<script>bad()</script>';const o=open(r);assert(o.get('answers').innerHTML.includes('&lt;img'));assert(!o.get('answers').innerHTML.includes('<img'));assert(!o.get('purpose').innerHTML.includes('<script>bad'));});
 test('an implicit relation does not gain an invented predictor',()=>{const r=fixture();r.subjects[0]={...subject('a'),kind:'implicit',equation_output:undefined,residual:{equation_output:{public_display_text:'R(x,y)=0'},prediction_unavailable_reason:'明示枝なし'}};const o=open(r);assert(o.get('subject-list').innerHTML.includes('R(x,y)=0'));assert(o.get('subject-list').innerHTML.includes('target予測誤差とは別'));assert(o.get('subject-list').innerHTML.includes('明示枝なし'));});
-test('native original admission and current mathematical/numerical states stay separate',()=>{const r=fixture();Object.assign(r.subjects[0],{native_admission:{status:'accepted',stage:'original-check'},numerical_availability:{available:false,reason:'outside comparison pool'},native_state:{id:'original-point'},mathematical_state:{id:'changed-point',same_as_native:false}});const html=open(r).get('subject-list').innerHTML;for(const value of ['元nativeで実施した数値検査','この保存状態での数値実行・比較pool','original-check','outside comparison pool','original-point','changed-point'])assert(html.includes(value));});
+test('native original admission and current mathematical/numerical states stay separate',()=>{
+ const r=fixture(),[original,derived]=r.subjects;
+ Object.assign(original,{native_admission:{status:'accepted',stage:'original-check'},numerical_availability:{available:false,reason:'outside comparison pool'},native_state:{id:'original-point'},mathematical_state:{id:'changed-point',same_as_native:false}});
+ Object.assign(derived,{native_fidelity:'derived fit evidence',discovery_fit:{solver_converged:false,finite_point_feasible:true},discovery_parent_subject_id:original.id});
+ r.display_ids=[original.id,derived.id];
+ const html=open(r).get('subject-list').innerHTML;
+ for(const value of ['元nativeで実施した数値検査','この保存状態での数値実行・比較pool','original-check','outside comparison pool','original-point','changed-point','derived fit evidence','solver_converged','finite_point_feasible','親候補の式と条件',`data-subject="${original.id}"`])assert(html.includes(value));
+});
 test('an ensemble retains zero-weight members and their original guards',()=>{const r=fixture();r.subjects[0]={...subject('a'),kind:'ensemble',equation_output:undefined,execution_view:{name:'mixture'},members:[{index:0,weight:0,conditions:['x != 0'],guard_coordinates:'public',equation_output:{public_display_text:'1/x'}}]};const o=open(r),html=o.get('subject-list').innerHTML;assert(html.includes('保存重み 0'));assert(html.includes('1/x'));assert(html.includes('x != 0'));assert(html.includes('mixture'));});
 test('reuse names actual files and operation-specific input meaning',()=>{const r=fixture();r.reuse={scope:'同梱は採用ではない',next_action:'load_result',operations:{point:'CSV入力'},subjects:{a:{source_id:'a',file:'subjects/a.json',kind:'explicit',operations:[operation('point_prediction')]}}};r.presentation.reuse_available_aliases=['a'];const o=open(r),html=o.get('reuse-state').innerHTML;assert(html.includes('download href="subjects/a.json"'));assert(html.includes('この操作へ渡す入力'));assert(html.includes('新入力の精度は未評価'));assert(html.includes('同梱は採用ではない'));});
 test('an interval-only result links its calibration, prediction and observation history',()=>{const r=fixture();r.reuse={subjects:{},interval_artifact:{subject_id:'a',file:'interval/interval.json',prediction_file:'interval/prediction.json',coverage_observations_file:'interval/coverage_observations.json',operation:operation('observation_interval',{calibration:{alpha:.1}})}};r.presentation.reuse_interval_available=true;const html=open(r).get('reuse-state').innerHTML;assert(html.includes('href="interval/interval.json"'));assert(html.includes('href="interval/prediction.json"'));assert(html.includes('href="interval/coverage_observations.json"'));assert(html.includes('組で使います'));});

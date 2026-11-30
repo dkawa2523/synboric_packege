@@ -61,7 +61,7 @@ def main():
               "target": {"column": "y", "unit": "1"}}
     # The analysis freezes both declarations; receiving the result must not
     # require this sender-local comparison file to remain available.
-    comparison_schema = {**schema, "variables": [{**schema["variables"][0], "domain": [-2, 2]}]}
+    comparison_schema = {**schema, "variables": [{**schema["variables"][0], "domain": [-2, "2.00000000000000001"]}]}
     comparison_formula = write_json(root / "comparison-line.json", {
         "id": "comparison_line", "schema": comparison_schema, "expression": "x+1", "parameters": {}})
     result = analyze_formula({"id": "removable_singularity", "schema": schema,
@@ -76,7 +76,8 @@ def main():
     package = export_result(result, subjects={"original": "removable_singularity", "comparison": "comparison_line"},
                             run_dir=root / "outputs")
     new_input = root / "new-input.csv"
-    pd.DataFrame({"sample_id": ["left", "hole", "right"], "x": [0., 1., 2.]}).to_csv(new_input, index=False)
+    pd.DataFrame({"sample_id": ["left", "hole", "right", "edge", "above"],
+                  "x": ["0", "1", "2", "2.00000000000000001", "2.00000000000000002"]}).to_csv(new_input, index=False)
     for subject in ("original", "comparison"):
         predict_csv(package, new_input, subject=subject, units={"x": "1"},
                     run_dir=root / ("new-input-" + subject))

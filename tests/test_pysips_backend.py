@@ -28,6 +28,16 @@ def test_pysips_extended_search_uses_python_backend_and_restores_caller(tmp_path
     try:
         result = discover(request, DiscoveryContext(tmp_path))
         assert result.candidates and all(candidate.native_check["passed"] for candidate in result.candidates)
+        from ml_platform_symbolic.data import read_json
+        from ml_platform_symbolic.engines.base import result_evidence
+
+        summary = result_evidence(result, request._probe_tables, request.variables)
+        assert len(summary["native_outputs"]) == summary["native_candidates"]
+        ensemble = read_json(result.native_artifacts["ensemble"])
+        for member in ensemble["members"]:
+            check = member["native_check"]
+            probes = ensemble["metadata"]["native_probe_tables"][check["probe_table_id"]]
+            assert len(check["reference_predictions"]["values"]) == len(probes["X"])
         assert result.summary["smc_observation"]["likelihood_calls"] > 0
         assert (agraph.evaluation_backend, agraph.simplification_backend) == (
             evaluation_backend,
@@ -79,7 +89,7 @@ def test_bingo_ieee_fidelity_is_separate_from_real_domain_validity():
             0,
             {},
         )
-        candidate = checked_candidate("pysips", 0, equation, request, lambda X: graph.evaluate_equation_at(X).ravel())
+        candidate = checked_candidate(0, equation, request, lambda X: graph.evaluate_equation_at(X).ravel())
         assert candidate.native_check["passed"]
         assert candidate.native_check["common_real_domain_valid_points"] < (
             candidate.native_check["train_points"] + candidate.native_check["boundary_and_configured_points"]

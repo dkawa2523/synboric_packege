@@ -341,16 +341,18 @@ def fit_prediction_record(parent, path, *, artifact_reference=None):
     observation_use = item["observation_use"]
     if any(cohort not in observation_use for cohort in parent.get("origin", {}).get("observation_use", [])):
         raise ValueError("Named fitted subject lost observation lineage from its parent")
-    record = {**deepcopy(parent), "id": parent["id"] + "/fit/" + checksum[:12],
-              "candidate_id": parent["id"], "variant": item["variant"], "equation": deepcopy(equation),
-              "native_check": {"passed": None, "kind": "named Train point fit; parent native parity does not apply"},
-              "origin": {"kind": "derived_fit", "parent": deepcopy(item["parent"]),
+    from .execution_views import fitted_record
+
+    record = fitted_record(parent, id=parent["id"] + "/fit/" + checksum[:12],
+              candidate_id=parent["id"], variant=item["variant"], equation=equation,
+              native_check={"passed": None, "kind": "named Train point fit; parent native parity does not apply"},
+              origin={"kind": "derived_fit", "parent": item["parent"],
                          "fit_artifact": str(path) if artifact_reference is None else artifact_reference,
                          "fit_sha256": checksum, "fit_role": "train", "variant": item["variant"],
                          "fit_response": deepcopy(item["fit_response"]),
                          "inference_validation": deepcopy(validation),
                          "observation_use": observation_use,
-                         "metadata": deepcopy(item["condition_metadata"])}}
+                         "metadata": item["condition_metadata"]})
     return bind_view(record, parent.get("execution_view"))
 
 
@@ -474,7 +476,8 @@ def deming_line(equation, X, y, variables, target, options):
 
 
 def _source_limits(premise):
-    return {"probes": premise["points"], "response_bounds": premise["bounds"], "response_checks": premise["checks"]}
+    return {"probes": premise["points"], "response_bounds": premise["bounds"], "response_checks": premise["checks"],
+            **{key: premise[key] for key in ("exact_probes", "exact_response_bounds", "exact_target_domain") if key in premise}}
 
 
 def _response_requested(limits):
@@ -484,18 +487,25 @@ def _response_requested(limits):
 
 
 def _merge_hard_response(left, right):
-    points, terms, lookup, seen = [], [], {}, {}
+    points, exact_points, terms, lookup, seen = [], [], [], {}, {}
     for compiled, stage in ((left, "source_coefficient_premise"), (right, "study_coefficient_requirement")):
         if compiled is None:
             continue
+        coordinates = []
+        for point, exact in zip(compiled["points"], compiled["exact_points"], strict=True):
+            if (not isinstance(exact, list) or len(point) != len(exact)
+                    or any(not isinstance(value, str) for value in exact)):
+                raise ValueError("Compiled response requires one exact reading per working coordinate")
+            coordinates.append((tuple(point), tuple(exact)))
         for term in compiled["terms"]:
             indices = []
             for index in term["indices"]:
-                point = tuple(compiled["points"][index])
-                if point not in lookup:
-                    lookup[point] = len(points)
-                    points.append(list(point))
-                indices.append(lookup[point])
+                key = coordinates[index]
+                if key not in lookup:
+                    lookup[key] = len(points)
+                    points.append(list(key[0]))
+                    exact_points.append(list(key[1]))
+                indices.append(lookup[key])
             row = {**term, "indices": indices}
             identity = value_digest({key: value for key, value in row.items() if key not in {"name", "role", "scale"}})
             if identity in seen:
@@ -505,7 +515,7 @@ def _merge_hard_response(left, right):
                 row["origins"] = [stage]
                 seen[identity] = row
                 terms.append(row)
-    return {"points": points, "terms": terms, "data_scale": left["data_scale"]}
+    return {"points": points, "exact_points": exact_points, "terms": terms, "data_scale": left["data_scale"]}
 
 
 def fit_soft_residuals(compiled, enforcement, variables):
@@ -693,7 +703,7 @@ def compile_fit_response(record, context, arrays, variables, target, *, latent_r
         compiled["target_support"] = current["target_support"]
     if current and enforcement in ("soft", "filter"):
         compiled["soft_response" if enforcement == "soft" else "post_response"] = {
-            key: current[key] for key in ("points", "terms", "data_scale")
+            key: current[key] for key in ("points", "exact_points", "terms", "data_scale", "target_domain")
         }
     response_bounds(compiled)
     _exact_response_pins(record["equation"], variables, compiled)
@@ -701,15 +711,15 @@ def compile_fit_response(record, context, arrays, variables, target, *, latent_r
 
 
 def _compile_study_response(record, context, arrays, variables, target, *, latent_rows, support_observations):
-    from .coordinates import authored_response_batches, authored_response_membership, prediction_schema
+    from .coordinates import authored_response_batches, authored_response_membership, input_membership, prediction_schema
     from .domains import validation_constraints
-    from .hypotheses import _input_valid, observed_input_valid
-    from .problem import constraint_limits
+    from .hypotheses import observed_input_valid
+    from .problem import constraint_limits, working_limits
     from .response_search import compile_response_constraints, response_intent, response_stencil
 
     cfg = context["config"]
     requirements = context["requirements"]
-    constraints = context["constraint_application"].get("discovery_constraints") or constraint_limits(requirements)
+    constraints = working_limits(requirements, context)
     enforcement = response_intent(constraints, requirements["required_responses"]["mode"])
     requested = _response_requested(constraints)
     support = target.get("domain") or [None, None]
@@ -743,7 +753,7 @@ def _compile_study_response(record, context, arrays, variables, target, *, laten
         if validity is not None:
             admitted &= validity
     else:
-        admitted = _input_valid(X, variables, domain)
+        admitted = input_membership(X, schema)
     if latent_rows:
         # Measured rows contribute to the scale and likelihood even outside
         # latent support. Only source-admissible coordinates seed fixed probes.
@@ -758,7 +768,8 @@ def _compile_study_response(record, context, arrays, variables, target, *, laten
                                             observed_train=True)
     # Target support is always hard. Do not fold it into soft response terms.
     compiled = compile_response_constraints(SimpleNamespace(
-        X=X, y=y, variables=variables, target={**target, "domain": None}, limits=limits, domain=domain,
+        X=X, y=y, variables=variables, target={**target, "domain": None},
+        limits={**limits, "exact_target_domain": [None, None]}, domain=domain,
         input_geometry=schema.get("input_geometry"),
     ))
     points = np.asarray(compiled["points"], dtype=float).reshape(-1, len(variables))
