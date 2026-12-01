@@ -22,7 +22,7 @@ def test_run_reload_infer_and_transport(synthetic_problem, tmp_path):
     from unittest.mock import Mock
 
     import numpy as np
-    refs, discoveries, study = study_flow(synthetic_problem, tmp_path / 'run', purpose='local_prediction', engineering_tolerance={"value": 1e-4, "unit": "1"})
+    refs, discoveries, study = study_flow(synthetic_problem, tmp_path / 'run', purpose='local_prediction', engineering_tolerance={"metric": "rmse", "value": 1e-4, "unit": "1"})
     assert Path(discoveries[0]['summary']).is_file()
     _, decision = explicit_choice(study, tmp_path / 'run')
     result = finalize_hypothesis(study, decision, run_dir=tmp_path / 'run/audit')
@@ -53,7 +53,7 @@ def test_all_invalid_is_failure_with_inspectable_leaderboard(synthetic_problem, 
     _, _, study = study_flow(cfg, tmp_path / 'invalid')
     _, records, rows, _ = load_study(study)
     assert records and rows and not any(row['eligible'] for row in rows)
-    assert select_representatives(records, rows) == {}
+    assert select_representatives(records, rows, metric="rmse") == {}
     from ml_platform_symbolic.equation_evaluation.api import open_study_evidence
 
     with open_study_evidence(study) as (_, records, rows, _):

@@ -624,7 +624,7 @@ def test_launcher_distinguishes_absent_container_from_unknown_cleanup(tmp_path, 
 @pytest.mark.parametrize(
     "plan, message",
     [
-        ({"engineering_tolerance": {"value": 1, "unit": "m"}}, "unit"),
+        ({"engineering_tolerance": {"metric": "rmse", "value": 1, "unit": "m"}}, "unit"),
         ({"strata_column": "y"}, "held-out target"),
         ({"response_validation": {"pairs": [["r36", "r59"]], "scope": "pair", "tolerance": {"value": 1, "unit": "1"}}},
          "existing Selection IDs"),

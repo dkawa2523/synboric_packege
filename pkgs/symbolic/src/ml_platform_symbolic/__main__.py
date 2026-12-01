@@ -1,5 +1,6 @@
 import argparse
 import json
+from decimal import Decimal
 from pathlib import Path
 
 from ._version import package_identity
@@ -28,44 +29,52 @@ def _output_options(args):
 
 def main():
     commands = {
-        "study",
-        "fit",
-        "evaluate",
-        "compare",
-        "choose",
-        "finalize",
-        "outputs",
-        "evidence",
-        "prepare",
-        "discover",
-        "predict",
-        "calibrate",
-        "assess-use",
-        "audit",
-        "export",
-        "validate",
-        "engines",
-        "formula", "bind-formula", "stability-prepare", "stability-fit", "stability-compare",
-        "measurement-plan", "interval-audit",
+        "validate": ("PROBLEM", "Review CSV columns, units, split and engine capabilities."),
+        "engines": ("ENGINE", "List registered engine capabilities or inspect one engine."),
+        "prepare": ("PROBLEM", "Freeze observations, coordinates and the Study plan."),
+        "discover": ("PREPARED", "Run one declared engine and seed on prepared Train observations."),
+        "study": ("STUDY_PLAN", "Load discovered, supplied or fitted equations for evaluation."),
+        "fit": ("STUDY", "Estimate free coefficients of named equations on Train."),
+        "evaluate": ("STUDY", "Answer a declared analysis request for these equations."),
+        "compare": ("STUDY", "Compare specified equations or freeze representatives by method."),
+        "choose": ("COMPARISON", "Record a decision, its reason and the subjects to audit."),
+        "audit": ("STUDY", "Score fixed subjects on Final or external observations."),
+        "finalize": ("STUDY", "Finalize the equation named in a saved decision."),
+        "calibrate": ("STUDY", "Calibrate a prediction interval using a decision and calibration CSV."),
+        "interval-audit": ("INTERVAL", "Measure coverage of a frozen interval on evaluation observations."),
+        "assess-use": ("DECISION", "Assess the intended use against a calibrated interval."),
+        "validation-prepare": ("PREPARED", "Preview validation folds, training trials and held-out row counts."),
+        "cross-validate": ("PREPARED", "Run or resume a validation plan and collect held-out predictions."),
+        "validation-compare": ("EXPERIMENT", "Collect completed folds and identify missing assessments."),
+        "stability-prepare": ("PREPARED", "Schedule repeated fits or searches under a resampling plan."),
+        "stability-fit": ("EXPERIMENT", "Run the named fit from a stability experiment."),
+        "stability-compare": ("EXPERIMENT", "Compare the saved repetitions of a stability experiment."),
+        "formula": ("FORMULA_PLAN", "Analyze a formula, coefficient family or quantity without observations."),
+        "bind-formula": ("FORMULA", "Bind declared coefficients to explicit values for prediction."),
+        "measurement-plan": ("EVALUATION", "Save selected measurement candidates and the reason for selection."),
+        "outputs": ("RESULT", "Publish saved comparison or analysis evidence as HTML, tables and figures."),
+        "evidence": ("REPORT", "Read indexed answers, tables or figures from a published result."),
+        "export": ("RESULT", "Package a report and named reusable subjects for a recipient."),
+        "predict": ("MODEL", "Evaluate a frozen equation, relation, interval or packaged subject on a CSV."),
     }
     parser = argparse.ArgumentParser(description="Scientific equation hypotheses: evaluate, compare, choose explicitly")
     parser.add_argument("--version", action="version", version=f"%(prog)s {package_identity()['version']}")
-    sub = parser.add_subparsers(dest="command", required=True)
-    for name in sorted(commands):
-        item = sub.add_parser(name)
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    for name, (source, purpose) in commands.items():
+        item = sub.add_parser(name, help=purpose, description=purpose)
         item.add_argument(
             "--runtime-extensions", help="Explicit trusted module/version JSON list; never read from a model"
         )
         if name == "engines":
-            item.add_argument("input", nargs="?", help="Optional engine name; list all declarations if omitted")
+            item.add_argument("input", metavar=source, nargs="?", help="Optional engine name")
         else:
-            item.add_argument("input", help="Plan/config file or prior stage directory")
+            item.add_argument("input", metavar=source)
         if name == "validate":
             item.add_argument("--json", action="store_true", help="Complete input/coordinate/capability review")
         if name == "outputs":
             item.add_argument("--output", required=True)
             item.add_argument("--no-html", action="store_true", help="Export without the default self-contained HTML")
-        elif name not in {"validate", "engines", "evidence"}:
+        elif name not in {"validate", "engines", "evidence", "stability-fit"}:
             item.add_argument("--run-dir", required=True)
         if name == "evidence":
             from .report_storage import EVIDENCE_GROUPS
@@ -126,7 +135,7 @@ def main():
         if name == "bind-formula":
             item.add_argument("--values", required=True, help="Explicit finite coefficient bindings JSON")
         if name == "stability-prepare":
-            item.add_argument("--options", required=True, help="Explicit resampling/search plan JSON")
+            item.add_argument("--options", required=True, help="Resampling/search plan in JSON or YAML")
         if name == "stability-fit":
             item.add_argument("--id", required=True, help="Scheduled experiment run ID")
         if name == "measurement-plan":
@@ -200,7 +209,7 @@ def main():
 
         result = predict_csv(args.input, args.data, run_dir=args.run_dir, subject=args.subject,
                              interval=args.interval, units=read_json(args.units) if args.units else None,
-                             unit_definitions=read_json(args.unit_definitions) if args.unit_definitions else None,
+                             unit_definitions=read_json(args.unit_definitions, parse_float=Decimal) if args.unit_definitions else None,
                              output_unit=args.output_unit, pairs=read_json(args.pairs) if args.pairs else None,
                              residual=args.residual, target_unit=args.target_unit, id_columns=args.id_column)
     elif args.command == "study":
@@ -234,12 +243,26 @@ def main():
     elif args.command == "bind-formula":
         from .formula import bind_formula
         result = bind_formula(args.input, read_json(args.values), run_dir=args.run_dir)
+    elif args.command == "validation-prepare":
+        from .validation_plan import prepare_validation
+        result = prepare_validation(args.input, run_dir=args.run_dir)
+    elif args.command == "cross-validate":
+        from .validation import run_validation
+        result = run_validation(args.input, run_dir=args.run_dir)
+        execution = read_json(result / "result.json")["execution"]
+        print(json.dumps({"output": str(result), "execution": execution}, indent=2))
+        if execution["status"] == "validation_incomplete":
+            raise SystemExit(1)
+        return
+    elif args.command == "validation-compare":
+        from .validation import compare_validation
+        result = compare_validation(args.input, run_dir=args.run_dir)
     elif args.command == "stability-prepare":
         from .stability import prepare_stability
-        result = prepare_stability(args.input, read_json(args.options), run_dir=args.run_dir)
+        result = prepare_stability(args.input, args.options, run_dir=args.run_dir)
     elif args.command == "stability-fit":
         from .stability import run_stability_fit
-        result = run_stability_fit(args.input, args.id, run_dir=args.run_dir)
+        result = run_stability_fit(args.input, args.id)
     elif args.command == "stability-compare":
         from .stability import compare_stability
         result = compare_stability(args.input, run_dir=args.run_dir)
@@ -247,8 +270,6 @@ def main():
         from .measurement_design import save_measurement_plan
         result = save_measurement_plan(args.input, args.id, reason=args.reason, run_dir=args.run_dir)
     elif args.command == "interval-audit":
-        from decimal import Decimal
-
         from .prediction_intervals import audit_prediction_interval
         result = audit_prediction_interval(args.input, args.data, run_dir=args.run_dir,
                                           **(read_json(args.options, parse_float=Decimal) if args.options else {}))

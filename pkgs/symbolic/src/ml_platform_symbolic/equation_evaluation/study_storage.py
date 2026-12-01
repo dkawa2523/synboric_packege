@@ -18,7 +18,7 @@ from ..hypothesis_storage import (
 )
 
 
-STUDY_SCHEMA = 16
+STUDY_SCHEMA = 19
 ARCHIVE = "evidence.zip"
 _METADATA = ("request.json", "resolved.json")
 _CANDIDATE_ARRAY = re.compile(r"c(\d+)_(.+)")

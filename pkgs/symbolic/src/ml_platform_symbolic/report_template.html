@@ -226,7 +226,7 @@ function candidateTable(group,figure){
  const rows=byTable.get(group.candidate_table_id)?.rows||figure?.rows||[];
  if(!rows.length)return group.candidate_ids.length?'<ul>'+group.candidate_ids.map(id=>'<li>'+subjectLink(id)+'</li>').join('')+'</ul>':'';
  const source=group.methods?[{key:'formula',label:'Saved formula'},{key:'method',label:'Method'}]:[];
- return tableHtml({columns:[{key:'candidate_id',label:'Equation'},...source,{key:'kind',label:'Saved record'},{key:'x',label:'AST nodes'},{key:'y',label:figure?.y_label||'Selection RMSE'},{key:'n_parameters',label:'Free coefficients'},{key:'eligible',label:'Eligible'},{key:'pareto',label:'Pareto front'},{key:'representative',label:'Fixed representative'},{key:'plotted',label:'Drawn'},{key:'reason',label:'Reason'},{key:'plot_reason',label:'Plot status'}],rows},true);
+ return tableHtml({columns:[{key:'candidate_id',label:'Equation'},...source,{key:'kind',label:'Saved record'},{key:'x',label:'AST nodes'},{key:'y',label:figure?.y_label||'Selection score'},{key:'n_parameters',label:'Free coefficients'},{key:'eligible',label:'Eligible'},{key:'pareto',label:'Pareto front'},{key:'representative',label:'Fixed representative'},{key:'plotted',label:'Drawn'},{key:'reason',label:'Reason'},{key:'plot_reason',label:'Plot status'}],rows},true);
 }
 function candidateInventory(group){
  const entries=[['Saved entries',group.candidate_ids.length],['Saved candidates',group.n_candidates],['Eligible',group.n_eligible],
@@ -245,7 +245,7 @@ function methodName(group){
 function comparisonRiskLabel(risk){
  if(!risk)return '';
  const weight={rows:'Equal weight per row',equal_groups:'Equal weight per group'}[risk.aggregation]||risk.aggregation;
- return [risk.loss,weight,risk.group_column].filter(Boolean).join(' · ');
+ return [weight,risk.group_column].filter(Boolean).join(' · ');
 }
 function selectGraph(kind,value){
  graphSelection[kind]=value;
@@ -414,10 +414,9 @@ function comparisonReadout(comparison){
  }
  const cohort=new Set(comparison.subject_ids);
  const metricFields={
-  observation_summary:['subject_id','method','rmse','mae','unit','n_valid','n_rows','nodes','eligible','wall_seconds','execution_status','eligibility_reason','reason'],
-  method_usefulness:['method','subject_id','reference_id','rmse_improvement','unit','region','n_nodes','wall_seconds','evaluation_display'],
-  audit_metrics:['subject_id','rmse','mae','unit','n_valid','n_rows','prediction_valid_fraction','rmse_max','prediction_support','support_reason','reason'],
-  simpler_alternatives:['representative_id','alternative_id','nodes_saved','rmse_increase','unit'],
+  method_usefulness:['method','subject_id','reference_id','comparison_metric','improvement','unit','region','n_nodes','wall_seconds','evaluation_display'],
+
+  simpler_alternatives:['representative_id','alternative_id','metric','nodes_saved','score_increase','unit'],
   use_decision:['subject_id','status','reason','use_scope'],
  };
  for(const id of comparison.metrics_table_ids||[]){

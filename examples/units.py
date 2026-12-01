@@ -89,7 +89,7 @@ def run(root):
     }
     (root / "problem.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
     plan = {
-        "purpose": "local_prediction", "engineering_tolerance": {"value": 1e-6, "unit": "m"},
+        "purpose": "local_prediction", "engineering_tolerance": {"metric": "rmse", "value": 1e-6, "unit": "m"},
         "question": "Does the joint finite grammar recover this synthetic dimensional response?",
         "final_history": "known_exposed",
     }

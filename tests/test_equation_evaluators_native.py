@@ -67,7 +67,7 @@ def offset_plan(config):
     config["requirements"]["allowed_operators"] = ["add", "mul", "neg", "sin", "exp"]
     return {
         "problem": config,
-        "engineering_tolerance": {"value": 0.1, "unit": canonical_unit(config["data"]["units"][config["data"]["target_column"]])},
+        "engineering_tolerance": {"metric": "rmse", "value": 0.1, "unit": canonical_unit(config["data"]["units"][config["data"]["target_column"]])},
         "sources": [
             {"manual": {"id": "first", "expression": "x"}},
             {"manual": {"id": "offset", "expression": "x+10"}},

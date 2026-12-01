@@ -60,7 +60,7 @@ def test_template_complete_fit_and_saved_readout(synthetic_problem, tmp_path, mo
             "sources": [{"discovery": discovery["summary"]}],
             "parameter_evidence_ids": [discovery_subject_id(summary, digest(discovery["summary"]), candidate["origin"],
                                                            local_id=candidate["candidate_id"])],
-            "engineering_tolerance": {"value": 0.01, "unit": "1"},
+            "engineering_tolerance": {"metric": "rmse", "value": 0.01, "unit": "1"},
             "final_history": "known_exposed",
         },
         run_dir=tmp_path / "study",

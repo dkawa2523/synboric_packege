@@ -352,7 +352,7 @@ def test_no_images_and_standalone_report_keep_exact_figure_values(comparison, tm
 def test_prediction_distance_matrix_reuses_only_saved_same_observation_pairs(synthetic_problem, tmp_path):
     from ml_platform_symbolic.report_data import _prediction_distance_matrix
 
-    study = create_study({"problem": synthetic_problem, "engineering_tolerance": {"value": 2.0, "unit": "1"}, "sources": [
+    study = create_study({"problem": synthetic_problem, "engineering_tolerance": {"metric": "rmse", "value": 2.0, "unit": "1"}, "sources": [
         {"manual": {"id": name, "expression": formula}}
         for name, formula in (("a", "x"), ("b", "2*x"), ("c", "3*x"))
     ]}, run_dir=tmp_path / "study")

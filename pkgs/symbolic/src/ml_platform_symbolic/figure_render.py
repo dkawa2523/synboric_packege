@@ -72,12 +72,14 @@ def call_renderer(payload):
 def _axis_notation(figure, target):
     from .equation_output import latex_name
 
+    from .metrics import POINT_METRICS
+
     observed = "{" + target + r"}_{\mathrm{obs}}"
     predicted = r"\widehat{" + target + "}"
     partition = latex_name(figure.get("partition") or "Selection")
     quantities = {
         "expression_size": r"N_{\mathrm{AST}}",
-        "rmse": r"\mathrm{RMSE}_{" + partition + "}",
+        **{key: spec.latex + "_{" + partition + "}" for key, spec in POINT_METRICS.items()},
         "observed": observed,
         "predicted": predicted,
         "residual": observed + "-" + predicted,

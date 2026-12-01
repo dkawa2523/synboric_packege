@@ -38,6 +38,15 @@ def test_launcher_separates_readonly_inputs_from_writable_results(
     project = launcher_project
     commands = []
     cleanup = []
+    names = {}
+
+    def inspect_or_tag(command, **_):
+        if command[1:3] == ["image", "tag"]:
+            assert command[3] == "fixture"
+            names["owned"] = command[4]
+            return ""
+        assert command[-1] == names["owned"]
+        return "sha256:fixture\n"
 
     def checked(args, **_):
         commands.append(args)
@@ -51,6 +60,7 @@ def test_launcher_separates_readonly_inputs_from_writable_results(
         return CompletedProcess(args, 0, "", "")
 
     monkeypatch.setattr(run_linux, "checked", checked)
+    monkeypatch.setattr(run_linux.subprocess, "check_output", inspect_or_tag)
     monkeypatch.setattr(run_linux.subprocess, "run", remove)
     monkeypatch.setattr(
         sys, "argv", ["run_linux.py", "--memory", memory, "--", "python", "-V"]
@@ -66,7 +76,9 @@ def test_launcher_separates_readonly_inputs_from_writable_results(
     assert args[args.index("--network") + 1] == "none"
     assert args[args.index("--memory") + 1] == memory
     assert "--rm" not in args
-    assert cleanup == [["docker", "container", "rm", "--volumes", "a" * 64]]
+    assert names["owned"] in args and names["owned"] != "fixture"
+    assert cleanup == [["docker", "container", "rm", "--volumes", "a" * 64],
+                       ["docker", "image", "rm", names["owned"]]]
     assert not (project / "runtime").exists()
     records = list((project / "results/executions").glob("*/container_execution.json"))
     assert len(records) == 1

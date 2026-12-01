@@ -16,7 +16,7 @@ from problem_fixtures import report_subject_evidence
 def study_plan(config):
     return {
         "problem": config,
-        "engineering_tolerance": {"value": 0.01, "unit": canonical_unit(config["data"]["units"][config["data"]["target_column"]])},
+        "engineering_tolerance": {"metric": "rmse", "value": 0.01, "unit": canonical_unit(config["data"]["units"][config["data"]["target_column"]])},
         "sources": [
             {"manual": {"id": "fit", "expression": "a*x*x+1", "parameters": {
                 "a": {"value": 2., "trainable": True, "unit": "1"},
@@ -37,9 +37,9 @@ def test_optional_diagnostic_preserves_metrics_masks_selection_and_saved_report(
     calls = []
     original_evidence, original_load = numerical.local_parameter_evidence, api.load_prepared
 
-    def diagnose(record, *args):
+    def diagnose(record, *args, **kwargs):
         calls.append(record["id"])
-        return original_evidence(record, *args)
+        return original_evidence(record, *args, **kwargs)
 
     def load(refs, provenance, partition, **options):
         assert partition in {"train", "selection"}
@@ -72,7 +72,7 @@ def test_optional_diagnostic_preserves_metrics_masks_selection_and_saved_report(
     decisions = []
     comparisons = []
     for index, (study, source, evidence) in enumerate(((skipped, records, rows), (requested, replay_records, replay_rows))):
-        [(record, _)] = select_representatives(source, evidence).values()
+        [(record, _)] = select_representatives(source, evidence, metric="rmse").values()
         representative = record["id"]
         assert representative == "fit@manual"
         comparison = compare_equations(study, run_dir=tmp_path / f"compare{index}", pair_ids=["fit@manual", "fixed@manual", "invalid@manual"])
@@ -108,9 +108,9 @@ def test_only_explicit_ids_receive_diagnostic(synthetic_problem, tmp_path, monke
     called = []
     original = numerical.local_parameter_evidence
 
-    def counted(record, *args):
+    def counted(record, *args, **kwargs):
         called.append(record["id"])
-        return original(record, *args)
+        return original(record, *args, **kwargs)
 
     monkeypatch.setattr(numerical, "local_parameter_evidence", counted)
     study = create_study(plan, run_dir=tmp_path / "study")

@@ -285,7 +285,7 @@ def test_failed_render_does_not_leave_a_partial_result_directory(synthetic_probl
     view = load_report_view(comparison)
 
     def failed(*args, **kwargs):
-        with pytest.raises(ValueError, match="Another publication"):
+        with pytest.raises(BlockingIOError, match="Another process owns"):
             export_output_data(view, output_dir=tmp_path / "failed", figures=False)
         raise OSError(errno.ENOSPC, "No space in staged HTML")
 

@@ -136,18 +136,18 @@ def _difference_geometry(rhs=0., *, scale=1.):
     return cfg, *freeze_input_geometry(cfg, source)
 
 
-@pytest.mark.parametrize("rhs,point,reason", [
-    (0., [1e16, 1e16+2], "cannot preserve"),
-    (1e16, [1., -1e16], "cannot preserve"),
+@pytest.mark.parametrize("rhs,point", [
+    (0., [1e16, 1e16+2]),
+    (1e16, [1., -1e16]),
 ])
 def test_dimension_reduction_rejects_observation_loss_before_study_and_after_reload(
-    synthetic_problem, tmp_path, rhs, point, reason,
+    synthetic_problem, tmp_path, rhs, point,
 ):
     cfg, geometry, variables = _difference_geometry(rhs)
     X = np.asarray([point])
     # Numerical membership alone cannot establish information preservation.
     assert region_mask(X, geometry["domain"]).tolist() == [True]
-    with pytest.raises(ValueError, match=reason):
+    with pytest.raises(ValueError, match="cannot preserve"):
         map_input_values(X, geometry)
     assert np.isnan(map_input_values(X, geometry, allow_invalid=True)).all()
 
@@ -156,7 +156,8 @@ def test_dimension_reduction_rejects_observation_loss_before_study_and_after_rel
     frame.to_csv(synthetic_problem["data"]["local_path"], index=False)
     synthetic_problem["data"].update(feature_columns=["x", "z"], units=dict.fromkeys(["x", "z", "y"], "1"))
     synthetic_problem.update(domain=cfg["domain"], input_map=cfg["input_map"])
-    with pytest.raises(ValueError, match=reason):
+    # The exact CSV points violate x-z=rhs before fitting a chart or a Study.
+    with pytest.raises(ValueError, match="outside declared domain.*r0"):
         create_study({"problem": synthetic_problem, "sources": [{"manual": {"id": "fixed", "expression": "0"}}]},
                      run_dir=tmp_path / "study")
 
@@ -164,8 +165,11 @@ def test_dimension_reduction_rejects_observation_loss_before_study_and_after_rel
     schema = {"variables": variables, "target": {"column": "y", "unit": "1"}, "input_geometry": geometry,
               "feature_ranges": [[-1e16, 1e16]]}
     model = load_prediction(save_prediction(tmp_path / "model.json", Prediction.bind({"id": "scalar_fixture", "kind": "explicit", "equation": equation}, schema, {"purpose": "geometry boundary regression"})))
-    with pytest.raises(ValueError, match=reason):
-        model.predict(pd.DataFrame(X, columns=["x", "z"]))
+    incoming = pd.DataFrame(X, columns=["x", "z"])
+    with pytest.raises(ValueError):
+        model.predict(incoming)
+    row, = model.evaluate_rows(incoming).to_dict("records")
+    assert not row["valid"] and row["invalid_reason"] and np.isnan(row["prediction"])
 
 
 def test_reduced_chart_detects_underflow_and_preserves_representable_scaled_points():

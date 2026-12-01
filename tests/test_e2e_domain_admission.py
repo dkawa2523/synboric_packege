@@ -381,7 +381,7 @@ def test_last_fixed_candidate_shrunken_proof_budget_is_discovery_incomplete(tmp_
     assert meta["attempts"][0]["rational_domain_admission"]["reason"] == "arithmetic_operation_budget"
 
 
-def test_user_config_preserves_policy_without_an_automatic_refit_control(synthetic_problem):
+def test_user_config_preserves_domain_admission_policy(synthetic_problem):
     from ml_platform_symbolic.config import resolve_config
 
     config = deepcopy(synthetic_problem)
@@ -390,7 +390,3 @@ def test_user_config_preserves_policy_without_an_automatic_refit_control(synthet
     config["search"]["engine_options"] = {"e2e": {"rational_domain_admission": policy}}
     resolved = resolve_config(config)
     assert resolved["search"]["engine_options"]["e2e"]["rational_domain_admission"] == policy
-    assert resolved["evaluation"] == {"mode": "holdout"}
-    config["evaluation"]["coefficient_fit"] = "bounded_least_squares"
-    with pytest.raises(ValueError, match="Unknown evaluation settings.*coefficient_fit"):
-        resolve_config(config)

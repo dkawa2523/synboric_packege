@@ -61,7 +61,7 @@ def test_real_pressure_interval_conversion_and_precision_choice(tmp_path):
         plans.append(
             {"problem": problem, "purpose": "parameter_interpretation",
              "coefficient_inference": {"basis": "prespecified", "reason": "Fixed formula and tolerance for this synthetic acquisition."},
-             "engineering_tolerance": {"value": 1e5, "unit": canonical_unit(unit)}, "quantity_tolerances": {
+             "engineering_tolerance": {"metric": "rmse", "value": 1e5, "unit": canonical_unit(unit)}, "quantity_tolerances": {
                     "at_zero": {
                         "unit": unit,
                         "max_width": width,
@@ -189,7 +189,7 @@ def test_real_torchsisso_composite_target_after_cm_boundary(tmp_path):
     )
     _, _, study = study_flow(
         {'data': {'local_path': str(tmp_path / 'data.csv'), 'feature_columns': ['length'], 'target_column': 'area', 'units': {'length': 'cm', 'area': 'cm^2'}, 'domain': {'length': [10, 220], 'area': [0, 100000.0]}}, 'split': {'file': str(tmp_path / 'split.csv')}, 'evaluation': {'mode': 'exploratory'}, 'search': {'engines': ['torchsisso'], 'max_wall_seconds': 60, 'engine_options': {'torchsisso': {'dimensional': True, 'n_expansion': 2, 'n_term': 1, 'k': 4}}}, 'requirements': {'require_units': True, 'allowed_operators': ['add', 'mul', 'pow_int']}},
-        root=tmp_path / "run", purpose="local_prediction", engineering_tolerance={"value": 100, "unit": "m^2"},
+        root=tmp_path / "run", purpose="local_prediction", engineering_tolerance={"metric": "rmse", "value": 100, "unit": "m^2"},
     )
     _, decision = explicit_choice(study, tmp_path / "run")
     result = finalize_hypothesis(study, decision, run_dir=tmp_path / "run/final-audit")
@@ -268,7 +268,7 @@ def test_real_physo_nested_alias_catalog_is_executable(tmp_path):
     np.testing.assert_array_equal(arrays["train_ids"], frame.sample_id.iloc[:24])
     np.testing.assert_array_equal(arrays["selection_ids"], frame.sample_id.iloc[24:])
     assert "final" not in context["prepared"] and not any(key.startswith("final_") for key in arrays)
-    representatives = select_representatives(records, rows)
+    representatives = select_representatives(records, rows, metric="rmse")
     [key] = representatives
     assert key[:2] == ("physo", 7)
     selected, _ = representatives[key]

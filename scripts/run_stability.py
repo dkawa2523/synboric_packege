@@ -47,7 +47,7 @@ def main():
         else:
             command = [*launcher, "--profile", "core", "--run-dir", str(root / "executions" / run["run_id"]), "--",
                        "python", "-m", "ml_platform_symbolic", "stability-fit", guest(experiment),
-                       "--id", run["run_id"], "--run-dir", guest(task), *guest_extension]
+                       "--id", run["run_id"], *guest_extension]
         completed = subprocess.run(command, cwd=project)
         if completed.returncode:
             failures.append({"run_id": run["run_id"], "returncode": completed.returncode})

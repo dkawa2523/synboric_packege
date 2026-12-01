@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .data import digest
+from .data import digest, directory_lock
 
 
 _active = ContextVar("result_publication", default=None)
@@ -129,21 +129,6 @@ def _fingerprint(view, options):
     return checksum.hexdigest()
 
 
-@contextmanager
-def _locked(path):
-    with path.open("r+b") as lock:
-        try:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as error:
-            raise ValueError("Another publication owns this destination") from error
-        yield
-
-
 class Publication:
     def __init__(self, stage, db):
         self.stage = stage
@@ -216,7 +201,7 @@ def publication(destination, view, options):
     if (owner.is_symlink() or not owner.is_dir() or any(path.is_symlink() for path in owner.iterdir())
             or not (owner / "lock").is_file() or not (owner / "journal.sqlite").is_file()):
         raise ValueError("Unrecognized publication workspace")
-    with _locked(owner / "lock"):
+    with directory_lock(owner / "lock"):
         db = sqlite3.connect(owner / "journal.sqlite", isolation_level=None)
         try:
             db.execute("PRAGMA journal_mode=WAL")

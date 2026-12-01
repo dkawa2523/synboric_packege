@@ -1,9 +1,75 @@
 """Common unit-scaled numerical summaries and error/complexity dominance."""
 
 import math
+from copy import deepcopy
+from dataclasses import dataclass
 from fractions import Fraction
 
 import numpy as np
+
+
+@dataclass(frozen=True)
+class PointMetric:
+    label: str
+    latex: str
+    difference_unit: bool
+    minimize: bool
+    roles: tuple
+    absolute_quantile: float | None = None
+
+    def rank(self, value):
+        return value if self.minimize else -value
+
+    def improvement(self, reference, candidate):
+        return self.rank(reference) - self.rank(candidate)
+
+    def heading(self, unit):
+        return f"{self.label} [{unit if self.difference_unit else '1'}]"
+
+
+_ERROR_ROLES = ("report", "selection", "threshold")
+POINT_METRICS = {
+    "rmse": PointMetric("RMSE", r"\mathrm{RMSE}", True, True, _ERROR_ROLES),
+    "mae": PointMetric("MAE", r"\mathrm{MAE}", True, True, _ERROR_ROLES),
+    "r2": PointMetric("R²", r"R^2", False, False, ("report",)),
+    "abs_error_p95": PointMetric("P95 absolute error", r"Q_{0.95}(|e|)", True, True, _ERROR_ROLES, 0.95),
+}
+ERROR_METRICS = tuple(key for key, spec in POINT_METRICS.items() if spec.difference_unit)
+
+
+def resolve_metric(metric, role):
+    allowed = tuple(key for key, spec in POINT_METRICS.items() if role in spec.roles)
+    if not isinstance(metric, str) or metric not in allowed:
+        raise ValueError(f"Error metric for {role} must be one of {allowed}")
+    return metric
+
+
+def resolve_scoring(options):
+    """Resolve point-prediction selection and reported metrics before labels are scored."""
+    if not isinstance(options, dict) or set(options) - {"primary", "report"}:
+        raise ValueError("scoring accepts primary and report")
+    primary = resolve_metric(options.get("primary", "rmse"), "selection")
+    report = options.get("report", list(dict.fromkeys(("rmse", "mae", "r2", primary))))
+    if (not isinstance(report, list) or not all(isinstance(metric, str) and metric in POINT_METRICS for metric in report)
+            or len(set(report)) != len(report) or primary not in report):
+        raise ValueError("scoring.report must name unique supported metrics and include primary")
+    return {"primary": primary, "report": list(report)}
+
+
+def resolve_comparison_risk(options):
+    """Freeze the observation weights shared by point metrics and paired contrasts."""
+    if not isinstance(options, dict):
+        raise ValueError("comparison_risk must be an object")
+    risk = {"aggregation": "rows", **options}
+    if (set(risk) - {"aggregation", "group_column"}
+            or risk["aggregation"] not in ("rows", "equal_groups")):
+        raise ValueError("comparison_risk accepts rows or equal_groups with a group_column")
+    if risk["aggregation"] == "equal_groups":
+        if not isinstance(risk.get("group_column"), str) or not risk["group_column"].strip():
+            raise ValueError("Equal-group comparison_risk needs an explicit target-free group_column")
+    elif "group_column" in risk:
+        raise ValueError("Row comparison_risk does not use group_column; no setting is silently ignored")
+    return risk
 
 
 def empirical_tail_ranks(count, confidence):
@@ -22,7 +88,7 @@ def empirical_endpoints(values, ranks):
 
 def comparison_weights(risk, labels, n_rows):
     """Weights for a pre-fixed subset, before any candidate validity is known."""
-    if risk.get("aggregation", "rows") == "rows":
+    if risk["aggregation"] == "rows":
         return np.ones(n_rows)
     labels = np.asarray(labels)
     if labels.shape != (n_rows,):
@@ -35,7 +101,7 @@ def comparison_weights(risk, labels, n_rows):
 
 def comparison_risk_summary(risk, labels, n_rows, *, group_universe=None):
     result = {**risk, "n_rows": int(n_rows), "subset_policy": "IDs fixed before candidate validity; groups rebalanced within each subset"}
-    if risk.get("aggregation", "rows") == "equal_groups":
+    if risk["aggregation"] == "equal_groups":
         values, counts = np.unique(np.asarray(labels), return_counts=True)
         result.update(n_groups=len(values), groups=[{"group": str(v), "n_rows": int(n)}
                                                    for v, n in zip(values, counts, strict=True)])
@@ -100,17 +166,18 @@ def residual_summary(y, prediction, *, valid, weights=None, tolerance=None, grou
     error = residual / scale if direct else y[active] / scale - prediction[active] / scale
     bias = _mean(error, roots[active], mass) * scale
     result["bias"] = float(bias) if np.isfinite(bias) else None
-    absolute = abs(residual) if direct else abs(error)
+    # Overflowed differences sort above every representable absolute error.
+    absolute = abs(residual)
     order = np.argsort(absolute, kind="stable")
-    probabilities = [Fraction(percent, 100) for percent in (50, 90, 95, 99)]
+    probabilities = sorted({Fraction(percent, 100) for percent in (50, 90, 95, 99)} |
+                           {Fraction(str(s.absolute_quantile)) for s in POINT_METRICS.values() if s.absolute_quantile is not None})
     masses = np.ones(len(order)) if weights is None else np.asarray(weights)[active][order]
     sizes = None if group_sizes is None else group_sizes[active][order]
     for probability, index in zip(probabilities, _inverse_cdf_indices(masses, probabilities, sizes), strict=True):
-        with np.errstate(over="ignore", under="ignore"):
-            value = absolute[order[index]] if direct else absolute[order[index]] * scale
+        value = absolute[order[index]]
         result["absolute_error_quantiles"].append({"probability": float(probability), "value": float(value) if np.isfinite(value) else None})
     if tolerance is not None:
-        result["exceedance_fraction"] = _mean((absolute > (tolerance if direct else tolerance / scale)).astype(float), roots[active], mass)
+        result["exceedance_fraction"] = _mean((absolute > tolerance).astype(float), roots[active], mass)
     if result["bias"] is None or any(q["value"] is None for q in result["absolute_error_quantiles"]):
         result["reason"] = "Some summaries are outside float64; unavailable values are retained"
     return result
@@ -119,13 +186,64 @@ def residual_summary(y, prediction, *, valid, weights=None, tolerance=None, grou
 def score_prediction(y, prediction, *, valid, risk, labels=None, tolerance=None, group_universe=None):
     weights = comparison_weights(risk, labels, len(y))
     sizes = None
-    if risk.get("aggregation", "rows") == "equal_groups":
+    if risk["aggregation"] == "equal_groups":
         _, inverse, counts = np.unique(labels, return_inverse=True, return_counts=True)
         sizes = counts[inverse]
-    return {**prediction_metrics(y, prediction, valid=valid, weights=weights),
-            "risk": comparison_risk_summary(risk, labels, len(y), group_universe=group_universe),
-            "residual_summary": residual_summary(y, prediction, valid=valid, weights=weights,
-                                                 tolerance=tolerance, group_sizes=sizes)}
+    residuals = residual_summary(y, prediction, valid=valid, weights=weights, tolerance=tolerance, group_sizes=sizes)
+    tails = {q["probability"]: q["value"] for q in residuals["absolute_error_quantiles"]}
+    scores = prediction_metrics(y, prediction, valid=valid, weights=weights)
+    for key, spec in POINT_METRICS.items():
+        if spec.absolute_quantile is None:
+            continue
+        scores[key] = tails.get(spec.absolute_quantile)
+        if tails and scores[key] is None:
+            scores["reason"] = "; ".join(filter(None, (scores["reason"], f"{spec.label} outside representable range")))
+    return {**scores, "risk": comparison_risk_summary(risk, labels, len(y), group_universe=group_universe),
+            "residual_summary": residuals}
+
+
+def public_prediction_metrics(values, schema):
+    """Convert saved errors, signed bias and tails to the public target coordinates."""
+    from .data import public_unit
+    from .units import output_difference, output_width
+
+    def convert(value, operation):
+        if value is None or not np.isfinite(value):
+            return None
+        try:
+            mapped = float(operation(value, schema))
+        except ValueError:
+            return None
+        return mapped if np.isfinite(mapped) else None
+
+    if values is None:
+        return None
+    result = dict(values)
+    for key in ERROR_METRICS:
+        if values.get(key) is not None:
+            result[key] = convert(values[key], output_width)
+            if result[key] is None:
+                result["reason"] = "Saved metric cannot be represented in the public unit"
+    if values.get("residual_summary") is not None:
+        summary = deepcopy(values["residual_summary"])
+        unavailable = []
+        summary["bias"] = convert(summary.get("bias"), output_difference)
+        if values["residual_summary"].get("bias") is not None and summary["bias"] is None:
+            unavailable.append("bias")
+        for key in ("tolerance",):
+            summary[key] = convert(summary.get(key), output_width)
+            if values["residual_summary"].get(key) is not None and summary[key] is None:
+                unavailable.append(key)
+        for quantile in summary.get("absolute_error_quantiles", []):
+            original = quantile.get("value")
+            quantile["value"] = convert(quantile.get("value"), output_width)
+            if original is not None and quantile["value"] is None:
+                unavailable.append("absolute_error_quantile")
+        summary["unit"] = public_unit(schema, schema["target"])
+        if unavailable:
+            summary["reason"] = "Saved working quantity cannot be represented in public units: " + ", ".join(unavailable)
+        result["residual_summary"] = summary
+    return result
 
 
 def _weight_roots(weights, shape):
@@ -173,13 +291,15 @@ def prediction_metrics(y, prediction, *, valid=None, weights=None):
         if not np.isfinite(residual).all():
             multiplier = float(max(np.max(abs(y)), np.max(abs(prediction))))
             residual = y / multiplier - prediction / multiplier
+        nonzero = np.any(residual != 0)
         try:
-            rmse = _rms_roots(residual, roots, mass) * multiplier
-            mae = _mean(abs(residual), roots, mass) * multiplier
-            if not np.isfinite([rmse, mae]).all() or ((rmse == 0 or mae == 0) and np.any(residual != 0)):
-                raise FloatingPointError("metric outside representable range")
-        except FloatingPointError as exc:
-            return dict(rmse=None, mae=None, r2=None, reason=str(exc))
+            rms = _rms_roots(residual, roots, mass)
+        except FloatingPointError:
+            rms = np.nan
+        rmse = rms * multiplier
+        mae = _mean(abs(residual), roots, mass) * multiplier
+        rmse = float(rmse) if np.isfinite(rmse) and (rmse != 0 or not nonzero) else None
+        mae = float(mae) if np.isfinite(mae) and (mae != 0 or not nonzero) else None
         centered = y - y.flat[0]
         center_multiplier = 1.0
         if not np.isfinite(centered).all():
@@ -187,26 +307,22 @@ def prediction_metrics(y, prediction, *, valid=None, weights=None):
             centered = y / center_multiplier
         centered = centered - _mean(centered, roots, mass)
         try:
-            deviation = _rms_roots(centered, roots, mass) * center_multiplier
-            ratio = rmse / deviation if deviation > 0 else np.nan
-            r2 = float(1 - np.square(ratio)) if len(y) > 1 and np.isfinite(ratio) else None
-            r2 = r2 if r2 is not None and np.isfinite(r2) else None
+            deviation = _rms_roots(centered, roots, mass)
+            r2 = None
+            if deviation > 0 and np.isfinite(rms):
+                # Divide before restoring dimensional scales. The ratio can fit
+                # even when the error or target spread exceeds float64.
+                mantissa, exponent = np.frexp([rms, multiplier, deviation, center_multiplier])
+                ratio = np.ldexp(mantissa[0] * mantissa[1] / (mantissa[2] * mantissa[3]),
+                                 int(exponent[0]) + int(exponent[1]) - int(exponent[2]) - int(exponent[3]))
+                score = 1 - np.square(ratio)
+                r2 = float(score) if np.isfinite(score) else None
         except FloatingPointError:
             r2 = None
-    return {
-        "rmse": float(rmse),
-        "mae": float(mae),
-        "r2": r2,
-        "reason": None if r2 is not None else "R2 undefined or outside representable range; RMSE/MAE retained",
-    }
-
-
-def paired_mse_difference(left, right, *, weights=None):
-    """A squared-unit contrast or an explicit float64 limitation, never fake zero."""
-    left, right = np.asarray(left, dtype=float), np.asarray(right, dtype=float)
-    if left.shape != right.shape or not left.size or not np.isfinite([left, right]).all():
-        return None, "Nonfinite/incompatible residuals; no rows removed"
-    return mean_squared_error_contrast(*squared_error_contrast(np.zeros_like(left), left, right), weights=weights)
+    scores = {"rmse": rmse, "mae": mae, "r2": r2}
+    missing = [name.upper() for name, value in scores.items() if value is None]
+    reason = ", ".join(missing) + " undefined or outside representable range" if missing else None
+    return {**scores, "reason": reason}
 
 
 def squared_error_contrast(observed, left, right):
@@ -272,16 +388,16 @@ def _rms_roots(values, roots, mass):
     return result
 
 
-def _mark_pareto(rows):
+def _mark_pareto(rows, metric):
     from itertools import groupby
 
     for row in rows:
         row["pareto"] = False
     ranked = sorted((r for r in rows if r["eligible"] and all(
-        r[key] is not None and np.isfinite(r[key]) for key in ("rmse", "n_nodes")
-    )), key=lambda r: (r["rmse"], r["n_nodes"]))
+        r[key] is not None and np.isfinite(r[key]) for key in (metric, "n_nodes")
+    )), key=lambda r: (POINT_METRICS[metric].rank(r[metric]), r["n_nodes"]))
     previous_nodes = float("inf")
-    for _, group in groupby(ranked, key=lambda r: r["rmse"]):
+    for _, group in groupby(ranked, key=lambda r: r[metric]):
         group = list(group)
         nodes = min(r["n_nodes"] for r in group)
         for row in group:

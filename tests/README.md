@@ -18,6 +18,7 @@
 | 保存回答、図表と実行物。残差・点予測・集合を区別 | `test_hypothesis_storage`、`test_hypothesis_outputs`、`test_result_handoff`、Nodeの `verify_report_runtime.cjs` と `verify_figure_renderer.cjs` |
 | 登録した拡張、配布と再読込 | `test_runtime_extensions`、`test_internal_release`。ソース発行のファイル一覧とwheelhouse用READMEの導入順を照合する。 |
 | 反復の固定観測・群・seed・結果 | `test_stability`。元のSelectionと独立site、実験ごとの条件と分母を照合する。 |
+| 学習手順を同じ取り置き観測で比較 | `test_validation`。外部で計算した予測・誤差、群またぎ・時刻の丸め、適格な手法と代表なしの手法の併存、未完了後の再実行を確認する。 |
 
 ## 固定profileでの確認
 

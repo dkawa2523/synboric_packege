@@ -4,6 +4,7 @@ import math
 from contextlib import ExitStack
 from pathlib import Path
 
+from .metrics import POINT_METRICS, resolve_metric
 from .coordinates import prediction_schema
 from .data import (
     confirmed_observation_overlap,
@@ -38,9 +39,9 @@ from .equation_evaluation.api import final_exposure, final_exposure_state, open_
 from .problem import bind_problem
 from .question_results import missing_precision, precision_questions, precision_requirements
 
-SELECTION_REPRESENTATIVE_RULE = "Minimum eligible finite Selection RMSE per discovery attempt and applicability conditions; exact ties by ID"
-COMPARISON_SCHEMA = 8
-AUDIT_SCHEMA = 6
+SELECTION_REPRESENTATIVE_RULE = "Minimum eligible finite primary Selection metric per discovery attempt and applicability conditions; exact ties by ID"
+COMPARISON_SCHEMA = 11
+AUDIT_SCHEMA = 9
 FINAL_HOLDOUT = "holdout under explicit user declaration"
 FINAL_AUDIT = "post-selection audit; prior exposure not excluded"
 EXTERNAL_HOLDOUT = "External audit under explicit unused-observation declaration"
@@ -135,16 +136,17 @@ def selection_groups(records, rows):
     return groups
 
 
-def select_representatives(records, rows, *, groups=None):
+def select_representatives(records, rows, *, metric, groups=None):
     """Choose the finite eligible minimum for each frozen comparison group."""
+    spec = POINT_METRICS[resolve_metric(metric, "selection")]
     selected = {}
     for key, indices in (selection_groups(records, rows) if groups is None else groups).items():
         eligible = []
         for index in indices:
             row = rows[index]
-            rmse = row.get("metrics", {}).get("selection", {}).get("rmse")
-            if row.get("eligible") and rmse is not None and math.isfinite(rmse):
-                eligible.append((rmse, records[index]["id"], index))
+            value = row.get("metrics", {}).get("selection", {}).get(metric)
+            if row.get("eligible") and value is not None and math.isfinite(value):
+                eligible.append((spec.rank(value), records[index]["id"], index))
         if eligible:
             index = min(eligible)[-1]
             selected[key] = records[index], rows[index]
@@ -179,41 +181,41 @@ def missing_reference_answers(subject_ids, reason):
     return [
         {"id": identifier, "status": "not_assessable",
          "reason": reason,
-         "n_joint_valid": None, "reference_rmse": None, "candidate_rmse": None, "rmse_improvement": None}
+         "n_joint_valid": None, "reference_score": None, "candidate_score": None, "improvement": None}
         for identifier in subject_ids or [None]
     ]
 
 
-def matched_rmse_improvement(reference, candidate, *, n_rows, n_joint_valid):
-    """Compare the saved RMSEs only on the same, wholly valid nonempty cohort."""
+def matched_error_improvement(reference, candidate, *, metric, n_rows, n_joint_valid):
+    """Compare the two saved error values only on the same, wholly valid nonempty cohort."""
     if not n_rows:
         return None, "No observations in the frozen comparison region"
     if n_joint_valid != n_rows or reference is None or candidate is None:
-        return None, "Both predictions and RMSE must be valid on every row of the frozen region"
-    return reference - candidate, None
+        return None, "Both predictions and the error metric must be valid on every row of the frozen region"
+    return POINT_METRICS[metric].improvement(reference, candidate), None
 
 
-def prediction_support(metrics, *, tolerance, coverage=1.0):
+def prediction_support(metrics, *, tolerance, metric, coverage=1.0):
     """Match a predeclared prediction criterion, never select/refit on audit data."""
     if tolerance is None or metrics is None:
         established, reason = (
             None,
             "No predeclared prediction tolerance or no audit; independent support not established",
         )
-    elif metrics.get("rmse") is None or coverage < 1:
+    elif metrics.get(metric) is None or coverage < 1:
         established, reason = False, "Incomplete/invalid predictions do not satisfy the frozen prediction criterion"
     else:
-        established = metrics["rmse"] <= tolerance
+        established = POINT_METRICS[metric].improvement(tolerance, metrics[metric]) >= 0
         reason = (
             "Frozen prediction error criterion met on these rows"
             if established
-            else "Evaluated RMSE exceeds the predeclared prediction tolerance"
+            else f"Evaluated {POINT_METRICS[metric].label} exceeds the predeclared prediction tolerance"
         )
     return {
         "established": established,
         "reason": reason,
-        "criteria": {"rmse_max": tolerance, "minimum_valid_coverage": 1.0},
-        "observed_rmse": None if metrics is None else metrics.get("rmse"),
+        "criteria": {"metric": metric, "maximum_error": tolerance, "minimum_valid_coverage": 1.0},
+        "observed_score": None if metrics is None else metrics.get(metric),
         "valid_coverage": coverage,
         "scope": (
             "This frozen target predictor and evaluated rows only; not coefficient/structure identification, future shift "
@@ -562,11 +564,11 @@ def choose_hypothesis(comparison_dir, *, run_dir, candidate_id=None, reason, ret
             if not selected["eligible"]:
                 raise ValueError("Cannot adopt a computationally invalid or required-constraint-ineligible predictor")
             tolerance = context["engineering_tolerance"]
-            selection_support = prediction_support(selected["metrics"]["selection"], tolerance=tolerance)
+            selection_support = prediction_support(selected["metrics"]["selection"], tolerance=tolerance, metric=context["tolerance_metric"])
             if tolerance is None:
                 missing.append("No predeclared original-unit engineering tolerance")
             elif not selection_support["established"]:
-                missing.append("Validation RMSE exceeds predeclared engineering tolerance")
+                missing.append(selection_support["reason"])
         elif purpose == "response_comparison":
             if selected["requirements_eligible"] is False:
                 raise ValueError("Required semantics/constraints exclude this response interpretation")
@@ -664,6 +666,8 @@ def choose_hypothesis(comparison_dir, *, run_dir, candidate_id=None, reason, ret
             key: context[key]
             for key in ("engineering_tolerance", "purpose", "required_answers", "quantity_tolerances")
         }
+        if context["purpose"] == "local_prediction":
+            decision["criteria"]["tolerance_metric"] = context["tolerance_metric"]
         if required_support:
             decision["required_answer_support"] = required_support
         if context["purpose"] == "response_comparison":
@@ -829,8 +833,9 @@ def _finalize_hypothesis(study_dir, decision_dir, run_dir, final_labels, evidenc
     if not row["eligible"] or (record["kind"] == "explicit" and decision["equation"] != record["equation"]):
         raise ValueError("Frozen choice differs from its evaluated hypothesis")
     tolerance = context["engineering_tolerance"]
-    selection_support = prediction_support(row["metrics"]["selection"], tolerance=tolerance)
+    selection_support = prediction_support(row["metrics"]["selection"], tolerance=tolerance, metric=context["tolerance_metric"])
     if (selection_support != decision.get("selection_support") or selection_support["established"] is not True
+            or context["tolerance_metric"] != decision["criteria"]["tolerance_metric"]
             or tolerance != decision["criteria"]["engineering_tolerance"]):
         raise ValueError("Adopted use lacks its frozen Selection prediction criterion")
     schema = prediction_schema(record)
@@ -843,7 +848,7 @@ def _finalize_hypothesis(study_dir, decision_dir, run_dir, final_labels, evidenc
     provenance["evaluation_constraint_application"] = context["constraint_application"]
     directory = new_directory(run_dir)
     metrics, audit_artifacts, audit_reference = None, {}, {}
-    final_support = prediction_support(None, tolerance=tolerance)
+    final_support = prediction_support(None, tolerance=tolerance, metric=context["tolerance_metric"])
     role = "No Final partition in the prepared problem"
     if "final" in context["prepared"]:
         try:
@@ -1047,40 +1052,40 @@ def _prediction_comparison_metrics(row, protocol):
 
 def _prediction_comparison_rows(protocol, scored_rows, arrays, region):
     reference_id = protocol["reference_id"]
-    minimum = protocol["minimum_rmse_improvement"]["value"]
+    minimum = protocol["minimum_improvement"]["value"]
     n_rows = int(region.sum())
-    rmse_by_id = {row["id"]: _prediction_comparison_metrics(row, protocol).get("rmse") for row in scored_rows}
+    score_by_id = {row["id"]: _prediction_comparison_metrics(row, protocol).get(protocol["metric"]) for row in scored_rows}
     if reference_id is None:
-        return [{**result, "candidate_rmse": rmse_by_id[result["id"]]}
-                for result in missing_reference_answers(list(rmse_by_id), protocol["reference_unavailable_reason"])]
+        return [{**result, "candidate_score": score_by_id[result["id"]]}
+                for result in missing_reference_answers(list(score_by_id), protocol["reference_unavailable_reason"])]
     reference = next(row for row in scored_rows if row["id"] == reference_id)
     valid_reference = arrays[f"c{reference['source_index']}_valid"][region]
-    reference_rmse = rmse_by_id[reference_id]
+    reference_score = score_by_id[reference_id]
     results = []
     for row in scored_rows:
         candidate_id = row["id"]
         valid = arrays.get(f"c{row['source_index']}_valid")
-        rmse = rmse_by_id[candidate_id]
+        score = score_by_id[candidate_id]
         joint_count = int((valid[region] & valid_reference).sum()) if valid is not None else None
         improvement = None
         reason = None
         if candidate_id == reference_id:
             status = "reference"
-            if reference_rmse is None:
-                reason = "Reference RMSE unavailable in the frozen region"
+            if reference_score is None:
+                reason = "Reference error unavailable in the frozen region"
         elif valid is None:
             status, reason = "not_assessable", "Frozen audit subject has no target prediction"
         else:
-            improvement, reason = matched_rmse_improvement(reference_rmse, rmse, n_rows=n_rows, n_joint_valid=joint_count)
+            improvement, reason = matched_error_improvement(reference_score, score, metric=protocol["metric"], n_rows=n_rows, n_joint_valid=joint_count)
             status = ("not_assessable" if reason else "threshold_met" if improvement >= minimum else "threshold_not_met")
         results.append({
             "id": candidate_id, "status": status, "reason": reason, "n_joint_valid": joint_count,
-            "reference_rmse": reference_rmse, "candidate_rmse": rmse, "rmse_improvement": improvement,
+            "reference_score": reference_score, "candidate_score": score, "improvement": improvement,
         })
     return results
 
 
-def _score_audit_pairs(pair_ids, scored_rows, arrays, weights, regions, region_masks, *, risk=None):
+def _score_audit_pairs(pair_ids, scored_rows, arrays, regions, region_masks, *, risk):
     from .equation_comparison import _labeled_members, observation_pair, observation_segments
 
     lookup = {row["id"]: f"c{row['source_index']}" for row in scored_rows}
@@ -1092,14 +1097,14 @@ def _score_audit_pairs(pair_ids, scored_rows, arrays, weights, regions, region_m
     results = []
     for index, (left, right) in enumerate(pair_ids):
         prefixes = lookup[left], lookup[right]
-        row = {"left": left, "right": right, "n_rows": len(weights), "array_key": None}
+        row = {"left": left, "right": right, "n_rows": len(arrays["sample_id"]), "array_key": None}
         if any(f"{key}_prediction" not in arrays for key in prefixes):
             row["reason"] = "At least one native output has no X-only prediction; residuals are not target losses"
         else:
             summary, values = observation_pair(
                 tuple(arrays[f"{key}_prediction"] for key in prefixes),
                 tuple(arrays[f"{key}_valid"] for key in prefixes),
-                observed=arrays["observed"], weights=weights, sample_ids=arrays["sample_id"], group_labels=labels,
+                observed=arrays["observed"], sample_ids=arrays["sample_id"], group_labels=labels,
                 groups=groups, segments=segments,
                 risk=risk, risk_groups=arrays.get("risk_groups"),
             )
@@ -1187,7 +1192,7 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
         if external is not None:
             external, identity, cohort, snapshot = external_observation_identity(
                 external, provenance, context.get("strata_column"), sources=sources,
-                comparison_group_column=context.get("comparison_risk", {}).get("group_column"))
+                comparison_group_column=context["comparison_risk"].get("group_column"))
             external_details = {"external_observations": external}
         history = external["history"] if external else context["final_history"]
         if prediction_comparison:
@@ -1345,7 +1350,7 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
         distance_evidence["input_distance"] = save_input_distance(
             context, frozen_arrays, arrays, X, source=source_X,
         )
-    risk = context.get("comparison_risk", {})
+    risk = context["comparison_risk"]
     risk_groups = None
     if risk.get("aggregation") == "equal_groups":
         if external is not None:
@@ -1384,16 +1389,16 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
                                                      tolerance=context.get("engineering_tolerance"))
             row["coverage"] = float(valid.mean())
             row["prediction_support"] = prediction_support(
-                row["target_metrics"], tolerance=context["engineering_tolerance"], coverage=row["coverage"]
+                row["target_metrics"], tolerance=context["engineering_tolerance"], metric=context["tolerance_metric"], coverage=row["coverage"]
             )
             for name, labels in (("strata", strata), ("train_range", range_labels)):
                 if labels is None:
                     continue
-                groups = group_metrics(y, prediction, valid, weights, labels, risk=risk, risk_groups=risk_groups,
+                groups = group_metrics(y, prediction, valid, labels, risk=risk, risk_groups=risk_groups,
                                        tolerance=context.get("engineering_tolerance"))
                 row[name] = groups
                 row[f"{name}_prediction_support"] = {
-                    name: prediction_support(values, tolerance=context["engineering_tolerance"], coverage=values["coverage"])
+                    name: prediction_support(values, tolerance=context["engineering_tolerance"], metric=context["tolerance_metric"], coverage=values["coverage"])
                     for name, values in groups.items()
                 }
             if named_regions:
@@ -1408,7 +1413,7 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
                         labels=None if risk_groups is None else risk_groups[mask], group_universe=risk_groups,
                         tolerance=context.get("engineering_tolerance"))
                     support = prediction_support(
-                        metrics if n_rows else None, tolerance=context["engineering_tolerance"], coverage=coverage,
+                        metrics if n_rows else None, tolerance=context["engineering_tolerance"], metric=context["tolerance_metric"], coverage=coverage,
                     )
                     if not n_rows:
                         metrics["reason"] = support["reason"] = "No observations in the frozen region"
@@ -1440,7 +1445,7 @@ def _score_frozen_pool(study_dir, run_dir, context, records, rows, frozen_arrays
             "scope": "Descriptive threshold comparison for fixed predictors on the observed audit rows",
             "results": _prediction_comparison_rows(prediction_comparison, result, arrays, region),
         })
-    pairs = _score_audit_pairs(pair_ids, result, arrays, weights, named_regions, region_masks, risk=risk) if pair_ids else []
+    pairs = _score_audit_pairs(pair_ids, result, arrays, named_regions, region_masks, risk=risk) if pair_ids else []
     audit = {
         "study_sha256": study_hash,
         "frozen_pool_sha256": frozen_sha256,

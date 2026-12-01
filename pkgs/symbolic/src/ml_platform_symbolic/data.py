@@ -76,6 +76,21 @@ def _snapshot(path, expected=None, *, name=None):
         yield snapshot, identity
 
 
+@contextmanager
+def directory_lock(path):
+    with path.open("r+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise BlockingIOError(f"Another process owns {path}") from error
+        yield
+
+
 def new_directory(path):
     """Assign a new output directory to exactly one run."""
     path = Path(path).absolute()
@@ -1045,7 +1060,7 @@ def model_matrix(frame, schema, units=None, *, allow_invalid=False, allow_invali
     return (*result, reasons) if include_reasons else result if include_source else working
 
 
-def _partitions(frame, cfg):
+def _partitions(frame, cfg, *, train_only=False):
     split = cfg["split"]
     if (
         "sample_id" not in frame
@@ -1081,6 +1096,8 @@ def _partitions(frame, cfg):
         labels = groups.astype(str).map(assignments).to_numpy()
         checksum = value_digest(list(zip(frame.sample_id, labels, strict=True)))
     expected = {"train", "selection", "final"} if cfg["evaluation"]["mode"] == "holdout" else {"train", "selection"}
+    if train_only:
+        expected = {"train"}
     if set(labels) != expected:
         raise ValueError(f"Expected nonempty partitions {sorted(expected)}, got {set(labels)}")
     check = pd.DataFrame({"group": groups.astype(str), "partition": labels})
@@ -1093,7 +1110,9 @@ def study_label_columns(plan):
     """The observation attributes needed by a Study, beyond the Problem's identities."""
     risk = plan.get("comparison_risk") or {}
     columns = [plan.get("strata_column"), risk.get("group_column") if risk.get("aggregation") == "equal_groups" else None]
-    return tuple(column for column in columns if column is not None)
+    validation = plan.get("validation") or {}
+    columns.extend(validation.get(name) for name in ("group_column", "time_column"))
+    return tuple(dict.fromkeys(column for column in columns if column is not None))
 
 
 def write_study_request(path, request, declared):
@@ -1143,7 +1162,7 @@ def save_study_plan(directory, plan, declared=None):
 
 
 def prepare(cfg, directory, *, label_columns=(), unit_labels=(), study_plan=None, declared_study_fields=None,
-            finish=None, record_exposure=True):
+            finish=None, record_exposure=True, validation_fold=None):
     """Stage the preparation and publish its run manifest only when complete."""
     directory = Path(directory).absolute()
     directory.parent.mkdir(parents=True, exist_ok=True)
@@ -1152,7 +1171,7 @@ def prepare(cfg, directory, *, label_columns=(), unit_labels=(), study_plan=None
     with tempfile.TemporaryDirectory(prefix=".prepare-", dir=directory.parent) as temporary:
         staged = Path(temporary)
         with unit_policy({"unit_coordinates": {"unit_definitions": cfg["data"].get("unit_definitions", {})}}):
-            _prepare(cfg, staged, label_columns, unit_labels, study_plan, declared_study_fields)
+            _prepare(cfg, staged, label_columns, unit_labels, study_plan, declared_study_fields, validation_fold)
         refs, provenance = load_prepared_run(staged)
         if finish is not None:
             finish(refs, provenance)
@@ -1180,7 +1199,7 @@ def prepare(cfg, directory, *, label_columns=(), unit_labels=(), study_plan=None
     return load_prepared_run(destination)[0]
 
 
-def _prepare(cfg, directory, label_columns, unit_labels, study_plan, declared_study_fields):
+def _prepare(cfg, directory, label_columns, unit_labels, study_plan, declared_study_fields, validation_fold):
     data = cfg["data"]
     group_column = cfg["split"].get("group_column")
     independence_column = independent_group_column(cfg)
@@ -1204,7 +1223,8 @@ def _prepare(cfg, directory, label_columns, unit_labels, study_plan, declared_st
     excluded = {target_column, "sample_id", cfg["split"].get("group_column"), *data["id_columns"]}
     if not features or len(set(features)) != len(features) or set(features) & excluded:
         raise ValueError("Features must be distinct and exclude target, IDs and group columns")
-    labels, groups, split_sha256 = _partitions(frame, cfg)
+    train_only = validation_fold is not None and validation_fold["target"] == "fixed_structure_fit"
+    labels, groups, split_sha256 = _partitions(frame, cfg, train_only=train_only)
     deferred = cfg["split"].get("final_labels") == "deferred"
     final = labels == "final"
     if deferred and not final.any():
@@ -1305,7 +1325,7 @@ def _prepare(cfg, directory, label_columns, unit_labels, study_plan, declared_st
     )
     paths, counts, observation_partitions = {}, {}, {}
     source_definitions = input_variables(observation_schema)
-    for partition in sorted(set(labels)):
+    for partition in sorted(set(labels) | {"selection"}):
         mask = labels == partition
         path = directory / f"{partition}.npz"
         published = frame.loc[mask]
@@ -1339,6 +1359,7 @@ def _prepare(cfg, directory, label_columns, unit_labels, study_plan, declared_st
     source_scope = observation_source_scope(observation_schema)
     provenance = {
         "prepared_schema_version": 6,
+        **({"validation_fold": validation_fold} if validation_fold is not None else {}),
         "preparation": save_study_plan(directory, study_plan, declared_study_fields),
         "config": cfg,
         "observation_index": {"file": identity_file.name, "sha256": digest(identity_file), "labels": stored_labels},

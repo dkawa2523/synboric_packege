@@ -80,7 +80,7 @@ def test_received_path_keeps_its_physical_points_direction_and_output(
     requirement = {"kind": "path_execution", "request": request["paths"][0]}
     new_study = create_study(
         {"problem": cfg, "sources": transfer["sources"], "required_answers": [requirement],
-         "engineering_tolerance": {"value": .1, "unit": "K" if offset else output_unit}},
+         "engineering_tolerance": {"metric": "rmse", "value": .1, "unit": "K" if offset else output_unit}},
         run_dir=tmp_path / "receiving-study",
     )
     replay = evaluate_equations(new_study, next(iter(transfer["request_templates"].values())),
@@ -167,7 +167,7 @@ def test_response_use_does_not_adopt_absolute_levels_or_open_final(tmp_path, mon
             {"manual": {"id": "flat", "expression": "5"}},
         ],
         "purpose": "response_comparison",
-        "engineering_tolerance": {"value": 0.001, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])},
+        "engineering_tolerance": {"metric": "rmse", "value": 0.001, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])},
         "response_validation": {
             "pairs": [["006", "007"], ["008", "009"]],
             "tolerance": {"value": 0.001, "unit": "1"},
@@ -1353,7 +1353,7 @@ def test_detached_result_moves_with_same_prediction_interval_and_no_source(tmp_p
         {
             "problem": cfg,
             "sources": [{"manual": {"id": "m", "expression": "2*x+5"}}],
-            "engineering_tolerance": {"value": 0.001, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])},
+            "engineering_tolerance": {"metric": "rmse", "value": 0.001, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])},
             "final_history": "known_exposed",
         },
         run_dir=original / "study",
@@ -1927,7 +1927,7 @@ def test_assessed_interval_identity_is_shared_by_display_export_and_both_readers
         {
             "problem": cfg,
             "sources": [{"manual": {"id": "m", "expression": "2*x+5"}}],
-            "engineering_tolerance": {"value": 0.001, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])},
+            "engineering_tolerance": {"metric": "rmse", "value": 0.001, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])},
             "final_history": "known_exposed",
         },
         run_dir=original / "study",

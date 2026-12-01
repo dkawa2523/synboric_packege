@@ -246,7 +246,7 @@ def test_subprocess_compare_choice_bundle_roundtrip(synthetic_problem, tmp_path,
         {
             "prepared_run": str(refs["run"]),
             "sources": [{"discovery": discovery["summary"]}],
-            "engineering_tolerance": {"value": 0.01, "unit": "1"},
+            "engineering_tolerance": {"metric": "rmse", "value": 0.01, "unit": "1"},
             "final_history": "known_exposed",
         },
         run_dir=tmp_path / "study",

@@ -14,7 +14,7 @@ from ml_platform_symbolic.reporting import export_output_data, load_report_view
 
 
 def independent(result, *, kind="equation_evaluation", candidates=()):
-    return {"artifact_kind": kind, "question": "Compare the declared finite candidates",
+    return {"artifact_kind": kind, "scoring": {"primary": "rmse", "report": ["rmse", "mae", "r2"]}, "question": "Compare the declared finite candidates",
             "unit": "m", "working_unit": "m", "context": {"variables": [], "target": {"column": "y", "unit": "m"}},
             "candidates": list(candidates), "display_ids": [card["id"] for card in candidates],
             "artifact_readouts": [{"title": "Saved answer", "result": result}]}
@@ -55,7 +55,8 @@ def test_saved_method_front_is_local_and_keeps_fixed_representative_and_all_cand
         "eligible": eligible, "n_nodes": nodes, "rmse": rmse}
         for index, (key, _, _, schema, eligible, nodes, rmse) in enumerate(cases)]
     indexed = selection_groups(records, candidates)
-    groups = _method_groups({}, records, candidates, {next(iter(indexed)): (records[0], candidates[0])}, indexed)
+    groups = _method_groups({"scoring": {"primary": "rmse", "report": ["rmse"]}}, records, candidates,
+                            {next(iter(indexed)): (records[0], candidates[0])}, indexed)
     result = independent({}, kind="observation_comparison", candidates=[{"id": key,
         "kind": "native_result" if key in {"native_only", "native_sibling"} else "explicit", "method": method,
         "eligible": eligible, "selection": {"rmse": rmse}, "complexity": {"nodes": nodes},
@@ -88,7 +89,7 @@ def test_method_front_uses_one_saved_working_unit_when_public_metric_is_unrepres
         "candidate_ids": ["a", "b"], "pareto_ids": ["a", "b"], "representative_id": "b"}])
     [figure] = project_report_view(raw)["plots"]["figures"]
     assert figure["y_label"] == "Selection RMSE [K (working)]"
-    assert [(row["unit"], row["coordinate"], row["y"], row["public_rmse"]) for row in figure["rows"]] == [
+    assert [(row["unit"], row["coordinate"], row["y"], row["public_score"]) for row in figure["rows"]] == [
         ("K", "saved working target", 1e308, None), ("K", "saved working target", 0.5, 0.5)]
 
 
@@ -235,7 +236,7 @@ def test_report_reuses_explicit_transformation_identity_even_when_asts_match():
 def test_residual_bias_is_signed_while_absolute_quantities_use_width_without_offset():
     schema = {"variables": [], "target": {"column": "y", "unit": "1"},
               "unit_coordinates": {"columns": {"y": {"origin": "calibration", "source_unit": "1", "problem_unit": "1", "scale": -2., "offset": 1e16}}}}
-    saved = {"rmse": 8., "mae": 6., "risk": {"loss": "squared_error", "aggregation": "equal_groups", "n_groups": 2},
+    saved = {"rmse": 8., "mae": 6., "risk": {"aggregation": "equal_groups", "n_groups": 2},
              "residual_summary": {"n_rows": 7, "n_valid": 7, "bias": 2., "tolerance": 6., "exceedance_fraction": .25,
                                   "absolute_error_quantiles": [{"probability": .9, "value": 4.}]}}
     result = _metrics(saved, schema)
@@ -707,7 +708,7 @@ def test_failed_method_remains_identifiable_in_the_main_comparison():
     assert table["rows"][0]["execution_status"] == "oom" and table["rows"][0]["reason"] == "Native memory limit"
     method, = tables(projected)["method_usefulness"]["rows"]
     assert method["subject_id"] is None and "Native memory limit" in method["evaluation_display"]
-    assert method.get("reference_id") is None and method.get("rmse_improvement") is None
+    assert method.get("reference_id") is None and method.get("improvement") is None
     assert method.get("wall_seconds") is None
     section = next(section for section in projected["sections"] if section["id"] == "observation_summary")
     [item] = section["answer_items"]

@@ -79,9 +79,9 @@ def test_same_method_seed_distinct_attempts_keep_representatives_and_audit(synth
         discovered = run_discovery(prepared, "linear", 42, tmp_path / f"discovery-{ridge}")
         sources.append({"discovery": discovered["summary"], "prepared_run": prepared["run"]})
     plan = {"prepared_run": prepared["run"], "sources": sources, "final_history": "known_exposed",
-            "engineering_tolerance": {"value": 100., "unit": "1"},
+            "engineering_tolerance": {"metric": "rmse", "value": 100., "unit": "1"},
             "prediction_comparison": {"reference": {"engine": "linear", "seed": 42}, "region": "all",
-                                      "minimum_rmse_improvement": {"value": 0.01, "unit": "1"}}}
+                                      "metric": "rmse", "minimum_improvement": {"value": 0.01, "unit": "1"}}}
     study = create_study(plan, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
     saved = read_json(comparison / "comparison.json")
@@ -168,7 +168,7 @@ def test_audit_cli_explains_unavailable_representative_criterion_before_opening_
     study = create_study({
         "problem": synthetic_problem, "sources": [{"manual": {"id": "f", "expression": "x"}}],
         "prediction_comparison": {"reference": {"engine": "mean", "seed": 43}, "region": "all",
-                                  "minimum_rmse_improvement": {"value": 0.1, "unit": "1"}},
+                                  "metric": "rmse", "minimum_improvement": {"value": 0.1, "unit": "1"}},
     }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
     expected = read_json(comparison / "comparison.json")["prediction_comparison"]["reference_unavailable_reason"]
@@ -303,6 +303,35 @@ def test_method_representatives_and_same_rows_survive_redraw_and_final(synthetic
 
 
 
+@pytest.mark.parametrize(("metric", "winner", "value"), [
+    ("rmse", "three", 3), ("mae", "zero", 2), ("abs_error_p95", "three", 3),
+])
+def test_selection_metric_changes_representative_and_plot(synthetic_problem, tmp_path, metric, winner, value):
+    path = synthetic_problem["data"]["local_path"]
+    frame = pd.read_csv(path)
+    frame["y"] = np.tile([0, 0, 6], len(frame) // 3)
+    frame.to_csv(path, index=False)
+    sources = [{"manual": {"id": name, "expression": str(constant)}}
+               for name, constant in [("zero", 0), ("three", 3)]]
+    study = create_study({"problem": synthetic_problem, "sources": sources,
+                          "engineering_tolerance": {"metric": "mae", "value": 2.5, "unit": "1"},
+                          "scoring": {"primary": metric, "report": [metric]}}, run_dir=tmp_path / "study")
+    comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
+    saved = read_json(comparison / "comparison.json")
+    assert saved["display_ids"] == [winner + "@manual"]
+    audit = score_representatives(study, run_dir=tmp_path / "audit", comparison_dir=comparison)
+    support = read_json(audit / "audit.json")["results"][0]["prediction_support"]
+    assert support["criteria"]["metric"] == "mae"
+    assert support["observed_score"] == (2 if winner == "zero" else 3)
+    assert support["established"] == (winner == "zero")
+    assert next(row[metric] for row in saved["candidates"] if row["id"] in saved["display_ids"]) == pytest.approx(value)
+    explicit = compare_equations(study, run_dir=tmp_path / "pair", pair_ids=["zero@manual", "three@manual"])
+    view = build_report_view(explicit)
+    figure = next(item for item in view["plots"]["figures"] if item["kind"] == "selection_tradeoff")
+    assert figure["axes"]["y"]["quantity"] == metric
+    assert next(row["y"] for row in figure["rows"] if row["candidate_id"] in saved["display_ids"]) == pytest.approx(value)
+
+
 def test_subset_pair_metrics_and_simpler_alternatives_survive_export(synthetic_problem, tmp_path):
     sources = [
         {"manual": {"id": "simple", "equation": {"schema_version": 3, "ast": {"const": 1}, "parameters": {}}}},
@@ -342,7 +371,7 @@ def test_subset_pair_metrics_and_simpler_alternatives_survive_export(synthetic_p
     assert method_saved["display_ids"] == ["better@manual"]
     alternative, = method_saved["simpler_alternatives"]
     assert alternative["alternative_id"] == "simple@manual"
-    assert alternative["nodes_saved"] == 2 and alternative["rmse_increase"] > 0
+    assert alternative["nodes_saved"] == 2 and alternative["score_increase"] > 0
     output = export_outputs(method_comparison, output_dir=tmp_path / "output", figures=False,
                             supplemental_comparison=comparison, show_ids=["simple@manual", "better@manual"])
     with (output / "tables/pair_metrics.csv").open(encoding="utf-8", newline="") as stream:
@@ -428,7 +457,7 @@ def test_same_row_loss_difference_does_not_mask_nonzero_contrasts_as_zero():
     strata = np.array(["ordinary"] * 2 + ["wide"] * 5)
     segments = observation_segments(strata=strata, regions={"empty": np.zeros(7, dtype=bool)})
     summary, arrays = observation_pair(
-        (left, right), (lv, rv), observed=observed, weights=np.ones(7), sample_ids=np.arange(7), segments=segments,
+        (left, right), (lv, rv), observed=observed, risk={"aggregation": "rows"}, sample_ids=np.arange(7), segments=segments,
     )
     np.testing.assert_array_equal(arrays["joint_valid"], [1, 1, 1, 1, 1, 0, 1])
     np.testing.assert_array_equal(arrays["difference_valid"], [1, 1, 0, 1, 1, 0, 1])
@@ -452,7 +481,7 @@ def test_error_contrast_retains_differences_smaller_than_residual_resolution(obs
     valid = np.ones(1, dtype=bool)
     summary, arrays = observation_pair(
         (np.array([left]), np.array([right])), (valid, valid), observed=np.array([observed]),
-        weights=np.ones(1), sample_ids=np.array(["row"]),
+        risk={"aggregation": "rows"}, sample_ids=np.array(["row"]),
     )
     assert arrays["squared_error_difference_valid"][0]
     assert arrays["squared_error_difference"][0] == pytest.approx(expected)
@@ -460,13 +489,11 @@ def test_error_contrast_retains_differences_smaller_than_residual_resolution(obs
 
 
 def test_weighted_error_contrast_can_fit_when_individual_row_does_not():
-    valid = np.ones(2, dtype=bool)
-    summary, arrays = observation_pair(
-        (np.array([1e200, 1.]), np.zeros(2)), (valid, valid), observed=np.zeros(2),
-        weights=np.array([1e-120, 1.]), sample_ids=np.array(["large", "ordinary"]),
-    )
-    assert arrays["squared_error_difference_valid"].tolist() == [False, True]
-    assert summary["paired_mse_difference"] == pytest.approx(1e280)
+    from ml_platform_symbolic.metrics import mean_squared_error_contrast
+
+    contrast = squared_error_contrast(np.zeros(2), np.array([1e200, 1.]), np.zeros(2))
+    loss, reason = mean_squared_error_contrast(*contrast, weights=np.array([1e-120, 1.]))
+    assert reason is None and loss == pytest.approx(1e280)
 
 
 def test_pair_scores_keep_partial_and_unweighted_subsets_unscored():
@@ -545,19 +572,21 @@ def test_audit_compares_fixed_reference_on_named_source_region(
     for engine in ("mean", "linear"):
         result = run_discovery(refs, engine, 43, tmp_path / engine)
         sources.append({"discovery": str(result["summary"])})
+    metric = "mae" if status == "threshold_not_met" else "rmse"
     study = create_study({
-        "prepared_run": refs["run"], "sources": sources, "engineering_tolerance": {"value": 0.5, "unit": "cm"},
+        "prepared_run": refs["run"], "sources": sources, "engineering_tolerance": {"metric": "rmse", "value": 0.5, "unit": "cm"},
         "regions": {"planned": {"x": bounds}},
         "prediction_comparison": {"reference": {"engine": "mean", "seed": 43}, "region": "planned",
-                                  "minimum_rmse_improvement": {"value": minimum_cm, "unit": "cm"}},
+                                  "metric": metric, "minimum_improvement": {"value": minimum_cm, "unit": "cm"}},
     }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
     original = read_json(comparison / "comparison.json")
     protocol = original["prediction_comparison"]
+    assert protocol["metric"] == metric
     assert protocol["reference_id"].startswith("mean/43/")
     assert protocol["bounds"] == {"x": bounds} and protocol["bound_units"] == {"x": "m"}
-    assert protocol["minimum_rmse_improvement"] == {"value": minimum_cm / 100, "unit": "m"}
-    assert protocol["declared_minimum_rmse_improvement"] == {"value": minimum_cm, "unit": "cm"}
+    assert protocol["minimum_improvement"] == {"value": minimum_cm / 100, "unit": "m"}
+    assert protocol["declared_minimum_improvement"] == {"value": minimum_cm, "unit": "cm"}
     with monkeypatch.context() as changed:
         def forbidden(*args, **kwargs):
             raise AssertionError("A modified protocol reached observational data")
@@ -584,22 +613,27 @@ def test_audit_compares_fixed_reference_on_named_source_region(
     alternate = next(row for row in evidence["results"] if row["id"].startswith("linear/43/"))
     assert alternate["status"] == status and alternate["n_joint_valid"] == n_valid
     if status == "not_assessable":
-        assert alternate["rmse_improvement"] is None and alternate["reason"]
+        assert alternate["improvement"] is None and alternate["reason"]
     else:
-        assert alternate["rmse_improvement"] == pytest.approx(alternate["reference_rmse"] - alternate["candidate_rmse"])
-        assert alternate["candidate_rmse"] == pytest.approx(0.01, abs=1e-6)
+        assert alternate["improvement"] == pytest.approx(alternate["reference_score"] - alternate["candidate_score"])
+        assert alternate["candidate_score"] == pytest.approx(0.01, abs=1e-6)
     result = next(row for row in summary["results"] if row["id"] == alternate["id"])
     assert result["prediction_support"]["established"] is False
     with np.load(scored / "predictions.npz", allow_pickle=False) as arrays:
         region = arrays["prediction_comparison_region"]
         assert region.sum() == n_rows
         np.testing.assert_array_equal(region, arrays[summary["region_masks"]["planned"]])
-        assert result["regions"]["planned"]["rmse"] == alternate["candidate_rmse"]
+        assert result["regions"]["planned"][metric] == alternate["candidate_score"]
         if status != "not_assessable":
             pool = read_json(scored / "frozen_pool.json")
             index = pool["ids"].index(alternate["id"])
             residuals = arrays["observed"][region] - arrays[f"c{index}_prediction"][region]
-            assert alternate["candidate_rmse"] == pytest.approx(np.sqrt(np.mean(residuals ** 2)), abs=1e-14)
+            expected = np.mean(abs(residuals)) if metric == "mae" else np.sqrt(np.mean(residuals ** 2))
+            assert alternate["candidate_score"] == pytest.approx(expected, abs=1e-14)
+            reference_index = pool["ids"].index(protocol["reference_id"])
+            errors = arrays["observed"][region] - arrays[f"c{reference_index}_prediction"][region]
+            expected_reference = np.mean(abs(errors)) if metric == "mae" else np.sqrt(np.mean(errors ** 2))
+            assert alternate["reference_score"] == pytest.approx(expected_reference)
     if status == "threshold_not_met":
         from ml_platform_symbolic import audit_hypotheses, choose_hypothesis
         from ml_platform_symbolic.selection import load_audit
@@ -625,9 +659,10 @@ def test_audit_compares_fixed_reference_on_named_source_region(
         with (output / "tables/audit_prediction_comparison.csv").open(encoding="utf-8", newline="") as stream:
             [actual] = [row for row in csv.DictReader(stream) if row["subject_id"] == alternate["id"]]
         assert actual["reference_id"] == protocol["reference_id"] and actual["status"] == status
+        assert actual["metric"] == metric
         assert actual["region"] == "planned" and int(actual["n_joint_valid"]) == n_valid
-        assert float(actual["rmse_improvement"]) == alternate["rmse_improvement"]
-        assert float(actual["minimum_rmse_improvement"]) == minimum_cm / 100
+        assert float(actual["improvement"]) == alternate["improvement"]
+        assert float(actual["minimum_improvement"]) == minimum_cm / 100
         assert status in (output / "README.txt").read_text(encoding="utf-8")
         assert status in (output / "report.html").read_text(encoding="utf-8")
         package = export_result(comparison, run_dir=tmp_path / "result", audit_dir=scored, figures=False,
@@ -653,8 +688,8 @@ def test_declared_missing_reference_is_unanswerable_without_suppressing_independ
     study = create_study({
         "problem": synthetic_problem, "sources": [{"manual": {"id": "f", "expression": "2*x*x+1"}}],
         "prediction_comparison": {"reference": {"engine": "mean", "seed": 43}, "region": "all",
-                                  "minimum_rmse_improvement": {"value": 0.1, "unit": "1"}},
-        **({"engineering_tolerance": {"value": 0.1, "unit": "1"}} if also_absolute else {}),
+                                  "metric": "rmse", "minimum_improvement": {"value": 0.1, "unit": "1"}},
+        **({"engineering_tolerance": {"metric": "rmse", "value": 0.1, "unit": "1"}} if also_absolute else {}),
     }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
     protocol = read_json(comparison / "comparison.json")["prediction_comparison"]
@@ -678,7 +713,7 @@ def test_declared_missing_reference_is_unanswerable_without_suppressing_independ
     if also_absolute:
         [absolute] = next(table for table in section["tables"] if table["id"] == "audit_metrics")["rows"][:1]
         assert absolute["prediction_support"] is True and absolute["n_rows"] == 12
-        assert answer["candidate_rmse"] == absolute["rmse"] and answer["partition"] == "Final"
+        assert answer["candidate_score"] == absolute["rmse"] and answer["partition"] == "Final"
     else:
         assert [table["id"] for table in section["tables"]] == ["audit_prediction_comparison"]
         assert answer["partition"] == "Audit plan" and answer["n_rows"] is None

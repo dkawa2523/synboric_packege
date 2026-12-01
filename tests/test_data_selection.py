@@ -28,14 +28,14 @@ from ml_platform_symbolic.metrics import prediction_metrics
 
 
 def test_final_targets_do_not_change_selection(synthetic_problem, tmp_path):
-    _, _, first_study = study_flow(synthetic_problem, tmp_path / 'first', purpose='local_prediction', engineering_tolerance={"value": 1e-4, "unit": "1"})
+    _, _, first_study = study_flow(synthetic_problem, tmp_path / 'first', purpose='local_prediction', engineering_tolerance={"metric": "rmse", "value": 1e-4, "unit": "1"})
     _, first_decision = explicit_choice(first_study, tmp_path / 'first')
     first = finalize_hypothesis(first_study, first_decision, run_dir=tmp_path / 'first/audit')
     frame = pd.read_csv(synthetic_problem['data']['local_path'])
     split = pd.read_csv(synthetic_problem['split']['file'])
     frame.loc[split.partition == 'final', 'y'] += 1000
     frame.to_csv(synthetic_problem['data']['local_path'], index=False)
-    _, _, second_study = study_flow(synthetic_problem, tmp_path / 'second', purpose='local_prediction', engineering_tolerance={"value": 1e-4, "unit": "1"})
+    _, _, second_study = study_flow(synthetic_problem, tmp_path / 'second', purpose='local_prediction', engineering_tolerance={"metric": "rmse", "value": 1e-4, "unit": "1"})
     _, second_decision = explicit_choice(second_study, tmp_path / 'second')
     second = finalize_hypothesis(second_study, second_decision, run_dir=tmp_path / 'second/audit')
     first_model = load_prediction(first.artifacts['model_bundle'])
@@ -100,7 +100,7 @@ def test_missing_relative_reference_leaves_deferred_labels_unopened(synthetic_pr
         "sources": [{"discovery": str(discoveries[0]["summary"])},
                     {"manual": {"id": "exact", "expression": "2*x*x+1"}}],
         "prediction_comparison": {"reference": {"engine": "mean", "seed": 7}, "region": "all",
-                                  "minimum_rmse_improvement": {"value": 0.1, "unit": "1"}},
+                                  "metric": "rmse", "minimum_improvement": {"value": 0.1, "unit": "1"}},
     }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
     relative = read_json(comparison / "comparison.json")["prediction_comparison"]
@@ -154,7 +154,7 @@ def test_relative_only_audit_checks_inputs_before_opening_targets(synthetic_prob
         }}],
         "regions": {"scope": {"x": [-2, 3.2] if external else [0.5, 2.4]}},
         "prediction_comparison": {"reference": {"engine": "mean", "seed": 7}, "region": "scope",
-                                  "minimum_rmse_improvement": {"value": .1, "unit": "1"}},
+                                  "metric": "rmse", "minimum_improvement": {"value": .1, "unit": "1"}},
     }
     def fixed_comparison(study_plan, directory, *, selects_residual=False):
         study = create_study(study_plan, run_dir=tmp_path / directory / "study")
@@ -187,7 +187,7 @@ def test_relative_only_audit_checks_inputs_before_opening_targets(synthetic_prob
         audit_hypotheses(study, decision, run_dir=target, **options)
     assert not target.exists()
 
-    study, decision = fixed_comparison({**plan, "engineering_tolerance": {"value": 100, "unit": "1"}}, "mixed")
+    study, decision = fixed_comparison({**plan, "engineering_tolerance": {"metric": "rmse", "value": 100, "unit": "1"}}, "mixed")
     output = audit_hypotheses(study, decision, run_dir=tmp_path / "mixed-audit", **options)
     saved = read_json(output / "audit.json")
     assert saved["exposure"]["status"] == "read" and not saved["exposure"]["prior_use"]
@@ -248,7 +248,7 @@ def test_absolute_audit_rejects_no_predictions_but_keeps_descriptive_and_partial
                                      run_dir=tmp_path / name / "decision")
         return study, decision
 
-    study, decision = fixed_audit({**plan, "engineering_tolerance": {"value": .1, "unit": "1"}}, "absolute")
+    study, decision = fixed_audit({**plan, "engineering_tolerance": {"metric": "rmse", "value": .1, "unit": "1"}}, "absolute")
     skipped = tmp_path / "skipped"
     with pytest.raises(ValueError, match="No frozen predictor is valid"):
         audit_hypotheses(study, decision, run_dir=skipped, external=request)
@@ -341,6 +341,11 @@ def test_bad_splits_rejected(synthetic_problem, tmp_path, kind):
 def test_invalid_rows_never_removed_and_constant_r2():
     assert prediction_metrics(np.ones(3), np.array([1.0, 1.0, np.nan]))["rmse"] is None
     assert prediction_metrics(np.ones(3), np.ones(3))["r2"] is None
+    # With errors [2h, 0], MAE is h, RMSE is sqrt(2)*h and R² is 1-8.
+    h = 1.6e308
+    scores = prediction_metrics([h, 0], [-h, 0])
+    assert scores["mae"] == h and scores["rmse"] is None
+    assert scores["r2"] == pytest.approx(-7)
 
 
 def test_missing_engine_and_changed_partition_are_not_silently_accepted(synthetic_problem, tmp_path):
@@ -366,7 +371,7 @@ def test_missing_engine_and_changed_partition_are_not_silently_accepted(syntheti
 
 @pytest.mark.parametrize('stage', ['study', 'finalize'])
 def test_cross_prepared_stage_artifacts_are_rejected(synthetic_problem, tmp_path, stage):
-    refs, discoveries, first = study_flow(synthetic_problem, tmp_path / 'first', purpose='local_prediction', engineering_tolerance={"value": 1e-4, "unit": "1"})
+    refs, discoveries, first = study_flow(synthetic_problem, tmp_path / 'first', purpose='local_prediction', engineering_tolerance={"metric": "rmse", "value": 1e-4, "unit": "1"})
     _, decision = explicit_choice(first, tmp_path / 'first')
     frame = pd.read_csv(synthetic_problem['data']['local_path'])
     frame['x'] *= 10

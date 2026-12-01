@@ -32,7 +32,8 @@ def test_cross_front_uses_exact_conditions_and_preserves_failed_discovery_rows()
     candidates = [{"id": name, "index": index, "eligible": eligible, "rmse": rmse, "n_nodes": nodes,
         "applicable_schema": {"identity": schema, "unit_coordinates": {"unit_definitions": {name: "1"}}} if schema else None,
     } for index, (name, _, _, _, schema, eligible, nodes, rmse) in enumerate(cases)]
-    saved = _cross_method_pareto({}, records, candidates, {("pysr", 4): (records[1], candidates[1])})
+    saved = _cross_method_pareto({"scoring": {"primary": "rmse", "report": ["rmse"]}},
+                                 records, candidates, {("pysr", 4): (records[1], candidates[1])})
     [front] = saved["fronts"]
     assert front["candidate_ids"] == ["a", "b", "c", "tie", "ineligible", "failed"]
     assert front["pareto_ids"] == ["a", "c", "tie"]

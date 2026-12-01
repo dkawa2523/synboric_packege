@@ -441,7 +441,7 @@ def test_frozen_point_calibration_then_use_not_adoption_before_width(synthetic_p
     study = create_study(
         {
             "problem": synthetic_problem,
-            "engineering_tolerance": {"value": 0.1, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
+            "engineering_tolerance": {"metric": "rmse", "value": 0.1, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
             "sources": [{"manual": {"id": "point", "expression": "2*x*x+1"}}],
         },
         run_dir=tmp_path / "study",
@@ -568,7 +568,7 @@ def test_received_search_rule_cannot_calibrate_on_its_source_train(synthetic_pro
     target["split"]["file"] = str(receiving / "split.csv")
     table.assign(sample_id="new-" + table["sample_id"], group="new-" + table["group"]).to_csv(target["data"]["local_path"], index=False)
     split.assign(sample_id="new-" + split["sample_id"]).to_csv(target["split"]["file"], index=False)
-    study = create_study({"problem": target, "engineering_tolerance": {"value": 100, "unit": "1"},
+    study = create_study({"problem": target, "engineering_tolerance": {"metric": "rmse", "value": 100, "unit": "1"},
                           "sources": [{"bundle": str(point)}]}, run_dir=receiving / "study")
     comparison = compare_equations(study, run_dir=receiving / "comparison")
     policy = {"alpha": .2, "exchangeability": "exchangeable_groups", "group_column": "group",
@@ -798,7 +798,7 @@ def test_explicit_audit_keeps_subjects_and_external_history(synthetic_problem, t
         "sources": [{"manual": {"id": name, "expression": expression}} for name, expression in (
             ("full", "2*x*x+1"), ("restricted", "2*x+1"), ("unused", "x"),
         )],
-        "purpose": "local_prediction", "engineering_tolerance": {"value": 0.01, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])}, "final_history": "declared_unseen",
+        "purpose": "local_prediction", "engineering_tolerance": {"metric": "rmse", "value": 0.01, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])}, "final_history": "declared_unseen",
     }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, pair_ids=ids, run_dir=tmp_path / "comparison")
     with pytest.raises(ValueError, match="nonempty, unique"):
@@ -864,11 +864,11 @@ def test_predeclared_prediction_criterion_does_not_turn_selection_adopt_into_fin
     from ml_platform_symbolic.selection import prediction_support
 
     frozen_tolerance = 8.0
-    assert prediction_support({"rmse": 7.28}, tolerance=frozen_tolerance)["established"] is True
-    result = prediction_support({"rmse": 12.35}, tolerance=frozen_tolerance)
-    assert result["established"] is False and result["criteria"]["rmse_max"] == frozen_tolerance
-    assert prediction_support({"rmse": 1.0}, tolerance=frozen_tolerance, coverage=0.9)["established"] is False
-    assert prediction_support(None, tolerance=frozen_tolerance)["established"] is None
+    assert prediction_support({"rmse": 7.28}, metric="rmse", tolerance=frozen_tolerance)["established"] is True
+    result = prediction_support({"rmse": 12.35}, metric="rmse", tolerance=frozen_tolerance)
+    assert result["established"] is False and result["criteria"]["maximum_error"] == frozen_tolerance
+    assert prediction_support({"rmse": 1.0}, metric="rmse", tolerance=frozen_tolerance, coverage=0.9)["established"] is False
+    assert prediction_support(None, metric="rmse", tolerance=frozen_tolerance)["established"] is None
 
 
 def test_coefficient_choice_uses_questions_not_prediction_rmse(synthetic_problem, tmp_path):
@@ -887,7 +887,7 @@ def test_coefficient_choice_uses_questions_not_prediction_rmse(synthetic_problem
         "points": [{"x": 1.}], "bounds": [0., None], "enforcement": "hard"}
     study = create_study({"problem": config, "purpose": "parameter_interpretation",
         "coefficient_inference": {"basis": "prespecified", "reason": "The equation and criterion were fixed in the synthetic design."},
-        "engineering_tolerance": {"value": 1e-8, "unit": "1"},
+        "engineering_tolerance": {"metric": "rmse", "value": 1e-8, "unit": "1"},
         "quantity_tolerances": {"slope_precision": {"unit": "1", "max_width": .5,
             "quantity": quantities["slope"], "request": request}},
         "sources": [{"manual": {"id": "line", "expression": "slope*x", "parameters": {

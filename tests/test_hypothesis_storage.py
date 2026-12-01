@@ -356,7 +356,7 @@ def test_saved_ast_origin_is_data_only_without_importing_discovery(synthetic_pro
     study = create_study({"prepared_run": refs["run"], "sources": [{"discovery": run["summary"]}]},
                          run_dir=tmp_path / "study")
     _, records, rows, arrays = load_study(study)
-    (record, _), = select_representatives(records, rows).values()
+    (record, _), = select_representatives(records, rows, metric="rmse").values()
     slope, intercept = np.polyfit(arrays["train_X"][:, 0], arrays["train_y"], 1)
     frame = pd.DataFrame({"x": [1.0, 1.5, np.nan]})
     path = save_prediction(tmp_path / "prediction.json", Prediction(record, {}))

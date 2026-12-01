@@ -1,0 +1,16 @@
+{
+  "source": {
+    "generator_sha256": "041df0cff41955957f4593919e3a7c4b7c6cdd992ec1dca95626a9d0b4ae7c2a",
+    "law": ".37[m]+1.43*speed[m/s]*duration[s]-.81*offset[m]"
+  },
+  "source_table_sha256": "236f65e666d8a2288776276d21d65dadb77c83ea1b42ebbd0604bea44a44b083",
+  "source_split_sha256": "8923822c309fc9c789bdfc3a3269d306fcfb19407e04c07b20481bc7c27ee25f",
+  "values": {
+    "table": "scorer_only.csv",
+    "sha256": "f0c58c5a94f0591f3a3cfbfeba1fe97a05f4fd432b1b527a403228f29b225e92",
+    "column": "clean",
+    "unit": "m",
+    "region_column": "region"
+  },
+  "scope": "Noise-free response on frozen Final rows after representative selection"
+}

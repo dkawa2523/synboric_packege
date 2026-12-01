@@ -47,7 +47,7 @@ def choice(tmp_path, *, grouped=False, tiny=False, strata=False, sources=None):
     plan = {
         "problem": cfg,
         "sources": sources or [{"manual": {"id": "point", "expression": "0" if tiny else "x"}}],
-        "engineering_tolerance": {"value": 1e-201 if tiny else 1e-8, "unit": "1"},
+        "engineering_tolerance": {"metric": "rmse", "value": 1e-201 if tiny else 1e-8, "unit": "1"},
         "final_history": "known_exposed",
     }
     if strata:
@@ -362,7 +362,7 @@ def test_external_audit_units_preserve_inclusive_bounds_and_observation_use(
                                       {"manual": {"id": "exact", "expression": "x"}}],
                           "regions": {"window": {"x": limits}},
                           "prediction_comparison": {"reference": {"engine": "mean", "seed": 7}, "region": "window",
-                                                    "minimum_rmse_improvement": {"value": tolerance, "unit": working}}},
+                                                    "metric": "rmse", "minimum_improvement": {"value": tolerance, "unit": working}}},
                          run_dir=tmp_path / "study")
     comparison = compare_equations(study, by_method=True, run_dir=tmp_path / "comparison")
     decision = choose_hypothesis(comparison, candidate_id="exact@manual", reason="Frozen predictor and baseline",
@@ -388,7 +388,7 @@ def test_external_audit_units_preserve_inclusive_bounds_and_observation_use(
     assert first[1:] == second[1:]
     assert second[1]["status"] == "threshold_met" and second[2] == [True, True]
     independent_improvement = scale * np.mean((np.asarray(limits) - np.mean(train)) ** 2) ** .5
-    assert second[1]["rmse_improvement"] == pytest.approx(independent_improvement, rel=1e-7)
+    assert second[1]["improvement"] == pytest.approx(independent_improvement, rel=1e-7)
     if working == "m":
         changed, criterion, membership = audit("cm", [25, np.nextafter(35., np.inf)], "changed")
         assert changed["final_evidence_role"] == EXTERNAL_HOLDOUT
@@ -399,7 +399,7 @@ def test_external_audit_units_preserve_inclusive_bounds_and_observation_use(
         assert changed["observation_use"][0]["collection_sha256"] != first[0]["observation_use"][0]["collection_sha256"]
         assert changed["exposure"]["prior_use"] == []
         assert membership == [True, False] and criterion["n_joint_valid"] == 1
-        assert criterion["rmse_improvement"] == pytest.approx(scale * abs(limits[0] - np.mean(train)))
+        assert criterion["improvement"] == pytest.approx(scale * abs(limits[0] - np.mean(train)))
 
 
 def test_site_history_follows_physical_sites_when_table_columns_change(tmp_path):
@@ -510,7 +510,7 @@ def test_frozen_final_audit_keeps_a_stratum_failure_visible(tmp_path):
     frame.loc[59, ["stratum", "y"]] = ["changed_condition", frame.loc[59, "y"] + 0.2]
     frame.to_csv(cfg["data"]["local_path"], index=False)
     plan = {"problem": cfg, "sources": [{"manual": {"id": "given", "expression": "x"}}],
-            "engineering_tolerance": {"value": 0.1, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])}, "strata_column": "stratum", "final_history": "declared_unseen"}
+            "engineering_tolerance": {"metric": "rmse", "value": 0.1, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])}, "strata_column": "stratum", "final_history": "declared_unseen"}
     study = create_study(plan, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
     audit_dir = score_representatives(study, run_dir=tmp_path / "audit", comparison_dir=comparison)
@@ -716,7 +716,7 @@ def test_engineering_tolerance_has_an_explicit_quantity_coordinate(tmp_path):
         {
             "problem": cfg,
             "sources": [{"manual": {"id": "point", "expression": "gain*x+offset", "parameters": parameters}}],
-            "engineering_tolerance": {"value": 1.0, "unit": "mm"},
+            "engineering_tolerance": {"metric": "rmse", "value": 1.0, "unit": "mm"},
         },
         run_dir=tmp_path / "study",
     )

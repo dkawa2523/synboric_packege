@@ -56,8 +56,8 @@ def attempt_rows(context, records, rows, audit, *, discovery=None, representativ
         candidates = [row for record, row in group if record.get("kind") != "native_result"]
         eligible = 0
         for row in candidates:
-            rmse = row.get("metrics", {}).get("selection", {}).get("rmse")
-            eligible += bool(row.get("eligible") and rmse is not None and math.isfinite(rmse))
+            score = row.get("metrics", {}).get("selection", {}).get(context["scoring"]["primary"])
+            eligible += bool(row.get("eligible") and score is not None and math.isfinite(score))
         run_status = source.get("status")
         exported = source.get("exported_candidates")
         if run_status == "not_run":
@@ -101,23 +101,25 @@ def attempt_rows(context, records, rows, audit, *, discovery=None, representativ
         if subject:
             entry.update(status="audit_not_supplied", candidate_id=candidate_id, candidate_status="representative",
                          reason=source.get("reason") or "No audit supplied to this collection",
-                         selection_rmse=subject[1]["metrics"]["selection"]["rmse"])
+                         selection_metric=context["scoring"]["primary"],
+                         selection_score=subject[1]["metrics"]["selection"][context["scoring"]["primary"]])
         if candidate_id in scored:
             result = scored[candidate_id]
             support = result.get("prediction_support", {})
-            tolerance_field = "external_rmse_max" if audit.get("external_observations") else "final_rmse_max"
-            metrics = dict(result.get("target_metrics") or {})
-            metric_reason = metrics.pop("reason", None)
+            metrics = result.get("target_metrics") or {}
+            metric_reason = metrics.get("reason")
             entry.update(status="scored", reason=source.get("reason") or metric_reason, coverage=result.get("coverage"),
                          metric_reason=metric_reason,
-                         prediction_support=support.get("established"),
-                         error_unit=audit.get("error_unit", context.get("target", {}).get("unit")),
-                         **{tolerance_field: context.get("engineering_tolerance")}, **metrics)
+                         prediction_support=support.get("established"), criterion_metric=context["tolerance_metric"],
+                         observed_score=support.get("observed_score"), maximum_error=context["engineering_tolerance"],
+                         error_unit=audit["error_unit"], **{key: metrics.get(key) for key in context["scoring"]["report"]})
+            entry.update({key: metrics[key] for key in ("risk", "residual_summary") if key in metrics})
         if evidence := compared.get(candidate_id):
             protocol = comparison["protocol"]
             entry.update(
                 comparison_reference_id=protocol["reference_id"], comparison_region=protocol["region"],
-                comparison_n_rows=comparison["n_rows"], minimum_rmse_improvement=protocol["minimum_rmse_improvement"]["value"],
+                comparison_n_rows=comparison["n_rows"], comparison_metric=protocol["metric"],
+                minimum_improvement=protocol["minimum_improvement"]["value"],
                 **{f"comparison_{field}": value for field, value in evidence.items() if field != "id"},
             )
         attempts.append(entry)
@@ -127,7 +129,8 @@ def attempt_rows(context, records, rows, audit, *, discovery=None, representativ
 def _subset_metrics(results, key):
     support_key = f"{key}_prediction_support"
     return {
-        row["id"]: {name: {**values, "prediction_support": row[support_key][name]}
+        row["id"]: {name: {**values, "n_valid": values["residual_summary"]["n_valid"],
+                          "prediction_support": row[support_key][name]}
                     for name, values in row[key].items()}
         for row in results if support_key in row
     }
@@ -167,7 +170,7 @@ def _read_case(name, spec, base, output):
         meta.update(
             comparison_sha256=comparison_hash, study_sha256=saved["study_sha256"],
             purpose=context["purpose"], question=context["question"], data_kind=context.get("data_kind"),
-            engineering_tolerance=context.get("engineering_tolerance"),
+            engineering_tolerance=context["engineering_tolerance"], tolerance_metric=context["tolerance_metric"], scoring=context["scoring"],
             prediction_comparison=saved.get("prediction_comparison"),
             prediction_comparison_unavailable=saved.get("prediction_comparison_unavailable"),
         )
@@ -239,7 +242,7 @@ def _read_case(name, spec, base, output):
     if reference_path is not None:
         reference = read_json(reference_path / "reference.json")
         if (reference.get("comparison_sha256") != meta["comparison_sha256"]
-                or reference.get("audit_sha256") != meta["audit_sha256"]
+                or reference.get("audit_sha256") != meta["audit_sha256"] or reference.get("scoring") != context["scoring"]
                 or [row["id"] for row in reference["results"]] != [row["id"] for row in audit["results"]]):
             raise ValueError(f"Independent reference differs from the frozen comparison or audit: {reference_path}")
         metrics = read_reference_metrics(reference_path, reference, audit, audit_path)
@@ -282,21 +285,28 @@ def collect(plan, output):
     })
     heads = ["case", "method", "seed", "planned", "run_status", "candidate_status", "status",
              "purpose", "target_unit", "audit_partition", "audit_history", "audit_role"]
-    fields = [*heads, *sorted({key for r in attempts for key in r} - set(heads))]
+    case_metrics = {case["case"]: case["scoring"]["report"] for case in metadata if "scoring" in case}
+    reported_metrics = dict.fromkeys(metric for metrics in case_metrics.values() for metric in metrics)
+    fields = [*heads, *reported_metrics, *sorted({key for r in attempts for key in r} - set(heads) - reported_metrics.keys())]
     with (output / "attempts.csv").open("x", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
         writer.writerows(attempts)
     subset_fields = [
         "case", "id", "scope", "subset", "error_unit", "audit_partition", "audit_history", "audit_role",
-        "n_rows", "n_valid", "coverage", "rmse", "mae", "prediction_support", "reason",
+        "n_rows", "n_valid", "coverage", *reported_metrics, "criterion_metric", "observed_score",
+        "maximum_error", "prediction_support", "reason", "metric_reason",
     ]
     with (output / "audit_subsets.csv").open("x", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=subset_fields, extrasaction="ignore")
         writer.writeheader()
         for row in subsets:
             support = row["prediction_support"]
-            writer.writerow({**row, "prediction_support": support["established"], "reason": support["reason"]})
+            writer.writerow({**row, **{key: None for key in reported_metrics if key not in case_metrics[row["case"]]},
+                             "criterion_metric": support["criteria"]["metric"],
+                             "observed_score": support["observed_score"], "maximum_error": support["criteria"]["maximum_error"],
+                             "prediction_support": support["established"], "reason": support["reason"],
+                             "metric_reason": row.get("reason")})
     return output
 
 

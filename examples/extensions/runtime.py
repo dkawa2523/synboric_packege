@@ -86,7 +86,7 @@ def main():
         dict(
             prepared_run=refs["run"],
             sources=[{"discovery": job["summary"]}, {"manual": {"id": "line", "expression": "1+2*x"}}],
-            engineering_tolerance={"value": 1e-6, "unit": "1"},
+            engineering_tolerance={"metric": "rmse", "value": 1e-6, "unit": "1"},
             final_history="known_exposed",
         ),
         run_dir=root / "study",

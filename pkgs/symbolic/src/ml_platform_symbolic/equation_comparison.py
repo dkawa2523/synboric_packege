@@ -16,6 +16,7 @@ from .equation_evaluation.numerical import study_region_mask, train_range_labels
 from .expression_graph import expanded_equation
 from .hypotheses import prediction_equations
 from .metrics import (
+    POINT_METRICS,
     _mark_pareto,
     comparison_risk_summary,
     comparison_weights,
@@ -25,7 +26,7 @@ from .metrics import (
 )
 from .question_results import quantity_correspondence, resolved_questions, same_interval_conditions
 from .selection import (
-    COMPARISON_SCHEMA, SELECTION_REPRESENTATIVE_RULE, frozen_prediction_comparison, matched_rmse_improvement,
+    COMPARISON_SCHEMA, SELECTION_REPRESENTATIVE_RULE, frozen_prediction_comparison, matched_error_improvement,
     missing_reference_answers, reference_group, selection_conditions, selection_groups,
 )
 from .units import apply_quantity_map, output_difference, public_unit
@@ -69,8 +70,8 @@ def freeze_discovery_comparison(root, *, interpretation=False):
     study_hash = digest(study / "study.json")
     evaluations = []
     if interpretation:
-        with open_study_evidence(study) as (_, records, rows, _):
-            representative_ids = [record["id"] for record, _ in select_representatives(records, rows).values()]
+        with open_study_evidence(study) as (context, records, rows, _):
+            representative_ids = [record["id"] for record, _ in select_representatives(records, rows, metric=context["scoring"]["primary"]).values()]
         if representative_ids:
             evaluation = root / "equation-conditions"
             if evaluation.exists():
@@ -619,8 +620,8 @@ def _paired_scores(left, right, joint, weights, contrasts):
     return score["rmse"], score["reason"] if score["rmse"] is None else None, loss, loss_reason
 
 
-def observation_pair(predictions, prediction_valid, *, observed, weights, sample_ids, group_labels=None,
-                     groups=(), segments=(), risk=None, risk_groups=None):
+def observation_pair(predictions, prediction_valid, *, observed, risk, sample_ids, group_labels=None,
+                     groups=(), segments=(), risk_groups=None):
     """Summarize two frozen prediction arrays against the same observation rows."""
     left, right = predictions
     lv, rv = prediction_valid
@@ -634,10 +635,11 @@ def observation_pair(predictions, prediction_valid, *, observed, weights, sample
     loss_valid = joint & np.isfinite(loss_difference) & ((significand == 0) | (loss_difference != 0))
     loss_difference = np.where(loss_valid, loss_difference, np.nan)
 
-    def subset(members):
+    def subset(members, subset_weights=None):
         paired = joint[members]
         labels = None if risk_groups is None else risk_groups[members]
-        subset_weights = weights[members] if risk is None else comparison_weights(risk, labels, len(paired))
+        if subset_weights is None:
+            subset_weights = comparison_weights(risk, labels, len(paired))
         rms, rms_reason, loss, loss_reason = _paired_scores(
             left[members], right[members], paired, subset_weights, (significand[members], exponent[members]),
         )
@@ -652,16 +654,17 @@ def observation_pair(predictions, prediction_valid, *, observed, weights, sample
             "reason": rms_reason,
             "paired_mse_difference": loss,
             "paired_mse_difference_reason": loss_reason,
-            **({"risk": comparison_risk_summary(risk, labels, len(paired), group_universe=risk_groups)} if risk is not None else {}),
+            "risk": comparison_risk_summary(risk, labels, len(paired), group_universe=risk_groups),
         }
 
     def coverage(mask):
         return float(np.average(mask, weights=relative_weights)) if relative_weights is not None else None
 
-    relative_weights = weights / weights.max() if (weights > 0).any() else None
+    weights = comparison_weights(risk, risk_groups, len(joint))
+    relative_weights = weights / weights.max() if len(weights) else None
     maximum = int(np.argmax(abs(difference))) if difference_valid.all() and len(difference) else None
     summary = {
-        **subset(slice(None)),
+        **subset(slice(None), weights),
         "coverage_left": coverage(lv),
         "coverage_right": coverage(rv),
         "common_coverage": coverage(joint),
@@ -686,7 +689,7 @@ def observation_pair(predictions, prediction_valid, *, observed, weights, sample
     }
 
 
-def _simpler_alternatives(candidates, representatives, groups):
+def _simpler_alternatives(candidates, representatives, groups, metric):
     alternatives = []
     for run, (record, _) in representatives.items():
         pool = [candidates[index] for index in groups[run]]
@@ -696,33 +699,34 @@ def _simpler_alternatives(candidates, representatives, groups):
             if candidate["eligible"] and candidate["n_nodes"] < representative["n_nodes"]
             and candidate["applicable_schema"] == representative["applicable_schema"]
         ]
-        _mark_pareto(simpler)
-        for candidate in sorted(simpler, key=lambda item: (item["n_nodes"], item["rmse"], item["id"])):
-            if candidate["pareto"]:
-                alternatives.append({
-                    "representative_id": representative["id"],
-                    "alternative_id": candidate["id"],
-                    "representative_n_nodes": representative["n_nodes"],
-                    "alternative_n_nodes": candidate["n_nodes"],
-                    "nodes_saved": representative["n_nodes"] - candidate["n_nodes"],
-                    "representative_rmse": representative["rmse"],
-                    "alternative_rmse": candidate["rmse"],
-                    "rmse_increase": candidate["rmse"] - representative["rmse"],
-                })
+        _mark_pareto(simpler, metric)
+        for candidate in sorted((row for row in simpler if row["pareto"]), key=lambda item: (item["n_nodes"], POINT_METRICS[metric].rank(item[metric]), item["id"])):
+            alternatives.append({
+                "representative_id": representative["id"],
+                "alternative_id": candidate["id"],
+                "representative_n_nodes": representative["n_nodes"],
+                "alternative_n_nodes": candidate["n_nodes"],
+                "nodes_saved": representative["n_nodes"] - candidate["n_nodes"],
+                "metric": metric,
+                "representative_score": representative[metric],
+                "alternative_score": candidate[metric],
+                "score_increase": POINT_METRICS[metric].improvement(candidate[metric], representative[metric]),
+            })
     return alternatives
 
 
 def _method_groups(context, records, candidates, representatives, groups):
     """Save membership and dominance once in Selection's original metric coordinates."""
-    evaluation = {key: context.get(key) for key in ("data_sha256", "split_sha256", "comparison_risk", "purpose")}
+    metric = context["scoring"]["primary"]
+    evaluation = {key: context.get(key) for key in ("data_sha256", "split_sha256", "scoring", "comparison_risk", "purpose")}
     result = []
     for key, indices in groups.items():
         method, seed, attempt, fingerprint = key
         if method is None or seed is None:
             continue
-        cohort = [{field: candidates[index][field] for field in ("id", "eligible", "rmse", "n_nodes")}
+        cohort = [{field: candidates[index][field] for field in ("id", "eligible", metric, "n_nodes")}
                   for index in indices]
-        _mark_pareto(cohort)
+        _mark_pareto(cohort, metric)
         representative = representatives.get(key)
         evaluated = next((candidates[index] for index in indices if candidates[index].get("applicable_schema")),
                          candidates[indices[0]])
@@ -749,7 +753,8 @@ def _method_groups(context, records, candidates, representatives, groups):
 def _cross_method_pareto(context, records, candidates, representatives):
     """Compare discovery candidates on the same Selection conditions and prepared plan."""
     batches, excluded = {}, []
-    evaluation = {key: context.get(key) for key in ("data_sha256", "split_sha256", "comparison_risk", "purpose")}
+    metric = context["scoring"]["primary"]
+    evaluation = {key: context.get(key) for key in ("data_sha256", "split_sha256", "scoring", "comparison_risk", "purpose")}
     evaluation.update(requirements=context.get("requirements"),
                       additional_conditions=context.get("constraint_application", {}).get("additional", {}))
     representative_ids = {record["id"] for record, _ in representatives.values()}
@@ -785,16 +790,16 @@ def _cross_method_pareto(context, records, candidates, representatives):
             members = [*bound, *unbound] if len(schemas) == 1 else bound
             methods = list(dict.fromkeys(method for _, method, _ in members))
             scored_methods = {method for candidate, method, _ in bound if all(
-                candidate[key] is not None and np.isfinite(candidate[key]) for key in ("rmse", "n_nodes")
+                candidate[key] is not None and np.isfinite(candidate[key]) for key in (metric, "n_nodes")
             )}
             if len(scored_methods) < 2:
                 excluded.extend({"candidate_id": row["id"], "reason": "Fewer than two methods have comparable finite Selection scores"}
                                 for row, _, _ in members)
                 continue
             members.sort(key=lambda item: item[0]["index"])
-            cohort = [{key: candidate[key] for key in ("id", "eligible", "rmse", "n_nodes")}
+            cohort = [{key: candidate[key] for key in ("id", "eligible", metric, "n_nodes")}
                       for candidate, _, _ in members]
-            _mark_pareto(cohort)
+            _mark_pareto(cohort, metric)
             attempts = {summary["attempt_id"]: {
                 "method": method, **{key: summary[key] for key in (
                     "status", "native_execution_status", "reason", "termination_reason", "job_sha256", "attempt_id",
@@ -815,6 +820,7 @@ def _method_summaries(context, records, rows, representatives, groups, alternati
     """One readout per supplied attempt and applicability, including failures."""
     indices = {record["id"]: index for index, record in enumerate(records)}
     explicit = context.get("prediction_comparison")
+    metric = explicit["metric"] if explicit else context["scoring"]["primary"]
     summaries = []
     for key, members in groups.items():
         engine, seed, attempt, condition = key
@@ -840,8 +846,8 @@ def _method_summaries(context, records, rows, representatives, groups, alternati
                 left, right = (row["regions"][explicit["region"]] for row in (reference_row, chosen_row))
             else:
                 left, right = (row["metrics"]["selection"] for row in (reference_row, chosen_row))
-            improvement, reference_reason = matched_rmse_improvement(
-                left["rmse"], right["rmse"], n_rows=int(region.sum()), n_joint_valid=int(valid[region].sum()),
+            improvement, reference_reason = matched_error_improvement(
+                left[metric], right[metric], metric=metric, n_rows=int(region.sum()), n_joint_valid=int(valid[region].sum()),
             )
             if improvement is not None:
                 comparison_status = "reference" if chosen["id"] == reference_record["id"] else "descriptive_difference"
@@ -870,8 +876,8 @@ def _method_summaries(context, records, rows, representatives, groups, alternati
             "reference_id": reference[0]["id"] if reference else None,
             "reference_reason": reference_reason, "reference_rule": "declared prediction_comparison" if explicit else "same-seed linear only",
             "region": explicit["region"] if explicit else "all",
-            "rmse_improvement": improvement, "comparison_status": comparison_status,
-            "rmse_improvement_definition": "reference RMSE minus candidate RMSE on the same declared nonempty Selection region and weights",
+            "comparison_metric": metric, "improvement": improvement, "comparison_status": comparison_status,
+            "improvement_definition": f"reference {POINT_METRICS[metric].label} minus candidate {POINT_METRICS[metric].label} on the same declared nonempty Selection region and weights",
             "simpler_alternative_ids": [a["alternative_id"] for a in alternatives
                                         if chosen is not None and a["representative_id"] == chosen["id"]],
             "scope": "This supplied method/seed and frozen observations only; no stability, general superiority or causal claim",
@@ -926,7 +932,7 @@ def _compare_equations(study_dir, evidence, *, run_dir, evaluations, pair_ids, p
         raise ValueError("cross_method_pareto requires true or false")
     context, records, rows, arrays = evidence
     method_members = selection_groups(records, rows)
-    method_representatives = select_representatives(records, rows, groups=method_members)
+    method_representatives = select_representatives(records, rows, groups=method_members, metric=context["scoring"]["primary"])
     display_ids, ordered_pairs, pair_mode = _comparison_request(
         records, method_representatives, pair_ids=pair_ids, pairs=pairs, by_method=by_method)
     indices = {record["id"]: index for index, record in enumerate(records)}
@@ -951,8 +957,7 @@ def _compare_equations(study_dir, evidence, *, run_dir, evaluations, pair_ids, p
             **row,
             "candidate_id": record["id"],
             "index": index,
-            "rmse": metrics.get("rmse"),
-            "mae": metrics.get("mae"),
+            **{key: metrics.get(key) for key in context["scoring"]["report"]},
             "n_nodes": row.get("n_nodes"),
             "n_parameters": row.get("n_parameters"),
             "family": None,
@@ -981,9 +986,9 @@ def _compare_equations(study_dir, evidence, *, run_dir, evaluations, pair_ids, p
         a, b = arrays[f"c{i}_selection_prediction"], arrays[f"c{j}_selection_prediction"]
         av, bv = arrays[f"c{i}_selection_valid"], arrays[f"c{j}_selection_valid"]
         entry, evidence = observation_pair(
-            (a, b), (av, bv), observed=arrays["selection_y"], weights=weights, sample_ids=sample_ids, group_labels=group_labels,
+            (a, b), (av, bv), observed=arrays["selection_y"], sample_ids=sample_ids, group_labels=group_labels,
             groups=groups, segments=segments,
-            risk=context.get("comparison_risk", {}), risk_groups=arrays.get("selection_risk_groups"),
+            risk=context["comparison_risk"], risk_groups=arrays.get("selection_risk_groups"),
         )
         pair_key = f"pair_{len(pairs)}"
         pair_arrays[pair_key + "_selection"] = evidence["difference"]
@@ -1069,12 +1074,14 @@ def _compare_equations(study_dir, evidence, *, run_dir, evaluations, pair_ids, p
         "study_sha256": study_hash,
         "purpose": context["purpose"],
         "engineering_tolerance": context["engineering_tolerance"],
-        "comparison_risk": context.get("comparison_risk", {}),
+        "tolerance_metric": context["tolerance_metric"],
+        "comparison_risk": context["comparison_risk"],
+        "scoring": context["scoring"],
         "display_ids": display_ids,
         "display_rule": SELECTION_REPRESENTATIVE_RULE if by_method else pair_mode,
         "candidates": candidates,
         "method_groups": _method_groups(context, records, candidates, method_representatives, method_members),
-        "simpler_alternatives": _simpler_alternatives(candidates, method_representatives, method_members) if by_method else [],
+        "simpler_alternatives": _simpler_alternatives(candidates, method_representatives, method_members, context["scoring"]["primary"]) if by_method else [],
         "pairs": pairs,
         "pair_scope": {
             "ids": display_ids, "pairs": [list(pair) for pair in ordered_pairs], "mode": pair_mode,

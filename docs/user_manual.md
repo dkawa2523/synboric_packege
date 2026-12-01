@@ -165,7 +165,7 @@ search:
 py -3.13 scripts/run_linux.py --config examples/input/input_demo.json --run-dir results/input-demo/calculation --compare
 ```
 
-上の寸法付き教材でまず確認するのは、候補の式と必須の単位判定です。代表は同じ探索実行・適用条件内で適格かつ有限なSelection RMSEが最小の候補に固定し、同点はID順で決めます。適格な候補がなければ、候補と理由を残します。手法の一部が失敗したときの継続方針には `search.allow_partial_engines` を使います。 [入力教材](../examples/input/README.md)
+上の寸法付き教材でまず確認するのは、候補の式と必須の単位判定です。代表は同じ探索実行・適用条件内で適格かつ有限なSelectionの主指標（既定RMSE）が最小の候補に固定し、同点はID順で決めます。適格な候補がなければ、候補と理由を残します。手法の一部が失敗したときの継続方針には `search.allow_partial_engines` を使います。 [入力教材](../examples/input/README.md)
 
 **持込み式を同じ観測で比べる**　次は`basic.py`の準備結果に、探索したlinearと固定した式 `0.5 + 2*x` を加えるSDK例です。リポジトリ直下を作業ディレクトリとする、同じ本体を導入済みのPythonで実行します。
 
@@ -194,6 +194,48 @@ export_outputs(comparison, output_dir="results/line-report")
 タスクは起動前に予定試行を確定します。試行は発行済みの `engine_summary.json` と同じ試行のjob、候補、参照されたファイルをまとめて保持します。同じ手法・seedでも、別タスクの結果は上の明示取込の手順で比較します。途中終了では発行できた原返却・費用・停止理由を読めます。同じ準備から別の探索を行うなら `--prepared` と新しい `--run-dir` を指定します。手法・seedごとに実行環境と資産を確認します。外部手法を使う環境には拡張を導入し、`--runtime-extensions` でモジュールと版を明示します。 [外部手法を比較する例](../examples/extensions/README.md)
 
 タスクで使う `--study-plan` は準備時に固定します。探索後に追加の問いを立てる場合は、発行済みの試行を明示して新しいStudyを作成できます。旧版の準備を現行のタスクで使うときは、元の観測・分割・設定から新しく準備します。
+
+### 評価指標と交差検証を選ぶ
+
+同じ候補を外れ値の影響が異なる尺度で比較するには、Study計画に `"scoring":{"primary":"mae","report":["mae","rmse","r2"]}` を指定します。代表と誤差対複雑度の図は主指標（RMSE、MAE、または `abs_error_p95`）を使います。既存の探索fitnessと係数fitの目的はProblem側で扱います。R²は一定の目的変数では未定義です。用途の絶対基準は例えば `"engineering_tolerance":{"metric":"mae","value":3,"unit":"K"}`、対照改善は `prediction_comparison` に `reference`、`region`、`"metric":"rmse"`、`"minimum_improvement":{"value":0.1,"unit":"K"}` を宣言します。絶対基準と対照改善では、それぞれ指標を明示します。NOAAは両方にRMSEを指定しています。以前の形式の結果を評価する場合は元のProblem・観測・分割から現行の計画で実行します。
+
+絶対誤差の裾を調べるには `"scoring":{"primary":"abs_error_p95","report":["abs_error_p95","mae","r2"]}` を指定します。95%点は累積重みが95%に達する最小の絶対誤差で、表示単位は目的変数の差の単位です。用途基準にも同じ指標を指定できます。群等重みでは各群の総重みを同じにし、群内の各行に均等配分します。全行有効性を確認した上で採点します。
+
+選んだ報告指標は、HTMLとCSVのSelection成績表・観測監査表、およびベンチマークの独立参照表に同じ順で出ます。用途基準の実測値は、報告指標に含めていない尺度でも `criterion_metric`・`observed_score`・`maximum_error` で確認できます。残差詳細表には分布を読むための分位も出ます。
+
+船型を丸ごと取り置き、一次式と二次式から選ぶ**手順**を評価する例です。指定した構造の係数fitは各子のTrainで行います。内側2分割の群等重みMAEで構造を選んで外側学習群でfitし直し、外側3分割で、事前指定した一次式の対照fitも含め計18回fitします。実行先はリポジトリ直下です。 [Yachtの評価計画](../examples/yacht-validation.json)
+
+```powershell
+py -3.13 scripts/run_linux.py --profile core --build -- python -m ml_platform_symbolic prepare benchmarks/yacht/baselines.yaml --study-plan examples/yacht-validation.json --run-dir results/yacht-cv-input
+py -3.13 scripts/run_linux.py --profile core -- python -m ml_platform_symbolic validation-prepare results/yacht-cv-input --run-dir results/yacht-cv
+Get-Content results/yacht-cv/validation.json -Raw | ConvertFrom-Json | Select-Object planned_trials, planned_outer_predictions
+py -3.13 scripts/run_linux.py --profile core -- python -m ml_platform_symbolic cross-validate results/yacht-cv-input --run-dir results/yacht-cv
+```
+
+最後に表示される `collection-…/result` が今回の集計です。例えば次の操作で最新集計のHTMLと静的図を発行できます。 `tables/validation_runs.csv` は外側fold単位、`tables/validation_summaries.csv` は反復ごとの全取り置き予測を同じ重みで採点した値です。実行途中の結果は `validation-compare EXPERIMENT --run-dir NEW_RESULT` で収集でき、予定したfoldが揃うまで総合値は未確定です。同じ準備と実験ディレクトリで再実行すると、完了したfoldの記録を照合します。
+
+```powershell
+$collection = Get-ChildItem results/yacht-cv -Directory -Filter 'collection-*' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+py -3.13 scripts/run_linux.py --profile core -- python -m ml_platform_symbolic outputs "results/yacht-cv/$($collection.Name)/result" --output results/yacht-cv-readout
+```
+
+CLIの `cross-validate` は集計先 `output` と実行件数 `execution` をJSONで返します。技術的に未完了のfoldがあれば終了コード1になり、集計の `runs` で理由を確認できます。同じ入力と実験先で再実行してください。完走した手法に適格な代表がない場合は、その手法に未採点理由が付きます。同じfoldで代表が得られた手法は、予定した群・観測で採点されます。
+
+数値時刻には整数、十進小数、指数表記を使用できます。各列の値を同一の時間単位で記入してください。ISO日時はUTCへ揃えます。等しい時刻の反復をまとめ、`gap` と窓幅は異なる時刻の個数で数えます。例えば1 ns差の十進秒を持つ測定では、CSVに元の桁を保存してください。
+
+nested CVで内側の全設定が選択不能の場合、`tuned` の成績にはその理由が残ります。事前指定した `reference` は外側でその設定を実行し、採点できれば単独の対照値を返します。両方の成績が揃った反復で改善幅を読み取れます。
+
+| 知りたいこと | Studyの `validation` で指定する条件 |
+| --- | --- |
+| 独立な行への予測 | `method: kfold` と `n_splits`。独立群の宣言と矛盾する割当は準備時に拒否します。 |
+| 未知の群への予測 | `method: group_kfold` と `group_column`。採点の重みは独立に `comparison_risk.aggregation` で選びます。行・群K-foldでは `repeats` と分割用 `seed` を指定できます。 |
+| 最近の一定期間で学習した式を次の期間で評価 | `method: rolling` に `time_column`、`train_size`、`test_size`、任意の `gap` を指定します。各幅は異なる時刻の個数です。評価幅ずつ進み、最初の学習・gapと末尾の端数は未評価IDに残ります。外側fold数はデータから決まり、内側は各窓内のforward分割です。 |
+| 後の時刻への適用 | `method: forward` と `time_column`。数値またはISO時刻を使い、同時刻をまとめます。`gap` は評価窓の直前に学習から除く異なる時刻の数です。最初の学習期間の行IDは未評価として残ります。 |
+| 事前に決めた構造の学習 | `target: fixed_structure_fit` と `structures` で自由係数のある明示式を指定します。構造ごとの成績が必要なら `tuning` は省略します。 |
+| 探索・代表選択手順 | `target: discovery`。Problemの各手法・探索seedを使い、外側学習側から内部Selectionを一つ確保して代表を固定します。`inner_splits` はこの割当の区画数です。複数の実行profileを使う場合は、親を準備した後に `py -3.13 scripts/run_linux.py --prepared results/PARENT --cross-validate --build --run-dir results/EXPERIMENT` で起動します。 |
+| 複数設定から選ぶ手順 | `tuning.n_splits` が選択用の内側CVの分割数です。探索では `tuning.candidates` に `id`、Problemに宣言済みの `engine`・`seed`、必要に応じてその手法の `engine_options` を持つ候補を2個以上指定します。各候補の取り置き予測から選んだ設定、内側成績、外側で固定した式を保存します。 |
+
+foldの式を利用するときは集計の `result.json` の `subjects` から、そのfoldの予測ファイル、予測CSV、`observation_sets` に対応する共通観測CSVを選びます。各表の `sample_id` で同じ元行に対応します。CVの総合値が表す対象は学習・選択手順です。事前に対照を指定するには、通常の評価では `reference` に `手法/seed` または `構造ID@manual`、nestedでは候補設定IDを指定します。 `validation_contrasts.csv` は同じ取り置き行・重みにおける対照誤差−対象誤差を保存します。取り置いた側の成績を見て利用する手順を選び直した場合、選び終えた手順の性能を確認するには別の未使用観測が要ります。配布用の一式が必要なら、評価後に使うと決めた手順で親ProblemのTrainとSelectionから固定します。
 
 ## 6. グラフと結果を読む
 
@@ -294,7 +336,7 @@ py -3.13 scripts/run_linux.py --profile core -- python scripts/container_stage.p
 
 係数を判断する用途では `required_answers[].subject` の既定は `fit` で、`interval` / `profile` の名前付きfitに対応します。元の係数点なら `source`、閉区間上の定義域・単調性を宣言した係数族へ要求するなら `family` を指定します。
 
-対照とのRMSE改善を判定する場合は `compare --by-method` で対照と検討式を固定します。`choose --audit-id` で絞る場合は両方を含めます。開封前に比較域の共同予測、絶対基準では有効行の有無を確認し、実行不能な要求を理由付きで保存します。指定用途のすべてが実行不能なら目的値は未開封です。`residual` 状態の陰関係は、`--audit-id` で指定して観測targetと元残差を元尺度で比較できます。点予測の精度を問うには、明示された予測枝と対応する評価が必要です。 [監査コマンド](../benchmarks/README.md#固定代表の明示監査)
+対照との指定指標の改善幅を判定する場合は `compare --by-method` で対照と検討式を固定します。`choose --audit-id` で絞る場合は両方を含めます。開封前に比較域の共同予測、絶対基準では有効行の有無を確認し、実行不能な要求を理由付きで保存します。指定用途のすべてが実行不能なら目的値は未開封です。`residual` 状態の陰関係は、`--audit-id` で指定して観測targetと元残差を元尺度で比較できます。点予測の精度を問うには、明示された予測枝と対応する評価が必要です。 [監査コマンド](../benchmarks/README.md#固定代表の明示監査)
 
 ### 式を渡す、新しいCSVで使う
 
@@ -425,6 +467,8 @@ py -3.13 scripts/run_linux.py --profile core -- python examples/measurement_erro
 - **次に測る点**　実観測に基づくfitと、仮想測定点、測る列、共分散、単位、費用を指定します。同じ仮想条件で競合式の再fitによる差、対象係数・数量の局所情報や分散の指標を比較します。候補と選定理由は測定計画に保存し、実測結果はその後の観測で確認します。
 
 ### 9.3 構造の反復
+
+個別に実行する場合は `stability-prepare PREPARED --options PLAN --run-dir EXPERIMENT` にJSONまたはYAMLを渡します。係数fitを指定した試行は `stability-fit EXPERIMENT --id RUN_ID` で起動します。保存先は実験に記録した試行IDで決まります。
 
 ```powershell
 py -3.13 scripts/run_linux.py --profile core -- python examples/stability.py --run-dir results/stability-input

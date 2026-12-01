@@ -1,0 +1,19 @@
+{
+  "question": "How well does selecting and fitting a Froude-number curve predict resistance for held-out hull groups?",
+  "purpose": "local_prediction",
+  "final_history": "known_exposed",
+  "scoring": {"primary": "mae", "report": ["mae", "rmse", "r2"]},
+  "comparison_risk": {"aggregation": "equal_groups", "group_column": "group_id"},
+  "validation": {
+    "method": "group_kfold", "group_column": "group_id", "n_splits": 3, "seed": 42,
+    "target": "fixed_structure_fit",
+    "structures": [
+      {"id": "linear_froude", "expression": "a*froude",
+       "parameters": {"a": {"value": 1, "unit": "1", "trainable": true}}},
+      {"id": "quadratic_froude", "expression": "a*froude*froude",
+       "parameters": {"a": {"value": 1, "unit": "1", "trainable": true}}}
+    ],
+    "reference": "linear_froude",
+    "tuning": {"n_splits": 2}
+  }
+}

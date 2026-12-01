@@ -86,10 +86,10 @@ def audit_case(directory, *, deferred):
         "prepared_run": str(prepared["run"]), "sources": sources, "purpose": "local_prediction",
         "question": "Do the frozen predictions satisfy the use criteria on the later observations?",
         **({"final_history": "declared_unseen"} if deferred else {}),
-        "engineering_tolerance": {"value": absolute, "unit": "m"},
+        "engineering_tolerance": {"metric": "rmse", "value": absolute, "unit": "m"},
         "regions": {"operating": {"x": [0.6, audit_x[-1]]}},
         "prediction_comparison": {"reference": {"engine": "mean", "seed": 7}, "region": "operating",
-                                  "minimum_rmse_improvement": {"value": relative, "unit": "m"}},
+                                  "metric": "rmse", "minimum_improvement": {"value": relative, "unit": "m"}},
     })
     study = sender / "study"
     comparison = sender / "comparison"
@@ -131,7 +131,7 @@ def audit_case(directory, *, deferred):
     improvement = math.sqrt(math.fsum((y - mean)**2 for y in observed) / len(observed)) - reference_rmse
     assert math.isclose(measured["target_metrics"]["rmse"], reference_rmse, abs_tol=5e-7)
     assert measured["prediction_support"]["established"] == (reference_rmse <= absolute)
-    assert math.isclose(contrast["rmse_improvement"], improvement, abs_tol=5e-7)
+    assert math.isclose(contrast["improvement"], improvement, abs_tol=5e-7)
     assert contrast["status"] == ("threshold_met" if improvement >= relative else "threshold_not_met")
     assert saved["prediction_comparison"]["n_rows"] == len(ids)
     assert saved["selection_changed"] is saved["refit"] is False
@@ -151,7 +151,7 @@ def audit_case(directory, *, deferred):
         repeated_contrast, = [item for item in repeated["prediction_comparison"]["results"] if item["id"] == candidate]
         assert repeated["prediction_comparison"]["n_rows"] == len(ids)
         assert repeated_contrast["status"] == contrast["status"]
-        assert math.isclose(repeated_contrast["rmse_improvement"], improvement, abs_tol=5e-7)
+        assert math.isclose(repeated_contrast["improvement"], improvement, abs_tol=5e-7)
         original_cohort, = saved["observation_use"]
         reissued_cohort, = repeated["observation_use"]
         assert original_cohort["data_sha256"] != reissued_cohort["data_sha256"]

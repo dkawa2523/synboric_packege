@@ -1835,7 +1835,7 @@ def test_final_and_external_audits_preserve_eiv_source_observation_masks(tmp_pat
                                    run_dir=directory / "choice")
         return study, choice
 
-    threshold = frozen_audit(tmp_path / "threshold", {**plan, "engineering_tolerance": {"value": .5, "unit": "1"}})
+    threshold = frozen_audit(tmp_path / "threshold", {**plan, "engineering_tolerance": {"metric": "rmse", "value": .5, "unit": "1"}})
     rejected = tmp_path / "unavailable-final"
     with pytest.raises(ValueError, match="No frozen predictor is valid"):
         audit_hypotheses(*threshold, run_dir=rejected)

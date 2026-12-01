@@ -33,7 +33,7 @@ def test_required_interval_binds_adoption_to_matching_saved_proof(synthetic_prob
     expression = {"unsafe": "(x-1.113)/(x-1.113)*(2*x*x+1)", "unknown": "2*x*x+1+0*((x**8)**8)"}.get(case, "2*x*x+1")
     requirement = {"kind": "rational_interval", "request": {"at": {}, **request}}
     study = create_study({
-        "problem": synthetic_problem, "engineering_tolerance": {"value": 0.1, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
+        "problem": synthetic_problem, "engineering_tolerance": {"metric": "rmse", "value": 0.1, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
         "required_answers": [requirement],
         "sources": [{"manual": {"id": "quadratic", "expression": expression}}],
     }, run_dir=tmp_path / "study")
@@ -95,7 +95,7 @@ def test_adoption_binds_original_criterion_and_selection_values(synthetic_proble
 
     from ml_platform_symbolic.__main__ import main
 
-    plan = {"problem": synthetic_problem, "engineering_tolerance": {"value": 0.1, "unit": "1"},
+    plan = {"problem": synthetic_problem, "engineering_tolerance": {"metric": "rmse", "value": 0.1, "unit": "1"},
             "sources": [{"manual": {"id": "approximation", "expression": "x"}}]}
     study = create_study(plan, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison")
@@ -119,7 +119,7 @@ def test_adoption_binds_original_criterion_and_selection_values(synthetic_proble
     decision_path = choice / "decision.json"
     decision = read_json(decision_path)
     assert decision["status"] == "defer"
-    assert decision["selection_support"]["observed_rmse"] > 0.1
+    assert decision["selection_support"]["observed_score"] > 0.1
     write_json(decision_path, {**decision, "status": "adopt"})
     with pytest.raises(ValueError, match="lacks its frozen Selection prediction criterion"):
         finalize_hypothesis(study, choice, run_dir=tmp_path / "tampered-decision")
@@ -131,7 +131,7 @@ def test_adoption_binds_original_criterion_and_selection_values(synthetic_proble
     with pytest.raises(ValueError, match="Stored comparison evidence changed"):
         choose_hypothesis(comparison, run_dir=tmp_path / "tampered-comparison", candidate_id=candidate, reason="Local use")
     write_json(path, saved)
-    write_json(study / "request.json", {**plan, "engineering_tolerance": {"value": 100., "unit": "1"}})
+    write_json(study / "request.json", {**plan, "engineering_tolerance": {"metric": "rmse", "value": 100., "unit": "1"}})
     with pytest.raises(ValueError, match="Study evidence changed: request.json"):
         choose_hypothesis(comparison, run_dir=tmp_path / "tampered-request", candidate_id=candidate, reason="Local use")
     assert not (tmp_path / "tampered-comparison").exists() and not (tmp_path / "tampered-request").exists()
@@ -148,7 +148,7 @@ def test_required_path_uses_saved_finite_answer_through_handoff(synthetic_proble
     synthetic_problem["data"]["domain"] = {"x": [0, 3]}
     route = {"id": "commissioning", "at": {"x": 0.}, "direction": {"x": 1.}, "steps": [1., last_point], "path_unit": "1"}
     study = create_study({"problem": synthetic_problem,
-        "engineering_tolerance": {"value": 0.1, "unit": "1"},
+        "engineering_tolerance": {"metric": "rmse", "value": 0.1, "unit": "1"},
         "required_answers": [{"kind": "path_execution", "request": route}],
         "sources": [{"manual": {"id": "quadratic", "expression": "2*x*x+1"}}]}, run_dir=tmp_path / "study")
     analysis = evaluate_equations(study, {"kind": "interpretation", "paths": [route]}, run_dir=tmp_path / "analysis")
@@ -220,7 +220,7 @@ def test_finalize_owns_one_selected_audit_and_displays_only_saved_evidence(synth
     table = Path(synthetic_problem["data"]["local_path"])
     pd.read_csv(table).assign(regime="routine").to_csv(table, index=False)
     study = create_study({
-        "problem": synthetic_problem, "engineering_tolerance": {"value": .01, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
+        "problem": synthetic_problem, "engineering_tolerance": {"metric": "rmse", "value": .01, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
         "final_history": "declared_unseen", "strata_column": "regime",
         "regions": {"tail": {"x": [2.8, 3]}, "empty": {"x": [7, 8]}},
         "sources": [{"manual": {"id": name, "expression": expression}} for name, expression in (
@@ -303,7 +303,7 @@ def test_finalize_without_final_preserves_predictor_without_scoring(synthetic_pr
     split.loc[split.partition == "final", "partition"] = "selection"
     split.to_csv(synthetic_problem["split"]["file"], index=False)
     study = create_study({
-        "problem": synthetic_problem, "engineering_tolerance": {"value": .01, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
+        "problem": synthetic_problem, "engineering_tolerance": {"metric": "rmse", "value": .01, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
         "sources": [{"manual": {"id": "full", "expression": "2*x*x+1"}}],
     }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison")
@@ -336,7 +336,7 @@ def test_finalize_preserves_predictor_when_final_inputs_make_an_audit_unassessab
     synthetic_problem["split"]["final_labels"] = "deferred"
     study = create_study({
         "problem": synthetic_problem, "final_history": "declared_unseen",
-        "engineering_tolerance": {"value": 1e-8, "unit": "1"},
+        "engineering_tolerance": {"metric": "rmse", "value": 1e-8, "unit": "1"},
         "sources": [{"manual": {"id": "valid-on-selection", "expression": "1/x"}}],
     }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison")
@@ -363,7 +363,7 @@ def test_completed_full_audit_publishes_after_relocation_and_preserves_criterion
     author = tmp_path / "author"
     study = create_study({
         "problem": synthetic_problem,
-        "engineering_tolerance": {"value": 0.01, "unit": "1"},
+        "engineering_tolerance": {"metric": "rmse", "value": 0.01, "unit": "1"},
         "sources": [{"manual": {"id": name, "expression": expression}}
                     for name, expression in (("exact", "2*x*x+1"), ("poor", "x"))],
     }, run_dir=author / "study")
@@ -401,7 +401,7 @@ def test_completed_full_audit_publishes_after_relocation_and_preserves_criterion
 
     path = audit_dir / "audit.json"
     changed = deepcopy(audit)
-    changed["results"][1]["prediction_support"].update(established=True, observed_rmse=0.)
+    changed["results"][1]["prediction_support"].update(established=True, observed_score=0.)
     write_json(path, changed)
     with pytest.raises(ValueError, match="Completed audit results changed"):
         build_report_view(comparison, decision_dir=choice, audit_dir=audit_dir)
@@ -438,9 +438,9 @@ def test_finalized_absolute_audit_keeps_unavailable_relative_plan_answer(synthet
 
     study = create_study({
         "problem": synthetic_problem,
-        "engineering_tolerance": {"value": 0.01, "unit": "1"},
+        "engineering_tolerance": {"metric": "rmse", "value": 0.01, "unit": "1"},
         "prediction_comparison": {"reference": {"engine": "mean", "seed": 43}, "region": "all",
-                                  "minimum_rmse_improvement": {"value": 0.1, "unit": "1"}},
+                                  "metric": "rmse", "minimum_improvement": {"value": 0.1, "unit": "1"}},
         "sources": [{"manual": {"id": "exact", "expression": "2*x*x+1"}}],
     }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)

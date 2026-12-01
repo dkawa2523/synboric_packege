@@ -252,7 +252,7 @@ def test_e2e_checkpoints_exported_candidates_then_completed_hard_fit(tmp_path, r
         assert public_context["prepared"]["final"] == public_refs["final"]
         assert all("final" not in key.split("_") for key in public_arrays)
         assert all("final" not in row["metrics"] for row in public_rows)
-        representatives = select_representatives(public_records, public_rows)
+        representatives = select_representatives(public_records, public_rows, metric="rmse")
         [key] = representatives
         assert key[:2] == ("e2e", r.seed)
         selected, _ = representatives[key]

@@ -58,8 +58,8 @@ def test_method_comparison_uses_same_seed_linear_only(synthetic_problem, tmp_pat
     saved = read_json(comparison / "comparison.json")
     rows = {(row["engine"], row["seed"]): row for row in saved["method_summaries"]}
     assert rows["mean", 5]["reference_id"] == rows["linear", 5]["representative_id"]
-    assert rows["mean", 5]["rmse_improvement"] < 0
-    assert rows["mean", 7]["reference_id"] is None and rows["mean", 7]["rmse_improvement"] is None
+    assert rows["mean", 5]["improvement"] < 0
+    assert rows["mean", 7]["reference_id"] is None and rows["mean", 7]["improvement"] is None
     assert "same seed" in rows["mean", 7]["reference_reason"]
     assert len(saved["display_ids"]) == 3 and len(saved["pairs"]) == 3
     view = build_report_view(comparison)
@@ -67,12 +67,12 @@ def test_method_comparison_uses_same_seed_linear_only(synthetic_problem, tmp_pat
     projected = {(row["engine"], row["seed"]): row for row in table["rows"]}
     for key, owner in rows.items():
         assert projected[key]["reference_id"] == owner["reference_id"]
-        assert projected[key]["rmse_improvement"] == owner["rmse_improvement"]
+        assert projected[key]["improvement"] == owner["improvement"]
         assert projected[key]["wall_seconds"] == owner["wall_seconds"]
         assert projected[key]["risk"] == owner["selection"]["risk"]
         assert "全" + str(owner["selection"]["risk"]["n_rows"]) + "行" in projected[key]["risk_summary"]
     assert "same seed" in projected["mean", 7]["evaluation_display"]
-    assert {"reference_id", "rmse_improvement", "wall_seconds", "evaluation_display", "risk_summary"}.issubset(table["primary_columns"])
+    assert {"reference_id", "improvement", "wall_seconds", "evaluation_display", "risk_summary"}.issubset(table["primary_columns"])
 
 
 def test_standard_terms_have_no_implicit_reference_and_explicit_path_saves_slopes(synthetic_problem, tmp_path):

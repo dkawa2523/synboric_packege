@@ -383,7 +383,7 @@ def test_original_bound_survives_study_and_audit_with_a_rounded_pullback(tmp_pat
     relation_path = relation.save(tmp_path / "relation.json")
     study = create_study({
         "prepared_run": prepared["run"],
-        "engineering_tolerance": {"value": 1, "unit": "K"},
+        "engineering_tolerance": {"metric": "rmse", "value": 1, "unit": "K"},
         "slices": {"thermal": {"feature": "x", "grid": [-1., 0., 1.]}},
         "sources": [{"manual": {"id": "moved", "expression": "a*u",
                      "parameters": {"a": {"value": 1, "bounds": [.5, 1.5], "trainable": True, "unit": "1"}}}},

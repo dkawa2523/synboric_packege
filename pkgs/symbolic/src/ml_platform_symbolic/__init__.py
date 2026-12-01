@@ -24,6 +24,8 @@ from .selection import (
 )
 from .stability import compare_stability, prepare_stability
 from .stage import prepare_problem
+from .validation import compare_validation, run_validation, run_validation_fold
+from .validation_plan import prepare_validation
 
 __all__ = [
     "analyze_formula", "bind_formula", "read_formula_analysis", "read_formula_request", "prepare_stability", "compare_stability",
@@ -59,6 +61,10 @@ __all__ = [
     "load_relation",
     "render_report",
     "prepare_problem",
+    "prepare_validation",
+    "run_validation",
+    "run_validation_fold",
+    "compare_validation",
     "run_discovery",
     "prepare_discovery_task",
     "run_task_discovery",

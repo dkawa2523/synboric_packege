@@ -33,10 +33,18 @@ def test_residual_percentiles_keep_exact_empirical_mass_boundaries():
                               risk={"aggregation": "equal_groups"}, labels=["a", "a", "a", "b"])
     assert result["residual_summary"]["absolute_error_quantiles"][0] == {"probability": .5, "value": 3.}
 
+    # Exactly 95% of the row mass is at zero, but only half of the group mass.
+    errors = np.r_[np.zeros(19), 8.]
+    options = {"valid": np.ones(20, bool)}
+    assert score_prediction(errors, np.zeros(20), **options, risk={"aggregation": "rows"})["abs_error_p95"] == 0.
+    group_score = score_prediction(errors, np.zeros(20), **options, risk={"aggregation": "equal_groups"},
+                                   labels=["A"] * 19 + ["B"])
+    assert group_score["abs_error_p95"] == 8.
+
 
 def test_public_equal_group_risk_changes_ranking_and_survives_fixed_audit(tmp_path):
     cfg = problem(tmp_path)
-    base = {"problem": cfg, "strata_column": "condition", "engineering_tolerance": {"value": .5, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])},
+    base = {"problem": cfg, "strata_column": "condition", "engineering_tolerance": {"metric": "rmse", "value": .5, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])},
             "sources": [{"manual": {"id": "f", "expression": "1-x"}},
                         {"manual": {"id": "g", "expression": "2*x"}}]}
     studies = {}

@@ -103,7 +103,7 @@ def test_report_binds_actual_selected_id_and_stored_final_without_predicting(syn
     study = create_study(
         dict(
             problem=synthetic_problem,
-            engineering_tolerance={"value": 0.01, "unit": "m"},
+            engineering_tolerance={"metric": "rmse", "value": 0.01, "unit": "m"},
             sources=[
                 {
                     "manual": dict(
@@ -148,8 +148,8 @@ def test_report_binds_actual_selected_id_and_stored_final_without_predicting(syn
     np.testing.assert_allclose(view["audit"]["rows"][chosen["id"]]["target_metrics"]["rmse"], 0.2)
     np.testing.assert_allclose(chosen_evidence["final"]["target_metrics"]["rmse"], 0.2)
     np.testing.assert_allclose(chosen_evidence["selection"]["rmse"], 0.2)
-    np.testing.assert_allclose(chosen_evidence["final"]["prediction_support"]["observed_rmse"], 0.2)
-    np.testing.assert_allclose(chosen_evidence["final"]["prediction_support"]["criteria"]["rmse_max"], 10)
+    np.testing.assert_allclose(chosen_evidence["final"]["prediction_support"]["observed_score"], 0.2)
+    np.testing.assert_allclose(chosen_evidence["final"]["prediction_support"]["criteria"]["maximum_error"], 10)
     assert view["audit"]["unit"] == "mm"
     assert len(view["subjects"]) == 2 and report.exists()
 

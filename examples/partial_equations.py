@@ -140,7 +140,7 @@ def main():
     (root / "problem.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     plan = {
         "purpose": "local_prediction",
-        "engineering_tolerance": {"value": 0.1, "unit": "1"},
+        "engineering_tolerance": {"metric": "rmse", "value": 0.1, "unit": "1"},
         "question": "Does this declared family predict the frozen Selection observations?",
         "final_history": "known_exposed",
     }

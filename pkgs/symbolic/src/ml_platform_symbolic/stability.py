@@ -7,6 +7,8 @@ Selection arrays. This module does not implement a second search or fit engine.
 from copy import deepcopy
 from pathlib import Path
 
+from .metrics import public_prediction_metrics
+
 import numpy as np
 
 from .data import (
@@ -310,7 +312,7 @@ def _fixed_fit_source(directory, manifest):
     return context, chosen
 
 
-def run_stability_fit(experiment, run_id, *, run_dir=None):
+def run_stability_fit(experiment, run_id):
     """Execute a scheduled fixed-structure refit using existing fit and comparison."""
     from .equation_comparison import compare_equations
     from .equation_evaluation.api import _study_plan_file, create_study, open_study_evidence
@@ -324,8 +326,6 @@ def run_stability_fit(experiment, run_id, *, run_dir=None):
     options = manifest["plan"]["fit"]
     context, chosen = _fixed_fit_source(directory, manifest)
     task = directory / run["task"]
-    if run_dir is not None and Path(run_dir).resolve() != task.resolve():
-        raise ValueError("Fit output must match the scheduled experiment task directory")
     task.mkdir(parents=True, exist_ok=False)
     sources = []
     for i, record in enumerate(chosen):
@@ -487,7 +487,7 @@ def compare_stability(experiment, *, run_dir):
     from .hypotheses import Prediction, prediction_equations, save_prediction
     from .selection import select_representatives
     from .data import model_output
-    from .units import output_difference, output_width
+    from .units import output_difference
 
     directory, manifest, declared = _experiment(experiment)
     plan = manifest["plan"]
@@ -527,7 +527,7 @@ def compare_stability(experiment, *, run_dir):
                         **(read_json(summary) if summary.is_file() else {"status": "not_run", "reason": "No saved discovery summary"})})
             with open_study_evidence(task / "study", verify_sources=True) as (context, records, rows, stored):
                 names = ["selection_ids", "selection_y", "selection_source_X", "train_ids"]
-                selected = select_representatives(records, rows)
+                selected = select_representatives(records, rows, metric=context["scoring"]["primary"])
                 indices = {record["id"]: index for index, record in enumerate(records)}
                 for record, _ in selected.values():
                     prefix = f"c{indices[record['id']]}_selection_"
@@ -558,11 +558,7 @@ def compare_stability(experiment, *, run_dir):
                 public_valid = valid & np.isfinite(public)
                 residual = output_difference(np.asarray(arrays[f"c{index}_selection_residual"]), context)
                 working_metrics = row.get("metrics", {}).get("selection", {})
-                public_metrics = deepcopy(working_metrics)
-                for key in ("rmse", "mae"):
-                    if public_metrics.get(key) is not None:
-                        value = output_width(public_metrics[key], context)
-                        public_metrics[key] = float(value) if np.isfinite(value) else None
+                public_metrics = public_prediction_metrics(working_metrics, context)
                 subject_id = f"{run['run_id']}/{record['id']}"
                 predictor_path = output / "predictors" / (value_digest(subject_id)[:20] + ".json")
                 save_prediction(predictor_path, Prediction(record, context))
@@ -601,7 +597,7 @@ def compare_stability(experiment, *, run_dir):
     for family in families.values():
         family.update(n=len(set(family["run_ids"])), denominator=len(results),
                       meaning="Scaffold recurrence among scheduled runs; not mathematical equivalence or true-model probability")
-    result = {"schema_version": 3, "result_kind": "stability",
+    result = {"schema_version": 4, "result_kind": "stability",
         "observation_context": deepcopy(manifest["observation_context"]),
         "source": {"prepared_sha256": manifest["parent"]["prepared_sha256"],
                    "data_sha256": manifest["observation_context"]["data_sha256"],
@@ -652,7 +648,7 @@ def _validate_stability_result(result):
     """Check planned draws and actual child use against the single frozen parent."""
     from .equation_evaluation.api import _validate_observation_context
 
-    if result.get("schema_version") != 3 or result.get("result_kind") != "stability":
+    if result.get("schema_version") != 4 or result.get("result_kind") != "stability":
         raise ValueError("Expected a current stability result")
     snapshot = result.get("observation_context")
     _validate_observation_context(snapshot)

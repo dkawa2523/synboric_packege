@@ -59,7 +59,7 @@ from ..hypothesis_storage import (
     share_contexts,
     unpack_hypotheses,
 )
-from ..metrics import comparison_weights
+from ..metrics import comparison_weights, resolve_metric, resolve_comparison_risk, resolve_scoring
 from ..model import EQUATION_CHECK_POLICY, _bound_schema, _frozen_units
 from ..problem import bind_problem, constraint_limits, problem_requirements, requirement_reference
 from ..profile_evidence import native_admission, portable_search_evidence, profile_evidence, read_discovery_publication
@@ -506,6 +506,8 @@ def validate_study_plan(plan):
         "engineering_tolerance",
         "prediction_comparison",
         "comparison_risk",
+        "scoring",
+        "validation",
         "regions",
         "slices",
         "derivative_steps",
@@ -533,6 +535,12 @@ def validate_study_plan(plan):
                  "hypothesis_groups", "execution_views", "prediction_comparison"):
         if name in plan and not isinstance(plan[name], Mapping):
             raise ValueError(f"Study {name} must be an object")
+    resolve_scoring(plan.get("scoring", {}))
+    resolve_comparison_risk(plan.get("comparison_risk", {}))
+    if "validation" in plan:
+        from ..validation_plan import validation_options
+
+        validation_options(plan["validation"])
     for name in ("sources", "required_answers", "parameter_evidence_ids"):
         if name in plan and not isinstance(plan[name], list):
             raise ValueError(f"Study {name} must be a list")
@@ -662,21 +670,16 @@ def _resolve_study_inputs(plan, refs, provenance, *, record_use, declared):
         lookup = dict(zip(labels["sample_id"], labels["label"], strict=True))
         for partition in ("train", "selection"):
             arrays[partition + "_strata"] = np.asarray([lookup[key] for key in arrays[partition + "_ids"]], dtype=str)
-    risk = {"loss": "squared_error", "aggregation": "rows", **plan.get("comparison_risk", {})}
-    if (set(risk) - {"loss", "aggregation", "group_column"} or risk["loss"] != "squared_error"
-            or risk["aggregation"] not in {"rows", "equal_groups"}):
-        raise ValueError("comparison_risk supports squared_error and rows/equal_groups only")
+    risk = resolve_comparison_risk(plan.get("comparison_risk", {}))
     if risk["aggregation"] == "equal_groups":
         column = risk.get("group_column")
-        if not isinstance(column, str) or not column or column == provenance["target"]["column"]:
+        if column == provenance["target"]["column"]:
             raise ValueError("Equal-group comparison_risk needs an explicit target-free group_column")
         labels = frozen_labels(provenance, column, index=identities)
         arrays["risk_label_ids"], arrays["frozen_risk_labels"] = labels["sample_id"], labels["label"]
         lookup = dict(zip(labels["sample_id"], labels["label"], strict=True))
         for partition in ("train", "selection"):
             arrays[partition + "_risk_groups"] = np.asarray([lookup[key] for key in arrays[partition + "_ids"]], dtype=str)
-    elif "group_column" in risk:
-        raise ValueError("Row comparison_risk does not use group_column; no setting is silently ignored")
     for partition in ("train", "selection"):
         arrays[partition + "_weights"] = comparison_weights(risk, arrays.get(partition + "_risk_groups"),
                                                             len(arrays[partition + "_y"]))
@@ -743,11 +746,13 @@ def _resolve_study_inputs(plan, refs, provenance, *, record_use, declared):
             "Known input error: explicitly choose parameter_target conditional_model or latent_relation; fixed-X intervals do not identify latent physical coefficients"
         )
     tolerance = plan.get("engineering_tolerance")
+    tolerance_metric = None
     if tolerance is not None:
         from ..units import convert_width
 
-        if not isinstance(tolerance, dict) or set(tolerance) != {"value", "unit"} or type(tolerance["value"]) not in (int, float):
-            raise ValueError("Engineering tolerance quantity needs value and unit")
+        if (not isinstance(tolerance, dict) or set(tolerance) != {"metric", "value", "unit"} or type(tolerance["value"]) not in (int, float)):
+            raise ValueError("Engineering tolerance needs metric, value and unit")
+        tolerance_metric = resolve_metric(tolerance["metric"], "threshold")
         tolerance = float(convert_width(tolerance["value"], tolerance["unit"], provenance["target"].get("unit")))
     if tolerance is not None and (not np.isfinite(tolerance) or tolerance <= 0):
         raise ValueError(
@@ -758,8 +763,10 @@ def _resolve_study_inputs(plan, refs, provenance, *, record_use, declared):
         from ..units import convert_width
 
         request = plan["prediction_comparison"]
-        if set(request) != {"reference", "region", "minimum_rmse_improvement"}:
-            raise ValueError("Prediction comparison needs reference, region and minimum_rmse_improvement")
+        if set(request) != {"reference", "region", "metric", "minimum_improvement"}:
+            raise ValueError("Prediction comparison needs reference, region, metric and minimum_improvement")
+        metric = resolve_metric(request["metric"], "threshold")
+        minimum = request["minimum_improvement"]
         reference = request["reference"]
         if (not isinstance(reference, Mapping) or not {"engine", "seed"} <= reference.keys()
                 or set(reference) - {"engine", "seed", "attempt_id", "condition_sha256"}
@@ -772,25 +779,25 @@ def _resolve_study_inputs(plan, refs, provenance, *, record_use, declared):
         region = request["region"]
         if not isinstance(region, str) or region not in regions:
             raise ValueError("Prediction comparison region must name a frozen study region")
-        minimum = request["minimum_rmse_improvement"]
         if (not isinstance(minimum, Mapping) or set(minimum) != {"value", "unit"}
                 or type(minimum["value"]) not in (int, float)
                 or not isinstance(minimum["unit"], str) or not minimum["unit"].strip()):
-            raise ValueError("Minimum RMSE improvement needs a numeric value and an explicit unit")
+            raise ValueError("Minimum prediction error improvement needs a numeric value and an explicit unit")
         unit = provenance["target"].get("unit")
         try:
             improvement = float(convert_width(minimum["value"], minimum["unit"], unit))
         except OverflowError as exc:
-            raise ValueError("Minimum RMSE improvement must be positive and representable") from exc
+            raise ValueError("Minimum improvement must be positive and representable") from exc
         if not np.isfinite(improvement) or improvement <= 0:
-            raise ValueError("Minimum RMSE improvement must be positive and representable")
+            raise ValueError("Minimum improvement must be positive and representable")
         prediction_comparison = {
             "reference": dict(reference),
             "region": region,
             "bounds": regions[region],
             "bound_units": {column: public_unit(provenance, source_by_column[column]) for column in regions[region]},
-            "minimum_rmse_improvement": {"value": improvement, "unit": unit},
-            "declared_minimum_rmse_improvement": dict(minimum),
+            "metric": metric,
+            "minimum_improvement": {"value": improvement, "unit": unit},
+            "declared_minimum_improvement": dict(minimum),
         }
     response_validation = deepcopy(plan.get("response_validation"))
     if response_validation is not None:
@@ -920,7 +927,9 @@ def _resolve_study_inputs(plan, refs, provenance, *, record_use, declared):
         "purpose": plan.get("purpose", "local_prediction"),
         "parameter_target": parameter_target or "conditional_model",
         "engineering_tolerance": tolerance,
+        "tolerance_metric": tolerance_metric,
         "comparison_risk": risk,
+        "scoring": resolve_scoring(plan.get("scoring", {})),
         **({"prediction_comparison": prediction_comparison} if prediction_comparison is not None else {}),
         "response_validation": response_validation,
         "parameter_evidence_ids": plan.get("parameter_evidence_ids", []),
@@ -1495,7 +1504,7 @@ def open_evaluation_study(directory, request):
 
 _OBSERVATION_CONTEXT_FIELDS = ("data_kind", "source_metadata", "prepared_sha256", "data_sha256", "split_sha256", "observation_identity",
                                "data_roles", "partitions", "group_column", "strata_column", "observation_model",
-                               "comparison_risk", "final_history", "final_exposure", "coefficient_inference")
+                               "comparison_risk", "scoring", "final_history", "final_exposure", "coefficient_inference")
 
 
 def _observation_context(context, arrays):

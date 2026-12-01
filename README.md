@@ -6,9 +6,12 @@
 
 - **受け取った結果を開く**。自己完結の `report.html` から問い、式・数量、使われた条件と根拠をたどります。同梱物を実行するときは対象名、必要列、入力単位、対応する操作を確認します。 [結果の読み方](docs/user_manual.md#6-グラフと結果を読む) · [保存と再利用](docs/user_manual.md#7-採用解釈保存)
 - **基盤を実行する**。Windowsから固定Linux Docker profileを使う基本例で、候補、固定代表、同じ観測における予測差を読みます。自分のCSVを使う場合は、同じ手順に公開列、単位、分割、要求を渡します。 [導入と最小実行](docs/user_manual.md#2-導入と最小実行) · [入力の設定](docs/user_manual.md#3-データと設定)
+- **未知の群や将来時刻で学習手順を比べる**。Study計画で分割・主指標・対照を指定します。`validation-prepare` で行の割当と計算回数を確認し、`cross-validate` の集計から誤差、予定行数、有効数、手法別の未採点理由を読みます。 [Yachtの計画と実行](docs/user_manual.md#評価指標と交差検証を選ぶ)
 - **質問に合う例を選ぶ**。持込み式の比較、式だけの解析、数量、測定、保存した式の再利用は、目的別の実行例から始められます。 [利用例](examples/README.md)
 
 ## 文書
+
+パッケージを導入した環境では `python -m ml_platform_symbolic --help` が工程ごとの操作を示します。例えば `cross-validate --help` の `PREPARED` は `prepare` の出力、`validation-compare --help` の `EXPERIMENT` はfoldを含む実験ディレクトリです。
 
 | 読む目的 | 正本 |
 | --- | --- |

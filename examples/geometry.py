@@ -78,7 +78,7 @@ def run_example(directory):
         {
             "prepared_run": refs["run"],
             "sources": [{"discovery": search["summary"]}],
-            "engineering_tolerance": {"value": 0.01, "unit": "Pa"},
+            "engineering_tolerance": {"metric": "rmse", "value": 0.01, "unit": "Pa"},
             "final_history": "declared_unseen",
             "data_kind": "synthetic wiring demonstration; not independent scientific validation",
         },

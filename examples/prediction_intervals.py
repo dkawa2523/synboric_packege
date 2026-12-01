@@ -99,7 +99,7 @@ def main():
         "sources": [*sources, {"manual": manual}],
         "purpose": "local_prediction",
         "question": "Can a simple local response be used within this observed length range?",
-        "engineering_tolerance": {"value": 0.02, "unit": "m"},
+        "engineering_tolerance": {"metric": "rmse", "value": 0.02, "unit": "m"},
         # Public deterministic onboarding rows have already been used in checks.
         "final_history": "known_exposed",
     }

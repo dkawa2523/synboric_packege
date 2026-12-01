@@ -37,7 +37,7 @@ def observed_figures(root):
                     "requirements": {"max_nodes": 50, "allowed_operators": ["add", "mul", "div", "exp", "pow"]}},
         "question": "Which frozen response shapes fit nearby observations and separate during a fixed-temperature pressure sweep?",
         "data_kind": "Constructed dimensionless pressure, temperature and response; illustration with a fixed split",
-        "final_history": "known_exposed", "engineering_tolerance": {"value": .25, "unit": "1"},
+        "final_history": "known_exposed", "engineering_tolerance": {"metric": "rmse", "value": .25, "unit": "1"},
         "sources": [{"manual": {"id": name, "expression": formula}} for name, formula in expressions.items()],
     }, run_dir=root / "study")
     ids = [name + "@manual" for name in expressions]

@@ -88,7 +88,7 @@ def test_native_outputs_prediction_comparison_and_residual_are_separate(syntheti
     ensemble, relation, eq = outputs(tmp_path)
     plan = {
         "problem": synthetic_problem,
-        "engineering_tolerance": {"value": 1.0, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
+        "engineering_tolerance": {"metric": "rmse", "value": 1.0, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
         "sources": [
             {"manual": {"id": "point", "equation": eq}},
             {"ensemble": str(ensemble)},
@@ -147,7 +147,7 @@ def test_group_calibration_is_frozen_separate_and_reloadable(synthetic_problem, 
     study = create_study(
         {
             "problem": synthetic_problem,
-            "engineering_tolerance": {"value": 0.1, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
+            "engineering_tolerance": {"metric": "rmse", "value": 0.1, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
             "final_history": "known_exposed",
             "sources": [{"manual": {"id": "point", "equation": eq}}],
         },
@@ -436,7 +436,7 @@ def test_replicate_sites_define_independent_interval_units(synthetic_problem, tm
     _, _, equation = outputs(tmp_path)
     plan = {
         "problem": cfg, "parameter_target": "conditional_model", "final_history": "declared_unseen",
-        "engineering_tolerance": {"value": 0.1, "unit": "1"},
+        "engineering_tolerance": {"metric": "rmse", "value": 0.1, "unit": "1"},
         "sources": [{"manual": {"id": "point", "equation": equation}}],
     }
     study = create_study(plan, run_dir=tmp_path / "study")
@@ -534,7 +534,7 @@ def test_calibration_public_coordinates_group_identity_and_display_binding(synth
         },
     }
     study = create_study(
-        {"problem": cfg, "engineering_tolerance": {"value": 0.01, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])}, "sources": [{"manual": definition}]}, run_dir=tmp_path / "study"
+        {"problem": cfg, "engineering_tolerance": {"metric": "rmse", "value": 0.01, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])}, "sources": [{"manual": definition}]}, run_dir=tmp_path / "study"
     )
     comparison = compare_equations(study, run_dir=tmp_path / "comparison")
     decision = choose_hypothesis(
@@ -631,7 +631,7 @@ def test_calibration_public_coordinates_group_identity_and_display_binding(synth
     }
     eiv_study = create_study({
         "problem": eiv_cfg, "parameter_target": "conditional_model", "sources": [{"manual": definition}],
-        "engineering_tolerance": {"value": .01, "unit": "m"},
+        "engineering_tolerance": {"metric": "rmse", "value": .01, "unit": "m"},
     }, run_dir=tmp_path / "eiv-study")
     eiv_comparison = compare_equations(eiv_study, run_dir=tmp_path / "eiv-comparison")
     eiv_decision = choose_hypothesis(eiv_comparison, run_dir=tmp_path / "eiv-choice",
@@ -674,7 +674,7 @@ def test_csv_scope_projection_preserves_checks_and_candidate_evidence(synthetic_
     from ml_platform_symbolic.reporting import export_output_data
 
     _, _, eq = outputs(tmp_path)
-    study = create_study({"problem": synthetic_problem, "engineering_tolerance": {"value": 1.0, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
+    study = create_study({"problem": synthetic_problem, "engineering_tolerance": {"metric": "rmse", "value": 1.0, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
                           "sources": [{"manual": {"id": "point", "equation": eq}}]}, run_dir=tmp_path / "scope-study")
     comparison = compare_equations(study, run_dir=tmp_path / "scope-comparison")
     from ml_platform_symbolic.report_data import project_report_view

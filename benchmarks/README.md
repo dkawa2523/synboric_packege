@@ -2,6 +2,10 @@
 
 評価したい問いに合う観測・設定を一つ選び、Trainで探索・fitし、Selectionで試行と適用条件ごとに代表を固定します。代表に対するFinal・別年の外部観測・独立参照の監査は、比較の保存後に実行します。指定式の係数solverを調べる場合はNISTの全点fitを使用します。 [観測の出典・区画・露出](../data/README.md) · [実際に確認した結果と限界](../docs/validation.md)
 
+同一の保存探索を裾の誤差で比較する場合は、評価計画の `scoring.primary` に `abs_error_p95`、`scoring.report` に表へ載せる指標を指定します。NOAAの3 Kと0.1 K改善は既存計画で宣言したRMSEの基準です。集計CSVの `criterion_metric` と `observed_score` から各判定に用いた尺度・値を読めます。 [再比較・監査の実行結果](../docs/validation.md#加重絶対誤差95点と固定幅時系列cv)
+
+別の船型群で構造選択から係数fitまでを繰り返す性能を調べる場合は、同じYachtのProblemに交差検証のStudy計画を指定します。親Trainだけを使い、内側で選んだ手順を、外側の同じ行に対する事前指定の対照と比べます。標準のベンチマーク成績には固定分割の計画を使います。 [選択・実行・出力の手順](../docs/user_manual.md#評価指標と交差検証を選ぶ) · [実行できる計画](../examples/yacht-validation.json)
+
 ## 用途と設定
 
 | 確認したいこと | 探索設定 | 評価計画 |
@@ -80,11 +84,13 @@ py -3.13 scripts/run_linux.py --profile core -- python -m ml_platform_symbolic a
 py -3.13 scripts/run_linux.py --profile core -- python -m ml_platform_symbolic outputs results/noaa-current/calculation/comparison --audit results/noaa-current-external --output results/noaa-current/readout
 ```
 
-`readout/report.html` と `readout/tables/audit_metrics.csv` は有効行数と誤差を示します。NOAAでは絶対RMSE 3 K、指定領域での線形基準からのRMSE改善幅0.1 Kを別々に読みます。改善幅の判定は `readout/tables/audit_prediction_comparison.csv` で確認できます。Nonlinear Noisy OODの計画のRMSE許容値は0.15、Dimensional Sparseには閾値がありません。適格代表や比較用の基準がない場合は、保存比較と監査の終了理由を確認してください。
+`readout/report.html` と `readout/tables/audit_metrics.csv` は有効行数と誤差を示します。NOAAでは絶対RMSE 3 K、指定領域での線形基準からのRMSE改善幅0.1 Kを別々に読みます。改善幅の判定は `readout/tables/audit_prediction_comparison.csv` で確認できます。両閾値には指標を明記します。集計の `selection_metric` と `selection_score` は代表固定時の指標と値、`criterion_metric` と誤差上限は用途監査の条件です。Nonlinear Noisy OODの計画のRMSE許容値は0.15、Dimensional Sparseには閾値がありません。適格代表や比較用の基準がない場合は、保存比較と監査の終了理由を確認してください。
 
 ### 採点専用の参照
 
 Refractionの公開式、Nonlinear Noisy OODとDimensional Sparseのノイズなし参照は、標準の `audit` で内部Finalの監査を保存してから `score.py --comparison ... --audit ... --reference ...` に渡します。`reference.json` に比較・監査・独立参照の指紋を保存します。ノイズなし参照は `reference_metrics.csv` の参照領域ごとの分母と有効数、式参照は `reference-formulas/` の宣言域・係数点と同値判定を確認します。参照式に `domain` があれば、その式の公開単位で指定した領域を使います。元観測上の誤差、有限点での参照一致、式の同値判定は別々の結果です。 [参照ファイルと由来](../data/README.md)
+
+`reference_metrics.csv` の点予測指標列はStudyの `scoring.report` の順です。誤差の単位は `error_unit`、R²は無次元です。式同値の判定理由は `reason`、数値採点の未算出理由は `metric_reason` に出ます。現行版で再集計する場合は元の参照と監査から採点し直します。
 
 参照値CSVでは `values.column` を監査targetに対応づけ、`values.unit` で測定単位を指定します。量の役割と種別は監査targetから引き継ぎ、`values.coordinate_role` と `values.quantity_kind` で明示して照合できます。式参照では `schema` の入力列とtargetの両方で役割・種別・単位と校正の対応が必要です。監査CSVの入力単位に独自名を使う場合は、参照式の `schema.unit_definitions` でも同じ名前を同じ意味に解決できるよう指定します。絶対温度と温度差を比較する指定は誤差計算前に拒否されます。
 
@@ -118,7 +124,7 @@ py -3.13 scripts/run_linux.py --profile core -- python -m ml_platform_symbolic o
 py -3.13 scripts/run_linux.py --profile core -- python benchmarks/collect.py results/repeat-cases.json --output results/repeat-collection
 ```
 
-`attempts.csv` は予定手法・seed、実行状態、候補数、固定代表と監査値を示します。集計は公開済み比較が参照する準備か、ランチャーの `state.json` が参照する計画を使います。準備も試行も結び付けられないケースは予定数不明となります。`summary.json` で表・分割・用途・露出を、`audit_subsets.csv` で層・Trainの各軸範囲・名前付き領域を確認します。重なる領域は同じ行を含みます。
+`attempts.csv` は予定手法・seed、実行状態、候補数、固定代表と監査値を示します。集計は公開済み比較が参照する準備か、ランチャーの `state.json` が参照する計画を使います。準備も試行も結び付けられないケースは予定数不明となります。`summary.json` で表・分割・用途・露出を、`audit_subsets.csv` で層・Trainの各軸範囲・名前付き領域を確認します。重なる領域は同じ行を含みます。複数ケースのCSVは指定した報告指標の和集合を列に取り、各ケースが選んだ指標だけに値を出します。監査区画は `audit_partition`、用途判定の尺度・値・上限は `criterion_metric`・`observed_score`・`maximum_error` で読めます。
 
 ## 合成入力を別途準備する
 

@@ -245,7 +245,7 @@ def test_export_retains_effective_postcheck_requirements(synthetic_problem, tmp_
         {
             "problem": synthetic_problem,
             "sources": [{"manual": {"id": "x", "expression": "x"}}],
-            "engineering_tolerance": {"value": 1e6, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
+            "engineering_tolerance": {"metric": "rmse", "value": 1e6, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
             "additional_constraints": {"max_free_parameters": 0, "response_checks": [request]},
         },
         run_dir=tmp_path / "study",

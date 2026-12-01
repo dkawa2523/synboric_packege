@@ -19,7 +19,28 @@
 
 ![公開入力、探索・持込み式、共通評価、数学解析、保存再利用の流れ](figures/architecture.svg)
 
+#### 観測分割・採点・実行手順の追加
+
+時系列の割当は凍結した時刻列の順序と同値関係で決まります。十進時刻の末尾ゼロ、日時のUTCオフセットが違っても同じ時刻は同じ区画に入り、微小な時刻差と元の字面は保存されます。外側採点では観測行の重み付けと、各探索試行が代表を返せたかの判定に別々の入力を使います。実験の完了状態・予定数・完了数は集計が確定し、CLIとホストはその状態を伝えます。指標の未定義や候補の不適格は各手順の成績に記録します。
+
+`validation_plan.py` は親Trainの元IDと群・時刻から内外の割当を保存し、各子を凍結済みの元CSV字面とProblemから準備します。子の入力に渡す観測は学習用と内部Selectionだけです。`validation.py` は子の実行と集計を担当し、係数fitには `fit_hypotheses`、探索には既存のtaskと代表比較を使います。外側採点に進む前に試行・Study・選択した式の指紋を固定します。複数profileを使うlauncherは同じ子の準備を受け取り、普通の探索taskを実行してから評価に戻ります。各反復の予定行を共有し、無効予測や不足した子を保持して `metrics.score_prediction` で集計します。新しい分割方式の変更先は割当生成と入力検証、新しいモデルの変更先は通常のadapter、可視化の入力は保存した予測と条件です。 [実行設定の例](../examples/yacht-validation.json)
+
+`scoring.primary` はRMSE、MAE、加重絶対誤差95%点（`abs_error_p95`）から選び、`scoring.report` は主指標を含む重複のない点予測指標の部分集合（R²を含められます）です。指定値は小文字です。点予測の誤差指標は元ターゲットの差の単位、R²は無次元です。内部Selectionで代表を選ぶ尺度と、固定した式に対する用途閾値の尺度を独立に解決します。絶対閾値には `metric`・`value`・`unit`、対照改善には `metric`・`minimum_improvement`・対照・領域が必要です。既定の選択指標はStudy入力の解決時に固定し、図・集計は保存された指定を読みます。保存・読取は現行形式を使用します。相対閾値は両式が指定域の全行で有効なときだけ、同じ指標の対照値から対象値を引いて評価します。 [比較と監査](../pkgs/symbolic/src/ml_platform_symbolic/selection.py)
+
+| 追加したいもの | 変更先と受入条件 |
+| --- | --- |
+| 新しい探索モデル | 通常のengine登録、能力宣言、実行profile、nativeから式への変換を実装します。元入力で実行可能な凍結Predictionを返せば、探索結果をそのまま各子のSelection・外側採点・結果発行へ渡せます。点予測を一意に定められない関係には既存の残差など専用の評価を使います。 [adapterの接続](#adapterを追加変更する) |
+| 新しい分割方式 | `validation_plan._SPLIT_METHODS` に必要列・サイズ・外側／内側の割当関数・時間順序を対応付けます。`validation_options` が設定を解決し、`validation_folds` は親Trainの元行、独立群、内外foldの対応を保持します。`rolling` の外側は全長の学習窓と評価窓を使い、内側の探索代表選択・設定選択は外側学習窓内の拡大型forward分割です。独立単位の越境、内外の所属、未評価行、反復と予定試行数をラベル値に依存しない例で照合します。 [分割の実装](../pkgs/symbolic/src/ml_platform_symbolic/validation_plan.py) |
+| 新しい点予測指標 | `metrics.POINT_METRICS` に名称、数式表示、差単位の有無、改善方向、適用可能な役割を宣言します。採点は `score_prediction` が所有し、絶対誤差の分位は既存の重み付き逆経験CDFから一度だけ計算します。`PointMetric.rank` と `improvement` を代表・Pareto・内側CV・対照改善で共用します。現在の選択対象は差の単位で表せる小さい方がよい誤差です。報告専用指標は採点・列名・単位を追加します。異なる方向や単位の指標を選択・監査に使う拡張には、代表・対照改善・Paretoの順序、閾値の単位と未定義の扱いも定義します。 [指標と重み](../pkgs/symbolic/src/ml_platform_symbolic/metrics.py) |
+| 新しい比較図 | `report_data` に保存表・対象・区画・座標との対応を指定します。描画に必要な新しい表現がある場合だけrendererを拡張します。HTML、指定した一図の読取、CSV/TXTと静的図が同じ元行・単位・式に対応することを調べます。 [発行の責務](#比較解釈表示の現行境界) |
+
 ### 処理順と信頼境界
+
+nested CVの内側選択は、該当設定が一つもなかったことも結果として確定します。このとき外側の選択手順には式を割り当てず、事前指定の対照は独自のStudyと式状態で評価します。両方とも採点不能でも計画行・群は分母に残ります。launcherはコマンド・複数工程のどちらでも検証したイメージの参照を終了まで所有し、同時のprofile更新から実行を独立させます。
+
+公開CLIの各操作には、利用目的と受け取る入力（Problem、準備済み観測、Study、比較、決定、実験、受取packageなど）を対応付けます。CLIはファイルの意味を所有するSDKへ渡します。例えば安定性実験の領域は `prepare_stability` が元の十進値で読み、係数fitの保存先は実験台帳の試行IDで解決します。受取側が新しく宣言する単位は、`predict` がJSONの十進値を保ったまま共通の単位解決に渡します。
+
+同じ種類のモデルを加える場合は、能力宣言と探索workerへの入力、元の式への変換をそのadapterが担当します。異なる種類の問いには回答の数量・適用範囲・根拠を返すevaluatorを登録し、必要な領域判定はregion登録を使います。外部packageの例はこの三つを別々に登録し、受取側まで通ります。拡張を外す場合は登録宣言・利用する設定・教材を対応させます。追加・削減後に確かめる点は、通常モデルだけで動くケース、依存する対象を指定したときの結果、凍結した依存名・版・識別情報です。 [三種類の登録](../examples/extensions/installed_extension/workbench_demo_extension.py) · [実行と受取](../examples/extensions/README.md)
 
 | 工程・公開入口 | ここで確定する判断 | 保存物と実装 |
 | --- | --- | --- |
@@ -262,13 +283,13 @@ hard応答は数値照合を通った提案の係数を元yでSLSQPによりfit�
 
 Studyは式状態、共有出典と適用条件、数値行・観測配列を個別に照合して読みます。組込み評価の親とworkerは対象と明示された参照式、および使用する配列を開きます。保存係数点の数量を計算する場合は観測値の展開を要しません。
 
-`comparison_risk` は二乗誤差に対する行等重みまたは群等重みの集約を代表選択前に固定します。対象行・群を先に確定し、候補のmask、有効行数、群数、分母を保存します。比較のweightsはfit、測定共分散、尤度には使いません。RMSE・MAE・R²、残差bias・絶対誤差分位・宣言閾値超過率、全行中の有効率、適格性、native目的、元AST複雑度にはそれぞれの意味があります。
+`comparison_risk` はすべての点予測指標に共通する行等重みまたは群等重みを代表選択前に固定します。設定は `aggregation` と群等重みのときの `group_column` です。二式の誤差平方差は対比較で定義と二乗単位を持つ数量として保存します。二式比較には観測、両式の予測・有効性、Studyで固定した行／群の規則を渡します。群等重みは部分集合内の各群で配分し直します。全行と部分集合の誤差平方差・有効性・重みの根拠を保存します。安定性実験の図表は親の凍結した観測条件から選択指標を読みます。通常比較と安定性実験は公開座標への換算を共有し、符号つきbiasには差の尺度、誤差と分位には尺度の絶対値を適用します。対象行・群を先に確定し、候補のmask、有効行数、群数、分母を保存します。比較のweightsはfit、測定共分散、尤度には使いません。RMSE・MAE・R²・絶対誤差95%点、残差bias・絶対誤差分位・宣言閾値超過率、全行中の有効率、適格性、native目的、元AST複雑度にはそれぞれの意味があります。
 
-標準比較は、同一試行・適用schema・比較条件の中で、適格かつ有限なSelection RMSEが最小の候補を代表に固定します。同値はID順です。同じ群の全保存候補から元ASTノード数とSelection RMSEの非優越候補を求め、代表より簡潔な適格な対案を選べます。座標が有限な非Pareto点も、比較できなかった候補の状態も残します。`cross_method_pareto=True` は手法をまたぐ追加診断で、共通schema・要求・評価条件・seedごとに支配関係を保存します。`compare_equations` に複数対象を渡す場合は `by_method=True`、対象集合 `pair_ids`、順序付き `pairs` のいずれかを選びます。[代表と監査](../pkgs/symbolic/src/ml_platform_symbolic/selection.py)・[比較・ペア・Pareto](../pkgs/symbolic/src/ml_platform_symbolic/equation_comparison.py)
+標準比較は、同一試行・適用schema・比較条件の中で、適格かつ有限なSelectionの主指標（既定RMSE）が最小の候補を代表に固定します。同値はID順です。同じ群の全保存候補から元ASTノード数と選択指標の非優越候補を求め、代表より簡潔な適格な対案を選べます。座標が有限な非Pareto点も、比較できなかった候補の状態も残します。`cross_method_pareto=True` は手法をまたぐ追加診断で、共通schema・要求・評価条件・seedごとに支配関係を保存します。`compare_equations` に複数対象を渡す場合は `by_method=True`、対象集合 `pair_ids`、順序付き `pairs` のいずれかを選びます。[代表と監査](../pkgs/symbolic/src/ml_platform_symbolic/selection.py)・[比較・ペア・Pareto](../pkgs/symbolic/src/ml_platform_symbolic/equation_comparison.py)
 
 順序付き二式を比較するときは、同じ観測の予測差と二乗誤差差を保存します。差の向きは左式−右式、残差は観測−予測です。予測の共同有効性、差と二乗誤差差の表現可否を分けます。群・指定層・領域・Trainの各軸範囲の区分も比較処理で保存します。公開単位へ換算するときは符号付き差にscale、幅に絶対scale、二乗差にscale²を適用します。ensembleはworking集約後に一度公開換算し、member分布とnative working分位の違いを保ちます。
 
-Final・外部観測は観測を開く前に、元比較・対象ID・同じ順序付きペアを凍結します。全候補、明示対象、方式別の固定代表、採用した一式の範囲を、凍結poolと比較hashで照合します。用途閾値を指定した監査では、指定領域や層での全行の有限予測、絶対RMSE、対照に対する最小改善幅を個別に扱います。空領域や無効予測のある比較は理由付きの保留です。 `selection._score_frozen_pool` が露出記録と観測・予測・mask・指標・監査保存を共用します。監査readerは `audit.json` と `predictions.npz` の相互binding、役割、行、指標、履歴を照合します。通常発行と持出しはその監査を直接参照します。用途の採否は同じ観測監査と結び付けられますが、監査で変更されません。
+Final・外部観測は観測を開く前に、元比較・対象ID・同じ順序付きペアを凍結します。全候補、明示対象、方式別の固定代表、採用した一式の範囲を、凍結poolと比較hashで照合します。用途閾値を指定した監査では、指定領域や層での全行の有限予測、指定誤差の上限、対照に対する最小改善幅を個別に扱います。空領域や無効予測のある比較は理由付きの保留です。 `selection._score_frozen_pool` が露出記録と観測・予測・mask・指標・監査保存を共用します。監査readerは `audit.json` と `predictions.npz` の相互binding、役割、行、指標、履歴を照合します。通常発行と持出しはその監査を直接参照します。用途の採否は同じ観測監査と結び付けられますが、監査で変更されません。
 
 採用確定では開封前に対象を `frozen_pool.json` に固定し、受取側で使う式を `prediction.json` に保存します。`result_summary.json` の指紋で式・確定結果と元の採用判断を照合します。相対閾値には対照式、範囲と単位、同一行・同一重みの両RMSE、共同有効数、対照−対象の改善幅を保存します。開封前に、相対閾値では両式の比較域全行、絶対閾値では有効な予測行、明示した陰関係の残差では凍結入力条件を満たす行について実行可能性を確認します。閾値付き予測監査で残差だけが計算可能なら目的値を開きません。採用した式はFinal未採点でもその理由とともに受け渡せます。
 
@@ -370,12 +391,13 @@ Final・外部観測は観測を開く前に、元比較・対象ID・同じ順�
 | 対象 | 現行形式 | 版・照合を所有する実装 |
 | --- | --- | --- |
 | Problem、準備、式AST | Problem 7、prepared run 6、equation 3 | [problem](../pkgs/symbolic/src/ml_platform_symbolic/problem.py)・[data](../pkgs/symbolic/src/ml_platform_symbolic/data.py)・[expressions](../pkgs/symbolic/src/ml_platform_symbolic/expressions.py) |
-| 凍結候補pool、Study | hypothesis_pool 2、Study manifest 16 | [hypothesis_storage](../pkgs/symbolic/src/ml_platform_symbolic/hypothesis_storage.py)・[study_storage](../pkgs/symbolic/src/ml_platform_symbolic/equation_evaluation/study_storage.py) |
+| 凍結候補pool、Study | hypothesis_pool 2、Study manifest 19 | [hypothesis_storage](../pkgs/symbolic/src/ml_platform_symbolic/hypothesis_storage.py)・[study_storage](../pkgs/symbolic/src/ml_platform_symbolic/equation_evaluation/study_storage.py) |
 | 凍結Prediction、予測区間、被覆 | evaluated prediction 3、prediction interval 7、interval coverage 7 | [hypotheses](../pkgs/symbolic/src/ml_platform_symbolic/hypotheses.py)・[prediction_intervals](../pkgs/symbolic/src/ml_platform_symbolic/prediction_intervals.py) |
 | 解析と明示Train fit | evaluation job/result 8、fit schema 7、profile question schema 7 | [評価API](../pkgs/symbolic/src/ml_platform_symbolic/equation_evaluation/api.py)・[estimation](../pkgs/symbolic/src/ml_platform_symbolic/estimation.py)・[question_results](../pkgs/symbolic/src/ml_platform_symbolic/question_results.py) |
 | 数量・群・測定 | quantity.values/v1（quantity schema 3）、quantity.difference/v1、group.fit/v1、measurement.design/v2、finite measurement plan 3 | [quantity](../pkgs/symbolic/src/ml_platform_symbolic/question_results.py)・[評価backend](../pkgs/symbolic/src/ml_platform_symbolic/equation_evaluation/backends/)・[measurement_design](../pkgs/symbolic/src/ml_platform_symbolic/measurement_design.py) |
-| 式のみの解析、構造反復 | formula.analysis/v2、formula.binding/v1、stability experiment/result 3 | [formula](../pkgs/symbolic/src/ml_platform_symbolic/formula.py)・[stability](../pkgs/symbolic/src/ml_platform_symbolic/stability.py) |
-| 比較、固定監査、図表 | comparison 8、audit result 6、report view 14、output layout 22 | [selection](../pkgs/symbolic/src/ml_platform_symbolic/selection.py)・[report_data](../pkgs/symbolic/src/ml_platform_symbolic/report_data.py)・[report_storage](../pkgs/symbolic/src/ml_platform_symbolic/report_storage.py) |
+| 式のみの解析、構造反復 | formula.analysis/v2、formula.binding/v1、stability experiment 3・result 4 | [formula](../pkgs/symbolic/src/ml_platform_symbolic/formula.py)・[stability](../pkgs/symbolic/src/ml_platform_symbolic/stability.py) |
+| 交差検証 | CV計画5・集計5 | [validation_plan](../pkgs/symbolic/src/ml_platform_symbolic/validation_plan.py)・[validation](../pkgs/symbolic/src/ml_platform_symbolic/validation.py) |
+| 比較、固定監査、図表 | comparison 11、audit result 9、report view 18、output layout 22 | [selection](../pkgs/symbolic/src/ml_platform_symbolic/selection.py)・[report_data](../pkgs/symbolic/src/ml_platform_symbolic/report_data.py)・[report_storage](../pkgs/symbolic/src/ml_platform_symbolic/report_storage.py) |
 | 持出しpackage | frozen_equation_result 20 | [portable_results](../pkgs/symbolic/src/ml_platform_symbolic/portable_results.py) |
 
 `hypothesis_pool` は共通出典・探索記録・凍結schemaを内容の指紋付きで共有し、各候補の式・係数状態を独立に保持します。Studyは `study.json`、`evidence.zip`、`request.json`、`resolved.json` を一組で公開します。観測配列・式記録・評価行は索引から必要な部分を展開できます。準備・Study・比較・採用判断の外部参照は各保存先からの相対パスと指紋で照合します。別ドライブは絶対パスです。反復で派生した準備だけが抽出済みTrainと親Selectionを共有します。

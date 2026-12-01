@@ -20,7 +20,7 @@ def plan(config):
     return {
         "problem": config,
         "purpose": "local_prediction",
-        "engineering_tolerance": {"value": 0.01, "unit": canonical_unit(config["data"]["units"][config["data"]["target_column"]])},
+        "engineering_tolerance": {"metric": "rmse", "value": 0.01, "unit": canonical_unit(config["data"]["units"][config["data"]["target_column"]])},
         "sources": [
             {
                 "manual": {
@@ -113,7 +113,7 @@ def test_final_exposure_follows_observations_across_studies(synthetic_problem, t
         {
             **({"prepared_run": prepared} if second_source == "prepared" else {"problem": synthetic_problem}),
             "sources": config["sources"],
-            "engineering_tolerance": {"value": 0.01, "unit": "1"},
+            "engineering_tolerance": {"metric": "rmse", "value": 0.01, "unit": "1"},
             "final_history": "declared_unseen",
         },
         run_dir=tmp_path / "second",
@@ -233,7 +233,7 @@ def test_post_final_choice_defers_until_new_independent_calibration_and_keeps_it
     frame.to_csv(cfg["data"]["local_path"], index=False)
     study = create_study({
         "problem": cfg, "purpose": "local_prediction", "final_history": "declared_unseen",
-        "engineering_tolerance": {"value": 2, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])},
+        "engineering_tolerance": {"metric": "rmse", "value": 2, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])},
         "sources": [{"manual": {"id": "a", "expression": "2*x*x+1"}},
                     {"manual": {"id": "b", "expression": "2*x*x+2"}}],
     }, run_dir=tmp_path / "study")
@@ -322,7 +322,7 @@ def test_declared_prior_exposure_keeps_scoped_use_without_a_blanket_adoption_ban
         split.to_csv(cfg["split"]["file"], index=False)
     study = create_study({
         "problem": cfg, "purpose": "local_prediction", "final_history": "known_exposed",
-        "engineering_tolerance": {"value": .01, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])},
+        "engineering_tolerance": {"metric": "rmse", "value": .01, "unit": canonical_unit(cfg["data"]["units"][cfg["data"]["target_column"]])},
         "sources": [{"manual": {"id": "given", "expression": "2*x*x+1"}}],
     }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison")
@@ -438,7 +438,7 @@ def test_bundle_restrictions_exposure_and_unknown_parity_are_preserved(synthetic
         {
             "prepared_run": context["prepared"]["run"],
             "sources": [{"bundle": str(bundle)}],
-            "engineering_tolerance": {"value": 0.01, "unit": "1"},
+            "engineering_tolerance": {"metric": "rmse", "value": 0.01, "unit": "1"},
             "final_history": "declared_unseen",
             "slices": {"test": {"feature": "x", "at": {}, "grid": [4.0]}},
         },
@@ -474,7 +474,7 @@ def test_representatives_share_one_rule_without_adoption_or_mutation():
     rows = [{"eligible": eligible, "metrics": {"selection": {"rmse": error}}}
             for eligible, error in [(True, 1.0), (True, 1.0), (False, 0.0), (True, 2.0), (True, float("inf"))]]
     before = deepcopy(records), deepcopy(rows)
-    chosen = select_representatives(records, rows)
+    chosen = select_representatives(records, rows, metric="rmse")
     assert {key: pair[0]["id"] for key, pair in chosen.items()} == {("a", 17, None, None): "a", ("a", 29, None, None): "other"}
     assert (records, rows) == before
 
@@ -621,7 +621,7 @@ def test_external_audit_converts_units_retains_invalid_rows_and_reuses_saved_res
     pd.read_csv(table).assign(regime="routine").to_csv(table, index=False)
     study = create_study({
         "problem": cfg, "sources": [{"manual": {"id": "f", "expression": "x"}}],
-        "engineering_tolerance": {"value": 5, "unit": "cm"}, "strata_column": "regime",
+        "engineering_tolerance": {"metric": "rmse", "value": 5, "unit": "cm"}, "strata_column": "regime",
     }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
     observations = tmp_path / "new.csv"
@@ -646,7 +646,7 @@ def test_external_audit_converts_units_retains_invalid_rows_and_reuses_saved_res
     assert summary["external_observations"]["n_rows"] == 3 and summary["external_observations"]["n_groups"] == 2
     [subject] = summary["results"]
     assert subject["id"] == "f@manual"
-    assert subject["prediction_support"]["criteria"]["rmse_max"] == pytest.approx(0.05)
+    assert subject["prediction_support"]["criteria"]["maximum_error"] == pytest.approx(0.05)
     assert subject["coverage"] == pytest.approx(2 / 3)
     assert subject["prediction_support"]["established"] is False
     evidence = subject["strata_prediction_support"]
@@ -684,7 +684,7 @@ def test_external_audit_rejects_observed_target_outside_working_domain(synthetic
         "sources": [{"manual": {"id": "f", "expression": "a", "parameters": {
             "a": {"value": 10, "trainable": False, "unit": "m"},
         }}}],
-        "engineering_tolerance": {"value": 15, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
+        "engineering_tolerance": {"metric": "rmse", "value": 15, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
     }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
     observations = tmp_path / "external.csv"
@@ -712,7 +712,7 @@ def test_external_audit_readout_keeps_working_validity_when_public_values_overfl
     study = create_study({
         "problem": synthetic_problem,
         "sources": [{"manual": {"id": "f", "expression": "x"}}],
-        "engineering_tolerance": {"value": 1e306, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
+        "engineering_tolerance": {"metric": "rmse", "value": 1e306, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
     }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "comparison", by_method=True)
     observations = tmp_path / "external.csv"
@@ -733,7 +733,7 @@ def test_external_audit_readout_keeps_working_validity_when_public_values_overfl
     view = read_report_document(output)
     row = view["audit"]["rows"]["f@manual"]
     assert row["prediction_support"]["established"] is True
-    assert row["prediction_support"]["observed_rmse"] is None and row["prediction_support"]["criteria"]["rmse_max"] is None
+    assert row["prediction_support"]["observed_score"] is None and row["prediction_support"]["criteria"]["maximum_error"] is None
     assert "cannot be represented" in row["prediction_support"]["display_reason"]
     assert row["coverage"] == 1 and row["prediction_scatter"]["valid"] == [True, True]
     assert row["prediction_scatter"]["predicted"] == [1000.0, None]
@@ -892,7 +892,7 @@ def test_multiple_prepared_sources_keep_common_identity_gate(synthetic_problem, 
     else:
         study = create_study(request, run_dir=output)
         context, records, rows, _ = load_study(study)
-        assert {key[:2] for key in select_representatives(records, rows)} == {("mean", 17), ("linear", 17)}
+        assert {key[:2] for key in select_representatives(records, rows, metric="rmse")} == {("mean", 17), ("linear", 17)}
         assert "final" not in context["prepared"]
         assert {record["origin"]["prepared_run"] for record in records} == {str(refs["run"]) for refs in prepared}
     assert not list(tmp_path.rglob("final.npz"))

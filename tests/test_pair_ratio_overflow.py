@@ -10,7 +10,7 @@ from ml_platform_symbolic.units import canonical_unit
 
 def test_finite_prediction_ratio_overflow_retains_rms_and_other_pairs(synthetic_problem, tmp_path):
     study = create_study({
-        'problem': synthetic_problem, 'engineering_tolerance': {"value": .1, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
+        'problem': synthetic_problem, 'engineering_tolerance': {"metric": "rmse", "value": .1, "unit": canonical_unit(synthetic_problem["data"]["units"][synthetic_problem["data"]["target_column"]])},
         'sources': [{'manual': {'id': name, 'expression': expr}} for name, expr in
                     [('good', '3*x'), ('other', '3*x+1'), ('huge', '1e308')]],
     }, run_dir=tmp_path/'study')

@@ -54,7 +54,7 @@ def test_supplied_dimensional_family_fits_only_free_parameters(synthetic_problem
     cfg["requirements"]["require_units"] = True
     cfg["requirements"]["equation_template"] = template
     _, _, study = study_flow(
-        cfg, tmp_path / "known-family", purpose="local_prediction", engineering_tolerance={"value": 1e-7, "unit": "m"}
+        cfg, tmp_path / "known-family", purpose="local_prediction", engineering_tolerance={"metric": "rmse", "value": 1e-7, "unit": "m"}
     )
     _, decision = explicit_choice(study, tmp_path / "known-family")
     result = finalize_hypothesis(study, decision, run_dir=tmp_path / "known-family/final-audit")

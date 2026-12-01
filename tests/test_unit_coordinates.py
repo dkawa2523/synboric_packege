@@ -292,7 +292,6 @@ def test_affine_inputs_and_unit_key_typos(synthetic_problem, tmp_path):
     table.to_csv(resolved["data"]["local_path"], index=False)
     info = read_json(prepare(resolved, tmp_path / "pressure")["run"])
     assert info["requirements"]["required_responses"]["bounds"] == [1e5, 2e5]
-    assert resolved["evaluation"] == {"mode": "holdout"}
 
 
 def test_physical_speed_uses_day_input_once_and_radians_are_converted(tmp_path):

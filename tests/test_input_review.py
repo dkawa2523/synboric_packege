@@ -262,7 +262,7 @@ def test_review_rejects_asset_hash_mismatch_without_loading_checkpoint(synthetic
     assert "checksum/size mismatch" in review["attempts"]["e2e/42"]["asset_input_issues"][0]["reason"]
 
 @pytest.mark.parametrize("text,match", [
-    ('{"engineering_tolerance":0.001,"engineering_tolerance":1000}', "Duplicate JSON"),
+    ('{"scoring":{"primary":"mae"},"scoring":{"primary":"rmse"}}', "Duplicate JSON"),
     ('{"threshold":1e309}', "Nonfinite JSON"),
     ('{"threshold":NaN}', "Nonfinite JSON"),
 ])

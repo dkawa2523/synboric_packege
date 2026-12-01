@@ -236,7 +236,8 @@ def _score_reference(reference, context, records, audit, audit_dir, output):
     import numpy as np
 
     spec, checksum, evidence = reference
-    result = {"reference_sha256": checksum, "source": spec.get("source"), "scope": spec.get("scope"), "results": []}
+    result = {"reference_sha256": checksum, "source": spec.get("source"), "scope": spec.get("scope"),
+              "scoring": context["scoring"], "results": []}
     with (_snapshot(audit_dir / "predictions.npz", audit["predictions_sha256"],
                     name="Audit predictions") as (predictions, _),
           np.load(predictions, allow_pickle=False) as arrays):
@@ -310,15 +311,17 @@ def read_scored_formula(directory, owner, identifier):
 
 
 def _write_reference_table(path, reference):
-    fields = ["id", "status", "region", "n_rows", "n_valid", "rmse", "mae", "unit", "quantity", "domain", "domain_units",
-              "equality_status", "same_bound_domain_conditions", "whole_domain_status", "reason"]
+    fields = ["id", "status", "region", "n_rows", "n_valid", *reference["scoring"]["report"], "error_unit", "quantity",
+              "domain", "domain_units", "equality_status", "same_bound_domain_conditions", "whole_domain_status",
+              "reason", "metric_reason"]
     with path.open("x", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         for row in reference["results"]:
             for metrics in row.get("metrics", [{}]):
                 domain = reference.get("domain")
-                writer.writerow({**row, **metrics, "unit": reference.get("unit"),
+                writer.writerow({**row, **metrics, "error_unit": reference["unit"],
+                                 "reason": row.get("reason"), "metric_reason": metrics.get("reason"),
                                  "quantity": json.dumps(reference["quantity"], ensure_ascii=False),
                                  "domain": json.dumps(domain["bounds"], ensure_ascii=False) if domain else None,
                                  "domain_units": json.dumps(domain["units"], ensure_ascii=False) if domain else None})

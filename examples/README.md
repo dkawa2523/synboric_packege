@@ -18,6 +18,14 @@ py -3.13 scripts/run_linux.py --profile core --build -- python examples/basic.py
 | 自分のCSVに合わせる項目を確認する | `py -3.13 scripts/run_linux.py --profile core -- python -m ml_platform_symbolic validate examples/input/input_demo.json`。[観測表、単位、分割、候補の適格性](input/README.md) |
 | 探索した式と手書きした式を同じStudyに入れる | 最初の実行でできた準備とlinearの発行済み成果物を[SDK例](../docs/user_manual.md#5-探索と比較を実行する)に指定する |
 
+[固定幅の時系列CV](rolling_validation.py) は、日ごとに応答の傾きが変わる人工観測で直近6日を学習、1日を空けて次の4日を評価し、全取り置き観測の絶対誤差95%点をcmで示します。実行すると入力CSV・Problem・Study計画と図表が残ります。自分の観測では生成されたProblemのファイルと列、計画の時刻列・窓幅・構造を指定して通常のprepareとcross-validateを使います。群の重み付けによる値の違いは [comparison_risk.py](comparison_risk.py) の `--metric abs_error_p95` で比較できます。
+
+```powershell
+py -3 scripts/run_linux.py --profile core -- python examples/rolling_validation.py --run-dir results/rolling-example
+```
+
+[Yachtの交差検証計画](yacht-validation.json)は、船型群を内側・外側で分け、構造選択と係数fitを含む予測手順を評価します。 [準備・費用確認・実行・出力](../docs/user_manual.md#評価指標と交差検証を選ぶ)
+
 ## 問いから選ぶ
 
 以下の実行欄は、リポジトリ内のLinux環境で実行するコマンドです。Windowsでは `py -3.13 scripts/run_linux.py --profile PROFILE --` の後へそのまま続けます。PROFILEは各表の指定を使います。結果欄の相対パスは例自身の指定出力先を基準にします。

@@ -476,7 +476,7 @@ def execution_scope(runtime, phase):
         raise
     finally:
         cleanup_errors = {}
-        for image_ref in image_refs.values():
+        for image_ref in image_refs.values() if runtime.get("owns_image_refs", True) else ():
             try:
                 removed = subprocess.run(
                     ["docker", "image", "rm", image_ref],
@@ -606,7 +606,7 @@ def resolve_image(runtime, name):
     if name in images:
         return images[name]
     profile = profiles[name]
-    pin = f"{run_tag}-{name}" if run_tag else None
+    pin = f"{run_tag}-{name}"
     if args.build:
         observe_storage(runtime, "before_build")
         checked(
@@ -619,16 +619,15 @@ def resolve_image(runtime, name):
                 profile["target"],
                 "--tag",
                 profile["image"],
-                *(["--tag", pin] if pin else []),
+                "--tag", pin,
                 str(project),
             ]
         )
-    elif pin:
+    else:
         subprocess.check_output(
             ["docker", "image", "tag", profile["image"], pin], text=True
         )
-    if pin:
-        image_refs[name] = pin
+    image_refs[name] = pin
     images[name] = subprocess.check_output(
         [
             "docker",
@@ -636,7 +635,7 @@ def resolve_image(runtime, name):
             "inspect",
             "--format",
             "{{.Id}}",
-            pin or profile["image"],
+            pin,
         ],
         text=True,
     ).strip()
@@ -743,7 +742,7 @@ def invoke(runtime, name, command, *, runtime_probe=False):
                 str(cid_file),
                 "--env",
                 f"SYMBOLIC_CONTAINER_IMAGE_ID={image}",
-                image_refs.get(name, image),
+                image_refs[name],
                 "python",
                 "-c",
                 GUEST_STORAGE,
@@ -1066,6 +1065,49 @@ def run_task(runtime, source, plan_argument, container_dir, extension_arguments)
             raise
 
 
+def run_validation_task(runtime, source, extension_arguments):
+    """Dispatch each requested fold search through the same profile-aware discovery launcher."""
+    workspace = runtime["directory"]
+    workspace.mkdir(parents=True, exist_ok=True)
+    experiment = workspace / "validation"
+    launch = Path(mkdtemp(prefix="launch-", dir=workspace))
+    original = runtime["execution"]
+    controller = {**runtime, "directory": launch, "execution_file": launch / "container_execution.json"}
+
+    def mounted(path):
+        return container_path(path, runtime["project"], runtime["output"], runtime["mounted_output"])
+
+    receipt = launch / "step.json"
+    with execution_scope(controller, "validation"):
+        while True:
+            invoke(controller, "core", ["python", "scripts/container_stage.py", "validation", "--prepared", source,
+                   "--run-dir", mounted(experiment), "--receipt", mounted(receipt), *extension_arguments])
+            step = json.loads(receipt.read_text(encoding="utf-8"))
+            if "result" in step:
+                result = (experiment / step["result"]).resolve()
+                if not result.is_relative_to(experiment):
+                    raise ValueError("Validation result is outside the experiment")
+                counts = step["execution"]
+                original.update(status=counts["status"], validation=counts, result=str(result))
+                print(result, flush=True)
+                return 0 if counts["status"] == "validation_finished" else 1
+            prepared, task = ((experiment / step[key]).resolve() for key in ("prepared", "task"))
+            if not all(p.is_relative_to(experiment) for p in (prepared, task)):
+                raise ValueError("Requested validation job is outside the experiment")
+            execution = {key: original[key] for key in ("images", "runtimes", "cpus", "memory_limit", "network",
+                         "output_mount", "runtime_extensions", "profile")}
+            execution.update(invocation="task", command=None, command_returncode=None,
+                             storage={**original["storage"], "observations": []})
+            child = {**runtime, "directory": task, "execution": execution,
+                     "execution_file": task / "container_execution.json", "owns_image_refs": False}
+            try:
+                run_task(child, mounted(prepared), [], mounted(task), extension_arguments)
+            except (RuntimeError, subprocess.CalledProcessError):
+                # The experiment reads the terminal reason and keeps the failed procedure in its population.
+                if not execution.get("finished_at") or cleanup_unconfirmed(execution.get("container_cleanup", {})):
+                    raise
+
+
 def main():
     project = Path(__file__).resolve().parents[1]
     profiles = json.loads(
@@ -1106,6 +1148,8 @@ def main():
         help="Run all configured engines using their runtime families and shared stages",
     )
     parser.add_argument("--prepared", help="Run from a frozen preparation directory or its run.json")
+    parser.add_argument("--cross-validate", action="store_true",
+                        help="Execute the prepared Study validation plan using each engine's declared profile")
     parser.add_argument(
         "--run-dir",
         help="New task or command-record directory; project-relative normally, output-root-relative externally; command cwd is unchanged",
@@ -1133,6 +1177,8 @@ def main():
         help="Command following --, e.g. python -m pytest -q",
     )
     args = parser.parse_args()
+    if args.cross_validate and (not args.prepared or args.compare):
+        parser.error("--cross-validate requires --prepared with a frozen validation plan")
     if args.config and args.prepared:
         parser.error("Choose --config or --prepared")
     if args.prepared and args.study_plan:
@@ -1227,7 +1273,7 @@ def main():
         ["--mount", f"type=bind,source={output},target={mounted_output}"]
     )
     images, image_refs = {}, {}
-    run_tag = f"symbolic-handoff:run-{uuid4().hex}" if task_source else None
+    run_tag = f"symbolic-handoff:run-{uuid4().hex}"
     execution_file = directory / "container_execution.json"
     extensions = None
     extension_arguments = []
@@ -1308,6 +1354,8 @@ def main():
             "/work/" + study_plan.relative_to(project).as_posix(),
         ]
     container_dir = container_path(directory, project, output, mounted_output)
+    if args.cross_validate:
+        return run_validation_task(runtime, container_path(source, project, output, mounted_output), extension_arguments)
     return run_task(runtime, container_path(source, project, output, mounted_output),
                     plan_argument, container_dir, extension_arguments)
 

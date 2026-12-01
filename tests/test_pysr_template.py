@@ -252,7 +252,7 @@ def test_guarded_shared_template_uses_whole_train_loss_and_replays_on_new_rows(t
     application = summary["constraint_application"]["template_guards"]
     assert application["status"] == "observed" and application["execution"]["train_rows"] == 16
     _, records, rows, _ = load_study(study)
-    (selected, _), = select_representatives(records, rows).values()
+    (selected, _), = select_representatives(records, rows, metric="rmse").values()
     equation = selected["equation"]
     assert len(equation["guards"]) == 5
     assert not equation["template"]["slots"]["h"]["ast"].get("var")  # The exact-fit identity violates one call.

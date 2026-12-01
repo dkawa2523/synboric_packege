@@ -2,6 +2,88 @@
 
 この記録は、予定試行の確定、固定比較と監査、凍結式の実行、調和回帰の接続を対象にする。ここから参照する `results/` は作業ツリーの実行証拠で、ソース配布とは別に保管する。 [過去の検証と配布版の記録](validation_history.md)
 
+## 公開入口から再利用までの再点検
+
+2026-12-01。公開CLI、SDK、ホストlauncherの入力と出力をたどり、分割・採点と反復fit・受取側の単位解決を修正した。最終版のcore・classicの共通実装指紋は `b6e21d38a63f`。下表のYacht、固定窓、群等重みの手法比較、nestedの対照、Refractionはこの版で実行した。他の利用例は同日の修正途中にも実行し、その保存値を下記の独立計算で照合した。 [照合コード](../results/platform-review/check_results.py) · [照合値](../results/platform-review/checked.json)
+
+| 調査した利用経路と責務 | 公開入口から実行して確かめたこと |
+| --- | --- |
+| Problem・CSV・元座標 → 分割 → 探索、既知外枠、手法登録 | 基本例のmean・linear・dictionaryと未知部分を列挙する既知外枠を実行。Refractionでは既存計画からTorchSISSOとlinearを選び、各手法の予算と元の8,000学習行を使った。Selectionで95%点により固定した両式を、既露出Final 1,000行の公開正弦比と照合した。絶対誤差95%点は0.83300と6.91522、実数全域の同値性は判定不能。 [手法別候補](../results/platform-review/basic/outputs/report.html) · [外枠](../results/platform-review/known/outputs/report.html) · [参照採点](../results/platform-review/refraction-complete/reference/reference_metrics.csv) |
+| 固定構造・探索手順の比較 → CVの全取り置き行 → 成績・図表 | Yachtの3外側foldについて、元表から内側の一次・二次モデルの係数と群等重みMAEを求め直した。182行で選択手順7.57728、事前指定した一次式9.97948。固定時系列窓は6日学習・1日gap・4日評価、32行の95%点6.835 cm。十進秒・整数ナノ秒の等価な割当、1 ps差とUTCオフセットを持つ日時の順序・同時刻、試行失敗からのCLI再開も確認。 [Yacht図表](../results/platform-review/final-yacht/report/report.html) · [固定窓](../results/platform-review/final-windows/report/report.html) · [CV試験](../results/platform-review/cv-final.xml) |
+| 再標本化と探索seed → 親Selectionでの構造・応答の比較 | ホストから群単位の3再標本を通常の探索へ渡し、3試行とも完了。JSON／YAMLで指定した `7.00000000000000001` の下限が、CLIから子Studyと保存結果まで保持され、7の行が除外されることも照合。 [反復の結果](../results/platform-review/repeats/outputs/report.html) · [反復・領域・拡張の試験](../results/platform-review/routes.xml) |
+| 持込み式・数学解析、係数fit・数量、EIV・測定計画 | 元の有理式と比較式を持ち出し、同じ穴の入力での有効性の差を照合。誤差付き反復測定では候補2式の計画が同じ指定測定に対応することを確認。共同fitの受取式は指定実験で6250を返し、別実験・未知実験の行には理由を保存した。 [式の読解](../results/platform-review/formula/outputs/report.html) · [測定計画](../results/platform-review/measurement/plan-output/report.html) · [受取後の全行](../results/platform-review/groupfit/receive-001/predictions.csv) |
+| 選択・監査・校正 → 可搬な式・区間 → 新しいCSV | 後受領Finalと外部監査の両方で、受取側の2行を明示参照値と照合。独立した区間監査の120行を実単位に換算して上下端と突き合わせ、40群中33群の全行が被覆された。追加単位の換算率 `1.00000000000000001` は実際の計算記録に有理数で残った。 [区間監査](../results/platform-review/intervals/outputs/report.html) · [受取単位](../results/platform-review/unit-receiver/prediction_info.json) |
+| モデル・領域・解析の追加、任意の依存、発行・配布 | coreに外部教材をオフライン導入し、モデル、非連結域、指定点評価を登録した。そのworkerと受取プロセスで二式の応答差2.8・2.0を確認。明示式、暗黙関係の残差、アンサンブル、SPDML transportの呼出、ソースとwheelの配布境界も関連試験で確認した。YachtのHTML・表など68ファイルを公開readerで全件照合した。 [外部登録の結果](../results/platform-review/extension/verification.json) · [受渡し・配布試験](../results/platform-review/handoff-verified.xml) · [十進単位のCLI試験](../results/platform-review/unit-result.xml) |
+
+利用者の観点では、目的からコマンドと入力成果物を選べるか、失敗した実験でも集計先に到達できるかを確認した。実装者の観点では、同じモデルを追加したときと、新しい領域・回答を登録したときに変更する場所、試行保存先の決定元、拡張をロードしない通常経路を調べた。科学的な確認では予定行・群の分母、閉形式の係数、分位点、元式のguard、単位を使った。オフラインHTMLの30件、描画の23件も実行した。 [HTML](../results/platform-review/offline.txt) · [描画](../results/platform-review/figures.txt)
+
+独立性には二つの反例を使った。出現頻度が異なる2群では、mean単独、代表のないlinearを先に指定、逆順指定の3実行で、36行のmeanの予測が各子のTrain平均に一致し、群等重みRMSEはどれも2.7690490347924546だった。nestedの周期探索では、内側学習2点から3係数の周期モデルを識別できず、両周波数設定とも選択不能。事前指定した周波数0.7 Hzを外側学習4点でfitした対照は16取り置き行を予測でき、既知の正弦波に対するRMSEは5.80×10⁻¹⁶ mだった。集計は対照値、選択不能の理由、改善幅未定を同時に保存した。 [3実行の照合](../results/platform-review/final-methods/checked.json) · [手法別の図表](../results/platform-review/final-methods/linear-first/report/report.html) · [周期探索の入力と独立照合](../results/platform-review/inner_reference.py) · [nestedの集計](../results/platform-review/nested-reference/report/tables/validation_summaries.csv)
+
+固定profileの再ビルドと並行して別のコマンドでYachtを発行したところ、コマンドが検証済みイメージを起動前に見失う事象を再現した。通常のコマンドでも試行と同じ一時イメージ参照を保持するようにし、同時に再ビルドとYachtの発行をやり直した。終了時の所有参照の解放と、共有profileを維持することはlauncherの試験で確認した。 [実行制御の試験](../results/platform-review/launcher.xml)
+
+関連するPython試験は、CV・採点30件、反復・拡張等107件、入力・受渡し・配布等126件、launcher等76件の合計339件が合格した。単位宣言を読み込むCLIの1件と、内側選択不能時のHTML・CSVの2件は修正後に個別にも再実行した。 [選択不能時の出力検証](../results/platform-review/no-winner.xml)
+
+この再点検で実探索した標準nativeはTorchSISSO。他の主手法の実行条件と確認範囲は以下の履歴に記す。SPDMLはローカルのTask代替で受渡しを確認した。外部サービスへの送信、全主手法の新たな性能順位、未使用観測への精度保証は今回の実行からは判断できない。
+
+## 点予測評価の旧経路撤去
+
+2026-12-01、実装指紋 `4f96f58d0d93` のcore・classicで、凍結した重みを使う二式比較、Studyの報告指標と用途監査、採点専用参照からの出力を検証した。各ベンチマークの元表・分割・手法別予算・seedを使用した。以下は今回の実行で固定した代表の成績で、各ケースのFinalまたは外部表には以前の露出がある。 [計画とコマンド](../results/evaluation-release/benchmarks.log)
+
+| 対象と比較条件 | 今回確かめた結果 |
+| --- | --- |
+| Refraction、TorchSISSO／線形、95%点で代表を固定 | Final 1,000行で独立した正弦比に対する絶対誤差95%点は0.83300／6.91522。両式の全域同値は判定不能。数値と同値判定の理由を同じ行で読める。 [参照との比較](../results/evaluation-release/refraction/reference/reference_metrics.csv) |
+| Dimensional Sparse、TorchSISSO／線形、既定のRMSEで代表を固定 | 6入力を使用。Final 140行で観測RMSEは0.02070／0.67983 m、無雑音参照へのRMSEは0.00439／0.68175 m。固定参照を結ぶ設定は元表・分割・参照値の指紋を持つ。 [参照設定](../data/dimensional_sparse/scorer-reference.json) · [領域別の結果](../results/evaluation-release/dimensional_sparse/reference/reference_metrics.csv) |
+| Nonlinear Noisy OOD、PySR／ParFam、95%点で代表を固定 | Final 120行の観測RMSEは0.07398／0.07441で、両代表が事前の上限0.15を満たした。分布外60行の無雑音参照に対する絶対誤差95%点は0.13503／0.13202。 [参照の内訳](../results/evaluation-release/nonlinear_noisy_ood/reference/reference_metrics.csv) |
+| NOAA、線形／PySR／ParFam、95%点で代表を固定 | 外部302行のRMSEは1.22742／1.20566／1.21005 K。全代表が上限3 Kを満たした。指定域内の線形対照からの改善幅はPySR 0.02176 K、ParFam 0.01737 Kで、いずれも事前の0.1 Kに届かなかった。 [監査を含む報告](../results/evaluation-release/noaa/report/report.html) |
+
+4ケースの9試行を再探索し、36区画を一つのCSVに集計した。独立照合では、元表の行IDと保存予測、生成式または公開式を使い、各成績表の指標列、候補図の採点値、両式の誤差平方差、報告指標に含めていない用途指標の実測値を確認した。二つの合成ケースの採点用設定は配布台帳のSHA-256まで復元し、復元後に参照採点と集計を再実行した。配布台帳全50ファイルのハッシュも一致した。 [独立計算](../results/evaluation-release/independent.py) · [照合値](../results/evaluation-release/independent.json) · [試行一覧](../results/evaluation-release/collection/attempts.csv) · [区画別成績](../results/evaluation-release/collection/audit_subsets.csv)
+
+明示した3式の例では、101行の行等重みでf・gの絶対誤差95%点は1・0、群等重みで1・5。SelectionとFinalの3組すべてで、重みから直接求めた誤差平方差と表が一致した。Yachtの親Train 182行では、船型ごとの平均絶対誤差から求めた群等重みMAEが選択手順7.57728、線形対照9.97948だった。固定幅時系列CVは取り置き32行で95%点6.835 cm。各窓の閉形式の傾き、図の4点、別プロセスで読み直した最初の窓の8予測を照合した。 [観測からの計算](../results/evaluation-release/procedures.py) · [照合結果](../results/evaluation-release/procedures.json)
+
+外部登録するLomb–Scargle手法と線形基準は、周期観測とトレンド観測のそれぞれで通常の計算・発行・受取を再実行した。二つの新入力に対する各手法の予測を、受取側のプロセスで照合した。 [周期観測](../results/evaluation-release/periodic/receiver/oscillation/verification.json) · [トレンド観測](../results/evaluation-release/periodic/receiver/trend/verification.json)
+
+回帰確認は評価・保存・図表・入力境界・集計・受渡しを対象とした。固定profileの結果と、オフラインHTMLの30件・描画の23件を記録した。探索手法全体の性能順位はこの検証の対象外。 [主要試験](../results/evaluation-release/current.xml) · [混合集計](../results/evaluation-release/collection-tests.xml) · [入力と単位](../results/evaluation-release/inputs.xml) · [評価入力の再現](../results/evaluation-release/data.xml) · [手法設定](../results/evaluation-release/policy.xml) · [式と区間の受渡し](../results/evaluation-release/handoff.xml) · [HTML](../results/evaluation-release/offline.txt) · [描画](../results/evaluation-release/renderer.txt)
+
+## 加重絶対誤差95%点と固定幅時系列CV
+
+2026-12-01、実装指紋 `070323bde9ee` のcore・classicで実行した。既定の固定holdoutと、分割・選択・用途監査を明示した計画の双方を公開入口から使った。次の数値の照合では、元観測と保存予測から順序統計量または閉形式の係数を求めた。 [独立計算](../results/evaluation-window-release/independent.py) · [照合結果](../results/evaluation-window-release/independent.json)
+
+| 問い | 結果・適用範囲 |
+| --- | --- |
+| 群の出現数が異なると裾の誤差で判断が変わるか | 人工例では各区画101行、頻出群100行と少数群1行。同じ固定式f・gの絶対誤差95%点は行等重みで1・0、群等重みで1・5。上限1を超えたのは群等重みのg。明示した3式を固定してFinalで照合した。 [群等重みの報告](../results/evaluation-window-release/groups/equal_groups/output/report.html) |
+| 直近の観測で再fitする手順を評価できるか | 親Train 24日48行で、6日学習・1日gap・4日評価を4回実行。係数が時間の二乗に従って変化する人工観測で、各foldの95%点は2.725、4.525、6.325、8.125 cm。全取り置き32行の95%点は6.835 cm。初期7日と末尾1日の計16行は未評価。各窓の閉形式の傾き、全予測、fold図の4点、全取り置き集計を照合した。別プロセスで凍結式を読み、最初のfoldの8行の予測も一致した。 [計画](../results/evaluation-window-release/varying/rolling/plan.json) · [図表](../results/evaluation-window-release/varying/rolling/report/report.html) · [指定した図の全行](../results/evaluation-window-release/varying/figure/validation_runs_1.csv) |
+| 探索済み候補を95%点で比較し、別の指標で用途を監査できるか | NOAAでlinear・PySR・ParFamを再探索。同じ3試行21候補を95%点で再比較し、元観測と保存予測から適格な各候補の値、各手法の代表と誤差対複雑度図を照合した。この実行ではRMSE選択と同じ代表だった。既露出の外部302行に対するRMSEは順に1.22742、1.20566、1.21005 K。表とCSVの18区画が独立したRMSE用途基準を保持した。 [報告](../results/evaluation-window-release/noaa-report/report.html) · [監査集計](../results/evaluation-window-release/collection/audit_subsets.csv) |
+| 通常の外部adapterを新しい分割・指標で使えるか | 不等間隔の既知正弦波で、外側は36時刻学習・gap 1・10時刻評価、内側は2分割。両外側foldが周期モデルを選択。外側20観測の絶対誤差95%点は選択手順で2.0×10⁻¹⁵ m、事前指定した線形で0.77401 m。外部手法が返した凍結式を公開CLIで持ち出し、最初の10取り置き行を別プロセスで再現した。 [実行と入力](../results/evaluation-window-release/check-extension.py) · [手順比較](../results/evaluation-window-release/external-model/readout/report.html) · [受取後の予測](../results/evaluation-window-release/model-predictions/predictions.csv) |
+
+Nonlinear Noisy OODの標準条件でもPySR・ParFamを再実行した。既露出Final全120行の観測RMSEは順に0.06893・0.09025。元表360行の無雑音参照を定義式から再現し、分布外60行の無雑音RMSE 0.06945・0.11567を保存予測から照合した。式単独解析の定義域の穴と、監査済み予測区間の保存・受渡しも対応する公開入口で確認した。 [無雑音参照との独立照合](../results/evaluation-window-release/ood/ood-independent.json) · [式・区間の確認](../results/evaluation-window-release/handoff.xml)
+
+安定性実験でも、3回の群再標本化で同じ親Selectionを使用した。保存した主指標は絶対誤差95%点で、各式の元観測からの値と報告CSVが一致した。公開単位の目盛が逆向きの場合は符号付きの平均残差と非負の誤差幅をそれぞれ検証した。 [実行した計画](../results/evaluation-window-release/stability-p95.json) · [安定性実験の報告](../results/evaluation-window-release/stability/outputs/report.html) · [単位と表示](../results/evaluation-window-release/stability-check.xml)
+
+既存のYacht群分割例も再実行し、二次式を含む選択手順と一次式対照の群等重みMAEは7.5772843、9.9794801だった。同じ182行で船型数と同じ13分割を準備した場合も、元表の各船型が一度だけ丸ごと取り置かれた。時系列の人工作例は窓・単位・保存経路を確かめるためのもので、観測例の95%点から将来の95%被覆は保証できない。 [Yachtの実行](../results/evaluation-window-release/yacht.log) · [一図の抽出・全54ファイルの照合](../results/evaluation-window-release/varying/rolling.log)
+
+関連する評価・分割・安定性・保存・出力の183件と、式・区間の受渡し2件を実行した。図表についてはオフライン表示30件と共通の描画処理23件も確認した。 [関連試験](../results/evaluation-window-release/current-tests.xml) · [HTML](../results/evaluation-window-release/report-runtime.txt) · [描画](../results/evaluation-window-release/renderer.txt)
+
+## 評価指標と交差検証
+
+2026-12-01に実装指紋 `b698e77d83f2` の固定coreとclassicを使用した。対象は分割、選択・監査の分離、手順の外側採点、保存と再利用。ベンチマークの観測・標準分割・用途閾値は既存のものを使った。 [利用手順](user_manual.md#評価指標と交差検証を選ぶ) · [実行計画](../results/evaluation-verified/nested/validation.json)
+
+| 確かめた問い | 比較条件と結果 |
+| --- | --- |
+| 未知の船型で構造を選ぶ手順を評価できるか | Yacht親Train 182行。外側3分割・内側2分割を船型群で固定し、各構造の自由係数を子Trainでfitした。3回とも二次式を選択。全取り置き予測の群等重みMAEは選択手順 **7.5772843**、事前指定の一次式 **9.9794801**、対照との差 **2.4021958**。元CSVから閉形式係数と群別誤差を独立計算した差は2.4021958129。 [元表からの計算](../results/evaluation-verified/check-values.py) · [数値照合](../results/evaluation-verified/verified-values.json) · [条件・成績・図](../results/evaluation-verified/nested-readout/report.html) |
+| 同一割当を実行環境の異なる探索手法が使えるか | Yachtの別計画で外側2分割、各子の内部Selectionで代表を固定。coreのmean・linear、classicのTorchSISSOを各2回実行した。全182行のMAEは順に11.61930、7.28176、0.94278。完了後の再開で探索追加0件、反復別成績と凍結式の指紋は一致。 [指定した設定](../results/evaluation-verified/study-plan.json) · [初回](../results/evaluation-verified/mixed/validation/collection-6k3nv4ws/result/result.json) · [再開後](../results/evaluation-verified/mixed/validation/collection-c22wt0v6/result/result.json) |
+| 新しい手法を通常のadapterだけで評価できるか | 外部パッケージの調和回帰と線形を、不規則時刻の既知正弦信号で比較した。元入力ms・作業座標s、外側2分割・内側2分割、60取り置き行。両外側foldが調和回帰を選び、MAEは丸め誤差の範囲、線形は0.44066 m。 [入力と実行](../results/evaluation-verified/check-extension.py) · [保存した式と成績](../results/evaluation-verified/external-model/cv/collection-1xw0dcgl/result/result.json) |
+| 選択と用途監査の尺度を独立に扱えるか | NOAAの標準計画でlinear・PySR・ParFamを実行。2026年の既露出302行のRMSEは順に1.22742、1.20566、1.21005 K。3手法とも3 K以内、対線形改善は0.02176、0.01737 Kで要求0.1 Kに届かなかった。元の2022年364行から線形係数を独立に計算して1.2274207111 Kを再現。同じ3試行21候補をMAEで再比較するとPySR・ParFamの代表が変わり、RMSE監査値は1.22106、1.20142 Kとなった。追加探索0件。 [線形対照の独立計算](../results/evaluation-verified/noaa-independent.json) · 別の手計算例では同じ候補からRMSEで定数3、MAEで定数0を選び、MAE上限2.5に合格したのは定数0。 [最初の比較](../results/evaluation-verified/noaa/comparison/comparison.json) · [再比較と監査](../results/evaluation-verified/recompare-report/report.html) · [指標で結論が変わる対照](../tests/test_saved_comparison.py) |
+| ノイズ付き観測での適合と元の関係式への外挿誤差を分けられるか | Nonlinear Noisy OODのPySR・ParFamを標準条件で再探索した。既露出Final 120行の観測RMSEは順に0.06893・0.09025で、どちらも0.15以内。無雑音の独立参照に対するRMSEは分布内60行で0.01005・0.01561、分布外60行で0.06945・0.11567。元表360行の参照を生成式から再計算し、監査の予測列を元行で対応させて各区画のRMSEを独立に照合した。 [元表からの検算](../results/evaluation-verified/check-ood.py) · [条件別の値](../results/evaluation-verified/ood-independent.json) · [図表](../results/evaluation-verified/ood-report/report.html) · [用途監査の集計](../results/evaluation-verified/collection/audit_subsets.csv) |
+| 読み手が同じ式と値を取り出せるか | Yachtの自己完結HTML・CSV/TXT・7図のPNG/SVGを発行し、公開CLIで68ファイルを照合した。指定したfold成績図も単独で再読込した。外側foldの凍結式1本を持ち出して元表に再適用し、取り置き70行の予測は保存値と全行一致。 [全件検証と指定読取](../results/evaluation-verified/nested-console.txt) · [受取側の予測](../results/evaluation-verified/predictions/predictions.csv) |
+
+境界試験では、外側目的値だけを変えても内側成績と選択が一致すること、forward分割の同時刻とgap、時系列取り置き誤差の独立計算を確認した。cm入力・m作業座標の例では27行中1行の平方根が無効となり、元ID・無効理由・26有効行と8全行有効群が残り、9群全体のMAEは未確定だった。中断したfoldだけが再fitされ、完了後の予測表を改変すると再開は拒否された。 [交差検証の反例と期待値](../tests/test_validation.py) · [評価・出力・選択の確認](../results/evaluation-verified/evaluation.xml) · [受渡し・単位などの確認](../results/evaluation-verified/related.xml)
+
+MAEが表現可能でRMSEが表現範囲外になる誤差対も公開Studyと比較で確認した。観測 [h, 0]、予測 [−h, 0]、h = 1.6 × 10³⁰⁸ では MAE = h、R² ≈ −7 となり、主指標MAEで代表に選ばれた。個々の残差のうち表現範囲外の値は浮動小数のオーバーフローになる。 [元の反例](../tests/test_data_selection.py) · [公開入口での値と旧設定の拒否](../results/evaluation-verified/metric-boundary.txt)
+
+主評価の173件、関連する振る舞いの57件、診断・発行の25件、collectorの6件が各実行で通った。これらの試験には重複がある。NOAAの再比較とNonlinear Noisy OODの報告を公開CLIで全件照合し、集計の各区画には有効行数、評価行数、実際の指標、観測値、用途閾値が対応した。 [診断・発行](../results/evaluation-verified/diagnostics.xml) · [集計](../results/evaluation-verified/collector.xml) · [NOAAの全件照合](../results/evaluation-verified/noaa-evidence-log.txt) · [OODの全件照合](../results/evaluation-verified/ood-evidence-log.txt)
+
+これらは選んだ条件での手順とソフトウェアの検証である。Yachtの数値は親Trainの船型群から推定したもので、他の船型分布に対する保証や構造同定の証明には独立の根拠が要る。今回は主5手法の精度・時間を総当たりしていない。分割間のばらつきから独立標本の信頼区間も推定していない。
+
 ## 多数候補の結果発行
 
 ### 形式22の対象式からの図選択と指定読取（2026-12-01）

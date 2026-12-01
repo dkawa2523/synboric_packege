@@ -17,6 +17,7 @@ import numpy as np
 
 from .data import digest, input_variables, model_output, observation_columns, observation_text, public_unit, read_json, value_digest
 from .detail_plots import project_detail_plots
+from .metrics import ERROR_METRICS, POINT_METRICS, public_prediction_metrics
 from .equation_evaluation.api import _observation_context, open_study_evidence
 from .equation_evaluation.numerical import public_points, source_public
 from .equation_output import condition_text, equation_outputs
@@ -24,12 +25,13 @@ from .question_results import resolved_questions
 from .selection import AUDIT_SCOPE, EXTERNAL_EXPOSED, EXTERNAL_HOLDOUT, load_comparison_audit, read_comparison
 from .units import Unit, coherent_unit_label, output_difference, unit_policy, unit_spec
 
-REPORT_SCHEMA = 14
+REPORT_SCHEMA = 18
 ANALYSIS_MEMBER_NAMES = {
     "equation_evaluation": "result.json",
     "formula_analysis": "result.json",
     "formula_binding": "result.json",
     "stability_result": "result.json",
+    "validation_result": "result.json",
     "finite_measurement_plan": "measurement_plan.json",
 }
 
@@ -821,35 +823,35 @@ def resolve_report_view(view, *, _defer_diagnostics=False):
     return result
 
 
-def _observation_metric_row(metrics, subject_id, unit, **scope):
+def _observation_metric_row(metrics, subject_id, unit, report, **scope):
     metrics = metrics or {}
     risk = metrics.get("risk") or {}
     residual = metrics.get("residual_summary") or {}
     quantiles = {item["probability"]: item.get("value") for item in residual.get("absolute_error_quantiles", [])}
     return {"subject_id": subject_id, "unit": unit, **scope,
             "risk": deepcopy(risk), "risk_summary": _risk_summary(risk) if risk else None,
-            **{key: metrics.get(key) for key in ("rmse", "mae", "r2", "reason")},
-            "loss": risk.get("loss"), "aggregation": risk.get("aggregation"), "group_column": risk.get("group_column"),
+            **{key: metrics.get(key) for key in report}, "reason": metrics.get("reason"),
+            "aggregation": risk.get("aggregation"), "group_column": risk.get("group_column"),
             "n_rows": residual.get("n_rows", risk.get("n_rows", metrics.get("n_rows"))),
             "n_valid": residual.get("n_valid", metrics.get("n_valid")), "n_groups": risk.get("n_groups"),
             "groups": risk.get("groups"), "parent_group_count": risk.get("parent_group_count"),
             "missing_groups": risk.get("missing_groups"), "subset_policy": risk.get("subset_policy"),
             "bias": residual.get("bias"), "abs_error_p50": quantiles.get(.5), "abs_error_p90": quantiles.get(.9),
-            "abs_error_p95": quantiles.get(.95), "abs_error_p99": quantiles.get(.99),
+            "abs_error_p99": quantiles.get(.99),
             "quantile_method": residual.get("quantile_method"), "tolerance": residual.get("tolerance"),
             "exceedance_fraction": residual.get("exceedance_fraction"),
             "residual_reason": residual.get("reason"), "residual_definition": residual.get("residual_definition")}
 
 
-def _observation_columns():
+def _observation_columns(report):
     return [("subject_id", "式ID"), ("partition", "観測区画"), ("subset", "条件"),
-            ("loss", "損失"), ("aggregation", "集約単位"), ("group_column", "集約する群の列"),
+            ("aggregation", "集約単位"), ("group_column", "集約する群の列"),
             ("risk_summary", "評価指標の集約対象と重み"),
             ("n_rows", "全行数"), ("n_valid", "有効行数"), ("n_groups", "群数"),
             ("parent_group_count", "親partitionの群数"), ("missing_groups", "このsubsetにない親の群"),
-            ("rmse", "RMSE"), ("mae", "MAE"), ("unit", "差の単位"),
+            *((key, POINT_METRICS[key].label) for key in report), ("unit", "差の単位"),
             ("bias", "観測−予測の平均"), ("abs_error_p50", "絶対誤差p50"), ("abs_error_p90", "絶対誤差p90"),
-            ("abs_error_p95", "絶対誤差p95"), ("abs_error_p99", "絶対誤差p99"),
+            ("abs_error_p99", "絶対誤差p99"),
             ("tolerance", "事前の許容差τ"), ("exceedance_fraction", "τの超過率"),
             ("quantile_method", "分位方式"), ("reason", "指標の理由"), ("residual_reason", "残差集約の理由")]
 
@@ -2955,6 +2957,9 @@ def project_report_view(view, *, _defer_diagnostics=False):
     for attachment in attachments:
         _append_fit_subjects(view, attachment["result"])
     view["sections"] = [_project_analysis(view, item, i) for i, item in enumerate(attachments, 1)]
+    if "validation_tables" in view:
+        view["sections"].append({"id": "validation", "title": "交差検証の結果", "primary": True,
+                                 "tables": view.pop("validation_tables")})
     view["attachments"] = [{"id": f"analysis_{i:03d}",
         **{key: value for key, value in item.items() if key not in {"result", "stored_result"}},
         "analysis_sha256": item.get("analysis_sha256") or item["result"].get("analysis_sha256"),
@@ -3069,8 +3074,7 @@ def project_report_view(view, *, _defer_diagnostics=False):
         summaries = {row.get("representative_id"): row for row in view.get("method_summaries", [])}
         rows = [{**summaries.get(card["id"], {}), "subject_id": card["id"], "method": card.get("method"),
                  "equation": (card.get("equation_output") or {}).get("public_display_text") or card.get("public_formula"),
-                 "rmse": (card.get("selection") or {}).get("rmse"),
-                 "mae": (card.get("selection") or {}).get("mae"), "unit": view.get("unit"),
+                 "unit": view.get("unit"),
                  "nodes": (card.get("complexity") or {}).get("nodes"),
                  "eligible": card.get("eligible"), "execution_status": (card.get("source") or {}).get("status"),
                  "native_export_summary": (card.get("source") or {}).get("native_export_summary"),
@@ -3086,15 +3090,18 @@ def project_report_view(view, *, _defer_diagnostics=False):
             if row["subject_id"] is not None:
                 card = cards[row["subject_id"]]
                 row["eligibility_reason"] = card.get("reason")
-                row.update(_observation_metric_row(card.get("selection"), card["id"], view.get("unit"),
+                row.update(_observation_metric_row(card.get("selection"), card["id"], view.get("unit"), view["scoring"]["report"],
                                                   partition="Selection", subset="all"))
                 if row["n_rows"] is None:
                     row["n_rows"] = view["selection_rows"]
+        scoring = view["scoring"]
+        metric_columns = [(key, POINT_METRICS[key].heading(view.get("unit")) + (" (primary)" if key == scoring["primary"] else ""))
+                          for key in scoring["report"]]
         table = _readout_table("observation_summary", "同じ固定Selectionでの記述的比較",
             [("subject_id", "式ID"), ("method", "手法・出自"), ("equation", "保存した式"),
-             ("rmse", "RMSE"), ("mae", "MAE"), ("unit", "誤差単位"), ("n_rows", "全観測行数"),
+             *metric_columns, ("unit", "誤差単位"), ("n_rows", "全観測行数"),
              ("nodes", "元AST節点数"), ("eligible", "要求検査の適格性"),
-             ("role", "手法の役割"), ("reference_id", "対照式"), ("rmse_improvement", "対照RMSE−この式"),
+             ("role", "手法の役割"), ("reference_id", "対照式"), ("comparison_metric", "比較指標"), ("improvement", "対照−この式"),
              ("n_valid", "有効観測行数"), ("selection_n_valid", "探索台帳の有効観測行数"), ("wall_seconds", "実行費用（秒）"),
              ("n_train_rows", "実使用Train行数"), ("supplied_train_rows", "native供給行数"),
              ("worker_train_rows", "worker読込Train行数"),
@@ -3102,12 +3109,17 @@ def project_report_view(view, *, _defer_diagnostics=False):
              ("study_train_rows", "Study Train行数"), ("execution_status", "保存した実行状態"), ("execution_label", "出自・探索状態"),
              ("native_export_summary", "native生成と可搬式への変換"),
              ("eligibility_reason", "適格性の理由"), ("reason", "誤差の理由")], rows,
-            primary_columns=["subject_id", "method", "equation", "rmse", "mae", "unit", "n_valid", "risk_summary", "nodes", "eligible"]
+            primary_columns=["subject_id", "method", "equation", *scoring["report"], "unit", "n_valid", "risk_summary", "nodes", "eligible"]
                 + (["native_export_summary"] if any(row.get("native_export_summary") for row in rows) else []),
             scope="表示対象は科学的採用とは別です。同じ観測での差を未知データの性能差や真式確率へ読み替えません。")
         view["sections"].insert(0, {"id": "observation_summary", "title": "今回の比較", "tables": [table]})
+        residual_rows = deepcopy(rows)
+        for row in residual_rows:
+            selection = cards.get(row["subject_id"], {}).get("selection") or {}
+            tails = (selection.get("residual_summary") or {}).get("absolute_error_quantiles", [])
+            row["abs_error_p95"] = next((q["value"] for q in tails if q["probability"] == .95), None)
         residual_table = _readout_table("selection_residual_summary", "同じ観測での誤差・bias・裾・許容差",
-            _observation_columns(), deepcopy(rows),
+            _observation_columns(dict.fromkeys([*scoring["report"], "abs_error_p95"])), residual_rows,
             primary_columns=["subject_id", "bias", "abs_error_p50", "abs_error_p90", "abs_error_p95", "tolerance", "exceedance_fraction", "unit", "risk_summary"],
             scope="保存したriskと分位方式。許容差未指定なら超過率は作りません。無効行を除いた良い指標にしません。")
         view["sections"][0]["tables"].append(residual_table)
@@ -3139,12 +3151,12 @@ def project_report_view(view, *, _defer_diagnostics=False):
             view["sections"][0]["tables"].insert(0, _readout_table("method_usefulness", "手法の今回の利点・代償と比較できない理由",
                 [("method", "手法"), ("attempt_id", "探索実行"), ("condition_sha256", "適用条件"),
                  ("subject_id", "今回の代表式"), ("reference_id", "同条件の対照式"),
-                 ("rmse_improvement", "対照RMSE−当該RMSE"), ("unit", "差の単位"), ("n_nodes", "元AST要素数"),
+                 ("comparison_metric", "比較指標"), ("improvement", "対照−当該式"), ("unit", "差の単位"), ("n_nodes", "元AST要素数"),
                  ("wall_seconds", "実行費用 [s]"), ("evaluation_display", "評価と未比較の理由"),
                  ("risk_summary", "保存Selectionの集約対象と重み"),
                  ("saved_candidate_id", "式ではないnative実行記録"), ("native_export_summary", "native生成と可搬式への変換"),
                  ("role", "手法一般の役割"), ("reference_rule", "対照の固定方法"), ("region", "比較領域"), ("use_scope", "判断できる範囲")],
-                method_rows, primary_columns=["method", "subject_id", "reference_id", "rmse_improvement", "unit", "risk_summary", "n_nodes", "wall_seconds", "evaluation_display"]
+                method_rows, primary_columns=["method", "subject_id", "reference_id", "comparison_metric", "improvement", "unit", "risk_summary", "n_nodes", "wall_seconds", "evaluation_display"]
                     + (["native_export_summary"] if any(row.get("native_export_summary") for row in method_rows) else []),
                 scope="保存された同じSelection比較領域・重み・riskと固定対照による差です。対照なしを0改善へ補わず、手法一般の能力と今回の有用性を区別します。"))
         rejections, seen_rejections = [], set()
@@ -3218,11 +3230,12 @@ def project_report_view(view, *, _defer_diagnostics=False):
                     continue
                 support = (candidate.get("prediction_support") if kind == "all"
                            else candidate.get(f"{kind}_prediction_support", {}).get(label)) or {}
-                audit_rows.append(_observation_metric_row(metrics, identifier, view.get("unit"),
+                audit_rows.append(_observation_metric_row(metrics, identifier, view.get("unit"), view["scoring"]["report"],
                     partition=partition, scope=kind, subset=label, history=audit.get("history"),
                     role=audit.get("role"), prediction_valid_fraction=candidate.get("coverage") if kind == "all" else metrics.get("coverage"),
                     prediction_support=support.get("established"), support_reason=support.get("reason"),
-                    rmse_max=(support.get("criteria") or {}).get("rmse_max"),
+                    criterion_metric=(support.get("criteria") or {}).get("metric"), observed_score=support.get("observed_score"),
+                    maximum_error=(support.get("criteria") or {}).get("maximum_error"),
                     **(site_scope or {})))
     audit_tables = []
     if release := audit.get("deferred_final_labels"):
@@ -3232,14 +3245,14 @@ def project_report_view(view, *, _defer_diagnostics=False):
         ], [release], role="evidence",
             scope="Finalの入力とIDは準備済みの行を使い、ラベルはこの監査で同じIDへ結び付けました。"))
     if audit_rows:
-        audit_tables.append(_readout_table("audit_metrics", "観測監査の絶対誤差と有効予測率", _observation_columns() +
+        audit_tables.append(_readout_table("audit_metrics", "観測監査の点予測指標と有効予測率", _observation_columns(view["scoring"]["report"]) +
                 [("prediction_valid_fraction", "予測を計算できた割合（区間被覆ではない）"),
-                 ("rmse_max", "絶対RMSE上限"), ("prediction_support", "絶対RMSE基準の充足"), ("support_reason", "判定理由"),
+                 ("criterion_metric", "監査指標"), ("observed_score", "実測誤差"), ("maximum_error", "誤差上限"), ("prediction_support", "誤差基準の充足"), ("support_reason", "判定理由"),
                  ("history", "観測の履歴"), ("role", "監査の役割")] +
                 ([("site_scope", "宣言した地点範囲"), ("overlaps_prepared_sites", "準備済み地点との重複")] if site_scope else []), audit_rows,
                 primary_columns=["subject_id", "partition", "history", "role"] +
                 (list(site_scope) if site_scope else []) +
-                ["subset", "rmse", "unit", "risk_summary", "prediction_valid_fraction", "rmse_max", "prediction_support", "support_reason"],
+                ["subset", *view["scoring"]["report"], "criterion_metric", "observed_score", "unit", "risk_summary", "n_rows", "n_valid", "prediction_valid_fraction", "maximum_error", "prediction_support", "support_reason"],
                 scope="露出済み・独立性不明を未使用testと呼びません。予測有効率と観測予測区間の被覆率は別です。"))
     if residuals:
         audit_tables.append(_readout_table("audit_residuals", "観測値を使う陰関係式の残差", [
@@ -3324,34 +3337,10 @@ def _equation_fields(output):
 def _metrics(values, schema):
     if values is None:
         return None
-    result = dict(values)
+    result = public_prediction_metrics(values, schema)
     result["working_quantities"] = {"unit": schema["target"].get("unit"),
-                                    "rmse": values.get("rmse"), "mae": values.get("mae"),
+                                    **{key: values.get(key) for key in ERROR_METRICS},
                                     "residual_summary": deepcopy(values.get("residual_summary"))}
-    for key in ("rmse", "mae"):
-        if values.get(key) is not None:
-            result[key] = _public_number(values[key], schema, difference=True)
-            if result[key] is None:
-                result["reason"] = "Saved metric cannot be represented in the public unit"
-    if values.get("residual_summary") is not None:
-        summary = deepcopy(values["residual_summary"])
-        unavailable = []
-        summary["bias"] = _signed_number(summary.get("bias"), schema)
-        if values["residual_summary"].get("bias") is not None and summary["bias"] is None:
-            unavailable.append("bias")
-        for key in ("tolerance",):
-            summary[key] = _public_number(summary.get(key), schema, difference=True)
-            if values["residual_summary"].get(key) is not None and summary[key] is None:
-                unavailable.append(key)
-        for quantile in summary.get("absolute_error_quantiles", []):
-            original = quantile.get("value")
-            quantile["value"] = _public_number(quantile.get("value"), schema, difference=True)
-            if original is not None and quantile["value"] is None:
-                unavailable.append("absolute_error_quantile")
-        summary["unit"] = public_unit(schema, schema["target"])
-        if unavailable:
-            summary["reason"] = "Saved working quantity cannot be represented in public units: " + ", ".join(unavailable)
-        result["residual_summary"] = summary
     return result
 
 
@@ -3469,11 +3458,11 @@ def _signed_values(values, schema, *, squared=False):
 def _audit_support(support, schema):
     if support is not None:
         support = {**support, "criteria": dict(support.get("criteria", {}))}
-        for quantities, key in ((support, "observed_rmse"), (support["criteria"], "rmse_max")):
+        for quantities, key in ((support, "observed_score"), (support["criteria"], "maximum_error")):
             if quantities.get(key) is not None:
                 quantities[key] = _public_number(quantities[key], schema, difference=True)
                 if quantities[key] is None:
-                    support["display_reason"] = "Saved RMSE or limit cannot be represented in the public unit"
+                    support["display_reason"] = "Saved error or limit cannot be represented in the public unit"
         support["unit"] = public_unit(schema, schema["target"])
     return support
 
@@ -3481,12 +3470,12 @@ def _audit_support(support, schema):
 def _audit_prediction_comparison(evidence, schema, *, cohort=(), source_sha256):
     """Convert widths for presentation while retaining the saved judgment and its scale."""
     protocol = evidence["protocol"]
-    minimum = protocol["minimum_rmse_improvement"]
+    minimum = protocol["minimum_improvement"]
     unit = public_unit(schema, schema["target"])
     rows = []
     for answer in evidence["results"]:
-        working = {key: answer[key] for key in ("reference_rmse", "candidate_rmse", "rmse_improvement")}
-        working["minimum_rmse_improvement"] = minimum["value"]
+        working = {key: answer[key] for key in ("reference_score", "candidate_score", "improvement")}
+        working["minimum_improvement"] = minimum["value"]
         public = {key: _public_number(value, schema, difference=True) for key, value in working.items()}
         reason = ("Some saved widths cannot be represented in the public unit; working values are retained"
                   if any(value is not None and public[key] is None for key, value in working.items()) else None)
@@ -3494,7 +3483,7 @@ def _audit_prediction_comparison(evidence, schema, *, cohort=(), source_sha256):
                      "subject_id": answer["id"], "reference_id": protocol["reference_id"],
                      "reference": protocol["reference"], "region": protocol["region"],
                      "bounds": protocol["bounds"], "bound_units": protocol["bound_units"],
-                     "declared_minimum": protocol["declared_minimum_rmse_improvement"],
+                     "metric": protocol["metric"], "declared_minimum": protocol["declared_minimum_improvement"],
                      "n_rows": evidence["n_rows"], "partition": evidence["partition"],
                      "history": evidence.get("history"), "role": evidence.get("evidence_role"),
                      "unit": unit, "coordinate_role": "difference", "display_reason": reason,
@@ -3508,14 +3497,14 @@ def _audit_prediction_comparison(evidence, schema, *, cohort=(), source_sha256):
 def _audit_prediction_comparison_tables(evidence):
     columns = [("subject_id", "対象式"), ("reference_id", "対照式"), ("partition", "観測区画"),
                ("region", "指定領域"), ("n_rows", "領域の行数"), ("n_joint_valid", "共同有効行数"),
-               ("reference_rmse", "対照RMSE"), ("candidate_rmse", "対象RMSE"),
-               ("rmse_improvement", "改善幅（対照−対象）"), ("minimum_rmse_improvement", "必要な改善幅"),
+               ("metric", "判定指標"), ("reference_score", "対照の誤差"), ("candidate_score", "対象の誤差"),
+               ("improvement", "改善幅（対照−対象）"), ("minimum_improvement", "必要な改善幅"),
                ("unit", "差の単位"), ("status", "相対基準の判定"), ("reason", "理由"),
                ("risk_summary", "評価尺度"), ("history", "観測の履歴"), ("role", "監査の役割"),
                ("bounds", "領域の境界"), ("bound_units", "境界の公開単位"), ("reference", "指定した対照条件"),
                ("declared_minimum", "指定した値と単位"), ("working_values", "保存した作業座標の値"),
                ("working_unit", "作業単位"), ("display_reason", "表示値の欠測理由"), ("source_sha256", "保存根拠SHA-256")]
-    main = _readout_table("audit_prediction_comparison", "対照に対する最小RMSE改善の判定", columns, evidence["rows"],
+    main = _readout_table("audit_prediction_comparison", "対照に対する必要改善幅の判定", columns, evidence["rows"],
         primary_columns=[name for name, _ in columns[:14]], scope=evidence["scope"])
     if not evidence["cohort"]:
         return [main]
@@ -4410,12 +4399,13 @@ def _assemble_report_view(path, comparison, evidence, *, decision_dir, show_ids,
             },
             audit_at_execution=deepcopy(audit.get("exposure")),
         ),
+        scoring=comparison["scoring"],
         method_groups=deepcopy(comparison["method_groups"]),
         cross_method_pareto=deepcopy(cross_method_pareto),
         method_summaries=[{
             **summary,
             "selection": _metrics(summary.get("selection"), schema),
-            "rmse_improvement": _public_number(summary.get("rmse_improvement"), schema, difference=True),
+            "improvement": _public_number(summary.get("improvement"), schema, difference=True),
             "unit": unit,
         } for summary in comparison.get("method_summaries", [])],
         pair_scope=comparison["pair_scope"],
@@ -4424,7 +4414,7 @@ def _assemble_report_view(path, comparison, evidence, *, decision_dir, show_ids,
             {
                 **entry,
                 **{key: _public_number(entry[key], schema, difference=True)
-                   for key in ("representative_rmse", "alternative_rmse", "rmse_increase")},
+                   for key in ("representative_score", "alternative_score", "score_increase")},
                 "alternative_formula": candidate_cards[entry["alternative_id"]].get("public_formula")
                 or candidate_cards[entry["alternative_id"]].get("formula"),
                 "unit": unit,
@@ -4662,6 +4652,8 @@ def _build_statistical_view(directory):
         from .equation_evaluation.api import read_evaluation_result
 
         return _evaluation_result_view(read_evaluation_result(directory), kind, directory)
+    if kind == "validation_result":
+        return _validation_view(directory, manifest)
     if kind == "stability_result":
         from .hypotheses import read_prediction_evidence
         from .stability import read_stability_result
@@ -4679,7 +4671,7 @@ def _build_statistical_view(directory):
             evidence.append((run, subject, record, schema))
         schema = evidence[0][3] if evidence else {"variables": [], "target": {"unit": result["unit"], "column": "target"}}
         view = _artifact_view("stability", result["question"], schema, source=source)
-        view.update(unit=result["unit"], columns=result["columns"], selection_rows=len(result["selection"]["sample_ids"]),
+        view.update(unit=result["unit"], scoring=result["observation_context"]["scoring"], columns=result["columns"], selection_rows=len(result["selection"]["sample_ids"]),
                     observation_context=deepcopy(result["observation_context"]),
                     data_kind=result["observation_context"]["data_kind"])
         selection = result["selection"]
@@ -4802,6 +4794,84 @@ def _evaluation_result_view(result, kind, source_path):
     view.update(display_ids=[card["id"] for card in view["candidates"]],
                 artifact_readouts=[{"title": question, "result": result, "stored_result": saved_result, "source_directory": str(result_file.parent),
                                     "analysis_sha256": digest(result_file)}])
+    return view
+
+
+def _validation_view(directory, manifest):
+    from .hypotheses import read_prediction_evidence
+    from .validation import read_validation_result, validation_observations, validation_points
+
+    result = read_validation_result(directory)
+    definitions = {"variables": [], "target": {"column": result["target"], "unit": result["unit"]}}
+    question = result["question"] or "Predict held-out observations using the prespecified procedure"
+    view = _artifact_view("cross_validation", question, definitions, source={
+        "result_sha256": manifest["result_sha256"], "schedule_sha256": result["schedule_sha256"]})
+    scoring = result["scoring"]
+    view.update(data_kind="Cross-validation on the prepared Train population", scoring=scoring)
+    tables = []
+    tables.append(_readout_table("validation_plan", "評価対象と予定した実行",
+        [("method", "分割方式"), ("target", "評価する学習手順"), ("parent_train_count", "親Train行数"),
+         ("planned_trials", "予定fit・探索数"), ("planned_outer_predictions", "予定する取り置き予測数"),
+         ("unassessed_train_ids", "取り置き対象外の元行"), ("risk", "観測の重み"),
+         ("scoring", "主指標と報告指標"), ("final_history", "親Finalの宣言履歴"), ("parent_final_exposure", "親Finalの露出記録")],
+        [{**result["options"], **{k: result[k] for k in ("parent_train_count", "planned_trials",
+          "planned_outer_predictions", "unassessed_train_ids", "final_history", "parent_final_exposure")}, "risk": result["risk"],
+          "scoring": scoring}], scope="Outer assessment uses only the original Train population."))
+    for field, title in (("summaries", "反復別の全取り置き予測"), ("runs", "fold別の成績と実行状態")):
+        rows = []
+        for item in result[field]:
+            scores = item["scores"] or {}
+            rows.append({**{k: v for k, v in item.items() if k != "scores"},
+                         **{k: scores.get(k) for k in scoring["report"]}, "unit": result["unit"],
+                         "reason": item.get("reason") or scores.get("reason")})
+        if field == "runs":
+            for row in rows:
+                row["series"] = f"{row['procedure']} / repeat {row['repeat']}"
+        detail_columns = ([("fold", "外側fold"), ("subject_id", "凍結式"), ("chosen_setting", "内側で選んだ設定"),
+                           ("fold_wall_seconds", "fold全体の費用 [s]")]
+                          if field == "runs" else [("n_assessed", "完了fold"), ("n_folds", "予定fold")])
+        columns = [("procedure", "学習・選択手順"), ("repeat", "反復"), *detail_columns,
+                   *[(k, POINT_METRICS[k].heading(result["unit"])) for k in scoring["report"]],
+                   ("n_valid", "有効行数"), ("n_planned", "予定行数")]
+        if any("coverage_group_column" in row for row in rows):
+            columns.extend([("coverage_group_column", "群の列"), ("n_groups_valid", "全行が有効な群数"),
+                            ("n_groups_planned", "予定群数")])
+        if field == "runs":
+            columns.append(("trial", "試行・終了状態"))
+        columns.append(("reason", "未算出理由"))
+        tables.append(_readout_table("validation_" + field, title, columns, rows,
+            plots=[{"kind": "fold_score", "evaluation_quantity": "outer_error", "x": "fold", "y": scoring["primary"],
+                    "series": "series", "partition": "Outer assessment"}] if field == "runs" else [],
+            scope=f"Primary metric {POINT_METRICS[scoring['primary']].label}. Population and weights are fixed by the plan."))
+    if result["contrasts"]:
+        tables.append(_readout_table("validation_contrasts", "同じ取り置き行での対照との差",
+            [("procedure", "対象手順"), ("reference", "対照手順"), ("repeat", "反復"), ("metric", "評価指標"),
+             ("reference_score", "対照の誤差"), ("candidate_score", "対象の誤差"), ("improvement", "対照−対象"),
+             ("unit", "差の単位"), ("n_planned", "予定行数"), ("reason", "未算出理由")],
+            [{**row, "unit": result["unit"]} for row in result["contrasts"]],
+            scope="Descriptive paired difference on the same assessment population and weights."))
+    observations = {key: validation_observations(directory / item["file"]) for key, item in result["observation_sets"].items()}
+    for subject in result["subjects"]:
+        record, schema, _ = read_prediction_evidence(directory / subject["prediction"])
+        identifier = subject["id"]
+        if record["id"] != subject["record_id"]:
+            raise ValueError("Cross-validation prediction belongs to another subject")
+        card = _saved_subject_card(identifier, record, schema, method=subject["procedure"],
+                                   origin="Frozen outer-fold prediction")
+        card.update(variant=record.get("variant"), seed=record.get("origin", {}).get("seed"))
+        view["candidates"].append(card)
+        frame = validation_points(observations[subject["observations"]], directory / subject["table"])
+        rows = [{**row, "subject_id": identifier, "repeat": subject["repeat"], "fold": subject["fold"],
+                 "predicted": float(row["predicted"]) if row["valid"] else None, "unit": result["unit"]}
+                for row in frame.to_dict("records")]
+        tables.append(_readout_table(identifier + "-points", "取り置き観測と凍結式の予測",
+            [("subject_id", "式とfold"), ("sample_id", "元行"), ("observed", "観測"), ("predicted", "予測"),
+             ("valid", "有効"), ("invalid_reason", "無効理由")],
+            rows, role="evidence", scope="Outer assessment rows of one frozen fold.",
+            plots=[{"kind": "observed_prediction", "evaluation_quantity": "outer_prediction",
+                    "x": "observed", "y": "predicted", "series": "subject_id", "partition": "Outer assessment"}]))
+    view["validation_tables"] = tables
+    view["display_ids"] = [card["id"] for card in view["candidates"]]
     return view
 
 
@@ -4949,10 +5019,10 @@ def _model_summaries(cards, *, external=False, include_readable=True):
             limits_summary = _input_domain_summary(schema["variables"], None)
             execution_summary = " ∩ ".join(filter(None, [execution_summary, limits_summary]))
             relation = "separate"
-        target = deepcopy(schema.get("target"))
+        target = schema.get("target")
         if target and schema.get("declared_target_domains"):
-            target["domain"] = axis_limits.get(target["column"], {}).get("declared_working_domain")
-            target["declared_target_domains"] = deepcopy(schema["declared_target_domains"])
+            target = {**target, "domain": axis_limits.get(target["column"], {}).get("declared_working_domain"),
+                      "declared_target_domains": schema["declared_target_domains"]}
         if card.get("kind") == "implicit" and card.get("residual"):
             residual = card["residual"].get("equation_output") or {}
             residual_formula = residual.get("public_text") or residual.get("text")
@@ -5010,11 +5080,11 @@ def _model_summaries(cards, *, external=False, include_readable=True):
 
 
 
-def _tradeoff_row(card, unit, *, working=False, pareto=False, representative=False):
+def _tradeoff_row(card, unit, metric, *, working=False, pareto=False, representative=False):
     score = card.get("selection") or {}
     saved = score.get("working_quantities") or {}
-    x, y = (card.get("complexity") or {}).get("nodes"), (saved if working else score).get("rmse")
-    missing = [name for value, name in ((x, "expression size"), (y, "Selection RMSE")) if not _finite(value)]
+    x, y = (card.get("complexity") or {}).get("nodes"), (saved if working else score).get(metric)
+    missing = [name for value, name in ((x, "expression size"), (y, f"Selection {POINT_METRICS[metric].label}")) if not _finite(value)]
     return {
         **_rows(card["id"], [x], [y], [not missing])[0],
         "plot_reason": "Missing or nonfinite saved " + " and ".join(missing) if missing else None,
@@ -5022,22 +5092,22 @@ def _tradeoff_row(card, unit, *, working=False, pareto=False, representative=Fal
         "method": card.get("method"), "seed": card.get("seed"), "kind": card.get("kind"),
         "n_parameters": (card.get("complexity") or {}).get("free"),
         "eligible": card.get("eligible"), "pareto": pareto, "representative": representative,
-        "risk": score.get("risk"), "public_rmse": score.get("rmse"),
-        "working_rmse": saved.get("rmse"), "working_unit": saved.get("unit"),
+        "risk": score.get("risk"), "metric": metric, "public_score": score.get(metric),
+        "working_score": saved.get(metric), "working_unit": saved.get("unit"),
         "coordinate": "saved working target" if working else "public target",
         "reason": score.get("reason") or card.get("reason") or (card.get("source") or {}).get("reason"),
     }
 
 
-def _tradeoff_units(cards, view, label):
+def _tradeoff_units(cards, view, label, metric):
     # If a finite score overflows in public coordinates, use one known working
     # unit for the entire figure. Never substitute per-candidate units.
     scores = [card.get("selection") or {} for card in cards]
     finite = [(score, score.get("working_quantities") or {}) for score in scores
-              if _finite(score.get("rmse")) or _finite((score.get("working_quantities") or {}).get("rmse"))]
+              if _finite(score.get(metric)) or _finite((score.get("working_quantities") or {}).get(metric))]
     units = {saved.get("unit") for _, saved in finite}
-    if (any(not _finite(score.get("rmse")) for score, _ in finite)
-            and len(units) == 1 and None not in units and all(_finite(saved.get("rmse")) for _, saved in finite)):
+    if (any(not _finite(score.get(metric)) for score, _ in finite)
+            and len(units) == 1 and None not in units and all(_finite(saved.get(metric)) for _, saved in finite)):
         working_unit = units.pop()
         return working_unit, f"{working_unit} (working)", True
     return view.get("unit"), label, False
@@ -5080,8 +5150,9 @@ def _method_figures(view, cards, add, unavailable, unit):
         group = dict(saved)
         method_id, ids = group["id"], group["candidate_ids"]
         pareto_ids = set(group["pareto_ids"])
-        number_unit, label, working = _tradeoff_units([cards[key] for key in ids], view, unit)
-        rows = [_tradeoff_row(cards[identifier], number_unit, working=working, pareto=identifier in pareto_ids,
+        metric = view["scoring"]["primary"]
+        number_unit, label, working = _tradeoff_units([cards[key] for key in ids], view, unit, metric)
+        rows = [_tradeoff_row(cards[identifier], number_unit, metric, working=working, pareto=identifier in pareto_ids,
                              representative=identifier == group["representative_id"]) for identifier in ids]
         for index, row in enumerate(rows):
             row["point_index"] = index
@@ -5103,9 +5174,9 @@ def _method_figures(view, cards, add, unavailable, unit):
         if counts["n_plotted"]:
             common = dict(collection="method", method_group_id=method_id, partition="Selection",
                 source_table=group["candidate_table_id"], evaluation_quantity="absolute_target_level",
-                x_label="Expression size [AST nodes]", y_label=f"Selection RMSE [{label}]",
+                x_label="Expression size [AST nodes]", y_label=f"Selection {POINT_METRICS[metric].label} [{label}]",
                 y_scale="linear" if any(row["plotted"] and row["y"] == 0 for row in rows) else "log_or_symlog",
-                axes={"x": _axis("expression_size", "nodes"), "y": _axis("rmse", number_unit, label=label)},
+                axes={"x": _axis("expression_size", "nodes"), "y": _axis(metric, number_unit, label=label)},
                 **({"purpose_relation": "outside_paired_response_adoption"}
                    if view.get("purpose") == "response_comparison" else {}))
             group["figure_id"] = add(f"{method_id}_tradeoff", "selection_tradeoff", title,
@@ -5135,11 +5206,12 @@ def _cross_method_figures(view, cards, add, unit):
         group = dict(cohort)
         ids = cohort["candidate_ids"]
         pareto, representatives = set(cohort["pareto_ids"]), set(cohort["representative_ids"])
-        number_unit, label, working = _tradeoff_units([cards[key] for key in ids], view, unit)
+        metric = view["scoring"]["primary"]
+        number_unit, label, working = _tradeoff_units([cards[key] for key in ids], view, unit, metric)
         rows = []
         for index, identifier in enumerate(ids):
             card = cards[identifier]
-            row = _tradeoff_row(card, number_unit, working=working, pareto=identifier in pareto,
+            row = _tradeoff_row(card, number_unit, metric, working=working, pareto=identifier in pareto,
                                 representative=identifier in representatives)
             rows.append({**row, "point_index": index, "series": row["method"],
                          "formula": card.get("public_formula") or card.get("formula")})
@@ -5151,12 +5223,12 @@ def _cross_method_figures(view, cards, add, unit):
         if counts["n_plotted"]:
             methods = cohort["methods"]
             group["figure_id"] = add(f"{cohort['id']}_tradeoff", "selection_tradeoff", title,
-                "Expression size [AST nodes]", f"Selection RMSE [{label}]", rows, scope=scope,
+                "Expression size [AST nodes]", f"Selection {POINT_METRICS[metric].label} [{label}]", rows, scope=scope,
                 collection="comparison", subject_ids=ids, formula_subject_ids=[], source_table=table_id,
                 candidate_scope="cross_method", partition="Selection",
                 y_scale="log" if all(row["y"] > 0 for row in rows if row["plotted"]) else "linear",
                 series_order=methods, series_colors={method: method_color(method) for method in methods},
-                axes={"x": _axis("expression_size", "nodes"), "y": _axis("rmse", number_unit, label=label)},
+                axes={"x": _axis("expression_size", "nodes"), "y": _axis(metric, number_unit, label=label)},
                 comparison_conditions={key: cohort[key] for key in (
                     "seed", "prepared_sha256", "applicable_schema_sha256", "evaluation", "conditions", "attempts",
                 )}, evaluation_quantity="absolute_target_level",
@@ -5477,21 +5549,22 @@ def _comparison_figures(view, cards, observations, add, unit):
               for key, label in aliases.items()}
     _, _, difference_label = _target_axes(view, unit)
     overview_figure_ids = []
-    if len(ids) > 1:
+    if len(ids) > 1 and view["artifact_kind"] == "observation_comparison":
         by_method = mode == "all frozen method representatives"
-        number_unit, label, working = _tradeoff_units([cards[key] for key in ids], view, difference_label)
-        rows = [_tradeoff_row(cards[key], number_unit, working=working, representative=by_method) for key in ids]
+        metric = view["scoring"]["primary"]
+        number_unit, label, working = _tradeoff_units([cards[key] for key in ids], view, difference_label, metric)
+        rows = [_tradeoff_row(cards[key], number_unit, metric, working=working, representative=by_method) for key in ids]
         for index, row in enumerate(rows):
             row["point_index"] = index
         if any(row["plotted"] for row in rows):
             overview_figure_ids.append(add("comparison_tradeoff", "selection_tradeoff",
                 "Error vs expression size · Selection",
-                "Expression size [AST nodes]", f"Selection RMSE [{label}]", rows,
+                "Expression size [AST nodes]", f"Selection {POINT_METRICS[metric].label} [{label}]", rows,
                 scope="Same saved Selection partition. Only the saved comparison cohort is included.",
                 collection="comparison", subject_ids=ids, candidate_scope="representatives" if by_method else "explicit",
                 risk_contexts=_figure_risks(rows), partition="Selection", series_order=ids, series_labels=labels,
                 y_scale="linear" if any(row["plotted"] and row["y"] == 0 for row in rows) else "log_or_symlog",
-                axes={"x": _axis("expression_size", "nodes"), "y": _axis("rmse", number_unit, label=label)},
+                axes={"x": _axis("expression_size", "nodes"), "y": _axis(metric, number_unit, label=label)},
                 **({"purpose_relation": "outside_paired_response_adoption"} if view.get("purpose") == "response_comparison" else {})))
     active = bool(ids or mode == "all frozen method representatives" or view.get("pairs"))
     partitions = _comparison_observations(view, ids, labels, observations, add) if active else []
@@ -5580,7 +5653,7 @@ def _request_figures(view, cards, add):
             specs = table.pop("plots", ())
             for index, spec in enumerate(specs, 1):
                 kind = spec["kind"]
-                if kind not in {"observed_prediction", "profile"}:
+                if kind not in {"observed_prediction", "profile", "fold_score"}:
                     continue
                 rows = []
                 for point, source in enumerate(spec.get("rows", table["rows"])):
@@ -5598,7 +5671,8 @@ def _request_figures(view, cards, add):
                     continue
                 ids = list(dict.fromkeys(identifier for row in rows for identifier in _row_subject_ids(row, cards)))
                 quantity = spec.get("evaluation_quantity")
-                title = {"prediction_interval_audit": "Prediction interval audit",
+                title = {"outer_prediction": "Observed vs predicted", "outer_error": "Error by fold",
+                         "prediction_interval_audit": "Prediction interval audit",
                          "paired_response_change": "Observed vs predicted change"}.get(
                              quantity, "Likelihood profile")
                 role = spec.get("partition")
@@ -5609,6 +5683,12 @@ def _request_figures(view, cards, add):
                 if quantity == "paired_response_change":
                     x_label, y_label = (f"Observed change (second - first) [{unit}]", f"Predicted change [{unit}]")
                     axes = {"x": _axis("observed_change", unit), "y": _axis("predicted_change", unit)}
+                elif quantity == "outer_prediction":
+                    x_label, y_label = f"Observed [{unit}]", f"Predicted [{unit}]"
+                    axes = {"x": _axis("observed", unit), "y": _axis("predicted", unit)}
+                elif quantity == "outer_error":
+                    x_label, y_label = "Fold", POINT_METRICS[spec["y"]].heading(unit)
+                    axes = {"x": _axis("fold", None), "y": _axis(spec["y"], unit)}
                 elif quantity == "prediction_interval_audit":
                     x_label, y_label = (f"Observed [{unit}]", f"Prediction with interval [{unit}]")
                     axes = {"x": _axis("observed", unit), "y": _axis("predicted", unit)}
@@ -6715,7 +6795,7 @@ def _project_comparison_answers(view):
     if alternatives:
         keys = list(dict.fromkeys(key for row in alternatives for key in row))
         tables.append(_readout_table("simpler_alternatives", "代表式より簡潔な保存対案", [(key, key) for key in keys], alternatives,
-            primary_columns=[key for key in ("representative_id", "alternative_id", "alternative_formula", "nodes_saved", "rmse_increase", "unit") if key in keys],
+            primary_columns=[key for key in ("representative_id", "alternative_id", "alternative_formula", "metric", "nodes_saved", "score_increase", "unit") if key in keys],
             scope="固定Selectionでの保存比較です。簡潔さと誤差増加を示し、用途適合や真の機構は認定しません。"))
     if tables:
         view["sections"].append({"id": "pair_answers", "title": "二式は何が違うか", "tables": tables})

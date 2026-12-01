@@ -120,6 +120,12 @@ def test_increment_unit_reads_a_frozen_affine_reference_by_quoted_id():
 
 
 def test_project_unit_is_frozen_and_extensible_for_csv_prediction(synthetic_problem, tmp_path):
+    import subprocess
+    import sys
+    from decimal import Decimal
+
+    from ml_platform_symbolic.data import write_json
+
     declarations = [{"id": "lab:aliquot_volume", "symbols": ["aqv"], "reference": "bipm:litre",
                      "multiplier": "1/400", "source": "Lab method, edition 2"},
                     {"id": "lab:unused", "symbols": ["unusedLabUnit"], "source": "Different procedure"}]
@@ -138,13 +144,19 @@ def test_project_unit_is_frozen_and_extensible_for_csv_prediction(synthetic_prob
     assert model.predict(pd.DataFrame({"x": [4.]})).tolist() == [10.]
     external = tmp_path / "new-input.csv"
     pd.DataFrame({"x": [2.]}).to_csv(external, index=False)
-    additions = [{"id": "lab:double_aliquot", "symbols": ["doubleAqv"], "reference": "aqv",
-                  "multiplier": "2", "source": "Lab method, double dose"}]
-    result = predict_csv(path, external, run_dir=tmp_path / "new-result", units={"x": "doubleAqv"},
-                         output_unit="mL", unit_definitions=additions)
+    units = write_json(tmp_path / "units.json", {"x": "doubleAqv"})
+    definitions = tmp_path / "definitions.json"
+    definitions.write_text('[{"id":"lab:double_aliquot","symbols":["doubleAqv"],"reference":"aqv",'
+                           '"multiplier":2.00000000000000001,"source":"Lab method, double dose"}]', encoding="utf-8")
+    additions = read_json(definitions, parse_float=Decimal)
+    result = tmp_path / "new-result"
+    subprocess.run([sys.executable, "-m", "ml_platform_symbolic", "predict", path, "--data", external,
+                    "--run-dir", result, "--units", units, "--output-unit", "mL", "--unit-definitions", definitions], check=True)
     assert pd.read_csv(result / "predictions.csv").prediction.tolist() == [10.]
     actual = read_json(result / "prediction_info.json")["consumed_inputs"]
     assert actual["unit_definitions"]["doubleAqv"]["reference"] == "aqv"
+    # One aliquot is 1/400 litre and one litre is 1/1000 cubic metre.
+    assert Fraction(actual["unit_definitions"]["doubleAqv"]["scale_exact"]) == Fraction(additions[0]["multiplier"]) / 400000
     assert actual["input_units"] == {"x": "doubleAqv"}
     assert unit_spec("doubleAqv") is None
     with pytest.raises(ValueError, match="conflicts"):

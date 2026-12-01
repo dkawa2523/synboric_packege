@@ -1160,17 +1160,16 @@ def train_range_labels(X, feature_ranges):
     return np.where(np.isfinite(X).all(axis=1), np.where(in_range, "in_range", "out_of_range"), "invalid_inputs")
 
 
-def group_metrics(y, prediction, valid, weights, groups, *, risk=None, risk_groups=None, tolerance=None):
+def group_metrics(y, prediction, valid, groups, *, risk, risk_groups=None, tolerance=None):
     result = {}
     for group in np.unique(groups):
         mask = groups == group
         result[str(group)] = {
             "n_rows": int(mask.sum()),
             "coverage": float(valid[mask].mean()),
-            **(prediction_metrics(y[mask], prediction[mask], valid=valid[mask], weights=weights[mask]) if risk is None else
-               score_prediction(y[mask], prediction[mask], valid=valid[mask], risk=risk,
-                                labels=None if risk_groups is None else risk_groups[mask], tolerance=tolerance,
-                                group_universe=risk_groups)),
+            **score_prediction(y[mask], prediction[mask], valid=valid[mask], risk=risk,
+                               labels=None if risk_groups is None else risk_groups[mask], tolerance=tolerance,
+                               group_universe=risk_groups),
         }
     return result
 
@@ -1409,10 +1408,12 @@ def _numerical(context, records, arrays):
                     record, arrays[partition + "_input_text"], X, valid, context,
                 )
                 arrays[f"c{index}_{partition}_jacobian_valid"] = np.isfinite(arrays[f"c{index}_{partition}_jacobian"])
-            metrics[partition] = score_prediction(y, prediction, valid=valid, risk=context.get("comparison_risk", {}),
+            metrics[partition] = score_prediction(y, prediction, valid=valid, risk=context["comparison_risk"],
                 labels=arrays.get(partition + "_risk_groups"), tolerance=context.get("engineering_tolerance"))
-            if not valid.all() or metrics[partition]["rmse"] is None:
+            if not valid.all() or not len(y):
                 failures.append(f"{partition}: invalid coverage")
+            elif metrics[partition][context["scoring"]["primary"]] is None:
+                failures.append(f"{partition}: primary metric unavailable")
         if context.get("response_validation") is not None:
             row["response_validation"] = paired_response_evidence(
                 context["response_validation"],
@@ -1439,7 +1440,7 @@ def _numerical(context, records, arrays):
                     arrays["selection_y"][mask],
                     arrays[f"c{index}_selection_prediction"][mask],
                     valid=arrays[f"c{index}_selection_valid"][mask],
-                    risk=context.get("comparison_risk", {}),
+                    risk=context["comparison_risk"],
                     labels=arrays["selection_risk_groups"][mask] if "selection_risk_groups" in arrays else None,
                     group_universe=arrays.get("selection_risk_groups"),
                     tolerance=context.get("engineering_tolerance"),
@@ -1466,9 +1467,8 @@ def _numerical(context, records, arrays):
                 arrays[partition + "_y"],
                 arrays[f"c{index}_{partition}_prediction"],
                 arrays[f"c{index}_{partition}_valid"],
-                arrays[partition + "_weights"],
                 arrays[partition + "_strata"],
-                risk=context.get("comparison_risk", {}), risk_groups=arrays.get(partition + "_risk_groups"),
+                risk=context["comparison_risk"], risk_groups=arrays.get(partition + "_risk_groups"),
                 tolerance=context.get("engineering_tolerance"),
             )
             for partition in ("train", "selection")
@@ -1484,7 +1484,7 @@ def _numerical(context, records, arrays):
                         arrays["selection_y"][mask],
                         arrays[f"c{index}_selection_prediction"][mask],
                         valid=arrays[f"c{index}_selection_valid"][mask],
-                        risk=context.get("comparison_risk", {}),
+                        risk=context["comparison_risk"],
                         labels=arrays["selection_risk_groups"][mask] if "selection_risk_groups" in arrays else None,
                         group_universe=arrays.get("selection_risk_groups"),
                         tolerance=context.get("engineering_tolerance"),

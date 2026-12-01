@@ -27,11 +27,13 @@ def test_committed_attempt_projection_keeps_partial_and_unobserved_results(monke
         {"engine": "parfam", "seed": 43, "planned_attempt_id": "waiting", "status": "not_run", "reason": "No dispatch"},
         {"engine": "e2e", "seed": 43, "summary_sha256": "published", "status": "ok", "exported_candidates": 4},
     ]
-    audit = {"results": [{"id": "saved", "coverage": 0.5,
+    audit = {"error_unit": "1", "results": [{"id": "saved", "coverage": 0.5,
                          "target_metrics": {"rmse": None, "reason": "Incomplete coverage"}}]}
     collected = {
         row["attempt_id"] or row["planned_attempt_id"]: row
-        for row in attempt_rows({}, candidates, rows, audit, discovery=discovery, representative_ids=["saved", "other"])
+        for row in attempt_rows({"scoring": {"primary": "rmse", "report": ["rmse"]},
+                                 "tolerance_metric": None, "engineering_tolerance": None},
+                                candidates, rows, audit, discovery=discovery, representative_ids=["saved", "other"])
     }
     assert set(collected) == {"partial", "other", "waiting", "published"}
     scored = collected["partial"]
@@ -47,6 +49,8 @@ def test_committed_attempt_projection_keeps_partial_and_unobserved_results(monke
 def test_saved_benchmark_audit_is_published_without_reopening_final(synthetic_problem, tmp_path):
     study = create_study({
         "problem": synthetic_problem,
+        "scoring": {"primary": "abs_error_p95", "report": ["abs_error_p95"]},
+        "engineering_tolerance": {"metric": "mae", "value": 0.1, "unit": "1"},
         "sources": [{"manual": {"id": "manual", "expression": "2*x*x+1"}}],
     }, run_dir=tmp_path / "study")
     comparison = compare_equations(study, run_dir=tmp_path / "compare", by_method=True)
@@ -59,7 +63,12 @@ def test_saved_benchmark_audit_is_published_without_reopening_final(synthetic_pr
     with (output / "tables/audit_metrics.csv").open(encoding="utf-8", newline="") as file:
         [row] = [item for item in csv.DictReader(file) if item["scope"] == "all"]
     assert row["subject_id"] == saved_audit["id"]
-    assert float(row["rmse"]) == saved_audit["target_metrics"]["rmse"]
+    assert float(row["abs_error_p95"]) == saved_audit["target_metrics"]["abs_error_p95"]
+    assert row["criterion_metric"] == "mae" and float(row["observed_score"]) == saved_audit["target_metrics"]["mae"]
+    with (output / "tables/observation_summary.csv").open(encoding="utf-8", newline="") as file:
+        [selection] = list(csv.DictReader(file))
+    for visible in (row, selection):
+        assert "abs_error_p95" in visible and {"mae", "r2", "rmse"}.isdisjoint(visible)
     with pytest.raises(ValueError, match="different frozen study/comparison"):
         export_outputs(another, output_dir=tmp_path / "changed", audit_dir=audit_dir,
                        figures=False, include_html=False)
@@ -73,7 +82,7 @@ def test_named_regions_use_saved_public_bounds_for_final_and_external(synthetic_
     frame.assign(y=frame.x).to_csv(table, index=False)
     study = create_study({
         "problem": config,
-        "engineering_tolerance": {"value": 0.1, "unit": "cm"},
+        "engineering_tolerance": {"metric": "rmse", "value": 0.1, "unit": "cm"},
         "regions": {"band": {"x": [2, 3]}, "overlapping": {"x": [2.8, 4]}, "empty": {"x": [7, 8]}},
         "sources": [{"manual": {"id": "sensor", "expression": "x"}}],
     }, run_dir=tmp_path / "study")

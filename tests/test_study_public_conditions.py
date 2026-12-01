@@ -51,9 +51,9 @@ def test_additional_conditions_share_public_coordinates_and_frozen_conversion(sy
     np.testing.assert_array_equal(arrays["c0_train_prediction"], load_study(first)[3]["c0_train_prediction"])
 
 
-def test_new_study_rejects_naked_working_unit_tolerance(synthetic_problem, tmp_path):
+def test_study_threshold_requires_a_declared_unit(synthetic_problem, tmp_path):
     with pytest.raises(ValueError, match="value and unit"):
         create_study({"problem": deepcopy(synthetic_problem),
                       "sources": [{"manual": {"id": "candidate", "expression": "1"}}],
-                      "engineering_tolerance": .1},
-                     run_dir=tmp_path / "naked")
+                      "engineering_tolerance": {"metric": "mae", "value": .1}},
+                     run_dir=tmp_path / "missing-unit")

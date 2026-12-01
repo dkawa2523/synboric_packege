@@ -2,6 +2,7 @@
   "purpose": "local_prediction",
   "question": "Compare fixed Selection representatives on noisy nonlinear interpolation and input-range extrapolation.",
   "engineering_tolerance": {
+    "metric": "rmse",
     "value": 0.15,
     "unit": "1"
   },

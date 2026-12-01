@@ -86,10 +86,9 @@ def test_sampling_keeps_authored_point_and_distinct_generated_corner(synthetic_p
     assert requirements["required_responses"]["points"].count({"x": 0.6}) == 2
 
 
-@pytest.mark.parametrize("key", ["selection_policy", "relative_tolerance", "absolute_tolerance", "acceptable_rmse", "coefficient_fit"])
-def test_unused_evaluation_controls_are_rejected_as_new_input(synthetic_problem, key):
-    synthetic_problem["evaluation"][key] = "unused"
-    with pytest.raises(ValueError, match="Unknown evaluation settings.*" + key):
+def test_evaluation_rejects_unknown_settings(synthetic_problem):
+    synthetic_problem["evaluation"]["unexpected"] = True
+    with pytest.raises(ValueError, match="Unknown evaluation settings.*unexpected"):
         resolve_config(deepcopy(synthetic_problem))
 
 
@@ -180,7 +179,7 @@ def test_combined_study_freezes_referenced_project_unit(synthetic_problem, tmp_p
         {"id": "lab:other_length", "symbols": ["lab_other"], "reference": "m",
          "multiplier": "1/203", "source": "Unrelated declared unit"},
     ])
-    plan = {"engineering_tolerance": {"value": 3, "unit": "lab_threshold"}}
+    plan = {"engineering_tolerance": {"metric": "rmse", "value": 3, "unit": "lab_threshold"}}
     if inline:
         study = create_study({**plan, "problem": synthetic_problem, "sources": [
             {"manual": {"id": "identity", "expression": "x"}},

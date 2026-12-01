@@ -38,6 +38,8 @@ def plan(**kwargs):
 @pytest.mark.parametrize("operation,extension", [("discover", "json"), ("fit", "yaml")])
 def test_stability_children_keep_the_declared_selection_boundary(tmp_path, operation, extension):
     import json
+    import subprocess
+    import sys
     from decimal import Decimal
 
     from ml_platform_symbolic import freeze_discovery_comparison, prepare_discovery_task, run_task_discovery
@@ -59,7 +61,9 @@ def test_stability_children_keep_the_declared_selection_boundary(tmp_path, opera
     else:
         text = json.dumps(settings).replace('"ENDPOINT"', bound)
     path.write_text(text, encoding="utf-8")
-    experiment = prepare_stability(refs, path, run_dir=tmp_path / "experiment")
+    cli = [sys.executable, "-m", "ml_platform_symbolic"]
+    experiment = tmp_path / "experiment"
+    subprocess.run([*cli, "stability-prepare", refs["run"], "--options", path, "--run-dir", experiment], check=True)
     manifest = read_json(experiment / "experiment.json", parse_float=Decimal)
     assert manifest["plan"]["study_plan"]["regions"]["edge"]["x"][0] == Decimal(bound)
     run, = manifest["runs"]
@@ -72,7 +76,7 @@ def test_stability_children_keep_the_declared_selection_boundary(tmp_path, opera
         freeze_discovery_comparison(task)
         studies = [task / "study"]
     else:
-        run_stability_fit(experiment, run["run_id"])
+        subprocess.run([*cli, "stability-fit", experiment, "--id", run["run_id"]], check=True)
         studies = [task / "initial-study", task / "study"]
     for study in studies:
         context, _, rows, arrays = load_study(study)
@@ -162,7 +166,8 @@ def test_fixed_structure_refit_retains_training_binding(tmp_path):
             "b": {"value": 0., "trainable": True, "unit": "1"}}}}]}, run_dir=tmp_path / "source")
     experiment = prepare_stability(refs, plan(mode="resample", search_seeds=[7], operation="fit",
         fit={"study": str(source), "ids": ["line@manual"]},
-        study_plan={"data_kind": "Constructed fixed-structure fit experiment", "final_history": "known_exposed"}), run_dir=tmp_path / "experiment")
+        study_plan={"data_kind": "Constructed fixed-structure fit experiment", "final_history": "known_exposed",
+                    "scoring": {"primary": "abs_error_p95"}}), run_dir=tmp_path / "experiment")
     manifest = read_json(experiment / "experiment.json")
     from ml_platform_symbolic.equation_evaluation.api import load_study
 
@@ -213,7 +218,9 @@ def test_fixed_structure_refit_retains_training_binding(tmp_path):
     assert read_stability_result(result_dir)["fit_source"] == manifest["fit_source"]
     from ml_platform_symbolic.reporting import load_report_view
 
-    [figure] = [item for item in load_report_view(result_dir)["plots"]["figures"] if item.get("detail_kind") == "recurrence"]
+    view = load_report_view(result_dir)
+    assert view["scoring"]["primary"] == "abs_error_p95"
+    [figure] = [item for item in view["plots"]["figures"] if item.get("detail_kind") == "recurrence"]
     assert figure["geometry"] == "category" and figure["bar_axis"] == "x"
     assert [row["x"] for row in figure["rows"]] == [family["n"] for family in result["families"]]
     assert all(row["denominator"] == result["counts"]["scheduled"] for row in figure["rows"])
@@ -411,6 +418,10 @@ def test_reversed_affine_target_keeps_signed_residuals_and_positive_widths(tmp_p
     assert subject["working_metrics"]["rmse"] == 2.
     assert subject["selection"]["rmse"] == 1.
     assert subject["selection"]["mae"] == 1.
+    assert subject["selection"]["abs_error_p95"] == 1.
+    summary = subject["selection"]["residual_summary"]
+    assert summary["bias"] == 1.
+    assert all(item["value"] == 1. for item in summary["absolute_error_quantiles"])
 
 
 def known_site_problem(tmp_path, *, grouped):

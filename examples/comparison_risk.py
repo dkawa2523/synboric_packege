@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from ml_platform_symbolic import compare_equations, create_study, export_outputs, fit_hypotheses
+from ml_platform_symbolic import audit_hypotheses, choose_hypothesis, compare_equations, create_study, export_outputs, fit_hypotheses
 from ml_platform_symbolic.data import read_json, write_json
 from ml_platform_symbolic.equation_evaluation import load_study
 
@@ -16,6 +16,7 @@ from ml_platform_symbolic.equation_evaluation import load_study
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument("--metric", default="rmse", help="Study selection and audit metric, e.g. abs_error_p95")
     parser.add_argument("--fit-demo", action="store_true", help="Also fit a constant under the two Train populations")
     args = parser.parse_args()
     root = args.run_dir.resolve()
@@ -39,19 +40,26 @@ def main():
             policy["group_column"] = "regime"
         plan = {"problem": problem, "sources": sources, "comparison_risk": policy,
                 "question": "Do f and g change order when groups replace rows as the equally weighted target?",
-                "data_kind": "synthetic", "engineering_tolerance": {"value": 1., "unit": "1"},
+                "data_kind": "synthetic", "final_history": "known_exposed",
+                "scoring": {"primary": args.metric},
+                "engineering_tolerance": {"metric": args.metric, "value": 1., "unit": "1"},
                 "strata_column": "regime"}
         write_json(root / f"study-{aggregation}.json", plan)
         study = create_study(plan, run_dir=root / aggregation / "study")
-        comparison = compare_equations(study, run_dir=root / aggregation / "comparison",
-            pair_ids=["zero_reference@manual", "f@manual", "g@manual"])
-        output = export_outputs(comparison, output_dir=root / aggregation / "output")
+        subjects = ["zero_reference@manual", "f@manual", "g@manual"]
+        comparison = compare_equations(study, run_dir=root / aggregation / "comparison", pair_ids=subjects)
+        decision = choose_hypothesis(comparison, audit_ids=subjects, reason="Audit all three prespecified formulas",
+                                     run_dir=root / aggregation / "decision")
+        audit = audit_hypotheses(study, decision, run_dir=root / aggregation / "audit")
+        output = export_outputs(comparison, decision_dir=decision, audit_dir=audit, output_dir=root / aggregation / "output")
         reports.append(str(output / "report.html"))
     write_json(root / "reading.json", {
         "reports": reports,
         "row_mse": {"f": 100 / 101, "g": 25 / 101},
         "equal_group_mse": {"f": .5, "g": 12.5},
-        "meaning": "The same observations give a different f/g order for different evaluation targets. The zero reference remains best. No fit, discovery or Final scoring occurs.",
+        "row_abs_error_p95": {"f": 1., "g": 0.},
+        "equal_group_abs_error_p95": {"f": 1., "g": 5.},
+        "meaning": "Row and equal-group weights reverse the f/g ordering. The zero reference remains best. The Final audit scores all three prespecified formulas with their frozen coefficients.",
     })
     if args.fit_demo:
         observations = data.assign(y=10 * data.x,

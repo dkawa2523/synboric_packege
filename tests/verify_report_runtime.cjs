@@ -180,7 +180,7 @@ test('method and ordered-pair views do not reuse subject focus or each other',()
   r.plots.method_groups=[
     {id:'method_1',method:'Method X',seed:7,candidate_ids:['a','b'],representative_id:'a',figure_id:'tradeoff',
      n_eligible:2,n_plotted:2,n_pareto_plotted:1,n_other_plotted:1,
-     condition_sha256:'abcdef1234567',execution_states:[{status:'ok',native_execution_status:'completed'}],evaluation:{comparison_risk:{loss:'squared_error',aggregation:'rows'}}},
+     condition_sha256:'abcdef1234567',execution_states:[{status:'ok',native_execution_status:'completed'}],evaluation:{comparison_risk:{aggregation:'rows'}}},
     {id:'method_2',method:'Method Y',seed:8,candidate_ids:[],status:'No candidate',reason:'No accepted equation'}];
   r.plots.comparison={active:true,subject_ids:['a','b'],overview_figure_ids:[],labels:{a:'A',b:'B'},
     partitions:[{partition:'Selection',role:'Selection observations',diagnostics:[{subject_id:'b',observed_prediction_id:'b-comparison'}]},

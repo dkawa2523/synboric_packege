@@ -56,20 +56,24 @@ def test_collection_preserves_plan_and_only_reads_saved_evidence(collect, synthe
     })
     with pytest.raises(ValueError, match="differs from the committed task's published attempts"):
         collect(mismatched, tmp_path / "wrong-study")
-    study = create_study({
+    study_plan = {
         "prepared_run": refs["run"], "sources": [{"discovery": str(completed["summary"])}, {"discovery": str(blocked)}],
         "purpose": "local_prediction", "final_history": "known_exposed",
         "regions": {"first": {"x": [2.5, 2.8]}, "overlap": {"x": [2.6, 3.0]}, "empty": {"x": [8, 9]}},
-    }, run_dir=run / "study")
+    }
+    study = create_study(study_plan, run_dir=run / "study")
     comparison = compare_equations(study, run_dir=run / "comparison", by_method=True)
     representative, = read_json(comparison / "comparison.json")["display_ids"]
     score_representatives(study, run_dir=tmp_path / "audit", comparison_dir=comparison)
+    tail = create_study({**study_plan, "scoring": {"primary": "abs_error_p95", "report": ["abs_error_p95"]}},
+                        run_dir=tmp_path / "tail-study")
+    compare_equations(tail, run_dir=tmp_path / "tail-comparison", by_method=True)
 
     # The readout can run without the original Final array.
     Path(refs["final"]).unlink()
     plan = write_json(tmp_path / "cases.json", {
         "Renamed comparison": {"run": "calculation", "audit": "audit"},
-        "Same split as Selection only": {"run": "calculation"},
+        "Same split as Selection only": {"run": "calculation", "comparison": "tail-comparison"},
     })
     result = collect(plan, tmp_path / "readout")
     report = read_json(result / "summary.json")
@@ -88,9 +92,13 @@ def test_collection_preserves_plan_and_only_reads_saved_evidence(collect, synthe
     with (result / "attempts.csv").open(newline="", encoding="utf-8") as file:
         attempt_table = list(csv.DictReader(file))
     assert len(attempt_table) == 6
+    assert all(row["abs_error_p95"] == "" for row in attempt_table)
     assert {row["audit_role"] for row in attempt_table if row["case"] == "Renamed comparison"} == {audited["audit_role"]}
     with (result / "audit_subsets.csv").open(newline="", encoding="utf-8") as file:
-        regions = {row["subset"]: row for row in csv.DictReader(file) if row["scope"] == "regions"}
+        subsets = list(csv.DictReader(file))
+    assert all(row["n_valid"] == row["n_rows"] for row in subsets)
+    assert subsets and all(row["abs_error_p95"] == "" for row in subsets)
+    regions = {row["subset"]: row for row in subsets if row["scope"] == "regions"}
     assert set(regions) == {"first", "overlap", "empty"}
     assert int(regions["first"]["n_rows"]) + int(regions["overlap"]["n_rows"]) > 12
     assert regions["empty"]["n_rows"] == "0" and regions["empty"]["rmse"] == ""
@@ -149,8 +157,9 @@ def test_independent_reference_scores_only_the_fixed_representative(collect, syn
             writer.writerows(data)
     refs = prepare_problem(synthetic_problem, run_dir=tmp_path / "shared")
     summary = run_discovery(refs, "mean", 42, run / "discover/mean/42")["summary"]
+    scoring = {"primary": "abs_error_p95", "report": ["abs_error_p95", "r2"]}
     study = create_study({"prepared_run": refs["run"], "sources": [{"discovery": summary}],
-                          "final_history": "known_exposed"}, run_dir=run / "study")
+                          "scoring": scoring, "final_history": "known_exposed"}, run_dir=run / "study")
     comparison = compare_equations(study, run_dir=run / "comparison", by_method=True)
     prepared = read_json(refs["run"])
     reference = {"source_table_sha256": prepared["data_sha256"], "source_split_sha256": prepared["split_sha256"]}
@@ -184,7 +193,16 @@ def test_independent_reference_scores_only_the_fixed_representative(collect, syn
     assert answer["id"] == subject["id"]
     assert digest(comparison / "comparison.json") == before == readout["comparison_sha256"]
     assert readout["audit_sha256"] == digest(audit / "audit.json")
-    assert (output / "reference_metrics.csv").is_file()
+    with (output / "reference_metrics.csv").open(newline="", encoding="utf-8") as stream:
+        reference_rows = list(csv.DictReader(stream))
+    assert readout["scoring"] == scoring
+    assert len(reference_rows) == len(answer["metrics"])
+    for visible, metric in zip(reference_rows, answer["metrics"], strict=True):
+        assert visible["error_unit"] == readout["unit"] and "rmse" not in visible and "mae" not in visible
+        assert visible["reason"] == (answer.get("reason") or "")
+        assert visible["metric_reason"] == (metric["reason"] or "")
+        for key in scoring["report"]:
+            assert (float(visible[key]) if visible[key] else None) == metric[key]
     if kind.startswith("values"):
         mean = math.fsum(2 * (0.5 + 2.5 * i / 59)**2 + 1 for i in range(36)) / 36
         targets = {None: list(range(48, 60)), "even": list(range(48, 60, 2)), "odd": list(range(49, 60, 2))}
@@ -198,6 +216,7 @@ def test_independent_reference_scores_only_the_fixed_representative(collect, syn
             assert row["n_rows"] == row["n_valid"] == len(expected)
             if expected:
                 assert row["rmse"] == pytest.approx(math.sqrt(math.fsum((y - mean)**2 for y in expected) / len(expected)))
+                assert row["abs_error_p95"] == pytest.approx(sorted(abs(y - mean) for y in expected)[math.ceil(.95*len(expected))-1])
             else:
                 assert row["rmse"] is None
     elif kind == "equation":

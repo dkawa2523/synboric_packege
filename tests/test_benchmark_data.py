@@ -10,6 +10,14 @@ from scripts import prepare_validation_data as yacht
 from scripts.benchmark_symbolic import synthetic
 
 
+def test_retained_benchmark_inputs_match_the_published_inventory():
+    project = Path(__file__).resolve().parents[1]
+    inventory = json.loads((project / "data/manifest.json").read_bytes())
+    for entry in inventory["files"]:
+        path = project / entry["path"]
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == entry["sha256"], entry["path"]
+
+
 @pytest.mark.parametrize("case", ["nonlinear_noisy_ood", "dimensional_sparse"])
 def test_fixed_raw_data_reproduce_for_the_same_data_seed(case, tmp_path):
     configs = [synthetic(tmp_path / name, case, data_seed=940117) for name in ("first", "second")]

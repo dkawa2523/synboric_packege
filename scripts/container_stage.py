@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-from ml_platform_symbolic.data import read_json
+from ml_platform_symbolic.data import read_json, relative_reference, write_json
 from ml_platform_symbolic.domains import initialize_runtime_extensions
 from ml_platform_symbolic.engines.runner import (
     prepare_discovery_task,
@@ -19,13 +19,15 @@ from ml_platform_symbolic.stage import prepare_problem
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     stages = parser.add_subparsers(dest="stage", required=True)
-    commands = {name: stages.add_parser(name) for name in ("prepare", "discover", "recover", "summarize", "compare", "publish", "resume")}
+    commands = {name: stages.add_parser(name) for name in ("prepare", "discover", "recover", "summarize", "compare", "publish", "resume", "validation")}
     for command in commands.values():
         command.add_argument("--run-dir", required=True, type=Path)
         command.add_argument("--runtime-extensions", help="Explicit trusted installed module/version declarations")
     source = commands["prepare"].add_mutually_exclusive_group(required=True)
     source.add_argument("--config")
     source.add_argument("--prepared", help="Existing frozen preparation; no observation re-reading")
+    commands["validation"].add_argument("--prepared", required=True)
+    commands["validation"].add_argument("--receipt", required=True, type=Path)
     commands["prepare"].add_argument("--study-plan", help="Study settings bound to this prepared problem and discoveries")
     commands["compare"].add_argument("--interpretation", action="store_true")
     commands["resume"].add_argument("--interpretation", action="store_true")
@@ -36,6 +38,18 @@ def main():
     args = parser.parse_args()
     root = args.run_dir.resolve()
     declarations = read_json(args.runtime_extensions) if args.runtime_extensions else []
+    if args.stage == "validation":
+        from ml_platform_symbolic.validation import DiscoveryRequired, run_validation
+
+        initialize_runtime_extensions(declarations)
+        try:
+            result = run_validation(args.prepared, run_dir=root, external_discovery=True, invocation=args.receipt.parent.name)
+        except DiscoveryRequired as pending:
+            status = {"prepared": relative_reference(root, pending.prepared), "task": relative_reference(root, pending.task)}
+        else:
+            status = {"result": relative_reference(root, result), "execution": read_json(result / "result.json")["execution"]}
+        write_json(args.receipt, status)
+        return
     if args.stage == "prepare":
         if args.prepared and args.study_plan:
             parser.error("--prepared uses its frozen study plan")
